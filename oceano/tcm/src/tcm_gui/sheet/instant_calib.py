@@ -1,7 +1,7 @@
 """Instant in-sheet calibration — data-independent triggers, no Tk.
 
 Pure-logic sidekick for the ``input.calib`` apply checkboxes in
-:class:`tcm_gui.coef_sheet.ConfigSheet`. Wraps the exact pipeline entry
+:class:`tcm_gui.sheet.ConfigSheet`. Wraps the exact pipeline entry
 points used by :func:`tcm._xr.coefs.prepare_coefs` so GUI instant-apply
 and Run-time calibration cannot diverge:
 

@@ -20,7 +20,7 @@ class _FakeApp:
 
 
 def test_none_streams_replaced_by_devnull(monkeypatch):
-    from tcm_gui import app as app_mod
+    import tcm_gui.app as app_mod
 
     monkeypatch.setattr(app_mod, "App", _FakeApp)
     monkeypatch.setattr(sys, "stdout", None)
@@ -34,7 +34,7 @@ def test_none_streams_replaced_by_devnull(monkeypatch):
 
 
 def test_existing_streams_kept(monkeypatch):
-    from tcm_gui import app as app_mod
+    import tcm_gui.app as app_mod
 
     monkeypatch.setattr(app_mod, "App", _FakeApp)
     out, err = sys.stdout, sys.stderr

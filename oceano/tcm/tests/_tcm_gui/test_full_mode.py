@@ -94,7 +94,7 @@ class TestSimplifiedOutDefaults:
 
 def _load_full_sheet(root, cfg):
     """Real ConfigSheet with full-mode tree; caller must destroy ``sheet.sh``."""
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     sheet = ConfigSheet(root)
     sheet.sh.pack(fill="both", expand=True)

@@ -18,7 +18,7 @@ Two independent help sources — one per widget category:
 
 Companion pages: [GUI Architecture](architecture.md) ·
 [GUI Widgets](widgets.md) ·
-[GUI Key Decisions with Rationale and Regression Notes](decisions.md) —
+[GUI Key Decisions with Rationale](decisions.md) —
 index: [GUI Internals](_index.md).
 
 ## Chrome widgets: auto-registration
@@ -85,7 +85,7 @@ hover-time read reflects the live state and language.
 ## Config cells: doc-driven hover (no widget_meta needed)
 
 Config cells have ``_meta[iid]["path"]`` (dotted Hydra path) — that IS the
-help key.  ``_sheet_status._publish_status`` (via `ConfigSheet`) calls
+help key.  ``sheet.hover._publish_status`` (via `ConfigSheet`) calls
 ``section_body_short(help_for_path(path))``, which returns the ``###`` section
 lead-in text (the "section status below the table") when present, falling back
 to the table-row last cell.  The text is cleaned before display:
@@ -120,7 +120,7 @@ parsed once from the tables in ``config_reference.md``:
    empty cache → no hover text (graceful degradation).
 6. Array indices stripped at lookup time: ``Ag[0]`` / ``Ag[1][2]`` → ``Ag``.
 
-Fallback chain in ``_publish_status`` (now in ``_sheet_status``):
+Fallback chain in ``_publish_status`` (now in ``sheet.hover``):
 ``section_body_short(help_for_path(candidate))`` → ``key`` / ``label`` / ``path`` (no `hover_status` cache — `time_ranges` detail is live via `_time_ranges_detail`).
 No ``set_widget_meta`` calls on config cells — the entire chain is read-only
 from the parsed doc.
@@ -195,12 +195,12 @@ Its child detail uses ``#####`` (one level deeper):
   A deeper heading before the table keeps the section open but its label is
   skipped — only paragraph lines accumulate.  Opening a mode finalizes the
   short capture: earlier paragraph stays the section `short`, later prose
-  arms only the mode body, so status and dwell never share text (regression:
-  identical texts made the dwell firing imperceptible).  A non-mode heading
+  arms only the mode body, so status and dwell never share text (identical
+  texts would make the dwell firing imperceptible).  A non-mode heading
   at or above
-  the open mode's level closes the mode (regression: the `input.coefs` table
-  was swallowed into the `Detailed` dwell body, and the `Detailed` label
-  prefixed the section short).
+  the open mode's level closes the mode — otherwise the `input.coefs` table
+  counts as the `Detailed` dwell body and the `Detailed` label prefixes the
+  section short.
 - **Citation blockquote** (`>`): a line starting with `>` finalizes the current
   accumulation (post-heading paragraph or mode body) and is itself discarded.
   Subsequent headings still start new sections.
@@ -265,7 +265,7 @@ is associated with the **last field row** before the block (tracked via
 ``last_field_path``) and stored as ``ModeBody(short="", details={tag: body})``
 under the sentinel key ``_FIELD_DETAIL = "_"``.
 
-**Consumer** — ``_resolve_detail`` in ``coef_sheet.py`` scans every section of
+**Consumer** — ``_resolve_detail`` in ``sheet/hover.py`` scans every section of
 the field (mode-tagged, modeless, field-level) and returns the first
 ``#### Detailed`` body, or the content of a bare ``### Detailed`` block:
 
@@ -323,7 +323,7 @@ callback.  Subsequent motion within the same widget does NOT reset the timer
 |---|---|
 | Chrome widgets | ``widget_meta[w]["tooltip"]`` (``STR["{role}.tooltip"]``) |
 | PathField | ``help_for_path("path_field", detail="Detailed")`` (``mode="dirs"/"files"`` fallback to same) — ``#### Detailed`` (general) (fallback to ``STR["path_field.tooltip"]``) |
-| ConfigSheet cells | :meth:`ConfigSheet._resolve_detail` — ``####/##### Detailed`` blocks only from ``config_reference.md`` (mode ``probe`` → mode ``search`` → field-level).  Mode short bodies and parent-group prose never arm the dwell — a tooltip exists ⟺ the field carries a ``Detailed`` block (regression: every coef row showed the ``input.coefs`` group text) |
+| ConfigSheet cells | :meth:`ConfigSheet._resolve_detail` — ``####/##### Detailed`` blocks only from ``config_reference.md`` (mode ``probe`` → mode ``search`` → field-level).  Mode short bodies and parent-group prose never arm the dwell — a tooltip exists ⟺ the field carries a ``Detailed`` block (otherwise every coef row would show the ``input.coefs`` group text) |
 | Log | ``STR["log.tooltip"]`` (if defined) |
 
 **Suppression**: while ``_dwell_active`` is True, the debounced

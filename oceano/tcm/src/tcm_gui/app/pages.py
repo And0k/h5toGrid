@@ -1,0 +1,696 @@
+"""Page stack + rail sync for :class:`tcm_gui.app.App` — mixin.
+
+Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run result handlers, lazy per-row fill.
+"""
+
+from __future__ import annotations
+import copy
+import logging
+import re
+from contextlib import suppress
+import tkinter as tk
+from pathlib import Path, PurePath
+from tkinter import ttk
+from typing import Any
+from omegaconf import OmegaConf
+from tcm import format, incl_calc, schema, to_omegaconf
+from tcm.states import ScanStage
+from tcm_gui.cli_cfg import ensure_full_cfg
+from . import reload
+from .._browse_button import DATA_FILETYPES, BrowseButtonManager
+from .._i18n import (
+    STRINGS as _S,
+    fmt_status,
+)  # Chrome with auto-detection of OS locale if LANG=auto
+from ..sheet import ConfigSheet
+from ..const import (
+    get_widget_meta,
+    set_widget_meta,
+)
+
+lf = logging.getLogger(__name__)
+
+
+class AppPagesMixin:
+    """Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run result handlers, lazy per-row fill."""
+
+    _nb_hovering: bool = False  # set by _on_rail_hover, read by _any_hovering
+
+    def _select_tab(self, stem: str) -> None:
+        """Switch to *stem* page (rail click or programmatic).
+
+        No events, no guards — the rail is the sole selection owner;
+        tkraise() is the entire mechanism.  All pages stay mapped, so
+        ConfigSheets keep their state across switches.
+        """
+        if (frame := self._tab_of.get(stem)) is None:
+            return
+        frame.tkraise()
+        self._current = stem
+        self._rail.set_selected(stem)
+        # Deferred: fill time_ranges/burst for this row only (scan created stubs without reading files)
+        try:
+            self._lazy_fill_for_stem(stem)
+        except Exception:
+            pass
+
+    def _on_rail_context(self, stem: str, x_root: int, y_root: int) -> None:
+        """Right-click menu on rail tab: Remove (drop now) / Disable↔Enable (mute)."""
+        if stem not in self._tab_of or self.wk.busy:
+            return
+        menu = tk.Menu(self.root, tearoff=0)
+        muted = stem in self._disabled_tabs
+        menu.add_command(
+            label=str(_S.get("rail_ctx.remove", "Remove")), command=lambda: self._remove_tab(stem)
+        )
+        menu.add_command(
+            label=str(
+                _S.get("rail_ctx.enable", "Enable") if muted else _S.get("rail_ctx.disable", "Disable")
+            ),
+            command=lambda: self._set_tab_muted(stem, not muted),
+        )
+        try:
+            menu.tk_popup(x_root, y_root)
+        finally:
+            menu.grab_release()
+
+    def _remove_tab(self, stem: str) -> None:
+        """Instant session-only drop: page + rail + progress + yaml-path state gone.
+
+        YAML file stays on disk (next Scan re-discovers it); Run stems derive
+        from ``_tab_of`` so the stem is excluded automatically.
+        """
+        if stem not in self._tab_of or self.wk.busy:
+            return
+        if (page := self._tab_of.pop(stem)) is not None:
+            try:
+                page.destroy()
+            except Exception:
+                pass
+        self._pages.pop(stem, None)
+        self._yaml_paths.pop(stem, None)
+        self._disabled_tabs.discard(stem)
+        lf.info("Tab removed (session-only, yaml kept on disk): %s", stem)
+        if nxt := self._rail.remove_tab(stem):
+            self._select_tab(nxt)
+        else:
+            self._current = None
+        self._update_run_btn_state()  # last tab gone → Run off (also polled, but instant)
+
+    def _set_tab_muted(self, stem: str, muted: bool) -> None:
+        """Mute toggle: dim rail cell (✕), keep page; muted stems skip save+Run."""
+        if stem not in self._tab_of:
+            return
+        (self._disabled_tabs.add if muted else self._disabled_tabs.discard)(stem)
+        self._rail.set_tab_disabled(stem, muted)
+        self._update_run_btn_state()  # all-muted ≡ no runnable tabs → Run off
+        lf.info("Tab %s: %s", stem, "disabled — skipped on Run" if muted else "enabled")
+
+    def _on_rail_hover(self, name: str | None) -> None:
+        """Rail hover callback — show yaml path in status bar; cancel dwell."""
+        self._cancel_dwell()
+        if name:
+            self._nb_hovering = True
+            if frame := self._tab_of.get(name):
+                self._set_status(get_widget_meta(frame, "status"), raw=True)
+        else:
+            self._nb_hovering = False
+
+    def _lazy_fill_for_stem(self, stem: str) -> None:
+        """Deferred per-row metadata fill (scan created stubs without file reads).
+
+        On first selection of a row whose ``input.time_ranges`` is missing and
+        whose ``info_devices`` metadata lacks time_range/burst, read the file
+        edges + burst in a daemon thread and patch the sheet/YAML.  Empty
+        files are tolerated (no time_ranges, just log).
+        """
+        cs = self._pages.get(stem)
+        if cs is None:
+            return
+        # Already has time_ranges or already scheduled?
+        cfg = getattr(cs, "_cfg", None) or getattr(cs, "_data", None) or {}
+        tr = (cfg.get("input", {}) or {}).get("time_ranges") if isinstance(cfg, dict) else None
+        if tr and len(tr) >= 2 and tr[0] and tr[1]:
+            # Has time_ranges — still check burst lazy fill via metadata sheet?
+            # Burst is handled via metadata rows; if already present skip
+            return
+        if getattr(cs, "_lazy_pending", False):
+            return
+        cs._lazy_pending = True  # type: ignore[attr-defined]
+
+        def _work() -> None:
+            time_ranges, bdt, bst = self._read_edges_and_burst(stem, cfg)
+            self.root.after(0, lambda: self._apply_lazy_fill(stem, time_ranges, bdt, bst))
+
+        import threading
+
+        threading.Thread(target=_work, daemon=True).start()
+
+    def _read_edges_and_burst(self, stem: str, cfg: dict) -> tuple[list[str] | None, str | None, str | None]:
+        """Read file edges + burst for a single config (pure, thread-safe).
+
+        Returns ``(time_ranges, burst_dt, burst_st)`` — any may be None on failure.
+        Archive composites skip edge read (burst via meta_finder handles them).
+        """
+        path_str = (cfg.get("input", {}) or {}).get("path", "") if isinstance(cfg, dict) else ""
+        if not path_str:
+            return None, None, None
+        p = Path(str(path_str))
+        time_ranges: list[str] | None = None
+        bdt: str | None = None
+        bst: str | None = None
+        try:
+            from tcm import csv_load as _cl
+
+            cfg_in = {
+                **_cl.cfg_default["in"],
+                **(cfg.get("input", {}) if isinstance(cfg, dict) else {}),
+            }
+            cfg_in["corr_time_mode"] = cfg_in.get("corr_time_mode", True)
+            # Archive composites — skip edge read (burst via meta_finder handles)
+            if p.as_posix().lower().find(".zip/") == -1 and p.as_posix().lower().find(".7z/") == -1:
+                try:
+                    files_dict = _cl.search_csv_files(p) if p.is_file() else {}
+                    if files_dict:
+                        for _k, _flist in files_dict.items():
+                            for _f in _flist:
+                                if Path(_f).resolve() == p.resolve() or Path(_f).name == p.name:
+                                    for df_edges, *_rest in _cl.load_from_csv_gen(
+                                        csv_files_dict={_k: [_f]},
+                                        cfg_in=cfg_in,
+                                        return_="first_last_row",
+                                    ):
+                                        if df_edges is not None and len(df_edges) >= 1:
+                                            time_ranges = [dt.isoformat() for dt in df_edges.index]
+                                    break
+                except Exception:
+                    lf.debug("Lazy edge read failed for {}", stem, exc_info=True)
+            # Burst via meta_finder (same as bursts.collect but single)
+            try:
+                from pathlib import PurePosixPath as _PP
+
+                from meta_finder.data_proc_funcs import extract_time_info_from_text_file as _eti
+                from tcm.search import is_archive_composite, split_archive_path
+
+                avg = cfg_in.get("averaging_interval") or 2
+                if is_archive_composite(p):
+                    if sp := split_archive_path(p):
+                        da, rel = sp
+                        if info := _eti(da, rel, averaging_interval=avg):
+                            _, _, bdt, bst = info
+                else:
+                    da, rel = p.parent, _PP(p.name)
+                    if da.is_dir() and (info := _eti(da, rel, averaging_interval=avg)):
+                        _, _, bdt, bst = info
+            except ImportError:
+                pass
+            except Exception:
+                lf.debug("Lazy burst read failed for {}", stem, exc_info=True)
+        except Exception:
+            lf.debug("Lazy fill pre-check failed for {}", stem, exc_info=True)
+        return time_ranges, bdt, bst
+
+    def _apply_lazy_fill(
+        self, stem: str, time_ranges: list[str] | None, bdt: str | None, bst: str | None
+    ) -> None:
+        """Patch sheet cfg + YAML + metadata burst on the main thread. Idempotent."""
+        cs = self._pages.get(stem)
+        if cs is None:
+            return
+        try:
+            if time_ranges and len(time_ranges) >= 2:
+                # Update in-memory cfg if time_ranges was empty
+                if hasattr(cs, "_cfg") and isinstance(cs._cfg, dict):
+                    cur = cs._cfg.get("input", {}).get("time_ranges")
+                    if not cur or len(cur) < 2 or not cur[0] or not cur[1]:
+                        cs._cfg.setdefault("input", {})["time_ranges"] = time_ranges
+                # Update YAML file if exists
+                if yp := self._yaml_paths.get(stem):
+                    if yp.is_file():
+                        try:
+                            from tcm.config_yaml import _ry as _ry
+
+                            ry = _ry()
+                            cur_y = ry.load(yp) or {}
+                            cur_tr = (cur_y.get("input", {}) or {}).get("time_ranges")
+                            if not cur_tr or len(cur_tr) < 2 or not cur_tr[0] or not cur_tr[1]:
+                                cur_y.setdefault("input", {})["time_ranges"] = time_ranges
+                                ry.dump(cur_y, stream=yp.open(encoding="utf-8", mode="w"))
+                        except Exception:
+                            pass
+                # Refresh sheet display
+                try:
+                    cs.load(
+                        cs._cfg,
+                        full=self._full_mode,
+                        config_root=schema.Config,
+                        return_enum=schema.Return,
+                        metadata=getattr(cs, "_setups", None),
+                        sync_status=getattr(cs, "_sync_status", None),
+                        metadata_path=getattr(cs, "_metadata_path", None),
+                    )
+                    cs.sh.redraw()
+                except Exception:
+                    pass
+            # Burst autofill for metadata sheet (if missing)
+            if bdt is not None and bst is not None:
+                try:
+                    if hasattr(cs, "autofill_burst") and cs.autofill_burst(bdt, bst, time_ranges=time_ranges):
+                        cs._apply_metadata_dirty_label()  # type: ignore[attr-defined]
+                        cs._apply_validations()  # type: ignore[attr-defined]
+                        cs.sh.redraw()
+                        self._rail.set_dirty(stem, False, True)
+                except Exception:
+                    pass
+        finally:
+            try:
+                cs._lazy_pending = False  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+    @staticmethod
+    def _fmt_multi(paths: tuple[str, ...]) -> str:
+        """1 file → as-is;  N files → parent/(n1[.]ext|n2[.]ext)."""
+        if len(paths) == 1:
+            return paths[0]
+
+        parent = PurePath(paths[0]).parent
+        names = []
+        for p in paths:
+            name = PurePath(p).name
+            stem, dot, ext = name.rpartition(".")
+            names.append(f"{stem}[.]{ext}" if dot else name)
+        return f"{parent.as_posix()}/({'|'.join(names)})"
+
+    def _on_path_changed(self, _path: str) -> None:
+        """PathField committed a new path — trigger scan with immediate overlay."""
+        try:
+            self._anchor_dropdown.refresh(self._path_field.get().strip())
+        except Exception:
+            pass
+        self._error_active = False
+        self._path_field.set_error(False)  # fresh search attempt clears the failure mark
+        self._hide_tip()
+        self._initial_scan = True
+        self._set_cfg_ui_disabled(False)  # search activity — drop the inert look
+        # Show the stage row immediately (skip "Ready" → "Loading…" transition).
+        self._set_status("", raw=True)
+        self._show_stage_progress()
+        self._prog_stage_text.config(text=_S["status.loading"])
+        self._scan()
+
+    def _scan(self) -> None:
+        path = self._path_field.get().strip()
+        if path and "," in path:
+            # Shift+browse joins ``askopenfilenames()`` with "," and we support
+            # multiple paths as a regex alternative ``parent/(a|b)`` via
+            # ``_fmt_multi``.  A single path may itself contain a comma
+            # (e.g. cruise ``251201_ABP64@i,t-chain``) — naive ``split(",")``
+            # would mangle it.  Multi-file strings are ``",".join`` of absolute
+            # paths (``B:\…``); an embedded comma is followed by
+            # ``t-chain\…``, not a drive.  Split only at "," before ``X:\``.
+            if Path(path).exists():
+                parts: tuple[str, ...] = ()
+            else:
+                parts = tuple(p.strip() for p in re.split(r",(?=[A-Za-z]:[\\/])", path) if p.strip())
+            if len(parts) > 1 and all(Path(p).is_absolute() for p in parts):
+                path = self._fmt_multi(parts)
+                self._path_field.set(path)
+                try:
+                    self._anchor_dropdown.refresh(path)
+                except Exception:
+                    pass
+        self._clear_log()
+        # Live path field — not the stale startup argv — drives the scan,
+        # so a GUI browse selection of ``_raw`` rescans that directory.
+        # YAML auto-detection (`.yaml`/`.yml` → `input.yaml_path` filter)
+        # happens in processing.run — no GUI-side plumbing needed.
+        # An EMPTY path is forwarded as-is: it means "./" and the pipeline
+        # owns the verdict (cli.call_in_raw_dir rejects anchors inside the
+        # code project) — the failure surfaces like any other scan error
+        # instead of freezing the "Loading…" stage.
+        self.wk.scan(self._original_argv, path)
+        # Enable Run as Pause during scan (even with no pages yet) so user can pause long discovery
+        try:
+            self._run_btn.config(state="normal", text=_S["run_btn.pause"])
+            self._run_forced_during_scan = True
+        except Exception:
+            pass
+
+    def _add_page(
+        self,
+        stem: str,
+        cfg: dict,
+        yaml_path: Path | None = None,
+        metadata: list | None = None,
+        sync_status: dict | None = None,
+        metadata_path: str | None = None,
+    ) -> None:
+        frame = ttk.Frame(self._stack)
+        frame.grid(row=0, column=0, sticky="nsew")  # all pages share cell (0,0)
+        self._tab_of[stem] = frame
+        # Status for rail hover — full yaml path, stem when no file backs the page.
+        status_text = fmt_status(_S["tab.status"], path=yaml_path if yaml_path else stem)
+        set_widget_meta(frame, status=status_text)
+        self._rail.add_tab(stem)
+
+        cs = ConfigSheet(frame, status_hint=_S["browse_btn.status_files"])
+        cs.sh.pack(fill="both", expand=True, padx=2, pady=2)
+        cs._mgr = BrowseButtonManager(
+            cs.sh,
+            on_path_changed=lambda path: self._set_coefs_and_reload(stem, path),
+            on_edit_restyler=cs._apply_edit_value,
+            on_status=self._on_browse_status,
+            status_hint=_S.get("sheet.input.path", ""),
+            filetypes=DATA_FILETYPES,
+            dir_title="",
+            on_click=self._hide_progress_widgets,
+        )
+        if self._full_mode:
+            # Thin run YAMLs carry only overrides — backfill structured defaults so
+            # _build_full renders every section (out/filter/program), not just input.
+            ensure_full_cfg(cfg)
+        cfg["_page_stem"] = stem
+        cs.load(
+            cfg,
+            full=self._full_mode,
+            config_root=schema.Config,
+            return_enum=schema.Return,
+            metadata=metadata,
+            sync_status=sync_status,
+            metadata_path=metadata_path,
+        )
+        cs._page_stem = stem
+        # Visual sync indicator on time_ranges row (broader → warning fg) + hover detail
+        if sync_status:
+            try:
+                cs.apply_time_ranges_sync_status(sync_status)
+            except Exception:
+                pass
+        cs.on_hover_status = lambda msg, md=False: self._on_cell_status(cs, msg, md)
+        cs.on_edit_begin = lambda: (self._hide_tip(), self._hide_progress_widgets())
+        cs.on_edit_end = self._unfreeze_status
+        cs.on_validity_change = self._update_run_btn_state
+        cs._empty_area_hint = _S[
+            "empty_area.synced"
+            if yaml_path is not None
+            else ("empty_area.unsaved_full" if self._full_mode else "empty_area.unsaved")
+        ]
+        self._pages[stem] = cs
+        # Cross-tab metadata sync: a metadata mutation on this sheet fans out
+        # to same-identity peers (same device file + pcid).  _metadata_identity
+        # resolves the key; None → no sync (indeterminate).
+        cs.on_metadata_changed = lambda: self._on_metadata_changed(cs)
+        cs.on_instant_apply = lambda kind, stem=stem: self._on_instant_apply(stem, kind)
+
+    def _metadata_identity(self, cs: ConfigSheet) -> tuple[str, str | None] | None:
+        """Key that decides whether two tabs share one ``info_devices.yaml``.
+
+        ``(device_path, pcid)`` — device path is the *edited* root cell (the
+        user may have browsed a different file on this tab → it detaches);
+        pcid is the canonical probe id.  ``None`` when either is missing
+        (no metadata, indeterminate name) — such a tab neither syncs nor
+        receives.  Different file or different probe ⇒ independent configs.
+        """
+        path = cs.get_metadata_path().strip()
+        if not path:
+            return None
+        stem = getattr(cs, "_page_stem", "") or ""
+        pcid = format.to_pcid_from_name(format.stem_to_pcid(stem)) if stem else None
+        return (path, pcid)
+
+    def _on_metadata_changed(self, src: ConfigSheet) -> None:
+        """Fan out src's metadata model to every same-identity peer.
+
+        Peer's ``apply_metadata_setups`` rebuilds its subtree with programmatic
+        refill semantics (clean, no echo).  Coef-only edits never reach here —
+        ``_notify_metadata_changed``'s hash guard leaves them silent.
+        """
+        key = self._metadata_identity(src)
+        if key is None:
+            return
+        # Fan-out must use edited cell values (from sheet), NOT src._setups —
+        # the internal model is only updated on structural changes (splits),
+        # while cell edits live in the tksheet until the next rebuild.
+        edited = src.get_edited_metadata_setups()
+        nums = [num for num, _ in (getattr(src, "_setups", None) or [])]
+        setups = (
+            [[nums[i] if i < len(nums) else i, copy.deepcopy(arr)] for i, arr in enumerate(edited)]
+            if edited
+            else []
+        )
+        # Propagate dirty flag: if source metadata is dirty, peers must be dirty too
+        src_dirty = src.is_metadata_dirty()
+        for stem, cs in self._pages.items():
+            cs_key = self._metadata_identity(cs)
+            if cs is src:
+                continue
+            if cs_key != key:
+                continue
+            try:
+                cs.apply_metadata_setups(setups, dirty=src_dirty)
+            except Exception:
+                lf.exception("metadata sync: failed to apply to tab %s", stem)
+
+    def _set_coefs_and_reload(self, stem: str, coefs_path: str) -> None:
+        """Called from ConfigSheet when ``input.coefs`` path cell changes."""
+        cs = self._pages.get(stem)
+        if not cs or not coefs_path.strip():
+            return
+        # Page stem is a corrected-filename stem (e.g. "i_90"), not the canonical
+        # pcid ("i90") — normalize before resolving the coefs table name
+        tbl = format.pcid_to_raw_name(format.to_pcid_from_name(format.stem_to_pcid(stem)))
+        try:
+            coefs = incl_calc.coefs.get_coefs(coefs_path.split(","), tbl)
+        except Exception:
+            lf.exception("Failed to load coefficients from %s", coefs_path)
+            return
+        # get_coefs returns numpy arrays; cfg models the run YAML (plain lists)
+        cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
+        cs._cfg["input"]["coefs"].update(to_omegaconf.to_omegaconf_compatible_types(coefs))
+        cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config, return_enum=schema.Return)
+
+    def _on_scan_list(self, payload) -> None:
+        """Parent with multiple _raw anchors — list-fill only, no meta_finder/processing.
+
+        Shows anchors count and auto-selects first anchor for tab-fill (no cfg_proc at parent).
+        Keeps parent trigger visible in log before field replacement.
+        """
+        try:
+            # Unpack (parent, anchors) or legacy [anchors]
+            if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[1], list):
+                parent, anchors = payload  # type: ignore[assignment]
+            else:
+                parent, anchors = None, payload  # type: ignore[assignment]
+            # Reset any forced Run→Pause from the lightweight list scan
+            if getattr(self, "_run_forced_during_scan", False):
+                try:
+                    self._run_btn.config(state="disabled", text=_S["run_btn.text"])
+                except Exception:
+                    pass
+                self._run_forced_during_scan = False
+            if not anchors:
+                self._on_scan_error(RuntimeError("No _raw anchors found"))
+                return
+            # Log parent trigger explicitly before field replacement — addresses "no logged B:\\Cruises\\BalticSea"
+            if parent:
+                lf.info("Scan list for parent trigger=%s → %s anchors", parent, len(anchors))
+            lf.info(
+                "Found %s _raw anchors (list-fill, no processing): %s",
+                len(anchors),
+                ", ".join(str(a) for a in anchors[:5]) + (" …" if len(anchors) > 5 else ""),
+            )
+            self._overall_lbl.config(text=f"Found {len(anchors)} anchors — loading first…")
+            self._set_status(f"Found {len(anchors)} anchors, loading {anchors[0].parent.name}…", raw=True)
+            # Auto-select first anchor for tab-fill (no meta_finder device dirs discovery)
+            first_anchor = anchors[0]
+            if parent:
+                lf.info("Parent %s → auto-select first anchor %s for tab-fill", parent, first_anchor)
+            # Feed the inherent path-cell dropdown; the number appears in _path_lbl
+            try:
+                self._anchor_dropdown.set_paths([str(a) for a in anchors])
+                # Clickable caption only when a pick list exists (2+ anchors).
+                self._path_lbl.configure(cursor="hand2" if self._anchor_dropdown.has_list else "")
+            except Exception:
+                pass
+            # Update path_field to the anchor (so subsequent scans/tabs use anchor, not parent)
+            try:
+                self._path_field.set(str(first_anchor))
+                self._anchor_dropdown.refresh(str(first_anchor))
+            except Exception:
+                pass
+            # Trigger tab-fill scan for the single anchor (this will call processing.run with eager=False stubs)
+            self.wk.scan(self._original_argv, str(first_anchor))
+            # Re-enable Run→Pause for the upcoming tab-fill scan
+            try:
+                self._run_btn.config(state="normal", text=_S["run_btn.pause"])
+                self._run_forced_during_scan = True
+            except Exception:
+                pass
+        except Exception as exc:
+            self._on_scan_error(exc)
+
+    def _on_anchor_dropdown_select(self, path: str) -> None:
+        """Inherent path-cell dropdown commit — rescan the picked anchor for tab-fill."""
+        sel = (path or "").strip()
+        if not sel:
+            return
+        try:
+            self._path_field.set(sel)
+            self._anchor_dropdown.refresh(sel)
+        except Exception:
+            pass
+        lf.info("Anchor selected: %s", sel)
+        self._overall_lbl.config(text=f"Loading {Path(sel).parent.name}…")
+        self._set_status(f"Loading {Path(sel).parent.name}…", raw=True)
+        self.wk.scan(self._original_argv, sel)
+        try:
+            self._run_btn.config(state="normal", text=_S["run_btn.pause"])
+            self._run_forced_during_scan = True
+        except Exception:
+            pass
+
+    def _on_scan_error(self, exc: BaseException) -> None:
+        self._path_field.set_error(True)  # failed search — red fg on the search path
+        self._surface_error(exc, _S["error.scan"], tip_path="path_field")
+        # Reset state to DEFAULT and clear progress so _poll_progress shows default text.
+        self._cfg_state = ScanStage.DEFAULT
+        self._cfg_detail = ""
+        self.rt.progress_overall.set(0, 0, "")
+        self._overall_lbl.config(text=self._default_stage_text())
+        # No configs from ANY successful scan (placeholder never enters
+        # _yaml_paths) → back to the inert look until a valid path.
+        if not self._full_mode and not self._yaml_paths:
+            self._set_cfg_ui_disabled(True)
+        # Scan failed after we forced Run→Pause for pausing — disable again
+        if getattr(self, "_run_forced_during_scan", False):
+            try:
+                self._run_btn.config(state="disabled", text=_S["run_btn.text"])
+            except Exception:
+                pass
+            self._run_forced_during_scan = False
+        else:
+            try:
+                self._update_run_btn_state()
+            except Exception:
+                pass
+
+    def _on_scan_ok(self, result) -> None:
+        if not result or len(result) < 4:
+            return
+        # Burst GET is metadata, not input — scan returns it for display only (write on Run)
+        sync_result: dict | None = None
+        bursts: dict[str, tuple[Any, Any]] | None = None
+        if len(result) >= 6 and isinstance(result[4], dict) and isinstance(result[5], dict):
+            # 5th = sync_result (dict with status), 6th = bursts {stem: (bdt,bst)}
+            sync_result, bursts = result[4], result[5]
+        elif len(result) >= 5 and isinstance(result[4], dict):
+            sample = next(iter(result[4].values()), None) if result[4] else None
+            if isinstance(sample, tuple) and len(sample) == 2:
+                bursts = result[4]
+            else:
+                sync_result = result[4]
+                if len(result) >= 6 and isinstance(result[5], dict):
+                    bursts = result[5]
+        # Preload device metadata for ``metadata`` node (frozen build includes meta_finder).
+        # DRY: device-dir + file lookup via App helper (also used by _write_metadata).
+        device_meta, ddir, metadata_path = self._load_device_meta()
+
+        self._error_active = False
+        self._path_field.set_error(False)
+        self._hide_tip()
+        for frame in self._tab_of.values():
+            frame.destroy()
+        self._pages.clear()
+        self._yaml_paths.clear()
+        self._disabled_tabs.clear()  # fresh scan — old mutes/removes don't carry over
+        self._tab_of.clear()
+        self._rail.clear()
+        self._set_cfg_ui_disabled(False)  # scanned configs exist — active from first paint
+        self._current = None
+
+        for stem, yp, cfg_dc in result[3]:
+            cfg = OmegaConf.to_container(cfg_dc, resolve=True)
+            prog = cfg.get("program")
+            if prog and prog.get("return_") == schema.Return.CFG_FROM_ARGS:
+                prog["return_"] = str(schema.Return.END)
+            self._yaml_paths[stem] = Path(yp)
+            md = reload.meta_for_stem(stem, device_meta)
+            # Burst GET autofill for display (scan) — missing metadata only, no file write yet
+            burst_filled = False
+            if bursts and stem in bursts:
+                bdt, bst = bursts[stem]
+
+                def _is_ph(v: Any) -> bool:
+                    return v in ("?", "-", "", None)
+
+                if md is None:
+                    md = [[0, [None] * 11]]
+                    tr = cfg.get("input", {}).get("time_ranges") or []
+                    if len(tr) >= 2:
+                        md[0][1][6], md[0][1][7] = tr[0], tr[1]
+                    md[0][1][8], md[0][1][9] = bdt, bst
+                    burst_filled = True
+                else:
+                    arr = md[0][1]
+                    if len(arr) < 11:
+                        arr = list(arr) + [None] * (11 - len(arr))
+                        md[0][1] = arr
+                    cur_bdt = arr[8] if len(arr) > 8 else None
+                    cur_bst = arr[9] if len(arr) > 9 else None
+                    if _is_ph(cur_bdt) or _is_ph(cur_bst):
+                        if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
+                            arr[8], arr[9] = bdt, bst
+                            burst_filled = True
+            ss = sync_result.get(stem) if sync_result else None
+            self._add_page(
+                stem,
+                cfg,
+                yaml_path=Path(yp),
+                metadata=md,
+                sync_status=ss,
+                metadata_path=str(metadata_path) if metadata_path else None,
+            )
+            # Mark burst-autofilled sheet dirty so Run persists it to info_devices.yaml
+            if burst_filled:
+                cs = self._pages.get(stem)
+                if cs is not None:
+                    cs._metadata_unsaved = True
+                    with suppress(Exception):
+                        cs._apply_metadata_dirty_label()
+                        cs._apply_validations()
+                        cs.sh.redraw()
+                    # Ensure rail shows metadata dirty (config stays clean)
+                    self._rail.set_dirty(stem, False, True)
+        if self._tab_of:  # top tab gets rail indicator + the raised (visible) page
+            self._select_tab(next(iter(self._tab_of)))
+        self._cfg_state = ScanStage.DONE
+        self._cfg_detail = ""
+        self._initial_scan = False
+        # Clear scan progress so the stage row collapses on next poll.
+        self.rt.progress_stage.set(0, 0, "")
+        # Scan done — show "Ready" now.
+        self._set_status(_S["status.ready"], raw=True)
+        self._overall_lbl.config(text=self._translate_scan_stage(self._cfg_state))
+        try:
+            self._run_btn.config(text=_S["run_btn.text"])
+        except Exception:
+            pass
+        self._update_run_btn_state()
+        self._run_forced_during_scan = False
+
+    def _on_run_done(self, result) -> None:
+        self._error_active = False
+        self._hide_tip()
+        self._run_btn.config(text=_S["run_btn.text"])
+        processed, failed = result[0], result[1]
+        n = len(processed) + len(failed)
+        pct = round(100 * len(processed) / n) if n else 100
+        # Collapse the stage progress row — completion shown in overall label
+        self._hide_stage_progress()
+        self.rt.progress_stage.set(0, 0, "")
+        self._cfg_state = ScanStage.DONE
+        self._cfg_detail = fmt_status(_S["overall_lbl.done_detail"], pct=pct, ok=len(processed), n=n)
+        self._overall_lbl.config(text=f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
+        self.rt.progress_overall.set(0, 0, "")
+        reload.reload_tabs_after_run(self, processed or [])

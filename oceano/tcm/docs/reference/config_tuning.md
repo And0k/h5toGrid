@@ -71,7 +71,7 @@ Open bounds (`None`/`NaT`) are never inverted and pass through unchanged.
 > breaks ascending order is red-flagged — fix it before Run.  Run is gated on
 > parseable ``input.time_ranges*`` rows (`ConfigSheet.is_dates_valid`): the
 > GUI writes every date cell in canonical ISO ``T``-form
-> (``2024-01-15T10:30:00``, see `_sheet_patch.build_patch` / `iso_secs`), and
+> (``2024-01-15T10:30:00``, see `sheet.patch.build_patch` / `iso_secs`), and
 > a row holding an unparseable cell is skipped with a warning (stored YAML
 > value kept) — a mixed space/`T` list would otherwise crash
 > `pd.to_datetime` at load.

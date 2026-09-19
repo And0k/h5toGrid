@@ -34,8 +34,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 
-from ._i18n import STRINGS as _S, fmt_status
-from ._sheet_undo import GroupUndoBridge, MetadataTree, suspend_native_pushes
+from .._i18n import STRINGS as _S, fmt_status
+from .undo import GroupUndoBridge, MetadataTree, suspend_native_pushes
 
 lf = logging.getLogger(__name__)
 

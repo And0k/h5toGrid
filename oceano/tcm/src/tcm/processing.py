@@ -21,7 +21,19 @@ from tqdm.dask import TqdmCallback
 from utils import log_init
 
 import tcm._xr.nc_utils
-from tcm import _constants, anchors, bursts, cli, config_yaml, format, paths, policy, schema, stage_ctx
+from tcm import (
+    _constants,
+    anchors,
+    bursts,
+    cli,
+    config_yaml,
+    format,
+    paths,
+    policy,
+    schema,
+    stage_ctx,
+    utils_time_corr,
+)
 from tcm._xr import coefs as xr_coefs
 from tcm._xr import dataset, physical, storage
 from tcm._xr import io as xr_io
@@ -80,10 +92,16 @@ def _dt_min_save(cfg_out) -> timedelta:
     """``cfg.out.dt_bins_min_save_text`` as timedelta, default 1 s.
 
     After ``main_init`` the value is already ``timedelta``; this helper
-    handles both ``timedelta`` and raw ``int`` inputs.
+    handles both ``timedelta`` and raw ``int`` inputs.  Missing → 1 s
+    (contract: schema default + config_reference/io_formats docs);
+    explicit ``0``/``None`` → ``timedelta(0)`` (no-avg TSV enabled —
+    the GUI writes this explicitly, see cli_cfg.SIMPLE_OUT_DEFAULTS).
     """
-    val = cfg_out.get("dt_bins_min_save_text")
-    return val if isinstance(val, timedelta) else timedelta(seconds=int(val or 0))
+    val = cfg_out.get("dt_bins_min_save_text", 1)
+    if isinstance(val, timedelta):
+        return val
+    # explicit None/0 → timedelta(0) (no-avg TSV enabled); missing → 1 s
+    return timedelta(seconds=int(val or 0)) if val is not None else timedelta(0)
 
 
 def _output_nc_paths(cfg_out) -> tuple[Path | None, Path | None, Path | None]:
@@ -324,9 +342,8 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
             continue
         fmt = _text_date_fmt(cfg_out, bin_s)
         suffix_csv = f"bin{bin_s}s" if bin_s else ""
-        ts = datetime.fromtimestamp(int(ds_tsv["time"].values[0]) // 1_000_000_000, UTC).strftime(
-            "%y%m%d_%H%M"
-        )
+        # First-sample label via to_utc (see same pattern in _process_and_persist).
+        ts = utils_time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
         csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
         csv_out = Path(text_path) / csv_name
         xr_io.ds_to_csv(
@@ -1178,9 +1195,9 @@ def _process_and_persist(
                         ds_tsv = ds_out
                 else:
                     ds_tsv = ds_out
-                ts = datetime.fromtimestamp(int(ds_tsv["time"].values[0]) // 1_000_000_000, UTC).strftime(
-                    "%y%m%d_%H%M"
-                )
+                # First-sample label via to_utc (M8[ns] cast handles any datetime64 unit —
+                # int() on NumPy-2 datetime64[us] scalars raises TypeError).
+                ts = utils_time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
                 csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
                 csv_out = Path(text_path) / csv_name
 
@@ -1267,9 +1284,8 @@ def _combine_probes(pcids: list[str], cfg: dict) -> None:
                 lf.debug("Combined group {} not found or malformed — skipping TSV", combined_group)
                 continue
 
-            ts = datetime.fromtimestamp(int(ds_combined["time"].values[0]) // 1_000_000_000, UTC).strftime(
-                "%y%m%d_%H%M"
-            )
+            # First-sample label via to_utc (see same pattern in _process_and_persist).
+            ts = utils_time_corr.first_time_str(ds_combined["time"].values[0], "%y%m%d_%H%M")
             csv_name = f"{ts}bin{bin_s}s@{joined}.tsv"
             csv_out = Path(text_path) / csv_name
             # Combined TSV: exclude Vabs/Vdir/inclination (never saved to combined)

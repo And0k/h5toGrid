@@ -93,7 +93,7 @@ Same syntax as GitHub (https://docs.github.com/en/get-started/writing-on-github/
     verbatim; an em-dash topic list after the link only when the target covers
     many topics (`[GUI Internals](GUI/_index.md) — module map, data flow, …`),
     otherwise absorb the description into the target's H1 and leave the link
-    bare (`[GUI Key Decisions with Rationale and Regression Notes](GUI/decisions.md)`).
+    bare (`[GUI Key Decisions with Rationale](GUI/decisions.md)`).
   - File name as text is discouraged — acceptable only when the name is itself
     the identifier the reader meets in code (e.g. [`config_reference.md`](../reference/config_reference.md), parsed
     by [`_help.py`](../../src/tcm_gui/_help.py)).

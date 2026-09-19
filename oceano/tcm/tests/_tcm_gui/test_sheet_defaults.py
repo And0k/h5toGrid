@@ -14,11 +14,11 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import tcm_gui.coef_sheet as coef_sheet
+import tcm_gui.sheet as sheet_mod
 import pytest
 
 from tcm_gui.cli_cfg import NO_DEFAULT, default_for_path
-from tcm_gui.coef_sheet import ConfigSheet
+from tcm_gui.sheet import ConfigSheet
 from tcm_gui.theme import CELL_DEFAULT_VAL_FG
 
 
@@ -95,7 +95,7 @@ class TestDefaultForCell:
 
     @staticmethod
     def _make_sheet():
-        with patch.object(coef_sheet, "Sheet"):
+        with patch.object(sheet_mod, "Sheet"):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = MagicMock()
         cs._meta = {}
@@ -161,7 +161,7 @@ class TestArrayChildPaths:
 
     @staticmethod
     def _make_sheet():
-        with patch.object(coef_sheet, "Sheet"):
+        with patch.object(sheet_mod, "Sheet"):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = MagicMock()
         cs.sh.insert.side_effect = lambda **kw: f"iid_{kw.get('text', 'x')}"
@@ -259,7 +259,7 @@ class TestOnEndEditGrayToggle:
         mock_sh.get_children.side_effect = lambda parent="": list(_kids.get(parent or "", ()))
         mock_sh.winfo_rgb.return_value = (61680, 61680, 61680)
 
-        with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
+        with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
@@ -564,7 +564,7 @@ class TestNodeAtDefault:
         mock_sh.item.side_effect = lambda iid, **kw: {"values": tuple(values.get(iid, []))}
         mock_sh.winfo_rgb.return_value = (61680, 61680, 61680)
 
-        with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
+        with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}

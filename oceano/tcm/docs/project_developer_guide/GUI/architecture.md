@@ -5,16 +5,18 @@ thread.  No custom CLI parsing — Hydra handles all config keys natively via
 `sys.argv` (see [CLI entry point](../../../readme.md)).
 
 Companion pages: [GUI Widgets](widgets.md) · [GUI Help System](help_system.md) ·
-[GUI Key Decisions with Rationale and Regression Notes](decisions.md) — index: [GUI Internals](_index.md).
+[GUI Key Decisions with Rationale](decisions.md) — index: [GUI Internals](_index.md).
 
 ## Architecture
 
-File - Purpose
---------------
+Module map (row) and layout, data flow, theme, i18n, rendering and mode topics.
+The per-mixin maps moved to the package pages that mirror the source tree:
+[GUI `app/` package](app.md) and [GUI `sheet/` package](sheet.md).
 
-### `app.py`
+### `app/` package — see [GUI `app/` package](app.md)
 
-Tk root, layout §1–6, 300 ms polling, argv prefill, startup placement via `App.GEOMETRY` → `const.fit_to_workarea` (size clamped + centered in the taskbar-excluded work area, chrome re-fit on `<Map>` — never off-screen at start); the root is `withdraw()`n right after creation and `_build()` runs unmapped — `fit_to_workarea`'s `deiconify()` is the FIRST show (no top-left default-size blink; same pattern as `AboutDialog`), `Alt+Arrows` nudges the window 10px (`Shift` ×10) via `const.nudge_window` — a shell drag can't carry the title bar above the screen top (OS clamps ALL apps' interactive drags there; programmatic moves aren't limited), `_initial_scan` flag (immediate stage-row show), collapsible §2 status row (`_overall_lbl` + `_prog_stage` + `_prog_stage_text` gridded together, 400 ms delay for run); manual `ttk.Frame` + `tk.Text` + `ttk.Scrollbar` log container (replaces `ScrolledText` for ttk-styled scrollbar); `_log_autoscroll` flag + `<MouseWheel>`/`<Button-4/5>` bindings for scroll-aware auto-follow; `_cfg_state: ScanStage` enum drives dual-purpose label at row=1; Run button floats via `place(in_=self._main)` (root `<Configure>` stacking via `_raise_overlays`: Run above pages, open anchor list above Run); page stack + `tkraise()` (no Notebook); **§1 search path row**: `path_lbl` + `path_field` + vertical separator + `_button_bar` frame (extensible container) with `?` help button (opens `AboutDialog`); `_set_cfg_ui_disabled` — inert look (dim rail + caption) in simple mode until configs exist: enabled by `_on_path_changed`/`_on_scan_ok`, re-dimmed by `_on_scan_error` when `not _yaml_paths`; root `<F1>` dispatch (`_on_f1_help` + `_within` master walk): focus inside `_path_field` → `path_field` anchor, else mouse over ``_status_lbl`` → ``_status_lbl_f1_anchor`` forged at display time (``_apply_status``/``_show_dwell_tip``/``_show_tip`` keep anchor in sync with what is shown), else the focused (or current) page's `ConfigSheet._f1_anchor`, else the localized readme (`_about.local_readme`) — one binding for all tabs (per-sheet bindings fired once per opened page)
+The `App` mixin composition (`status`/`pages`/`metadata`/`run`/`engine`) lives in
+[GUI `app/` package](app.md).
 
 ### `md_label.py`
 
@@ -39,23 +41,12 @@ and in full mode, which keeps the `schema.ConfigOut_InclProc` defaults.
 
 `ScanStage(StrEnum)` — scan lifecycle labels (`DEFAULT`, `SCAN`, `DONE`), value = `scan_stage.*` i18n key in `str.yaml`; `Stage(StrEnum)` — per-probe processing phase labels, value = display text
 
-### `coef_sheet.py` — composition root + tree/edit/row-space core
+### `sheet/` package — see [GUI `sheet/` package](sheet.md)
 
-Wires the tksheet widget, builds the tree from a config dict and owns row-space resolution (`_row_map` internal vs display), item-hook open-state oracle, edit lifecycle (`_on_edit`/`_on_begin_edit_cell`/`_on_end_edit_cell`) and dirty tracking — **two independent flags** (separate Run writes): `is_dirty` covers coefs (values + dates + `input.path`; `_data_snapshot()` vs `_snap`, both iid-keyed, retaken together by `load()`/`mark_clean()`/`_rebuild_metadata_rows()`), and `is_metadata_dirty` covers the metadata node.  `_data_snapshot()` skips `is_metadata*` rows so a metadata edit never marks the coefs dirty (no spurious run-YAML rewrite).  It captures the date cell (tksheet col `_DATE_PH_COL`) of date-only coef rows (`coefs`/2d/1d parents, `max_col=0`) via `_cell_str`, so a coef-date edit marks the tab dirty.  `is_metadata_dirty()` is True when metadata rows differ from the snapshot **or** when the metadata was autofilled from an absent `info_devices.yaml` (`_metadata_unsaved` set in `_build_metadata` when `md_list is None` **and** the derived `metadata` path is non-empty; the old guard `any(not is_placeholder(v) …)` missed the empty-stub case with no `time_ranges` to seed, and the unconditional `autofilled` kept the default page — no `input.path` → `_path==""` — dirty).  A new stub for a real cruise is dirty from load so the tab shows `*` in the top-left corner (`_apply_metadata_dirty_label` is now called at the end of `load()`/`_rebuild_metadata_rows()` after the snapshots — previously it only ran on edit, so an autofilled dirty on load never showed `metadata*`) and `App._write_metadata`'s dirty branch picks it up (the `file_absent` fallback remains as safety); the default page stays clean.  `App._poll_dirty_tabs()` forwards `is_dirty` and `is_metadata_dirty` separately to `TabRail.set_dirty(dc, dm)` — both members must be **called**; a bare bound method is always truthy, so referencing `is_metadata_dirty` without `()` would store the method object in rail state and render `*` on every tab forever.  Composes three mixins (external imports unchanged): `_sheet_tint.SheetTintMixin`, `_sheet_status.SheetHoverMixin`, `_sheet_styles.SheetStylesMixin`.  **Metadata node** — top-level `metadata <info_devices.yaml>` (browseable path row, `check=exists`, `browse=True`) + 6 paired children (`point,symbol|sea depth,h_above|lat,lon|time_range|burst_dt/t|comment` from `tcm/_meta_pairs.PAIRS` 11-array).  Empty cells show gray example ghosts via `CellPlaceholder` (`_meta_pairs.EXAMPLES`: `P3, 7.5, ↟, 54.62, 19.84, 2026-07-11T12:20:12, 60, 600, deployment note` — `get_edited_metadata` reads ghost as `""` → `~`), `time_range` columns are `has_date` validated.  Public getters (`get_edited_input_path`/`is_path_valid`/`get_edited_metadata`) read via `_cell_str` — ghost never leaks as real data; deletion via the floated field commits `""` and the ghost is restored by `_restore_placeholder`.  **Since metadata-node split:** the whole node moved to the `MetadataNodeMixin` in `tcm_gui/_sheet_metadata_node.py` (module docstring is the contract) — `coef_sheet.ConfigSheet` mixes it in and calls `_init_metadata_node()`; the model is `_setups = [[num, 11-array], …]` with `_metadata` a property alias for the first array (scan/App call sites unchanged).  A single interval renders flat paired rows; several (nested `info_devices.yaml` entry) render autonumbered `setup` sublevels labelled by station keys.  `App._write_metadata` writes `get_edited_metadata_map()` (all station keys, preserving nesting) instead of one sid derived from stem order.  The sheet's built-in *Insert rows above/below* (`MT.rc_add_rows`) is intercepted via the mixin's `split_setup` (metadata root or `setup` node selected; `_rc_sel_iid` recorded in `_on_cell_select` as the rc target oracle): the copy is pinned to the shared boundary (`above` ⇒ `time_range[1] := time_range[0]`, `below` ⇒ `[0] := [1]`) and numbered with the next free integer.  Menu integration is patch-once in `tcm_gui/_sheet_popup.py` (`install_menu_patch`: sort bindings off, append-at-end extras, per-popup *Insert setup N above/below* relabel via the `MT/RI.extra_rc_func` pre-popup hooks, i18n `sheet.insert_setup_above/below`); each split coalesces into one native-chronology undo step through `tcm_gui/_sheet_undo.py::GroupUndoBridge` (`_snapshot_group`/`_restore_group` protocol, no second undo system).
-
-**Cross-tab metadata sync** — when several tabs reference the same device file + probe id (pcid), a metadata mutation on any one of them fans out to all same-identity peers instantly.  Identity key: ``(device_path, pcid)`` — the *edited* root cell (browsing a file on one tab detaches it) and the canonical probe id (different file or different probe ⇒ independent configs).  ``App._on_metadata_changed`` resolves the key via ``_metadata_identity`` and reads the source's edited cell values via ``get_edited_metadata_setups`` (NOT ``src._setups`` — the internal model is only updated on structural changes, while cell edits live in the tksheet), then calls each peer's ``apply_metadata_setups(setups, dirty=src.is_metadata_dirty())`` — the dirty flag propagates so a clean peer becomes dirty when it receives an edit, and ``_apply_metadata_dirty_label`` refreshes the ``metadata*`` tree label; no echo via ``_sync_guard``.  Publication points: value edit (``_on_end_edit_cell`` skips coef-only edits via ``_meta_snap`` hash guard; root-path browse is skipped — its reload notifies after rebuild), split (``split_setup``), native undo/redo of value edits (``_sheet_undo.GroupUndoBridge._hook``), group undo/redo of splits (``_undo_group``/``_redo_group``), and browse reload (``_reload_metadata_from``).  Each tab keeps its own undo history — peers receive only the resulting state, not the chronology.  Coef-only edits never publish (hash guard); absent-file autofills on one tab propagate to peers (deterministic last-edit-wins, matching ``_write_metadata`` merge).
-
-### `_sheet_tint.py` — defaults, tint, placeholders, live sync
-
-`SheetTintMixin`: `_cell_str` (ghost→`""`), `_own_cols` (scalar vs `time_ranges` sizing), `_time_ranges_iid`/`_sheet_time_ranges` (live sheet window), `_time_ranges_relation`/`_time_ranges_detail` (equal/broader/differs recomputed on every hover/edit — no scan-time cache), `_metadata_time_range_default` (`time_ranges[0,-1]` for cell and node tint), `_default_for_cell` (metadata empty→`""`, calib empty-list→`""` per cell — empty means at-default; **coefs path cell** → `input.coefs.path` dataclass default so it tints gray at default and the validation pass restores `CELL_DEFAULT_VAL_FG`; **metadata root path cell** → computed `device_dir/info_devices.yaml` so an existing default-path cell tints gray, a missing one turns red via `_apply_validations` `check=exists`; **input path cell** → the loaded run-YAML `input.path` (no schema default) so clearing restores the loaded value and an unchanged cell tints gray), `_node_at_default` (ghost-aware, empty metadata subtree → blue; locator cells skipped so node labels reflect data, not the pointer), `_apply_default_fg`/`_apply_edit_value`/`_apply_end_edit_style`, placeholders `_placeholder_for`/`_apply_placeholders`/`_restore_placeholder`/`_on_editor_closed`, sync tint `apply_time_ranges_sync_status`/`_apply_time_ranges_tint`.  `_PH_BY_FIELD` registry lives here.  **input.path** gray tint (in `_apply_styles._apply_validations`): additionally gray when the input file stem matches the page config stem per `format.pcid_key` — a same-identity differently-spelled file (e.g. `i_p05` ≡ `i_p5`) still reads as default; a `-backup`/renamed file or a different probe does not (comment must match, see `docs/reference/io_formats.md`).  **empty→default** (in `_apply_edit_value`): committing an empty cell that has a non-empty default auto-assigns the default via `set_cell_data` (Enter on empty fills default), untracking any ghost placeholder first so the written default reads as real data; no reload callbacks fire (reloads only on explicit browse or non-empty manual edit).
-
-### `_sheet_status.py` — hover status + floated PathField overlay
-
-`SheetHoverMixin`: status publication (`_publish_status`/`_clear_status`, tree vs data `_help_candidates`/`_resolve_detail`/`_coefs_status_hint`/Shift), F1 anchor resolution (`_f1_anchor` — selected row via `sh.tree_selected`, or if nothing selected the mouse inside the dwell tooltip widget via `_pointer_in_field`; `_f1_anchor_for_iid` shared resolution for status-label hover; `_help_candidates` fan-out + `meta["parent"]` walk, dispatched by `App._on_f1_help`), floated browse-row overlay (`_ensure_hover_field`/`_show_hover_field`/`_field_place_kw`/`_btn_place_kw`/`_pointer_in_field`/`_hover_read`/`_hover_write`/`_hover_btn_status`/`_restore_hover_placement`/schedule/hide) — `PathField` empty commits propagate to `_hover_write` which writes `""` + ghost, motion branch refreshes `f.set(_hover_read())`.
-
-### `_sheet_styles.py` — alignment/widgets, node fg, cell validation
-
-`SheetStylesMixin`: `_apply_open`, `_cell_spec_for` (numeric metadata via `_meta_pairs.NUMERIC_IDXS`), `_apply_styles` (tree fg blue/black, browse bg, date align), `_apply_validations` (red `check:"exists"` via `_cell_str` — ghost skipped, sentinel-aware; `check:"sorted"` date rows via `_validate_dates` — red on unparseable (`_cell_spec.as_date`) or order-breaking cells, valid cells restore gray/warning/normal), `_path_exists` (``~`` + glob).
+Dirty tracking, the `ConfigSheet` composition root and its mixin contracts
+live in [GUI `sheet/` package](sheet.md); `metadata_node`/`undo`/`popup`/`patch`
+contracts are described alongside the other key GUI decisions in
+[GUI Key Decisions with Rationale](decisions.md) and in their module docstrings.
 
 ### `_path_field.py`
 
@@ -88,7 +79,7 @@ text match).
 
 ### `_browse_button.py`
 
-`BrowseOverlay` (widget core + `pending` state + `on_status`/`status_hint` hover-to-status-bar wiring), `BrowseButtonManager` (sheet-edit policy + injectable `editor_place`), `SheetHoverBinder` (MT motion → overlay show/hide with pending-aware veto), `bind_hover_browse` (Entry legacy).  Dialog `initialdir`: the current value when it is an existing directory (previous `askdirectory` pick opens AT itself, not its parent — regression: `_raw` reopen landed one level up), else its parent dir.
+`BrowseOverlay` (widget core + `pending` state + `on_status`/`status_hint` hover-to-status-bar wiring), `BrowseButtonManager` (sheet-edit policy + injectable `editor_place`), `SheetHoverBinder` (MT motion → overlay show/hide with pending-aware veto), `bind_hover_browse` (hover policy for plain `Entry` fields off the sheet).  Dialog `initialdir`: the current value when it is an existing directory (so a dialog opened AT a path reopens there rather than at the parent), else its parent dir.
 
 ### `_cell_spec.py`
 
@@ -102,7 +93,7 @@ docs widget `_docs_view` (`ttk.Treeview`, `show="tree"`, style `Docs.Treeview`):
 **Auto scrollbar**: `yscrollcommand=_on_tree_yview` inspects the `(first, last)` fractions (Tk's own pattern) — `_docs_vbar` appears only while the tree can scroll and is `place`d in the tree's right padding strip (`_place_vbar`), so the tree box itself never shifts.
 **Screen fit**: all clamping uses `const.work_area()` — per-monitor Win32 `MonitorFromWindow` + `GetMonitorInfo` `rcWork` (taskbar excluded; `SPI_GETWORKAREA` only knows the primary monitor), never `winfo_screenheight`. The main window uses `const.fit_to_workarea(root, *GEOMETRY)` at start (clamp + center + `maxsize`). The dialog stays vertically CENTERED on the work area: `__init__` centers the initial `_W×_H`; `_refit` re-centers on every fitted-height change (`y = top + max(need_gap, 0) // 2`) reading the position via `_pos()` (`wm_geometry()` — the same coordinate space `geometry()` writes; `winfo_x/y` semantics differ per platform); capped content pins to the work-area top. `_fit_label_height` +1-unit growth shifts the window up by `unit // 2` — fixed-y growth would drift the bottom off-center and past the screen. Header px via `_content_px` (tree collapsed to 1 row during measurement): request growing heights (`n_display + 8/16/24`), take the last display line's `dlineinfo` bottom (spacing tags included — never predicted from fonts); growth that stops increasing `winfo_height` = pack-squeeze → bail at the allocation. Docs px = display rows × row px calibrated from two `height` settings (DPI-safe). Chrome px = `_PADS` only (no separator between header and tree — the tree is visually distinct; never the window spare, which would feed back per reflow). `<Configure>` → `_on_resize`: width change >100px → full `_refit` (titles re-wrap at the new width); height-only change → re-glue the vbar. **Hover → main-window status bar**: `on_status` callback injected by `App._on_help` (`_set_status(msg, raw=True)`); header `<Motion>` shows the URL under the pointer (the label's `link_at`), tree `<Motion>` shows the hovered leaf's file path AND switches the widget cursor to `hand2` on leaves (`_on_tree_motion` with a state-deduped `tree.configure(cursor=...)`, `_on_tree_leave` restores it) — folders keep the default cursor; `<Leave>` clears, `_hover_status` dedups motion storms, dialog `<Destroy>` clears; `App` restores `status.ready` on the dialog's `<Destroy>`.
 All chrome strings AND the meta VALUES are i18n via `STRINGS` `about.*` keys (`about.meta.description`/`about.meta.company` override build meta; `version_meta.json` stays EN for the exe version info; `©` copyright renders bare).
-`parse_markdown` merges consecutive lines into one paragraph, so each header field must be its own block. `<<Copy>>` → `copy_rich` from the _header. `discover_docs` returns `(folder, title, path)` 3-tuples with titles Markdown-stripped via `_md_parse.plain_text` (treeview rows are single-font — `` `ticks` `` inside a ``# `` heading must not display literally), then `_lang_filter` keeps only the app language (`resolve_lang`): `en` → drop suffixed stems (`_lang_parts` splits the `_ru`-style `_([a-z]{2})$` suffix); other langs → per base name prefer the `_{lang}` version, else the unsuffixed original, else any translation. `_docs_tree()`/`_readme_doc_order()` follow the *UI-language* readme (``readme_Ru.md`` etc., English base as fallback) so translation-only files keep their subsection position (regression: the RU-only `tcm_gui_walkthrough_Ru.md`, 3rd in `readme_Ru.md` but absent from `readme.md`, used to sink to the tree tail); the same `_readmes` helper serves `local_readme()`. `_docs_tree()` builds the directory-nested hierarchy from real paths (`_readme_doc_order()` supplies sibling order only); text click on a title or linked parent opens `open_md_link(path)` while the disclosure indicator (`Treeitem.indicator` via `_click_target()`/`_hover_path()`) keeps native expand/collapse with a normal cursor — row text shows `hand2` — a localhost HTTP server serves the document to the system default browser, rendered client-side by vendored marked.js + MathJax (see [`tcm_gui/browser/`](../../../src/tcm_gui/browser/) below)
+`parse_markdown` merges consecutive lines into one paragraph, so each header field must be its own block. `<<Copy>>` → `copy_rich` from the _header. `discover_docs` returns `(folder, title, path)` 3-tuples with titles Markdown-stripped via `_md_parse.plain_text` (treeview rows are single-font — `` `ticks` `` inside a ``# `` heading must not display literally), then `_lang_filter` keeps only the app language (`resolve_lang`): `en` → drop suffixed stems (`_lang_parts` splits the `_ru`-style `_([a-z]{2})$` suffix); other langs → per base name prefer the `_{lang}` version, else the unsuffixed original, else any translation. `_docs_tree()`/`_readme_doc_order()` follow the *UI-language* readme (``readme_Ru.md`` etc., English base as fallback), so a translation-only doc (e.g. `tcm_gui_walkthrough_Ru.md`, listed only in `readme_Ru.md`) keeps its subsection position instead of sinking to the tree tail; the same `_readmes` helper serves `local_readme()`. `_docs_tree()` builds the directory-nested hierarchy from real paths (`_readme_doc_order()` supplies sibling order only); text click on a title or linked parent opens `open_md_link(path)` while the disclosure indicator (`Treeitem.indicator` via `_click_target()`/`_hover_path()`) keeps native expand/collapse with a normal cursor — row text shows `hand2` — a localhost HTTP server serves the document to the system default browser, rendered client-side by vendored marked.js + MathJax (see [`tcm_gui/browser/`](../../../src/tcm_gui/browser/) below)
 
 ### `tcm_gui/browser/` — documentation browser
 
@@ -132,7 +123,7 @@ Mutable runtime state: color globals (`FUNC_COLOR`, `FG_DEFAULT`, `NODE_DEFAULT_
 
 ### `log_bridge.py`
 
-`install()` once at App startup → root logger captures GUI-thread AND worker logs → `QueueHandler` (consecutive dedup + emit-time text freeze) → `tk.Text` drain.  `emit` degrades gracefully: a record whose message cannot survive stdlib `%`-formatting (a `{}`-style string on a plain logger, or a stray `%` in user content) still reaches the queue with its raw text — a logging bug must never crash the GUI callback that produced it (regression: the About dialog died this way from `theme.py`'s `{:#x}` debug call).  `drain` also renders `exc_info` records' full traceback (`traceback.format_exception`) so worker-side `lf.exception(...)`/`exception(...)` errors surface their exact location (file:line of each frame) in the GUI log instead of only in the console.  **`LogText`** (the App log widget) renders message/traceback chunks through `insert_linked(text, tags, root)` — bare paths under the `root` allowed dir (App passes the path field's current value) become links via `tcm_gui._allowed_paths`: files display shrunk to the file name, directories (existence-checked on disk) in full.  Link chunks carry the shared `loglink` visual tag plus a per-target data tag `link:<file: URI>` — the "tag IS the URL" convention of `_md_parse` spans, so `link_url_at(index)` is a one-line `tag_names` lookup with no index bookkeeping; clicks route through `open_md_link` → the OS-associated application.  `drain` duck-types `insert_linked` (plain fallback for dummy widgets).  Log hover: `_on_log_motion` checks `link_at(x, y)` first — the status bar shows the full target (`link_display` decodes `file:` URIs; files render shrunk in the log, so hover reveals the path) and wins over the row status; `_on_log_status_fade` skips clearing while a link is hovered
+`install()` once at App startup → root logger captures GUI-thread AND worker logs → `QueueHandler` (consecutive dedup + emit-time text freeze) → `tk.Text` drain.  `emit` degrades gracefully: a record whose message cannot survive stdlib `%`-formatting (a `{}`-style string on a plain logger, or a stray `%` in user content) still reaches the queue with its raw text — a logging bug must never crash the GUI callback that produced it.  `drain` also renders `exc_info` records' full traceback (`traceback.format_exception`) so worker-side `lf.exception(...)`/`exception(...)` errors surface their exact location (file:line of each frame) in the GUI log instead of only in the console.  **`LogText`** (the App log widget) renders message/traceback chunks through `insert_linked(text, tags, root)` — bare paths under the `root` allowed dir (App passes the path field's current value) become links via `tcm_gui._allowed_paths`: files display shrunk to the file name, directories (existence-checked on disk) in full.  Link chunks carry the shared `loglink` visual tag plus a per-target data tag `link:<file: URI>` — the "tag IS the URL" convention of `_md_parse` spans, so `link_url_at(index)` is a one-line `tag_names` lookup with no index bookkeeping; clicks route through `open_md_link` → the OS-associated application.  `drain` duck-types `insert_linked` (plain fallback for dummy widgets).  Log hover: `_on_log_motion` checks `link_at(x, y)` first — the status bar shows the full target (`link_display` decodes `file:` URIs; files render shrunk in the log, so hover reveals the path) and wins over the row status; `_on_log_status_fade` skips clearing while a link is hovered
 
 ### `_rtf_clipboard.py`
 
@@ -144,7 +135,7 @@ Shared state: queues, `ProgressState` (with one-shot `clear_and_reset`/`consume_
 
 ### `_tab_rail.py`
 
-Vertical tab rail: progress column + tab column, configs stacked top→down.  Replaces ttk.Notebook entirely — page stack + `tkraise()` for zero-theme page switching.  Hover via `on_hover` callback, per-cell fill animation (lerp), content-based vertical sizing (waterfill on shortage, even split on extreme shortage, capped grow on surplus).  `set_disabled` — inert rail: dim text, hidden selection accent, click veto, no `hand2` cursor (simple mode before the first successful scan; survives `clear()`/`add_tab` rebuilds).  Tab order == `_on_scan_ok` collected order (== `cfgs` dict order); the first tab is selected right after all pages exist — never inside `_add_page` (a page gridded later stacks ABOVE an earlier `tkraise()`'d one, which made the visible page the LAST tab while the rail highlighted the first)
+Vertical tab rail: progress column + tab column, configs stacked top→down.  No `ttk.Notebook` — a page stack + `tkraise()` gives zero-theme page switching.  Hover via `on_hover` callback, per-cell fill animation (lerp), content-based vertical sizing (waterfill on shortage, even split on extreme shortage, capped grow on surplus).  `set_disabled` — inert rail: dim text, hidden selection accent, click veto, no `hand2` cursor (simple mode before the first successful scan; survives `clear()`/`add_tab` rebuilds).  Tab order == `_on_scan_ok` collected order (== `cfgs` dict order); the first tab is selected right after all pages exist — never inside `_add_page`, because a page gridded later stacks ABOVE an earlier `tkraise()`'d one, so a mid-loop raise would leave the visible page on the LAST tab while the rail highlights the first
 
 ### `progress_bank.py`
 
@@ -195,7 +186,7 @@ Edit coefs in tabs → tab title gets "*" (dirty indicator, polled 300ms)
 
 ### Post-Run tab reload
 
-`_reload_tabs.reload_tabs_after_run` rebuilds each successfully processed tab from its
+`app.reload.reload_tabs_after_run` rebuilds each successfully processed tab from its
 updated run YAML. `compose_reload_cfg` merges the on-disk YAML over the scan-time sheet config
 and drops consumed `input.calib`; tabs with unsaved edits or unprocessed/failed probes are
 skipped. Full mode backfills structured defaults and device metadata is re-resolved, while stale
@@ -277,9 +268,9 @@ are already in the scaled coordinate system — no multiplier needed.
 ## i18n architecture
 
 All user-visible strings are centralized in `str.yaml` (loaded once at startup
-via `const.load_str()`, cached).  No hardcoded display text in app.py,
-worker.py, _browse_button.py, _path_field.py, _tab_rail.py, or
-coef_sheet.py — every label, button text, dialog title, status message,
+via `const.load_str()`, cached).  No hardcoded display text in `app/`,
+`worker.py`, `_browse_button.py`, `_path_field.py`, `_tab_rail.py`, or
+`sheet/` — every label, button text, dialog title, status message,
 context menu item, and format template is read from the cached STR dict
 at runtime.
 
@@ -312,8 +303,8 @@ Resolution: `const.resolve_lang()` → cached two-letter code.
 Loading: `const.load_str()` → `str_{lang}.yaml` if exists, else `str.yaml`.
 Result is cached — all modules calling `load_str()` get the same dict.
 
-Modules that need i18n: `app.py`, `worker.py`, `_browse_button.py`,
-`_path_field.py`, `_tab_rail.py`, `coef_sheet.py` — each imports
+Modules that need i18n: `app/`, `worker.py`, `_browse_button.py`,
+`_path_field.py`, `_tab_rail.py`, `sheet/` — each imports
 `load_str` from `const`.
 
 To add a language: create `str_{lang}.yaml` with the same keys as `str.yaml`.
@@ -332,7 +323,7 @@ the config_reference `path_field` general short (pre-``####``) and appends
 STR suffixes `path_field.status.dirs` (default) / `path_field.status.files`
 (Shift-held variant) at init (`_status_body` — same augmentation as
 `time_ranges.hover.*`); `_on_shift_press`/`_on_shift_release` swap the
-status bar text alongside the placeholder. See [help_system.md](help_system.md).
+status bar text alongside the placeholder. See [GUI Help System](help_system.md).
 
 The placeholder clears on first keystroke or double-click edit, and
 reappears when the field is committed empty.  `PathField.get()` returns
@@ -346,8 +337,8 @@ the suffix, derives `yaml_path` from `path_in.stem`, and skips data
 discovery — loading only matching configs into tabs.  No GUI-side plumbing
 needed — the detection happens in the CLI layer.
 
-The `input.yaml_path` config field has been removed.  Callers pass
-``input.path=<dir>/cfg_proc/run/(stem1|stem2).yaml`` instead.  The
+Callers pass
+``input.path=<dir>/cfg_proc/run/(stem1|stem2).yaml``.  The
 ``.yaml`` suffix must be **outside** the alternation (``Path.stem`` strips
 it); ``Path("(file1[.]yaml|file2[.]yaml)").stem`` gives
 ``"(file1[.]yaml|file2"`` — broken.  Correct: ``(file1|file2).yaml``.
@@ -404,7 +395,7 @@ Both modes use identical type-aware cell rendering (see above).  The only
 difference is **which rows are built**, not how cells are rendered.
 
 Full-mode edits to `out`/`filter`/`program` persist on Run — and since the
-generic reader (`tcm_gui/_sheet_patch.py`) covers every non-skipped section,
+generic reader (`tcm_gui/sheet./patch.py`) covers every non-skipped section,
 `input.calib`/`input.time_ranges` edits persist in simple mode too:
 `ConfigSheet.get_edited_full()` (thin delegate to `build_patch`) reads generic
 rows back into a minimal changed-vs-defaults patch (empty = at-default,
@@ -426,11 +417,10 @@ dedicated write paths (`is_skipped`).  `update_coefs_in_run_yaml` keeps its flat
 Containers are never editable: `_ins` defaults `max_col=0` ("no values on this
 row"), so every edit gate (`_on_edit`, `_on_begin_edit_cell`, `_on_cell_select`)
 rejects cells on section roots, dict parents (`input.calib`, `input.min`) and
-2-D parents; only data rows state their width explicitly.  Before this default,
-a container rendered all 6 columns editable but the generic reader dropped the
-typed values (the old `"["`/`is_string` heuristic) — the cells looked live and
-were silently lost on Run.  Since a disabled row can no longer be edited,
-double-clicking its cells expands/collapses it (`_redirect_overflow_double` →
+2-D parents; only data rows state their width explicitly.  A container's cells
+are therefore inert: the generic reader has no typed value at those paths, so an
+editable-looking container cell would drop its edit silently on Run.  A disabled
+row's cells double-click to expand/collapse it (`_redirect_overflow_double` →
 `_is_container_row` → `sh.item(iid, open_=…)` with `undo=False`, the same
 mechanism as tksheet's own tree-arrow click); date-only rows keep their
 date-editor routing and `browse` rows their overflow redirect.  For every
@@ -546,8 +536,8 @@ root
         (error tooltip is rendered here too)
 ```
 
-**Expand / collapse** (replaces the former bottom-right floater + its z-order
-management — gridded widgets never compete with the `_status_lbl` overlay):
+**Expand / collapse** (gridded widgets never compete with the `_status_lbl`
+overlay, so no z-order management is needed):
 `_show_stage_progress()` grids bar + text into columns 1–2 and flips
 `_overall_lbl` to `anchor="w"`; `_hide_stage_progress()` `grid_remove`s both
 and restores `anchor="center"`.  Column 0 keeps `weight=1` in both states, so

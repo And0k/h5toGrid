@@ -8,10 +8,11 @@ JavaScript fetches ``/api/document?file=...`` and dispatches by class:
 
 ===========  =============================================================
 markdown     GFM via vendored marked.js; TeX via vendored MathJax 4
-             (``typesetPromise`` after every dynamic load; delimiters
-             ``\\(...\\)`` inline, ``$$...$$``/``\\[...\\]`` display —
-             shielded from marked's backslash-escape handling by
-             ``protectMath`` placeholders in ``web/viewer.js``)
+             (``typesetPromise`` after every dynamic load; marked math
+             extensions tokenize ``$...$`` / ``$$...$$`` / ``$`...`$``
+             before CommonMark parsing and emit literal-TeX spans for
+             MathJax — see ``MATH_INLINE``/``MATH_BLOCK`` in
+             ``web/viewer.js``)
 source/text  verbatim text + vendored highlight.js, ``#L42`` line anchors
 images       raw bytes from ``/api/asset`` with native MIME type
 external     ``http(s)/mailto/ftp/file`` links are handed to the OS handler

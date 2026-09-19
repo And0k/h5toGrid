@@ -251,7 +251,7 @@ class TestStatusFreeze:
         ns._stage_hovering = False
 
         from tcm_gui._path_field import PathField
-        from tcm_gui._sheet_status import SheetHoverMixin
+        from tcm_gui.sheet.hover import SheetHoverMixin
 
         # SheetHoverMixin state the floated-field hooks touch; App wiring parity.
         ns._field_show_job = ns._field_hide_job = ns._field_pending = None

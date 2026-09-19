@@ -87,15 +87,17 @@ def test_index_html_is_fully_offline():
 
 
 def test_viewer_js_document_classes():
-    """markdown / source / image dispatch and the TeX-shielding pipeline."""
+    """markdown / source / image dispatch and the marked math-extension pipeline."""
     js = _src("viewer.js")
     for needle in (
         "/api/document",  # JSON {kind, file, language, content}
         "/api/asset",  # image bytes, native MIME
         "function kindOf",  # JS mirror of _kind_of
-        "function protectMath",  # TeX delimiters → %%MATHn%% before marked…
-        "function restoreMath",  # …restored after (marked strips \ before punctuation)
-        "%%MATH",
+        "const MATH_INLINE",  # marked inline tokenizer: $…$ / $`…`$ / $$…$$
+        "const MATH_BLOCK",  # marked block tokenizer: $$…$$
+        "extensions: [MATH_INLINE, MATH_BLOCK]",  # registered via marked.use…
+        'class="math-inline"',  # …so the TeX interior survives CommonMark untouched
+        'class="math-block"',  # literal-TeX spans MathJax later typesets
         "function renderSource",  # highlight.js view
         "function renderImage",
         "function scrollToSourceLine",  # #L42 line anchors

@@ -1,19 +1,8 @@
-"""Structured configuration for the xr-native pipeline.
+"""Schema — typed Hydra/OmegaConf config (``input``/``out``/``filter``/``program``/``proc``).
 
-Defines the dataclass schema and registers it with Hydra's ConfigStore.
-The top-level ``Config`` dataclass is the single source of truth for all
-config groups (``input``, ``out``, ``filter``, ``program``, ``proc``).
-
-Stage semantics
----------------
-- **input** — load-stage windowing + DROP: ``time_ranges``, raw-column bounds
-  ``min``/``max``, time-correction knobs.
-- **filter** — process-stage NaN-out: threshold-flagging on computed columns
-  (preserves row count, sets values to NaN).  Calibration adds typed despike
-  sub-configs ``ConfigFilterComponent`` → ``ConfigFilterChannel`` →
-  ``ConfigFilterCalib(ConfigFilter_InclProc)``.
-- **proc** — optional per-entry-point processing parameters (calib: ``calib``,
-  spectrum: ``spectrum``).  Processing entry has no ``proc`` group.
+Full field tables: ``docs/reference/config_reference.md`` (``input``/``out``/``filter``/``program``,
+``input.coefs``/``input.calib``/``metadata``); behavior: ``docs/reference/config_tuning.md``;
+internals: ``docs/project_developer_guide/CLI.md``.
 """
 
 from dataclasses import dataclass, field
@@ -27,15 +16,10 @@ from tcm import _constants
 
 
 class Return(StrEnum):
-    """``program.return_`` constants — controls how far ``run_processing`` runs and what returns.
-
-    Each value stops after a progressively later phase.  Downstream code
-    compares against these constants instead of bare string literals.
-    Inherits from :class:`str` so ``Return.END == "<end>"`` is ``True``.
-    """
+    """Phase-stop values for ``program.return_`` — see ``config_tuning.md#phase-stopping``."""
 
     CFG_FROM_ARGS = "<cfg_from_args>"  # config composition only (no I/O)
-    GEN_NAMES_AND_LOG = "<gen_names_and_log>"  # config generation, stop
+    GEN_NAMES_AND_LOG = "<gen_names_and_log>"  # UNUSED — reserved, never matched in pipeline
     SAVED_COEFS = "<saved_coefs>"  # coef persistence (YAML+NC), stop
     SAVED_RAW = "<saved_raw>"  # coefs + raw NC save, stop
     SAVED_NOAVG = "<saved_noavg>"  # no-avg processed output, stop
@@ -44,19 +28,12 @@ class Return(StrEnum):
 
 
 class UseH5(StrEnum):
-    """Requested binary I/O mode from configuration."""
+    """Binary-I/O policy for ``program.use_h5`` — see ``config_reference.md#program--runtime-flags``."""
 
     AUTO = "auto"
-    """Enable if available; skip silently otherwise."""
-
     OFF = "off"
-    """Disable binary I/O; skipped NC operations are logged."""
-
     PREFER = "prefer"
-    """Enable if available; warn and fall back otherwise."""
-
     REQUIRE = "require"
-    """Enable if available; error if unavailable."""
 
 
 # ---------------------------------------------------------------------------
@@ -66,7 +43,7 @@ class UseH5(StrEnum):
 
 @dataclass
 class ConfigInCoefs_InclProc:
-    """Calibration coefficients for inclinometer processing."""
+    """``input.coefs`` — full table: ``config_reference.md#inputcoefs--calibration-coefficients``."""
 
     path: Path | None = (
         Path(__file__).with_name("cfg")
@@ -85,10 +62,12 @@ class ConfigInCoefs_InclProc:
         default_factory=lambda: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
     )
     kVabs: list[float] | None = field(default_factory=lambda: [10, -10, -10, -3, 3])
-    P_t: Annotated[list[list[float]], (3, 3)] | None = None
-    P: list[float] | None = field(default_factory=lambda: [0, 1])
-    PBattery: list[float] | None = field(default_factory=lambda: [0, 1])
-    PTemp: list[float] | None = field(default_factory=lambda: [0, 1])
+    P_t: Annotated[list[list[float]], (3, 3)] | None = None  # override only (file-provided); see docs table
+    P: list[float] | None = field(
+        default_factory=lambda: [0, 1]
+    )  # UNUSED — legacy scalar triple superseded by P_t
+    PBattery: list[float] | None = field(default_factory=lambda: [0, 1])  # UNUSED — legacy, see P
+    PTemp: list[float] | None = field(default_factory=lambda: [0, 1])  # UNUSED — legacy, see P
     azimuth_shift_deg: float | None = 180
     dates: dict[str, str] | None = field(  # struct=False to allow dynamic keys
         default_factory=lambda: OmegaConf.create({}, flags={"struct": False})
@@ -102,7 +81,7 @@ class ConfigInCoefs_InclProc:
 
 @dataclass
 class ConfigInCalib_InclProc:
-    """Inclinometer calibration coefficients process-stage correction"""
+    """``input.calib`` — see ``config_reference.md#inputcalib--process-stage-calibration-correction``."""
 
     g0xyz: Annotated[list[float], 3] | None = None
     time_ranges_zeroing: list[str] | None = field(default_factory=list)
@@ -113,26 +92,7 @@ class ConfigInCalib_InclProc:
 
 @dataclass
 class ConfigIn_InclProc:
-    """Load-stage windowing + DROP + time-correction parameters (input entity).
-
-    ``min`` / ``max`` here apply **at load** — rows outside raw-column bounds
-    are **dropped**.  The ``filter`` group's ``min`` / ``max`` are process-stage
-    threshold NaN-out on computed columns (``g_minus_1``, ``h_minus_1``, …).
-
-    Sugar fields ``min_date`` / ``max_date`` and ``M`` shorthand in ``min``/``max``
-    dicts are **not** in this structured schema — they are merged into source-of-truth
-    fields (``time_ranges``, ``Mx``/``My``/``Mz``) at compose time by
-    :func:`tcm._xr.filters.expand_m_shorthand` and :func:`utils.init.update_cfg_time_ranges`.
-    Override via ``+`` prefix: ``+input.min_date=2024-01-01``.
-
-    ``dt_from_utc``: time shift from UTC in **seconds** (not hours).
-    ``corr_time_outlier_threshold_s``: spike/backward threshold in **seconds**.
-    ``fs_rounding``: rounding target for sampling frequency estimation
-      (e.g. 100 rounds to nearest 1/100 Hz).  0 disables rounding.
-    ``dt_hole_warning``: seconds threshold for logging a warning about data gaps
-      after load.  ``None`` disables the check.
-    ``tables_log``: log group name template for NC storage (default ``{}/logFiles``).
-    """
+    """``input`` — see ``config_reference.md#input--data-source--its-initial-processing-parameters``."""
 
     # ── source identification ──
     path: str | None = None
@@ -168,26 +128,13 @@ class ConfigIn_InclProc:
     # ── process-stage calibration correction ──
     calib: ConfigInCalib_InclProc | None = field(default_factory=ConfigInCalib_InclProc)
 
-    # ── storage wiring ──
+    # ── storage wiring (legacy h5-only; UNUSED in xr-native pipeline: read_nc_log/write_nc_log use defaults) ──
     tables_log: list[str] = field(default_factory=lambda: ["{}/logFiles"])
 
 
 @dataclass
 class ConfigFilter_InclProc:
-    """Process-stage NaN-out thresholds (row-preserving flagging).
-
-    ``min`` / ``max`` here apply **at process stage** — values exceeding
-    the threshold are set to NaN (rows preserved).  These operate on
-    process-computed columns (``g_minus_1`` = |G| − 1, ``h_minus_1`` = |H| − 1,
-    and any raw-column overrides inherited via ``Mx``/``My``/``Mz``).
-
-    ``M`` shorthand in ``min``/``max`` dicts is expanded to ``Mx``/``My``/``Mz``
-    at compose time (:func:`tcm._xr.filters.expand_m_shorthand`).
-
-    ``bad_p_at_bursts_starts_period``: pandas offset alias (``'1h'``, ``'30min'``)
-    for pressure burst NaN-out — nulls first 2 points of each pressure burst period.
-    Empty string disables.
-    """
+    """``filter`` — see ``config_reference.md#filter--process-stage-quality-thresholds``."""
 
     min: dict[str, float] | None = field(default_factory=dict)
     max: dict[str, float] | None = field(
@@ -198,41 +145,16 @@ class ConfigFilter_InclProc:
 
 @dataclass
 class ConfigOut_InclProc:
-    """Output parameters for the xr-native pipeline.
-
-    ``db_path``, ``not_joined_db_path``, ``raw_db_path`` are resolved by
-    :class:`tcm.paths.PathLayout` at runtime — defaults are ``None``.
-
-    ``tables_log``: log group name template for NC storage (default ``{}/logFiles``).
-    ``dt_bins``: binning intervals in seconds (list of int).  0 = no-averaging output.
-    ``split_period``: pandas offset alias for splitting output into separate files.
-    ``text_path``: output directory for TSV/CSV files.
-    ``b_split_by_time_ranges``: split output by ``input.time_ranges`` instead of ``split_period``.
-
-    """
+    """``out`` — see ``config_reference.md#out--output-configuration``; tuning: ``config_tuning.md``."""
 
     # ── HDF5/NC output paths ──
     db_path: Path | None = None
     avg_db_path: Path | None = None
     not_joined_db_path: Path | None = None
     raw_db_path: Path | None = None
-    table: str = ""
-    tables_log: list[str] = field(default_factory=lambda: ["{}/logFiles"])
-    overwrite_db: str | None = None
-    """NC overwrite mode — controls how existing data is handled.
-
-    ``None`` (default) — extend-only: append new data with current config.
-      If existing data has different config, keep and warn.
-
-    ``"export"`` — export-only: block NC/H5 writes, only export TSV.
-
-    ``"splice"`` — always reprocess (splice): replace existing data in
-      ``time_ranges`` with new processing.  NEVER trim.
-
-    ``"trim"`` — trim-only: trim existing data to ``time_ranges``.
-      NEVER reprocess existing data.  If ``time_ranges`` extends existing
-      AND new source data exists, process and append that new data.
-    """
+    table: str = ""  # UNUSED in xr-native (legacy h5 single-table name)
+    tables_log: list[str] = field(default_factory=lambda: ["{}/logFiles"])  # UNUSED in xr-native (legacy h5)
+    overwrite_db: str | None = None  # modes: config_tuning.md#overwrite_db-behavior
 
     # ── binning ──
     dt_bins: list[int] | None = field(default_factory=lambda: [0, 2, 600, 3600, 7200])
@@ -243,41 +165,20 @@ class ConfigOut_InclProc:
     text_path: Path | None = Path("text_output")
     text_date_format: str = "%Y-%m-%d %H:%M:%S.%f"
     text_columns: list[str] = field(default_factory=list)
-    b_split_by_time_ranges: bool = False
-    b_all_to_one_col: bool = False
-    b_del_temp_db: bool = False
+    b_split_by_time_ranges: bool = False  # UNUSED in xr-native (never read)
+    b_all_to_one_col: bool = False  # UNUSED in xr-native (never read)
+    b_del_temp_db: bool = False  # UNUSED in xr-native (legacy h5 temp-store removal)
     b_overwrite_text: bool = True
 
 
 @dataclass
 class ConfigProgram:
-    """Program behaviour flags.
+    """``program`` — see ``config_reference.md#program--runtime-flags``; tuning: ``config_tuning.md#phase-stopping``."""
 
-    :param return_: phase-stopping point — see :class:`Return` for valid values.
-    :param log_: log level
-    :param verbose_: one_of('CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG', 'NOTSET'),
-    :param use_h5: toggle binary (NC/HDF5) persistence.
-
-        ``auto`` (default) — auto-detect from library availability at startup:
-
-        * h5py/netCDF4 importable → binary I/O enabled.
-        * h5py/netCDF4 missing    → silent skip (text-only).
-
-        ``off`` — binary I/O disabled by user choice.  Skipped NC operations
-        are logged at INFO level.
-
-        ``prefer`` — prefer binary I/O; if unavailable, warn and fall back.
-
-        ``require`` — binary I/O required.  If unavailable, raise
-        ``ImportError`` at startup.
-
-        See :class:`policy.IOPolicy` for the resolved runtime state.
-    """
-
-    return_: str = Return.END
-    b_interact: bool = False
-    log: str = ""
-    verbose: str = "INFO"
+    return_: str = Return.END  # see config_tuning.md#phase-stopping
+    b_interact: bool = False  # UNUSED in xr-native (legacy csv_load.cfg_default only)
+    log: str = ""  # UNUSED in xr-native (never read; log path derives from program.return_)
+    verbose: str = "INFO"  # Hydra verbosity only (cli.main_init); see config_reference table
     use_h5: str = UseH5.AUTO
 
 
@@ -288,10 +189,7 @@ class ConfigProgram:
 
 @dataclass
 class ConfigFilterComponent:
-    """Apex despike parameters for a channel or axis.
-
-    ``None`` defaults signal "use the parent's value" during resolution.
-    """
+    """Despike apex — see ``config_reference.md#calibration-filter-extensions-filtercalib``."""
 
     blocks: list[int] | None = field(default_factory=lambda: [21, 7])
     offsets: list[float] | None = field(default_factory=lambda: [1.5, 2])
@@ -300,11 +198,7 @@ class ConfigFilterComponent:
 
 @dataclass
 class ConfigFilterChannel:
-    """Per-axis overrides for a single channel (e.g. ``A`` or ``M``).
-
-    Each axis (``x``, ``y``, ``z``) is an optional ``ConfigFilterComponent``
-    whose ``None`` defaults inherit from this channel's parent apex.
-    """
+    """Per-axis overrides — see ``config_reference.md#calibration-filter-extensions-filtercalib``."""
 
     x: ConfigFilterComponent | None = field(
         default_factory=lambda: ConfigFilterComponent(None, None, None),
@@ -319,16 +213,7 @@ class ConfigFilterChannel:
 
 @dataclass
 class ConfigFilterCalib(ConfigFilter_InclProc):
-    """Calibration filter — inherits process-stage NaN-out + adds typed despike.
-
-    The apex ``blocks`` / ``offsets`` / ``std_smooth_sigma`` apply to all
-    channels; ``A`` / ``M`` override per channel; ``no_works_noise`` reserves
-    the `is_works()` noise threshold (wire deferred).
-
-    .. todo::
-        ``no_works_noise`` field is reserved; the actual noise-threshold wiring
-        (``is_works()``) has **not been implemented**.
-    """
+    """Calib filter — see ``config_reference.md#calibration-filter-extensions-filtercalib``."""
 
     blocks: list[int] | None = field(default_factory=lambda: [21, 7])
     offsets: list[float] | None = field(default_factory=lambda: [1.5, 2])
@@ -347,7 +232,7 @@ class ConfigFilterCalib(ConfigFilter_InclProc):
             ConfigFilterComponent(None, None, None),
         ),
     )
-    no_works_noise: dict[str, float] = field(default_factory=lambda: {"M": 10, "A": 100})
+    no_works_noise: dict[str, float] = field(default_factory=lambda: {"M": 10, "A": 100})  # UNUSED (reserved)
 
 
 # ---------------------------------------------------------------------------
@@ -370,21 +255,13 @@ except ImportError:
 
 @dataclass
 class ConfigProcSpectrum:
-    """Spectrum processing parameters (``proc`` group → ``spectrum`` option).
+    """UNUSED schema-only placeholder — see ``config_reference.md#proc--per-entry-point-processing-parameters-optional``."""
 
-    Reserved forward declaration — the spectrum module has **not been reimplemented**
-    from the legacy codebase.  Schema-only for ConfigStore registration.
-
-    .. todo::
-        Spectrum processing (``incl_h5spectrum``) has **not been implemented**
-        in the xr-native pipeline.  This is a schema-only placeholder.
-    """
-
-    overlap: float = 0.5
-    time_intervals_center: list[str] | None = None
-    dt_interval: str | None = None
-    fmin: float | None = None
-    fmax: float | None = None
+    overlap: float = 0.5  # UNUSED (spectrum placeholder)
+    time_intervals_center: list[str] | None = None  # UNUSED (spectrum placeholder)
+    dt_interval: str | None = None  # UNUSED (spectrum placeholder)
+    fmin: float | None = None  # UNUSED (spectrum placeholder)
+    fmax: float | None = None  # UNUSED (spectrum placeholder)
 
 
 # ---------------------------------------------------------------------------
@@ -394,11 +271,7 @@ class ConfigProcSpectrum:
 
 @dataclass
 class Config:
-    """Top-level Hydra configuration.
-
-    Defaults list selects ``base`` option for each group.
-    Per-file overrides come from ``run`` config group (via CLI).
-    """
+    """Top-level Hydra config — groups: ``config_reference.md#yaml-file-and-command-line-configuration-fields-typed-configuration-via-hydraomegaconf``."""
 
     defaults: list[Any] = field(
         default_factory=lambda: [
@@ -419,7 +292,7 @@ if _HAS_CALIBRATION:
 
     @dataclass
     class ConfigCalib(Config):
-        """Calibration entry-point — inherits processing groups + adds proc + calib filter."""
+        """Calib entry-point (adds ``proc``) — see ``config_reference.md#proc--per-entry-point-processing-parameters-optional``."""
 
         defaults: list[Any] = field(
             default_factory=lambda: [

@@ -1,4 +1,4 @@
-"""Headless regression for :mod:`tcm_gui._instant_calib` — no Tk.
+"""Headless regression for :mod:`tcm_gui.sheet.instant_calib.py` — no Tk.
 
 Pins parity with the pipeline (same wrapped entry points) plus the
 pending/clear contract the sheet checkboxes rely on: each trigger
@@ -11,7 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from tcm_gui import _instant_calib as ic
+from tcm_gui.sheet import instant_calib as ic
 
 _AG = np.eye(3) * 0.00173
 _CG = np.array([10.0, 10.0, 10.0])

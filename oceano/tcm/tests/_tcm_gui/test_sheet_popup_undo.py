@@ -2,7 +2,7 @@
 
 Style: no-Tk fakes (``FakeMenu``/``FakeMT`` duck-type the tksheet surface the
 patch touches); sketch API ``MetadataTree → GroupUndoBridge → install_menu_patch``.
-Reference: ``tcm_gui/_sheet_popup.py`` + ``tcm_gui/_sheet_undo.py`` docstrings.
+Reference: ``tcm_gui/sheet/popup.py`` + ``tcm_gui/sheet/undo.py`` docstrings.
 """
 
 from __future__ import annotations
@@ -12,8 +12,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-import tcm_gui._sheet_popup as popup
-from tcm_gui._sheet_popup import (
+import tcm_gui.sheet.popup as popup
+from tcm_gui.sheet.popup import (
     OFF_BINDINGS,
     SORT_BINDINGS,
     RowPolicy,
@@ -23,7 +23,7 @@ from tcm_gui._sheet_popup import (
     refresh_menu_state,
     target_label,
 )
-from tcm_gui._sheet_undo import (
+from tcm_gui.sheet.undo import (
     GROUP_EVENT,
     GroupUndoBridge,
     MetadataTree,

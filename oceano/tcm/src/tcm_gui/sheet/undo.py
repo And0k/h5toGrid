@@ -21,7 +21,7 @@ Sketch API::
 
     meta = MetadataTree(sheet, rows=current_metadata_rows)
     menu_patch = GroupUndoBridge(meta)
-    install_menu_patch(meta, menu_patch)  # tcm_gui._sheet_popup
+    install_menu_patch(meta, menu_patch)  # tcm_gui.sheet.popup
 """
 
 from __future__ import annotations

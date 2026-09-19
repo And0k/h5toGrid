@@ -91,6 +91,9 @@ def rms_quantization_theory(freq: float) -> float:
 I64MIN = np.iinfo(np.int64).min
 I64MAX = np.iinfo(np.int64).max
 
+# Input domain of to_utc: array-likes plus the bare scalars it wraps to 1-elem lists.
+TimeLike = str | bytes | datetime | pd.Timestamp | np.datetime64 | np.generic
+
 
 def make_range_mask(
     t_ns: NDArray[np.int64], time_ranges: Sequence[str | pd.Timestamp | None]
@@ -187,12 +190,24 @@ def sanitize_time_ranges(
 # =============================================================================
 
 
-def _to_utc(
-    date: pd.Series | pd.Index | np.ndarray,
-    dt_from_utc: timedelta | None,
+def to_utc(
+    date: pd.Series | pd.Index | np.ndarray | TimeLike,
+    dt_from_utc: timedelta | None = None,
 ) -> np.ndarray:
-    """Convert date to tz-naive ``datetime64[ns]`` values in UTC."""
-    if not date.size:
+    """Convert date to tz-naive ``datetime64[ns]`` values in UTC.
+
+    Accepts Series/Index/ndarray and bare scalars (``np.datetime64`` of any
+    unit, tz-aware or naive ``datetime`` / ``pd.Timestamp`` / ISO strings);
+    always returns ``M8[ns]``.  Bare scalars wrap to a 1-elem list, so the
+    ``elif`` empty-check only ever sees ``.size``-bearing array-likes.
+    Prefer this over manual ``int()`` / ``// NS`` handling of time scalars:
+    NumPy-2 ``int()`` on a non-``ns`` ``datetime64`` scalar raises
+    ``TypeError`` (misleadingly naming ``datetime.datetime``), and
+    ``// 1_000_000_000`` silently mis-scales non-ns magnitudes.
+    """
+    if isinstance(date, (str, bytes, datetime, pd.Timestamp, np.datetime64, np.generic)):
+        date = [date]
+    elif not date.size:
         return np.empty(0, dtype="M8[ns]")
 
     if dt_from_utc:
@@ -253,9 +268,23 @@ def _to_utc(
             return np.asarray(t, dtype="M8[ns]")
 
 
-# =============================================================================
-# Step 2 – Frequency estimation
-# =============================================================================
+# ---------------------------------------------------------------------------
+# First-sample label — shared by TSV/NPZ export paths in processing.py
+# ---------------------------------------------------------------------------
+
+
+def first_time_str(
+    time_val: TimeLike,
+    fmt: str = "%y%m%d_%H%M",
+    *,
+    dt_from_utc: timedelta | None = None,
+) -> str:
+    """Format one ``time`` scalar as a tz-naive UTC label (``fmt``).
+
+    Thin wrapper over :func:`to_utc` (fragility rationale in its docstring).
+    """
+    arr = to_utc(time_val, dt_from_utc)
+    return pd.Timestamp(arr[0]).strftime(fmt)
 
 
 def _ceil_to_decimals_or_to_fractions(freq: float, round_snapping: float) -> float:
@@ -876,7 +905,7 @@ def time_corr(
     if process is None:
         process = cfg_in.get("corr_time_mode")
 
-    t_in = _to_utc(date, cfg_in.get("dt_from_utc"))  # datetime64[ns] numpy
+    t_in = to_utc(date, cfg_in.get("dt_from_utc"))  # datetime64[ns] numpy
     b_nat = np.isnat(t_in)
     n_nat = int(b_nat.sum())
     t_use = t_in[~b_nat] if n_nat else t_in

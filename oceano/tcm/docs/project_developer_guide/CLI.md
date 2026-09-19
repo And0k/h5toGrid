@@ -266,9 +266,9 @@ file: `AnsiStrippedFormatter` with `asctime|name|levelname|message`)
 
 ### Stage context (`stage_ctx.py`)
 
-Centralised state tracking for three concerns that were previously scattered
-across ``processing.py`` (``_probe_base``, ``_probe_total``, ``_tick_idx``,
-``_frac``, ``_stage``) and ``cli.py`` (manual prefix strings in ``lf.*``):
+Centralised state tracking for three concerns — probe base/total/tick state that
+would otherwise live inline in ``processing.py`` (``_probe_base``, ``_probe_total``, ``_tick_idx``,
+``_frac``, ``_stage``) and manual prefix strings in ``cli.py`` ``lf.*`` calls:
 
 1. **Log context** — contextvars inject prefix into every log record
 2. **Boundary marks** — `##`/`###` headers in the file log for stage transitions
@@ -374,8 +374,8 @@ set when `raw_db_path` exists.
 
 **Combine attribution detach** (h5-specific): the post-loop `combine` stage
 fires `set_stage(0, COMBINE)` while `progress_bridge` attribution still
-points at the last config — its `stage_desc("combine")` used to re-run the
-last config's already-`done` ProgressBank cell (`finish` had fired per-config
+points at the last config — its `stage_desc("combine")` would re-run the
+last config's already-`done` ProgressBank cell (`finish` fires per-config
 in `process_loading_yaml`'s `finally`), regressing the fill ~1.0 → 0.8
 forever.  `run()` calls `progress_bridge.set_cfg(None)` before combine (a
 run-level phase, not per-config).  h5-specific because combine requires
@@ -1431,8 +1431,8 @@ caching — each file's column layout is resolved independently.
 ### Header-vs-data column count guard
 
 `format_parts_select_raw()` compares the header column count against the first
-data row's column count.  When the header has more columns (e.g. a previously
-botched correction stripped trailing columns from data), the header is truncated
+data row's column count.  When the header has more columns (e.g. a botched
+correction stripped trailing columns from data), the header is truncated
 to match the data.  This prevents `ValueError` in `init_input_cols` and
 `ParserError` in pandas `read_csv`.
 

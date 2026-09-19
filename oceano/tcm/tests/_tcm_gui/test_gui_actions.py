@@ -421,6 +421,7 @@ class TestScanTabs:
         app._tab_of = {}
         app._pages = {}
         app._yaml_paths = {}
+        app._disabled_tabs = set()
         app._current = None
         app._rail = MagicMock()
         app._path_field = MagicMock()

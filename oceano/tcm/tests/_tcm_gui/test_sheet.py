@@ -1,4 +1,4 @@
-"""Unit tests for coef_sheet — ConfigSheet with mocked tksheet.Sheet.
+"""Unit tests for sheet — ConfigSheet with mocked tksheet.Sheet.
 
 Tests path tracking, _cell_spec_for, _apply_styles (checkbox/dropdown/align),
 and const.tk_color_to_hex without requiring a real Tk event loop.
@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
-import tcm_gui.coef_sheet as coef_sheet
+import tcm_gui.sheet as sheet_mod
 import tcm_gui.theme as theme
 from tkinter import ttk
 
@@ -87,9 +87,9 @@ class TestCellSpecFor:
     @staticmethod
     def _make_sheet():
         """Create a ConfigSheet with a mocked Sheet — no Tk needed."""
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
-        with patch.object(coef_sheet, "Sheet"):
+        with patch.object(sheet_mod, "Sheet"):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = MagicMock()
         cs._meta = {}
@@ -152,9 +152,9 @@ class TestCellSpecFor:
 class TestInsPathTracking:
     @staticmethod
     def _make_sheet():
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
-        with patch.object(coef_sheet, "Sheet"):
+        with patch.object(sheet_mod, "Sheet"):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = MagicMock()
         # Make insert return incrementing iids
@@ -205,7 +205,7 @@ class TestInsPathTracking:
 class TestClearCellWidgets:
     def test_deletes_dropdown_and_checkbox(self):
         """Both delete_dropdown and delete_checkbox are called."""
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
         mock_sh = MagicMock()
         ConfigSheet._clear_cell_widgets(mock_sh, 0, 1)
@@ -214,7 +214,7 @@ class TestClearCellWidgets:
 
     def test_tolerates_missing_methods(self):
         """No crash if Sheet doesn't have delete methods."""
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
         mock_sh = MagicMock()
         mock_sh.delete_dropdown.side_effect = AttributeError
@@ -235,7 +235,7 @@ class TestApplyStyles:
         ``_apply_styles`` styles all rows (the implementation skips rows whose
         ``_row_map`` lookup returns None — i.e. collapsed or unreachable).
         """
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
         if cfg is None:
             cfg = {"input": {"path": "/data", "coefs": {"Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]]}}}
@@ -259,7 +259,7 @@ class TestApplyStyles:
         mock_sh.tag_names.return_value = []
         mock_sh.winfo_rgb.return_value = (61680, 61680, 61680)  # #F0F0F0
 
-        with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
+        with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
@@ -366,7 +366,7 @@ class TestCoefsPathChildRow:
     @staticmethod
     def _make_loaded_sheet(cfg: dict | None = None):
         """Load a config with ``path`` into ConfigSheet (non-full mode)."""
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
         if cfg is None:
             cfg = {
@@ -395,7 +395,7 @@ class TestCoefsPathChildRow:
         mock_sh.tag_names.return_value = []
         mock_sh.winfo_rgb.return_value = (61680, 61680, 61680)
 
-        with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
+        with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
@@ -1279,9 +1279,9 @@ class TestBrowseInitialDir:
 
     @pytest.fixture(autouse=True)
     def _no_shift(self, monkeypatch):
-        # _is_shift_pressed lives in _browse_button (coef_sheet no longer re-exports it)
+        # _is_shift_pressed lives in _browse_button (sheet no longer re-exports it)
         monkeypatch.setattr("tcm_gui._browse_button._is_shift_pressed", lambda: False)
-        monkeypatch.setattr("tcm_gui._sheet_status._is_shift_pressed", lambda: False, raising=False)
+        monkeypatch.setattr("tcm_gui.sheet.hover._is_shift_pressed", lambda: False, raising=False)
 
     @staticmethod
     def _capturing(monkeypatch, read_val: str) -> dict:
@@ -1315,7 +1315,7 @@ class TestFloatedFieldAlign:
     """Overlay-only content-aware align: real paths right-align + scroll to
     the filename end, ghosts stay left-aligned like the covered cell.
 
-    The mechanism lives in the HOST (``_sheet_status``), not in
+    The mechanism lives in the HOST (``sheet.hover``), not in
     ``PathField`` — an earlier attempt inside ``PathField`` damaged the
     standalone top search field.  These tests pin the boundary: the sync
     touches only ``cs._hover_field`` (the floated field's own 1×1 sheet).
@@ -1408,7 +1408,7 @@ class TestCoefDatePreciseStatus:
         # picks up English (str.yaml); _i18n.resolve_lang is distinct from _help's.
         monkeypatch.setattr("tcm_gui._i18n.resolve_lang", lambda: "en")
         load_str.cache_clear()
-        monkeypatch.setattr("tcm_gui._sheet_status._S", load_str(), raising=False)
+        monkeypatch.setattr("tcm_gui.sheet.hover._S", load_str(), raising=False)
         cfg = {
             "input": {
                 "path": "/data",
@@ -1474,7 +1474,7 @@ class TestOnEditCoordinateless:
 
     @staticmethod
     def _sheet():
-        from tcm_gui.coef_sheet import ConfigSheet
+        from tcm_gui.sheet import ConfigSheet
 
         cs = ConfigSheet.__new__(ConfigSheet)
         cs.sh = MagicMock()

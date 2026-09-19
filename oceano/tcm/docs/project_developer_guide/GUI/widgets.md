@@ -5,7 +5,7 @@ button, path field, hover binder, tab rail, rich clipboard.
 
 Companion pages: [GUI Architecture](architecture.md) ·
 [GUI Help System](help_system.md) ·
-[GUI Key Decisions with Rationale and Regression Notes](decisions.md) —
+[GUI Key Decisions with Rationale](decisions.md) —
 index: [GUI Internals](_index.md).
 
 ## Floating browse button (`_browse_button.py`)
@@ -19,8 +19,8 @@ the target row, regardless of which column the user clicked.
 | Site | Trigger | Target |
 |------|---------|--------|
 | `_path_field.py` §1 — data path | `SheetHoverBinder` motion policy | PathField's single cell `(0, 0)` via `set_cell_data` + `_notify` |
-| `coef_sheet.py` — in-sheet edit | `_on_begin_edit_cell` for rows with `meta["browse"] = True` (`input`, `coefs.path`) | tksheet cell `(row, 0)` via `set_cell_data` |
-| `coef_sheet.py` — hover-edit | intent-delayed `PathField` (text) + separate `BrowseOverlay` (button at right edge) over browse rows | `_hover_write` → `set_cell_data` + `_apply_edit_value` + `coefs.path` notify |
+| `sheet/edit.py` — in-sheet edit | `_on_begin_edit_cell` for rows with `meta["browse"] = True` (`input`, `coefs.path`) | tksheet cell `(row, 0)` via `set_cell_data` |
+| `sheet/hover.py` — hover-edit | intent-delayed `PathField` (text) + separate `BrowseOverlay` (button at right edge) over browse rows | `_hover_write` → `set_cell_data` + `_apply_edit_value` + `coefs.path` notify |
 
 ### Create / destroy lifecycle
 
@@ -201,9 +201,8 @@ Display/value split mechanics (tksheet writes display strings back, so each
 is neutralized): attach passes `edit_data=False` (attaching never rewrites
 the cell with the first numbered value); selection writes the stripped path
 into `event["value"]` (`close_dropdown_window` commits it after
-`selection_function` returns); `end_edit_cell` chains the previously bound
-handler (`extra_bindings` is a single slot — `PathField._on_end_edit` must
-survive); `set_paths()` syncs via `has_list` (0/1 drops the dropdown, keeps
+`selection_function` returns); `end_edit_cell` chains the handler already bound
+in the single `extra_bindings` slot (`PathField._on_end_edit` must survive); `set_paths()` syncs via `has_list` (0/1 drops the dropdown, keeps
 the default caption); a typed commit in the open list's edit field notifies
 `on_commit` from `PathField._on_end_edit` (read-back verified, placeholder
 coherent), while a list pick is muted there one-shot (`_anchor_pick_pending`)
@@ -218,8 +217,8 @@ swallows later handlers — stock never routes editor arrows to its list, so
 the patch steps the highlight itself (`_step_open_list`) and skips filter
 research on navigation releases); the pick commits with `redraw=True` so the
 field updates synchronously.
-Overlay coexistence (the open Entry used to swallow all arrow clicks —
-self-perpetuating): edit start restores full-width layout via the patched
+Overlay coexistence (an open Entry would swallow every arrow click and so keep
+itself alive): edit start restores full-width layout via the patched
 hide (arrow scrolls off-screen, so the full-frame Entry never covers it);
 binder motion returns None while `_editing` (no re-shrink under the open
 Entry, no button); expand restores the same full layout but keeps the edit
@@ -234,9 +233,9 @@ The list itself escapes via `_dropdown_overflow.enable_dropdown_overflow`
 (tksheet embeds it in the 1-row canvas — measured 1 px tall): width
 `max(visible field width, widest path + padding)` capped at the screen,
 always left-aligned, height for all items capped at the window bottom.
-Regression coverage: `test_numbered_dropdown_expand.py`.
+Tests: `test_numbered_dropdown_expand.py`.
 
-## Floated PathField in ConfigSheet (`coef_sheet.py`)
+## Floated PathField in ConfigSheet (`sheet/hover.py`)
 
 One reusable `PathField` instance (text surface) + a separate `BrowseOverlay`
 (button at the sheet's right edge) float over browse rows
@@ -263,12 +262,11 @@ hover width and re-shows the browse button.
 
 `_hide_hover_field` unmaps the field **then** `cancel_edit()`s an open
 Entry — unmap-first makes `_restore_hover_placement`'s `winfo_ismapped`
-guard skip the place/show round-trip just undone.  Without the cancel
-(regression: double-click a browse row, then double-click any other row)
-an orphaned Entry kept `_editing=True` forever and every
+guard skip the place/show round-trip just undone.  The cancel is
+mandatory: an orphaned Entry holds `_editing=True` forever, and every
 `_editing`-guarded path (`_show_hover_field`, `_do_field_hide`,
-`_on_sheet_motion`) early-returned — the browse button + field overlay
-never reappeared until a new scan rebuilt the sheet.
+`_on_sheet_motion`) early-returns — the browse button + field overlay
+would never reappear until a new scan rebuilt the sheet.
 
 ### Status bar preservation
 
@@ -337,8 +335,8 @@ field mid-edit.
 Field text area ends where the browse button starts — `browse_button_width`
 (measured once, cached as `_btn_w_cache`) is subtracted from the data strip
 width.  Minimum 50 px fallback.  The browse button itself is a separate
-`BrowseOverlay` parented to `self.sh` and placed at the sheet's right edge
-(same position as the old hover overlay).  Implemented in `_field_place_kw`
+`BrowseOverlay` parented to `self.sh` and placed at the sheet's right edge.
+Implemented in `_field_place_kw`
 + `_btn_place_kw`.
 
 ## SheetHoverBinder (`_browse_button.py`)
@@ -367,11 +365,10 @@ own MT handlers (a replacing `<MouseWheel>` bind kills scrolling).
 
 ### ConfigSheet usage
 
-ConfigSheet no longer uses `SheetHoverBinder` directly — it owns the
+ConfigSheet does not use `SheetHoverBinder` — it owns the
 hover lifecycle through intent-delayed `PathField` floats
 (`_schedule_field_show` / `_schedule_field_hide`).  `SheetHoverBinder`
-remains in `_path_field.py` for the top-level path field's own hover
-button.
+serves the top-level path field's own hover button.
 
 `_hover_resolve` uses `_iid_of_row` cache (rebuilt in `load()`) and
 publishes status for any row (not just browse rows).  `_on_sheet_leave`

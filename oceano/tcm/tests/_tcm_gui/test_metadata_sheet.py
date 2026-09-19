@@ -36,7 +36,7 @@ def test_run_does_not_crash_on_metadata_time_range(tmp_path, monkeypatch, mocker
     thread started — GUI log stayed empty while vscode console showed the traceback.
     Covers both the crash fix and the no-silent-failure fix (App._on_run try/except).
     """
-    import tcm_gui.coef_sheet as coef_sheet
+    import tcm_gui.sheet as sheet_mod
 
     mock_sh = MagicMock()
     mock_sh.total_columns.return_value = 6
@@ -77,8 +77,8 @@ def test_run_does_not_crash_on_metadata_time_range(tmp_path, monkeypatch, mocker
         }
     }
     # Provide a fake date cell so _ph.get returns something (to trigger the has_date branch)
-    with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
-        cs = coef_sheet.ConfigSheet.__new__(coef_sheet.ConfigSheet)
+    with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
+        cs = sheet_mod.ConfigSheet.__new__(sheet_mod.ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
@@ -142,7 +142,7 @@ def test_build_metadata_empty_path_does_not_probe_cwd(tmp_path):
     ``find_dir_raw_absolute`` logged "Not standard input path <project
     root>" on every argless startup.  Repo-internal paths are skipped too.
     """
-    import tcm_gui.coef_sheet as coef_sheet
+    import tcm_gui.sheet as sheet_mod
 
     # (path, probe expected?) — empty/"." and repo-internal paths skip the
     # probe; a normal outside path still derives the device-file default.
@@ -157,7 +157,7 @@ def test_build_metadata_empty_path_does_not_probe_cwd(tmp_path):
             return iid
 
         mock_sh.insert.side_effect = _insert
-        cs = coef_sheet.ConfigSheet.__new__(coef_sheet.ConfigSheet)
+        cs = sheet_mod.ConfigSheet.__new__(sheet_mod.ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
@@ -272,7 +272,7 @@ def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker)
     assert md0 is not None
     assert md0[8] == 60 and md0[9] == 600
 
-    import tcm_gui.coef_sheet as coef_sheet
+    import tcm_gui.sheet as sheet_mod
 
     mock_sh = MagicMock()
     mock_sh.total_columns.return_value = 6
@@ -305,8 +305,8 @@ def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker)
     mock_sh.item.side_effect = _item
     mock_sh.get_children.side_effect = lambda parent="": list(_kids.get(parent or "", ()))
 
-    with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
-        cs = coef_sheet.ConfigSheet.__new__(coef_sheet.ConfigSheet)
+    with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
+        cs = sheet_mod.ConfigSheet.__new__(sheet_mod.ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
@@ -369,7 +369,7 @@ def test_metadata_rebuild_keeps_tab_clean(_session_tk_root, tmp_path):
     import tkinter as tk
 
     from tcm_gui.cli_cfg import default_cfg
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     if _session_tk_root is None:
         pytest.skip("Tk not available")
@@ -442,7 +442,7 @@ def test_poll_dirty_tabs_propagates_real_bool(_session_tk_root, tmp_path):
 
     from tcm_gui.app import App
     from tcm_gui.cli_cfg import default_cfg
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     if _session_tk_root is None:
         pytest.skip("Tk not available")
@@ -499,9 +499,9 @@ def test_edit_coef_date_marks_tab_dirty(_session_tk_root):
     """
     import tkinter as tk
 
-    from tcm_gui._sheet_tint import _DATE_PH_COL
+    from tcm_gui.sheet.tint import _DATE_PH_COL
     from tcm_gui.cli_cfg import COEF_SHAPES
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     if _session_tk_root is None:
         pytest.skip("Tk not available")
@@ -568,7 +568,7 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
     from meta_finder import io_info_files
 
     from tcm_gui.app import App
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     if _session_tk_root is None:
         pytest.skip("Tk not available")
@@ -667,7 +667,7 @@ def _make_cfg() -> dict:
 
 def _sheet_for(root, stem: str, tmp_path, md_path: Path | None = None) -> tuple:
     """Build a real ConfigSheet with metadata + wire its sync callback."""
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     sh = ConfigSheet(root)
     sh.sh.pack(fill="both", expand=True)

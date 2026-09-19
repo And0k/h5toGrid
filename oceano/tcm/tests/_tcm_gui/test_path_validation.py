@@ -8,7 +8,7 @@ rows (``input.time_ranges``, ``metadata.time_range``) get red foreground on
 any date cell that is unparseable or breaks the ascending order of the
 sequence; the Run button additionally gates on ``ConfigSheet.is_dates_valid``
 (unparseable ``input.time_ranges`` cells would skip the YAML row write and
-silently keep the stored window — see ``_sheet_patch.build_patch``).
+silently keep the stored window — see ``sheet.patch.build_patch``).
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import tcm_gui.coef_sheet as coef_sheet
+import tcm_gui.sheet as sheet_mod
 import tcm_gui.theme as theme
 
 
@@ -27,7 +27,7 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     (the read used by ``_apply_validations`` / ``is_path_valid``) resolves.
     """
     from tcm.schema import Config, Return
-    from tcm_gui.coef_sheet import ConfigSheet
+    from tcm_gui.sheet import ConfigSheet
 
     cfg = {
         "input": {
@@ -56,7 +56,7 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     mock_sh.item.side_effect = lambda iid: {"values": _vals.get(iid, ("",))}
     mock_sh.winfo_rgb.return_value = (61680, 61680, 61680)
 
-    with patch.object(coef_sheet, "Sheet", return_value=mock_sh):
+    with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
         cs = ConfigSheet.__new__(ConfigSheet)
     cs.sh = mock_sh
     cs._meta = {}

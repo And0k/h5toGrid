@@ -21,13 +21,12 @@ from contextlib import suppress
 
 import pytest
 
-import tcm_gui._sheet_tint as _sheet_tint
-import tcm_gui.coef_sheet as coef_sheet
+import tcm_gui.sheet.tint as tint
 import tcm_gui.theme as theme
-from tcm_gui.coef_sheet import ConfigSheet
+from tcm_gui.sheet import ConfigSheet
 
-FMT = _sheet_tint._DATE_FMT
-PH_COL = _sheet_tint._DATE_PH_COL  # tksheet col of the date cell (0-based)
+FMT = tint._DATE_FMT
+PH_COL = tint._DATE_PH_COL  # tksheet col of the date cell (0-based)
 
 
 def _mouse_ev(mt, r: int, c: int) -> tk.Event:

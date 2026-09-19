@@ -1,6 +1,6 @@
 """Sheet hover: status-bar publication and the floated PathField overlay.
 
-Mixin for :class:`tcm_gui.coef_sheet.ConfigSheet`.
+Mixin for :class:`tcm_gui.sheet.ConfigSheet`.
 
 * **Status bar** (:meth:`SheetHoverMixin._publish_status`) — hovered row's doc
   short text from ``config_reference.md`` (:mod:`tcm_gui._help`), with a live
@@ -26,14 +26,14 @@ from typing import Any, Final
 
 from tcm_gui import _help, _path_field
 
-from ._browse_button import (
+from .._browse_button import (
     COEF_FILETYPES,
     DATA_FILETYPES,
     BrowseOverlay,
     _is_shift_pressed,
     _pointer_inside,
 )
-from ._i18n import STRINGS as _S, fmt_status
+from .._i18n import STRINGS as _S, fmt_status
 
 _INTENT_MS: Final[int] = 120  # hover-intent delay for the floated PathField (ms)
 
@@ -698,7 +698,7 @@ class SheetHoverMixin:
                 if w > 1:
                     return w
         if not hasattr(self, "_btn_w_cache"):
-            from ._browse_button import browse_button_width
+            from .._browse_button import browse_button_width
 
             self._btn_w_cache = browse_button_width(self.sh)
         return self._btn_w_cache
@@ -756,7 +756,7 @@ class SheetHoverMixin:
         Fires ``on_edit_end`` (App releases the edit-time status freeze —
         also reached via ``cancel_edit()`` from ``_hide_hover_field``),
         then restores hover width and re-shows the button.  Guarded like the
-        ``_sheet_tint`` close funnel: end fires inside teardown paths where a
+        ``sheet.tint`` close funnel: end fires inside teardown paths where a
         callback error must not break the hide.
         """
         if (cb := self.on_edit_end) is not None:

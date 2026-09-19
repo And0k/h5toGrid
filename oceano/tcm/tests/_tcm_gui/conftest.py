@@ -73,6 +73,26 @@ def _auto_use_h5_set():
     gc.collect()  # force HDF5 C-object cleanup while handles are still valid
 
 
+# Theme isolation: ``theme.apply_theme_defaults`` mutates module globals in
+# place (see ``theme.apply_theme_defaults``), so any earlier test that calls it
+# (e.g. ``test_hover_hide._build_app_minimal``) leaves dark-palette values
+# (``CELL_DEFAULT_VAL_FG == "#4DA6FF"``) behind for all later tests. Tests below
+# that pin light-mode colors fail after such a test runs first — restore the
+# light palette snapshot after each test.
+@pytest.fixture(autouse=True)
+def _restore_theme_globals():
+    """Snapshot light-palette globals around each test; restore them after."""
+    import tcm_gui.theme as _theme
+
+    snap = {k: getattr(_theme, k) for k in _theme._GLOBAL_KEYS}
+    snap_colors = dict(_theme.TAG_COLORS)
+    yield
+    for k, v in snap.items():
+        setattr(_theme, k, v)  # type: ignore[attr-defined]
+    _theme.TAG_COLORS.clear()
+    _theme.TAG_COLORS.update(snap_colors)
+
+
 @pytest.fixture(scope="session", autouse=True)
 def _session_tk_root():
     """Keep the first Tk interpreter alive for the entire test session.

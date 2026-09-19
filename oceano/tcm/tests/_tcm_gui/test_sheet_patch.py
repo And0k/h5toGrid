@@ -1,4 +1,4 @@
-"""Headless regression for :mod:`tcm_gui._sheet_patch` — dataclass-typed generic patch.
+"""Headless regression for :mod:`tcm_gui.sheet.patch` — dataclass-typed generic patch.
 
 No Tk: ``build_patch`` takes ``meta`` + ``cell_str`` directly, so int-strictness
 (``out.dt_bins`` stays ``int``), calib write-back (``input.calib.*``) and
@@ -9,7 +9,7 @@ Sheet. Tk-backed round-trips stay in ``test_full_mode.py``.
 from __future__ import annotations
 
 from tcm import schema
-from tcm_gui import _sheet_patch as sp
+from tcm_gui.sheet import patch as sp
 
 _CELLS = {
     "dt": ["0", "600"],

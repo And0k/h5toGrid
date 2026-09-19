@@ -1,9 +1,9 @@
 """Sheet styling: per-cell alignment/widgets, node fg, path-existence validation.
 
-Mixin for :class:`tcm_gui.coef_sheet.ConfigSheet`.
+Mixin for :class:`tcm_gui.sheet.ConfigSheet`.
 
 * :meth:`SheetStylesMixin._apply_styles` — tree-label fg (blue when the node
-  is at default, see :mod:`tcm_gui._sheet_tint`), uniform bg for browse rows,
+  is at default, see :mod:`tcm_gui.sheet.tint`), uniform bg for browse rows,
   date alignment + blue fg, dropdowns/checkboxes from the field's
   :class:`tcm_gui._cell_spec.CellSpec`, column-resize zones.
 * :meth:`SheetStylesMixin._apply_validations` — red fg on rows failing their
@@ -29,7 +29,7 @@ from typing import Any
 import tcm_gui.theme
 from tcm import _meta_pairs
 
-from ._cell_spec import (
+from .._cell_spec import (
     CellSpec,
     NUMBER_SPEC,
     TEXT_SPEC,
@@ -40,7 +40,7 @@ from ._cell_spec import (
     iso_secs,
     spec_for_path,
 )
-from .cli_cfg import NO_DEFAULT
+from ..cli_cfg import NO_DEFAULT
 
 
 def _path_exists(path_str: str) -> bool:
@@ -323,7 +323,7 @@ class SheetStylesMixin:
         ``input.time_ranges`` / ``metadata.time_range`` hold ordered ISO dates.
         A non-empty cell unparseable by :func:`as_date` (ISO or dd.mm.yyyy)
         gets :data:`~tcm_gui.theme.INVALID_FG` — the same format error that
-        makes the write path skip the row (see ``_sheet_patch.build_patch``).
+        makes the write path skip the row (see ``sheet.patch.build_patch``).
         A parseable cell breaking the sequence against its parseable neighbors
         gets the same error fg.  Valid cells restore gray (at default,
         compared via :func:`~tcm_gui._cell_spec.iso_secs` so display spelling

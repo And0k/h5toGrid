@@ -1,6 +1,6 @@
 """Generic sheet → YAML patch builder — dataclass-typed "write all non-default".
 
-Pure-logic sidekick to :class:`tcm_gui.coef_sheet.ConfigSheet`: turns the
+Pure-logic sidekick to :class:`tcm_gui.sheet.ConfigSheet`: turns the
 sheet's ``_meta`` + cell strings into the minimal override patch that
 ``config_yaml.update_run_yaml`` merges. No tkinter here — the caller injects
 a ``cell_str(iid, col)`` reader, so the builder is unit-testable headless.

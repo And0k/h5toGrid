@@ -1,6 +1,6 @@
 """Default-value tinting, ghost placeholders and time_ranges sync state.
 
-Mixin for :class:`tcm_gui.coef_sheet.ConfigSheet` — everything that decides
+Mixin for :class:`tcm_gui.sheet.ConfigSheet` — everything that decides
 whether a cell/node is *at default* and paints it accordingly:
 
 * **Cell gray** (:meth:`SheetTintMixin._apply_default_fg`) — value equals the
@@ -37,9 +37,9 @@ from typing import Any
 import tcm_gui.theme
 from tcm import _meta_pairs
 
-from ._cell_spec import any2str, iso_secs
-from ._i18n import STRINGS as _S, fmt_status
-from .cli_cfg import NO_DEFAULT, default_for_path
+from .._cell_spec import any2str, iso_secs
+from .._i18n import STRINGS as _S, fmt_status
+from ..cli_cfg import NO_DEFAULT, default_for_path
 
 _l = logging.getLogger(__name__)
 

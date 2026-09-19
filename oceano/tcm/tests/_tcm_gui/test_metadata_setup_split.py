@@ -21,7 +21,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-import tcm_gui.coef_sheet as coef_sheet
+import tcm_gui.sheet as sheet_mod
 from tcm.schema import Config, Return
 
 _PAIRS_REF = [
@@ -72,8 +72,8 @@ def _harness(cfg=None):
 
     cfg = cfg or {"input": {"path": "dummy.txt", "coefs": {}}}
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(coef_sheet, "Sheet", lambda *a, **k: mock_sh)
-        cs = coef_sheet.ConfigSheet.__new__(coef_sheet.ConfigSheet)
+        mp.setattr(sheet_mod, "Sheet", lambda *a, **k: mock_sh)
+        cs = sheet_mod.ConfigSheet.__new__(sheet_mod.ConfigSheet)
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6

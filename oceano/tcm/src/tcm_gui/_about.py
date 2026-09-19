@@ -497,8 +497,8 @@ class AboutDialog(tk.Toplevel):
             lines += [desc, ""]
         self._header.set_text("\n".join(lines))
 
-        items = []  # metadata list — full width below the logo row
-        items += [f"**{_S['about.version']}:** `{version}`"]
+        # metadata list — full width below the logo row
+        items = [f"**{_S['about.version']}**: `{version}`"]
         if company := _S.get("about.meta.company") or meta.get("company_name"):
             items.append(f"**{_S['about.company']}:** {_company_label(company, meta.get('company_url'))}")
         if cp := meta.get("legal_copyright"):
@@ -518,7 +518,7 @@ class AboutDialog(tk.Toplevel):
                 f"([{_S['about.docs_internet']}]({meta['docs_url']}) / "
                 f"[{_S['about.docs_local']}]({local_readme().as_posix()}))"
             )
-        self._meta_lbl.set_text("\n".join(f"- {it}" for it in items))
+        self._meta_lbl.set_text("\n".join(f"{it}\n" for it in items))
         # Hover → main status bar shows the decoded link target under the pointer
         bind_link_hover(self._meta_lbl, lambda url: self._hover_status(link_display(url)))
 

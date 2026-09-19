@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tcm_gui import _reload_tabs as reload_tabs
+from tcm_gui.app import reload
 
 pytestmark = pytest.mark.gui
 
@@ -74,7 +74,7 @@ def _reload_app(yaml_paths: dict, *, full_mode: bool = False) -> SimpleNamespace
 )
 def test_compose_reload_cfg(prev_cfg, disk, expected_calib, expected_ag, test_description):
     """Reload merge keeps scan context, applies disk values, and handles calib."""
-    merged = reload_tabs.compose_reload_cfg(prev_cfg, disk)
+    merged = reload.compose_reload_cfg(prev_cfg, disk)
 
     assert ("calib" in merged["input"]) is expected_calib, (
         f"{test_description}: calib presence mismatch, got {merged['input'].get('calib')!r}"
@@ -112,7 +112,7 @@ def test_reload_processed_clean_tab(tmp_path):
     app = _reload_app({stem: yaml_path})
     test_description = "Post-Run reload applies stamped YAML and clears consumed triggers"
 
-    assert reload_tabs.reload_tab_after_run(app, stem, sheet, {"i01"}) is True
+    assert reload.reload_tab_after_run(app, stem, sheet, {"i01"}) is True
     assert sheet.loaded is not None, f"{test_description}: clean processed tab did not reload"
     merged, kwargs = sheet.loaded
     assert "calib" not in merged["input"], (
@@ -163,5 +163,5 @@ def test_reload_skips_guarded_tabs(tmp_path, dirty, metadata_dirty, processed, t
     sheet = _ReloadSheet({"input": {}}, dirty=dirty, metadata_dirty=metadata_dirty)
     app = _reload_app({stem: yaml_path})
 
-    assert reload_tabs.reload_tab_after_run(app, stem, sheet, processed) is False
+    assert reload.reload_tab_after_run(app, stem, sheet, processed) is False
     assert sheet.loaded is None, f"{test_description}: guarded tab was reloaded"

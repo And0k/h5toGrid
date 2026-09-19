@@ -4,12 +4,20 @@ Optional Tkinter frontend wrapping `tcm.cli.call_in_raw_dir` in a background
 thread.  No custom CLI parsing — Hydra handles all config keys natively via
 `sys.argv` (see [CLI entry point](../../../readme.md)).
 
-The internals are split into focused pages:
+The internals mirror the two `src/tcm_gui/` behaviour packages plus cross-cutting
+pages:
 
-- [GUI Architecture](architecture.md) — module map, data flow (Scan / Run / Pause), dark/light theme, i18n, type-aware cell rendering, full mode, pipeline patches, progress plumbing, CLI integration
+## Per-package module maps
+
+- [GUI `app/` package](app.md) — `App` mixin composition: `status` chrome/tooltip helpers, `pages` tab lifecycle + scan/run handlers + lazy per-row fill, `metadata` device-metadata I/O + allowed-dir, `run` Run/Pause path + pre-Run writes, `engine` 300 ms poll dispatcher + log widget
+- [GUI `sheet/` package](sheet.md) — `ConfigSheet` composition root + mixins (`resize`/`rows`/`apply`/`edit`/`tint`/`hover`/`style`/`metadata_node`), revision-guarded dirty tracking, edit-commit post-refresh, cross-tab metadata sync
+
+## Cross-cutting
+
+- [GUI Architecture](architecture.md) — remaining module map (top-level widgets, bridges, runtime), data flow (Scan / Run / Pause), dark/light theme, i18n, type-aware cell rendering, full mode, progress plumbing, CLI integration
 - [GUI Widgets](widgets.md) — browse button, PathField, floated PathField, SheetHoverBinder, rich clipboard, TabRail
 - [GUI Help System](help_system.md) — chrome auto-registration, doc-driven config-cell hover, `config_reference.md` parser internals, error / dwell tooltips, F1 doc browser
-- [GUI Key Decisions with Rationale and Regression Notes](decisions.md)
+- [GUI Key Decisions with Rationale](decisions.md)
 
 ## Development log
 

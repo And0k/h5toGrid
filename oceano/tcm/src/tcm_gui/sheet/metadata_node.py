@@ -1,6 +1,6 @@
 """Config-sheet ``metadata`` node — device-metadata model, nesting & interval split.
 
-Owns everything :class:`tcm_gui.coef_sheet.ConfigSheet` does with the
+Owns everything :class:`tcm_gui.sheet.ConfigSheet` does with the
 ``metadata`` node:
 
 * subtree build (:meth:`MetadataNodeMixin._build_metadata`) — paired rows
@@ -25,9 +25,9 @@ The model is ``self._setups = [[num, 11-array], …]`` — *num* doubles as the
 ``_metadata`` stays available as a property alias for the first array, so
 App/scan call sites keep working unchanged.
 
-Menu presentation lives elsewhere: :mod:`tcm_gui._sheet_popup` removes the
+Menu presentation lives elsewhere: :mod:`tcm_gui.sheet.popup` removes the
 sorting entries once and relabels *Insert rows above/below* per popup, while
-:mod:`tcm_gui._sheet_undo` coalesces each split into one native-chronology
+:mod:`tcm_gui.sheet.undo` coalesces each split into one native-chronology
 undo step (``_snapshot_group``/``_restore_group`` below are its protocol).
 """
 
@@ -47,7 +47,7 @@ lf = logging.getLogger(__name__)
 
 
 class MetadataNodeMixin:
-    """``metadata``-node owner for :class:`tcm_gui.coef_sheet.ConfigSheet`.
+    """``metadata``-node owner for :class:`tcm_gui.sheet.ConfigSheet`.
 
     Model & split contract: module docstring.
     """
@@ -62,7 +62,7 @@ class MetadataNodeMixin:
         self._metadata_unsaved = False
         self._snap_meta: tuple = ()
         self._rc_sel_iid: Any = None  # last selected iid — rc-menu target oracle
-        # Group-undo bridge (tcm_gui._sheet_popup.install_menu_patch sets the real
+        # Group-undo bridge (tcm_gui.sheet.popup.install_menu_patch sets the real
         # one; None keeps splits ungrouped).  Menu labels/sort-off live there too.
         self._undo_bridge: Any = None
         # Cross-tab metadata sync — App wires ``on_metadata_changed`` per sheet;
@@ -173,7 +173,7 @@ class MetadataNodeMixin:
         the boundary with the original, keeping the intervals adjacent.
         The rebuild coalesces into one native-chronology step through the
         group-undo bridge (``_undo_bridge``, installed by
-        ``tcm_gui._sheet_popup.install_menu_patch``).  Returns True when the
+        ``tcm_gui.sheet.popup.install_menu_patch``).  Returns True when the
         tree was rebuilt.
         """
         if not getattr(self, "_setups", None):
@@ -211,7 +211,7 @@ class MetadataNodeMixin:
         self._cur_setup = cur
         self._metadata_unsaved = unsaved
         try:  # failure propagates — the bridge keeps the marker on its stack
-            from tcm_gui._sheet_undo import suspend_native_pushes
+            from tcm_gui.sheet.undo import suspend_native_pushes
 
             with suspend_native_pushes(self.sh.MT), self._suspend_guard():
                 self._rebuild_metadata_rows()
@@ -447,7 +447,7 @@ class MetadataNodeMixin:
                         vals.append(str(raw[j]) if j < len(raw) else "")
                 paired[m["label"]] = vals
             # Canonical ISO-T dates before storage (write-back + peer sync read here) —
-            # unparseable cells stay raw (red-flagged; see _sheet_patch.build_patch)
+            # unparseable cells stay raw (red-flagged; see sheet.patch.build_patch)
             if "time_range" in paired:
                 paired["time_range"] = [iso_secs(v) or v for v in paired["time_range"]]
             out.append(_meta_pairs.to_storage(paired, base=list(base)) if paired else list(base))
