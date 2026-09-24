@@ -9,7 +9,6 @@ from tcm.config_yaml import find_stale_cfgs
 from tcm.format import pcid_key
 
 
-@pytest.mark.xr
 class TestFindStaleCfgs:
     """find_stale_cfgs detects stale configs by checking YAML input.path existence."""
 
@@ -63,7 +62,6 @@ class TestFindStaleCfgs:
         assert result == {"i67": ["251204_1823@i_067"]}, f"{result=!r}"
 
 
-@pytest.mark.xr
 class TestPcidKey:
     """format.pcid_key — canonical identity for config stem ↔ input.path matching.
 

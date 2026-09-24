@@ -77,7 +77,6 @@ def real_env(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestE2ERealCSV:
     """Full pipeline with real CSV data — no mocked load_raw."""
 

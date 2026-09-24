@@ -37,7 +37,6 @@ def _compose_with(cfg_dir, overrides=None):
         os.chdir(old_cwd)
 
 
-@pytest.mark.xr
 class TestConfigStore:
     """ConfigStore has all required groups registered."""
 
@@ -64,7 +63,6 @@ class TestConfigStore:
         )
 
 
-@pytest.mark.xr
 class TestConfigDataclass:
     """Config dataclass has correct field types and defaults."""
 

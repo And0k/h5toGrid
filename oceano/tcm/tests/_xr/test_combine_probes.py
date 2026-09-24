@@ -114,7 +114,6 @@ def _init_policy():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestCombinedGroupIsCurrent:
     """Verify _combined_group_is_current reads per-probe data from the correct file.
 
@@ -202,7 +201,6 @@ class TestCombinedGroupIsCurrent:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestMergeGroupsIdempotent:
     """Second _merge_groups_to_combined call must not rewrite when data is unchanged."""
 

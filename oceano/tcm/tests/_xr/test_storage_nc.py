@@ -47,7 +47,6 @@ def _make_ds(n: int = 50, start: str = "2024-01-01", seed: int = 42) -> xr.Datas
 # Log table I/O
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestNcLogTable:
     """read_nc_log / write_nc_log round-trip."""
 
@@ -137,7 +136,6 @@ class TestNcLogTable:
 # keep_recorded_nc
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestKeepRecordedNc:
 
     @pytest.fixture()
@@ -194,7 +192,6 @@ class TestKeepRecordedNc:
 # check_file_vs_log — new 3-way decision logic
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestCheckFileVsLog:
 
     @pytest.fixture()
@@ -239,7 +236,6 @@ class TestCheckFileVsLog:
 # Incremental append
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestNcIncrementalAppend:
 
     def test_append_creates_file(self, tmp_path):
@@ -492,7 +488,6 @@ class TestNcIncrementalAppend:
 # store_processed_incremental
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestStoreProcessedIncremental:
 
     def test_skip_when_data_covered(self, tmp_path):
@@ -553,7 +548,6 @@ class TestStoreProcessedIncremental:
 # h5py read/write round-trip (low-level)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestNcGroupRoundTrip:
     """_write_dataset_to_nc_group / _read_nc_group_as_dataset round-trip."""
 
@@ -586,7 +580,6 @@ class TestNcGroupRoundTrip:
 # _strip_tz_datetime
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestStripTzDatetime:
 
     def test_strips_tz_from_coord(self):

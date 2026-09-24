@@ -28,7 +28,6 @@ def _touch_inside(tmp_path: Path, rel: str) -> Path:
     return p
 
 
-@pytest.mark.xr
 class TestFindDirRaw:
     """find_dir_raw returns the _raw/ directory itself."""
 
@@ -48,7 +47,6 @@ class TestFindDirRaw:
         assert find_dir_raw(f) is None
 
 
-@pytest.mark.xr
 class TestFindDirRawAbsolute:
     """find_dir_raw_absolute returns the _raw/ directory.
 

@@ -1,0 +1,171 @@
+"""Lazy per-row fill — guards, edge/burst reader, idempotent apply (tcm_gui/app/pages.py).
+
+The deferred chain (thread → root.after → patch) runs headless via a
+synchronous Thread fake; no Tk interpreter needed.
+"""
+
+from __future__ import annotations
+
+import threading
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from tcm_gui.app.pages import AppPagesMixin
+
+_HEADER = [
+    "Y,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,T,Bat",
+    "Inkl P01 Firmware 2560_V1.0b",
+    "Y,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,Tempr,TemprPress,Bat",
+]
+
+
+def _csv(path: Path, start_s: int, n: int = 100):
+    lines = list(_HEADER)
+    for i in range(n):
+        s = start_s + i
+        lines.append(f"2000,1,1,0,{s // 60},{s % 60},-15728,-480,-1136,455,152,-231,0,20.12,25.00,9.42")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _app(pages=None, yaml_paths=None):
+    ns = SimpleNamespace(
+        _pages=pages or {},
+        _yaml_paths=yaml_paths or {},
+        _full_mode=False,
+        _rail=SimpleNamespace(set_dirty=MagicMock()),
+        root=SimpleNamespace(after=lambda ms, fn, *a: fn()),
+    )
+    # Mixin methods under test resolve via self — bind them onto the namespace.
+    ns._read_edges_and_burst = AppPagesMixin._read_edges_and_burst.__get__(ns)
+    ns._apply_lazy_fill = AppPagesMixin._apply_lazy_fill.__get__(ns)
+    return ns
+
+
+def _sync_thread(monkeypatch):
+    """threading.Thread fake that runs target synchronously on start()."""
+
+    class _T:
+        def __init__(self, target, daemon=None):
+            self._target = target
+
+        def start(self):
+            self._target()
+
+    monkeypatch.setattr(threading, "Thread", _T)
+
+
+def _cs(cfg):
+    return SimpleNamespace(
+        _cfg=cfg,
+        _lazy_pending=False,
+        load=MagicMock(),
+        sh=SimpleNamespace(redraw=MagicMock()),
+    )
+
+
+class TestFmtMulti:
+    def test_single_passthrough(self):
+        assert AppPagesMixin._fmt_multi(("d/f.txt",)) == "d/f.txt"
+
+    def test_multi_condensed(self):
+        assert AppPagesMixin._fmt_multi(("d/a.txt", "d/b.txt")) == "d/(a[.]txt|b[.]txt)"
+
+
+class TestLazyFillGuards:
+    def test_unknown_stem_noop(self, monkeypatch):
+        """No page → return, no thread spawned."""
+        _sync_thread(monkeypatch)
+        app = _app()
+        AppPagesMixin._lazy_fill_for_stem(app, "ghost")
+        assert app._pages == {}
+
+    def test_has_time_ranges_noop(self, monkeypatch):
+        """Complete time_ranges → return, pending never set."""
+        _sync_thread(monkeypatch)
+        cs = _cs({"input": {"time_ranges": ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]}})
+        app = _app(pages={"s": cs})
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        assert cs._lazy_pending is False
+        cs.load.assert_not_called()
+
+    def test_pending_noop(self, monkeypatch):
+        """Already scheduled → second trigger returns."""
+        _sync_thread(monkeypatch)
+        cs = _cs({"input": {}})
+        cs._lazy_pending = True
+        app = _app(pages={"s": cs})
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        cs.load.assert_not_called()
+
+
+class TestReadEdgesAndBurst:
+    def test_no_path_returns_nones(self):
+        app = _app()
+        assert AppPagesMixin._read_edges_and_burst(app, "s", {}) == (None, None, None)
+        assert AppPagesMixin._read_edges_and_burst(app, "s", {"input": {}}) == (None, None, None)
+
+    def test_missing_file_returns_nones(self, tmp_path):
+        cfg = {"input": {"path": str(tmp_path / "ghost.txt")}}
+        assert AppPagesMixin._read_edges_and_burst(_app(), "s", cfg) == (None, None, None)
+
+    def test_real_csv_edges(self, tmp_path):
+        """Edge rows → [first, last] ISO pair; burst slot never crashes."""
+        f = tmp_path / "i_p1a.TXT"
+        _csv(f, 840)
+        tr, bdt, bst = AppPagesMixin._read_edges_and_burst(_app(), "s", {"input": {"path": str(f)}})
+        assert tr == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        assert isinstance((bdt, bst), tuple)
+
+
+class TestApplyLazyFill:
+    def _page(self, tmp_path, tr_in=None):
+        yp = tmp_path / "s.yaml"
+        yp.write_text("# @package _global_\ninput: {}\n", encoding="utf-8")
+        from tcm.config_yaml import _ry
+
+        if tr_in is not None:
+            cur = _ry().load(yp) or {}
+            cur.setdefault("input", {})["time_ranges"] = tr_in
+            _ry().dump(cur, stream=yp.open(encoding="utf-8", mode="w"))
+        cs = _cs({"input": ({} if tr_in is None else {"time_ranges": list(tr_in)})})
+        return _app(pages={"s": cs}, yaml_paths={"s": yp}), cs, yp
+
+    def test_fills_cfg_and_yaml(self, tmp_path):
+        """Empty cfg + YAML → both patched; pending cleared; sheet reloaded."""
+        app, cs, yp = self._page(tmp_path)
+        AppPagesMixin._apply_lazy_fill(app, "s", ["2000-01-01T00:14:00", "2000-01-01T00:15:39"], None, None)
+        assert cs._cfg["input"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        from tcm.config_yaml import _ry
+
+        assert (_ry().load(yp) or {})["input"]["time_ranges"] == [
+            "2000-01-01T00:14:00",
+            "2000-01-01T00:15:39",
+        ]
+        cs.load.assert_called_once()
+        assert cs._lazy_pending is False
+
+    def test_idempotent_second_apply(self, tmp_path):
+        """Filled state → YAML bytes and cfg stable (reload itself is unconditional)."""
+        tr = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        app, cs, yp = self._page(tmp_path, tr_in=tr)
+        before = yp.read_bytes()
+        AppPagesMixin._apply_lazy_fill(app, "s", tr, None, None)
+        assert yp.read_bytes() == before
+        assert cs._cfg["input"]["time_ranges"] == tr
+
+    def test_unknown_stem_noop(self, tmp_path):
+        AppPagesMixin._apply_lazy_fill(_app(), "ghost", ["a", "b"], None, None)
+
+    def test_full_chain_headless(self, tmp_path, monkeypatch):
+        """Guards → sync thread → root.after → apply: end-to-end without Tk."""
+        _sync_thread(monkeypatch)
+        f = tmp_path / "i_p1a.TXT"
+        _csv(f, 840)
+        cs = _cs({"input": {"path": str(f)}})
+        app = _app(pages={"s": cs})
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        assert cs._cfg["input"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        assert cs._lazy_pending is False

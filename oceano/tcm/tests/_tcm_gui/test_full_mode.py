@@ -20,7 +20,6 @@ from tcm_gui.worker import Worker
 _ALL_SECTIONS = ("input", "out", "filter", "program")
 
 
-@pytest.mark.gui
 class TestFullDefaults:
     @pytest.mark.parametrize(
         ("factory", "expected", "test_description"),
@@ -60,7 +59,6 @@ class TestFullDefaults:
         assert out["out"]["text_path"] == "custom", f"text_path={out['out']['text_path']!r} overwritten"
 
 
-@pytest.mark.gui
 class TestSimplifiedOutDefaults:
     """Simplified (Shift-less) mode injects ``out`` binning defaults at composition.
 
@@ -103,7 +101,6 @@ def _load_full_sheet(root, cfg):
     return sheet
 
 
-@pytest.mark.gui
 class TestFullTree:
     def test_all_sections_rendered(self, _session_tk_root):
         """Full tree contains input/out/filter/program rows — {stem} placeholder."""
@@ -208,7 +205,6 @@ class TestFullTree:
             sheet.sh.destroy()
 
 
-@pytest.mark.gui
 class TestFullWriteBack:
     def test_update_run_yaml_merges_sections(self, tmp_path):
         """Generic patch merges; untouched sections and the header survive."""
@@ -504,7 +500,6 @@ class TestContainerNotEditable:
             sheet.sh.destroy()
 
 
-@pytest.mark.gui
 class TestInstantApplyBoxes:
     def test_boxes_synced_on_defaults(self, _session_tk_root):
         """Default calib (no triggers) renders boxes, all synced."""

@@ -1561,3 +1561,8 @@ checks if any existing YAML for the same normalized pcid already references a
 valid `input.path` before writing.  This prevents duplicate configs when the
 same probe has differently-formatted filenames (e.g. `i_090` vs `i90`,
 different comment suffixes).
+
+## Testing
+
+Suite layout, marker contract, and the workflow→test map live in
+[Testing the tcm Suites](testing.md).

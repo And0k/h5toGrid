@@ -81,7 +81,6 @@ def _assert_latest_run_params(nc_path, group, expected):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestSpliceGroup:
     def test_creates_file_when_absent(self, tmp_path):
         """splice_group creates the file when it doesn't exist."""
@@ -171,7 +170,6 @@ class TestSpliceGroup:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestTrimGroupToRange:
     def test_trim_to_subset(self, tmp_path):
         """Trim removes data outside the specified range (case 1)."""
@@ -254,7 +252,6 @@ class TestTrimGroupToRange:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestRunParamsAttr:
     """Verify _run_params storage and error-on-change logic.
 
@@ -341,7 +338,6 @@ class TestRunParamsAttr:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestTrimFastPathHelpers:
     """Test _read_run_params and _time_ranges_in_nc from processing.py."""
 
@@ -403,7 +399,6 @@ class TestTrimFastPathHelpers:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestBehaviorMatrix:
     """Parametrized tests covering the full overwrite_db × coefs × time_ranges matrix.
 
@@ -528,7 +523,6 @@ class TestBehaviorMatrix:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestTrimIntegration:
     """Verify the trim fast-path works end-to-end with trim_group_to_range."""
 

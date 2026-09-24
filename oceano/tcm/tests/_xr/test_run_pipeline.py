@@ -63,7 +63,6 @@ def _mock_config_yaml(mocker, *, existed=None, stale=None, save_ret=None):
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 @pytest.mark.parametrize(
     ("path_val", "ids_val", "existed", "exc_type", "match"),
     [
@@ -97,7 +96,6 @@ def test_run_errors(path_val, ids_val, existed, exc_type, match, tmp_path, mocke
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestRunPipeline:
     """run(cfg) happy-path scenarios."""
 
@@ -419,7 +417,6 @@ class TestRunPipeline:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestBinaryInputSkipsDiscovery:
     """run(cfg) bypasses ``cfg_proc/run/*.yaml`` discovery for NC/HDF5.
 
@@ -500,7 +497,6 @@ def _clear_hydra():
     sys.modules.pop("scripts.tcm_proc", None)
 
 
-@pytest.mark.xr
 class TestMainEndToEnd:
     """main() → @hydra.main → run(cfg)."""
 
@@ -634,7 +630,6 @@ class TestMainEndToEnd:
         assert Path(cfg.input.path) == tmp_path.resolve()
 
 
-@pytest.mark.xr
 class TestSafeCfgDir:
     """Last-line guard: cfg_proc/ subdirs are never created in the project."""
 

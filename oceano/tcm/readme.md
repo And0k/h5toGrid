@@ -68,6 +68,7 @@ Theory behind the algorithms, not usage.
 Internal architecture and build instructions.
 
 - [CLI Internals](docs/project_developer_guide/CLI.md)
+- [Testing the tcm Suites](docs/project_developer_guide/testing.md)
 
 #### [GUI Internals](docs/project_developer_guide/GUI/_index.md)
 

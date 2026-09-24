@@ -35,7 +35,6 @@ def _ds(n: int = 10, *, start: str = "2024-01-01") -> xr.Dataset:
 # filter_global_minmax — reads nested cfg['min']/cfg['max'] dicts
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestFilterGlobalMinMax:
     def test_basic_drop_rows_outside_bounds(self):
         """filter_global_minmax drops rows where column value exceeds bounds."""
@@ -64,7 +63,6 @@ class TestFilterGlobalMinMax:
 # filter_local — reads nested cfg_filter['min']/cfg_filter['max'] dicts
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestFilterLocal:
     def test_nan_out_on_threshold(self):
         """filter_local NaN-out values exceeding threshold in nested dict."""
@@ -98,7 +96,6 @@ class TestFilterLocal:
 # expand_m_shorthand
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestExpandMShorthand:
     def test_expands_m_to_xyz(self):
         """expand_m_shorthand expands 'M' to 'Mx','My','Mz' in-place."""
@@ -126,7 +123,6 @@ class TestExpandMShorthand:
 # apply_load_time_ranges
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestApplyLoadTimeRanges:
     def test_slice_window(self):
         """apply_load_time_ranges drops rows outside [start, end]."""
@@ -148,7 +144,6 @@ class TestApplyLoadTimeRanges:
 # warn_on_holes
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestWarnOnHoles:
     @pytest.mark.parametrize(
         ("warning", "description"),

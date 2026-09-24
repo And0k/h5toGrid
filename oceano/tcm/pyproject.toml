@@ -45,6 +45,7 @@ markers = [
     "xr: tests for the xarray pipeline (tests/_xr/)",
     "gui: tests for tcm_gui (tests/_tcm_gui/)",
     "calibration: tests for calibration math (tests/_calibration/)",
+    "core: tests for tcm top-level modules (tests/ root)",
     "comparison: cross-pipeline validation",
     "clipboard: writes the REAL OS clipboard (pollutes clipboard-manager history); deselected by default, run explicitly with -m clipboard",
 ]

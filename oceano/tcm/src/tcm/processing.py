@@ -272,8 +272,7 @@ def _load_raw_nc_if_covered(
 def _source_file_in_nc_log(nc_path: Path, tbl: str, source_path: Path) -> bool:
     """Check if ``/{tbl}/logFiles`` in *nc_path* has a ``fileName`` matching *source_path*.
 
-    The log ``fileName`` format is ``{parent_name}/{stem}`` (first 255 chars),
-    matching :func:`tcm.h5.file_name_and_time_to_record`.
+    The log ``fileName`` format is ``{parent_name}/{stem}`` (first 255 chars).
     """
     log = storage.read_nc_log(nc_path, tbl)
     if log.sizes.get("Date0", 0) == 0:
@@ -664,6 +663,37 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     ]
     if (return_ := OmegaConf.select(cfg, "program.return_", default=None)) and return_ != schema.Return.END:
         parts.append(f"return_={return_}")
+    # Veusz entry-points (stub *.vsz names only; loader/drawers already exist) — opt-in per out.vsz_targets
+    if last_cfg is not None and (
+        targets := list(OmegaConf.select(last_cfg, "out.vsz_targets", default=[]) or [])
+    ):
+        from tcm import vsz_gen as _vsz_gen  # lazy: keeps hot pipeline import light
+
+        _layout = paths.PathLayout.from_cfg(last_cfg.input, last_cfg.out)
+        from tcm.schema import Return as _Return  # local: phase-gate on structured values, not raw strings
+
+        (_want, _rt) = (
+            [t for t in targets if t in _vsz_gen.TARGETS],
+            OmegaConf.select(cfg, "program.return_"),
+        )
+        if _rt == _Return.SAVED_RAW:
+            _want = [t for t in _want if t != "proc"]
+        if OmegaConf.select(last_cfg, "out.overwrite_db") == "export":
+            _want = [t for t in _want if t != "proc"]
+        try:
+            if _want and (
+                _spans := _vsz_gen.flatten_spans(_vsz_gen.spans_from_run_yamls(dir_cfgs, cfgs_to_run))
+            ):
+                _vsz_gen.generate(
+                    _layout.proc_dir,
+                    _layout.raw_dir,
+                    _spans,
+                    _vsz_gen.n_points_from_raw_nc(_layout.resolve("raw_db")),
+                    _want,
+                    distinct_pcids,
+                )
+        except (OSError, ValueError):
+            lf.exception("vsz stub generation failed")
     lf.info("Done — {}", " | ".join(parts) if parts else "nothing processed")
     stage_ctx.clear()
     return processed_pcids, failed_pcids, last_cfg, collected
@@ -941,7 +971,7 @@ def run_processing(cfg: DictConfig):
             if ds_raw is not None:
                 ds_raw.load()
                 ds_raw.close()
-            # Mirror tcm.h5.file_name_and_time_to_record (no tables dependency):
+            # fileName convention (no tables dependency):
             file_meta = {
                 "fileName": f"{src_path.parent.name}/{src_path.stem}"[-255:],
                 # Naive local mtime mirrors tcm.h5.file_name_and_time_to_record; storage

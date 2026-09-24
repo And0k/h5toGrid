@@ -17,7 +17,6 @@ import tcm.cli as _cli
 from tcm import format as _format
 
 
-@pytest.mark.xr
 class TestGetCoefsFromCfg:
     """get_coefs_from_cfg: coefs.path fallback, override merge, list→ndarray."""
 
@@ -82,7 +81,6 @@ class TestGetCoefsFromCfg:
         assert mock_get.call_args[0][0].count(yaml_dir) == 1
 
 
-@pytest.mark.xr
 class TestGetCoefsArrayConversion:
     """incl_calc.coefs.get_coefs: list values → numpy ndarrays."""
 
@@ -128,7 +126,6 @@ class TestGetCoefsArrayConversion:
         assert float(np.asarray(result["kVabs_switch_to_linear"]).flat[0]) == pytest.approx(71.45)
 
 
-@pytest.mark.xr
 class TestCoefsPTsupersession:
     """``P_t`` (2-D pressure-T polynomial) silently supersedes old scalars
     ``P``, ``PBattery``, ``PTemp``. The pressure pipeline only uses ``P_t``,
@@ -170,7 +167,6 @@ class TestCoefsPTsupersession:
         assert result == {"dates": {}}
 
 
-@pytest.mark.xr
 class TestRunProcessingDispatch:
     """run_processing dispatches to the correct code path."""
 
@@ -213,7 +209,6 @@ class TestRunProcessingDispatch:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestBuildFilterParamsText:
     """_build_filter_params_text produces sorted key=value lines for _run_params attr."""
 
@@ -274,3 +269,84 @@ class TestBuildFilterParamsText:
         """dt_min_binning_proc included when present."""
         result = self._call({"dt_min_binning_proc": 120}, {})
         assert "input.dt_min_binning_proc=120" in result.splitlines()
+
+
+# ---------------------------------------------------------------------------
+# _load_batch with real CSV files
+# --------------------------------------------------------------------------- #
+
+
+class TestLoadBatchReal:
+    """_load_batch with real CSV files: concat order + missing-file skip.
+
+    CSV recipe mirrors the real inclinometer layout (3 header rows, integer
+    ADC counts) — single-header ``yyyy,…`` files mis-detect and yield NaT.
+    """
+
+    _HEADER = [
+        "Y,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,T,Bat",
+        "Inkl P01 Firmware 2560_V1.0b",
+        "Y,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,Tempr,TemprPress,Bat",
+    ]
+
+    @classmethod
+    def _csv(cls, path: Path, start_s: int, n: int = 100):
+        lines = list(cls._HEADER)
+        for i in range(n):
+            s = start_s + i
+            lines.append(f"2000,1,1,0,{s // 60},{s % 60},-15728,-480,-1136,455,152,-231,0,20.12,25.00,9.42")
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def _cfg(first, *files):
+        """Post-main_init dict (same flow as run_processing) + cfg.files list."""
+        from omegaconf import DictConfig
+
+        d = _cli.main_init(
+            DictConfig(
+                {
+                    "input": {
+                        "path": str(first),
+                        "coefs": {},
+                        "tables": ["incl*"],
+                        "text_type": None,
+                        "text_line_regex": None,
+                        "prefix": None,
+                        "dt_from_utc": 0,
+                    },
+                    "out": {"dt_bins": [0], "dir": str(first.parent.parent)},
+                    "filter": {},
+                    "program": {"return_": Return.END, "verbose": "INFO"},
+                }
+            )
+        )
+        d["files"] = [{"path": str(f)} for f in files]
+        return d
+
+    def test_concat_preserves_file_order(self, tmp_path, mocker):
+        """Two files concatenate in cfg.files order (no re-sort downstream)."""
+        raw = tmp_path / "d" / "_raw"
+        raw.mkdir(parents=True)
+        f1, f2 = raw / "@i_p1a.TXT", raw / "@i_p1b.TXT"
+        self._csv(f1, 840)
+        self._csv(f2, 960)
+        mocker.patch.object(_processing, "get_coefs_from_cfg", return_value={})
+        ds, coefs = _processing._load_batch(self._cfg(f1, f1, f2), "i_p01")
+        assert ds is not None and coefs == {}
+        assert ds.sizes["time"] == 200
+        t = ds["time"].values
+        assert (t == sorted(t)).all(), "batch concat must preserve file order"
+
+    def test_missing_file_skipped(self, tmp_path, mocker, caplog):
+        """Absent batch member warns and skips; surviving file still loads."""
+        import logging
+
+        raw = tmp_path / "d" / "_raw"
+        raw.mkdir(parents=True)
+        f1 = raw / "@i_p1a.TXT"
+        self._csv(f1, 840)
+        mocker.patch.object(_processing, "get_coefs_from_cfg", return_value={})
+        with caplog.at_level(logging.WARNING, logger="tcm.processing"):
+            ds, _ = _processing._load_batch(self._cfg(f1, raw / "ghost.txt", f1), "i_p01")
+        assert ds is not None and ds.sizes["time"] == 100
+        assert any("does not exist" in r.message for r in caplog.records)

@@ -25,7 +25,6 @@ from _calibration.conftest import apply_calibration, make_sphere_pts
 # calibrate_channel — gain/bias recovery
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestCalibrateChannel:
     """``calibrate_channel(data_3d)`` recovers gain + bias from ellipsoid data."""
 
@@ -100,7 +99,6 @@ class TestCalibrateChannel:
 # Dataset-level calibration (numpy extraction, no wrapper)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestDatasetCalibration:
     """Calibration on data extracted from xr.Dataset — no wrapper needed."""
 
@@ -129,7 +127,6 @@ class TestDatasetCalibration:
 # bin_avg_3d — 2-D spherical bin averaging (θ + φ)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestBinAvg3d:
     """``bin_avg_3d`` averages points by (θ, φ) bin on the sphere."""
 
@@ -180,7 +177,6 @@ class TestBinAvg3d:
 # despike_channels — per-channel filtering
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestDespikeChannels:
     """``despike_channels`` removes spikes from each channel."""
 
@@ -212,7 +208,6 @@ class TestDespikeChannels:
 # calibrate_pipeline — full iterative loop
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestCalibratePipeline:
     """``calibrate_pipeline`` — full bin → fit → reject loop."""
 
@@ -264,7 +259,6 @@ class TestCalibratePipeline:
 # Comparison — calibrate_channel vs incl_calibr_hy.calibrate
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 @pytest.mark.comparison
 class TestCalibrationComparison:
     """

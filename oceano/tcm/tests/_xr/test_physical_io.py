@@ -15,7 +15,8 @@ from tcm._xr import io as xr_io
 from tcm._xr.calc import binning
 from tcm._xr.coefs import save_coefs_to_nc
 from tcm._xr.dataset import merge_probes, open_csv, open_nc
-from tcm._xr.physical import process
+from tcm._xr.physical import add_vabs_vdir, process
+from tcm.processing import process_inmemory
 
 _VELOCITY_COLS = ("v", "u", "inclination")  # Vabs/Vdir intentionally excluded from NC/in-memory
 _RAW_COLS = ("Ax", "Ay", "Az", "Mx", "My", "Mz")
@@ -26,7 +27,6 @@ _RAW_COLS = ("Ax", "Ay", "Az", "Mx", "My", "Mz")
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestBinning:
     def _make_ds(self, n=100, freq="s"):
         time = pd.date_range("2024-01-01", periods=n, freq=freq)
@@ -71,7 +71,6 @@ class TestBinning:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestToPhysical:
     def test_returns_list(self, sensor_ds, identity_coefs):
         """process returns a list of datasets."""
@@ -118,9 +117,7 @@ class TestToPhysical:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestIO:
-
     def test_csv_split_period(self, tmp_path):
         """split_period creates multiple files."""
         ds = xr.Dataset(
@@ -142,7 +139,6 @@ class TestIO:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestMergeProbes:
     def test_single_probe(self):
         """Single probe → probe dim of size 1."""
@@ -185,7 +181,6 @@ class TestMergeProbes:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestOpenCsv:
     def test_calls_load_from_csv_gen(self, sensor_df, monkeypatch):
         """open_csv delegates to csv_load.load_from_csv_gen and converts to Dataset."""
@@ -231,7 +226,6 @@ class TestOpenCsv:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestOpenNc:
     """open_nc loads data and coefs from NetCDF4 files."""
 
@@ -295,3 +289,51 @@ class TestOpenNc:
         """chunk_time parameter chunks the time dimension."""
         ds, _ = open_nc(nc_data_file, tbl="incl_01", chunk_time=50)
         assert ds.chunks is not None and ds.chunks["time"] == (50, 50)
+
+
+# --------------------------------------------------------------------------- #
+# process_inmemory + netCDF roundtrip (merged from test_end_to_end.py)
+# --------------------------------------------------------------------------- #
+
+
+class TestProcessInmemory:
+    def test_full_sensor_data(self, sensor_ds, identity_coefs, tmp_path):
+        """sensor_ds → process_inmemory(dt=0) → netCDF roundtrip.
+
+        Vabs/Vdir are intentionally absent from NC and in-memory results;
+        they are computed on-the-fly only for per-probe TSV via add_vabs_vdir.
+        """
+        nc_path = tmp_path / "output.nc"
+
+        results = process_inmemory(
+            sensor_ds,
+            coefs=identity_coefs,
+            dt_bins=[timedelta(0)],
+            out_path=nc_path,
+        )
+
+        assert len(results) == 1
+        ds = results[0]
+        assert ds is not None
+
+        # Contains persisted velocity columns (Vabs/Vdir intentionally absent)
+        for col in _VELOCITY_COLS:
+            assert col in ds, f"Missing '{col}' in processed output"
+        for col in ("Vabs", "Vdir"):
+            assert col not in ds, f"'{col}' must not persist in NC/in-memory output"
+
+        # Vabs/Vdir recoverable on-the-fly from v/u
+        ds_with_vabs = add_vabs_vdir(ds)
+        assert "Vabs" in ds_with_vabs, "add_vabs_vdir should produce Vabs"
+        assert "Vdir" in ds_with_vabs, "add_vabs_vdir should produce Vdir"
+
+        # netCDF file exists and roundtrips (without Vabs/Vdir)
+        assert nc_path.exists()
+        with xr.open_dataset(nc_path) as loaded:
+            for var in ds.data_vars:
+                np.testing.assert_allclose(
+                    loaded[var].values,
+                    ds[var].values,
+                    atol=1e-10,
+                    err_msg=f"Roundtrip mismatch for '{var}'",
+                )

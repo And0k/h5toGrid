@@ -33,7 +33,6 @@ def _make_ds(n: int = 50, freq: str = "100ms") -> xr.Dataset:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestH5pyWriterRoundtrip:
     """Verify _write_dataset_to_nc_group preserves all values exactly."""
 
@@ -101,7 +100,6 @@ class TestH5pyWriterRoundtrip:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestStoreProcessedRoundtrip:
     """Verify store_processed preserves all values exactly."""
 

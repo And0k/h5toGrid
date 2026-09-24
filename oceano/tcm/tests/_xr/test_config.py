@@ -32,7 +32,6 @@ from tcm.config_yaml import gen_metadata
 # ConfigStore groups
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestConfigStoreGroups:
     def test_proc_group_registered(self):
         """ConfigStore has proc group with calib and spectrum options."""
@@ -62,7 +61,6 @@ class TestConfigStoreGroups:
 # ConfigIn_InclProc — new fields
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestConfigInFields:
     def test_input_has_min_max(self):
         """ConfigIn_InclProc has min/max dicts for raw-col DROP."""
@@ -85,7 +83,6 @@ class TestConfigInFields:
 # ConfigFilter_InclProc — only NaN-out fields
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestConfigFilterFields:
     def test_filter_has_no_time_corr(self):
         """ConfigFilter_InclProc does NOT have corr_time_mode (moved to input)."""
@@ -114,7 +111,6 @@ class TestConfigFilterFields:
 # corr_time_mode migration: callers read from input, not filter
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestCorrTimeModeMigration:
     """Verify that corr_time_mode is accessible from cfg.input, not cfg.filter.
 
@@ -230,7 +226,6 @@ class TestCorrTimeModeMigration:
             raise  # re-raise unexpected errors
 
 
-@pytest.mark.xr
 class TestDefaultTablesPattern:
     """Verify that the default ``input.tables`` pattern matches common table naming conventions.
 

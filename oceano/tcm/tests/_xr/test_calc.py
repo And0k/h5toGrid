@@ -10,7 +10,6 @@ import xarray as xr
 from tcm._xr import calc as xr_calc
 from tcm.calibration import orientation as np_calc
 
-@pytest.mark.xr
 class Test_xr_axis_first_reduce:
     def test_matches_numpy(self):
         Gxyz = np.array([[0.1, 0.0, 0.5], [0.0, 0.2, 0.0], [0.99, 0.98, 0.87]])

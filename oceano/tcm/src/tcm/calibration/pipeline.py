@@ -15,6 +15,7 @@ Design
   plug in whatever they need without this module depending on
   matplotlib.
 """
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -32,6 +33,7 @@ lf = log_init.LoggingStyleAdapter(__name__)
 # --------------------------------------------------------------------------- #
 # Configuration
 # --------------------------------------------------------------------------- #
+
 
 @dataclass
 class PipelineConfig:
@@ -58,7 +60,7 @@ class PipelineConfig:
     mad_threshold
         MAD multiplier for outlier rejection.  4 ≈ 2.7σ for
         Gaussian data.  Only effective when ``robust=True``.
-    max_iterations
+    n_iterations
         Upper bound on fit/reject/refit cycles in autocalibrate.
     calibration_projection
         ``"sphere"`` (default) or ``"mollweide"`` for the
@@ -68,11 +70,12 @@ class PipelineConfig:
     dist_*
         Legacy progressive-rejection schedule (``robust=False``).
     """
+
     robust: bool = True
     field_magnitude: float = 1.0
     weighted: bool = True
     mad_threshold: float = 4.0
-    max_iterations: int = 5
+    n_iterations: int = 5
     calibration_projection: str = "sphere"
     coverage_projection: str = "mollweide"
     # Legacy progressive-rejection (robust=False)
@@ -84,6 +87,7 @@ class PipelineConfig:
 # --------------------------------------------------------------------------- #
 # Result
 # --------------------------------------------------------------------------- #
+
 
 @dataclass
 class CalibrationResult:
@@ -111,6 +115,7 @@ class CalibrationResult:
     residual_p95
         95th percentile absolute radial residual on inliers.
     """
+
     gain: np.ndarray
     bias: np.ndarray
     inlier_mask: np.ndarray
@@ -124,6 +129,7 @@ class CalibrationResult:
 # --------------------------------------------------------------------------- #
 # Pipeline
 # --------------------------------------------------------------------------- #
+
 
 def calibrate_pipeline(
     data_3d: np.ndarray,
@@ -148,8 +154,9 @@ def calibrate_pipeline(
     if cfg.robust:
         # ── Robust path: autocalibrate with MAD-based outlier rejection ──
         calibration, history = robust.autocalibrate(
-            data_3d, cfg.field_magnitude,
-            max_iterations=cfg.max_iterations,
+            data_3d,
+            cfg.field_magnitude,
+            max_iterations=cfg.n_iterations,
             mad_threshold=cfg.mad_threshold,
             weighted=cfg.weighted,
         )
@@ -190,7 +197,11 @@ def calibrate_pipeline(
 
     lf.info(
         "calibrated: {}/{} inliers ({:.1f}% outliers) residual range=[{:.4g}, {:.4g}]",
-        n_inliers, n_pts, 100 * n_outliers / max(n_pts, 1), res_med, res_p95,
+        n_inliers,
+        n_pts,
+        100 * n_outliers / max(n_pts, 1),
+        res_med,
+        res_p95,
     )
     log_coefs(gain, bias, msg="Calibration result")
 
@@ -209,6 +220,7 @@ def calibrate_pipeline(
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
+
 
 def log_coefs(gain: np.ndarray, bias: np.ndarray, *, msg: str = "Calibration coefficients") -> None:
     """Log gain/bias in human-readable form."""

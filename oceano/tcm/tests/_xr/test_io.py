@@ -27,7 +27,6 @@ def _sample_ds(n: int = 10, *, with_multiindex_probe: bool = False) -> xr.Datase
     )
 
 
-@pytest.mark.xr
 class TestDsToCsv:
     def test_basic_write(self, tmp_path):
         """ds_to_csv writes a TSV with Time index and data columns."""
@@ -53,7 +52,6 @@ class TestDsToCsv:
 # load_raw — unified format dispatch
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestLoadRaw:
     """``load_raw`` auto-detects format by extension and returns ``(ds, coefs)``."""
 
@@ -115,7 +113,6 @@ class TestLoadRaw:
 # load_raw — centralised filters for NC (time_ranges slice + global minmax)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 class TestLoadRawFilters:
     """load_raw applies centralised filters (time_ranges, min/max drop, hole check) for NC."""
 

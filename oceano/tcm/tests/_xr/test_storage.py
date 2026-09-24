@@ -33,7 +33,6 @@ def _sample_ds(n: int = 10, *, start: str = "2024-01-01") -> xr.Dataset:
     )
 
 
-@pytest.mark.xr
 class TestStoreRaw:
     def test_creates_file(self, tmp_path):
         """store_raw writes a .nc file."""
@@ -60,7 +59,6 @@ class TestStoreRaw:
             assert loaded.attrs["version"] == 1
 
 
-@pytest.mark.xr
 class TestStoreProcessed:
     def test_write_and_append_mode(self, tmp_path):
         """mode='w' creates file; mode='a' appends variables."""
@@ -111,13 +109,15 @@ class TestStoreProcessed:
         """
         time = pd.date_range("2024-01-01", periods=5, freq="s")
         ds = xr.Dataset(
-            {"v": ("time", np.arange(5.0)),
-             "TempP": ("time", np.full(5, 25.0)),
-             "Battery": ("time", np.full(5, 9.0)),
-             "Temp": ("time", np.full(5, 20.0)),
-             "P_counts": ("time", np.arange(5.0)),
-             "Pressure": ("time", np.full(5, 10.0)),
-             "inclination": ("time", np.full(5, 12.0))},
+            {
+                "v": ("time", np.arange(5.0)),
+                "TempP": ("time", np.full(5, 25.0)),
+                "Battery": ("time", np.full(5, 9.0)),
+                "Temp": ("time", np.full(5, 20.0)),
+                "P_counts": ("time", np.arange(5.0)),
+                "Pressure": ("time", np.full(5, 10.0)),
+                "inclination": ("time", np.full(5, 12.0)),
+            },
             coords={"time": time},
         )
         raw_path = tmp_path / "probe.raw.nc"
@@ -135,7 +135,6 @@ class TestStoreProcessed:
             assert "v" in proc.data_vars
 
 
-@pytest.mark.xr
 class TestStoreProcessedH5pyFallback:
     """After h5py resize fallback, netCDF4 reads/writes must still work."""
 
@@ -209,26 +208,8 @@ class TestStoreProcessedH5pyFallback:
             assert loaded.sizes["time"] == n_before + 3
 
 
-@pytest.mark.xr
-class TestEnsureDimScales:
-    """ensure_dim_scales is idempotent and safe on valid files."""
-
-    def test_ensure_dim_scales_idempotent(self, tmp_path):
-        """Calling ensure_dim_scales on a valid file preserves data integrity."""
-        from tcm._xr.storage import ensure_dim_scales
-
-        path = tmp_path / "proc.nc"
-        ds1 = _sample_ds(10)
-        store_processed(ds1, path, group="g", mode="a")
-        ds2 = _sample_ds(20, start="2024-01-01 00:00:10")
-        store_processed(ds2, path, group="g", mode="a")
-
-        # Repair on already-valid file — must not corrupt anything
-        ensure_dim_scales(path)
-
-        with xr.open_dataset(path, group="g") as loaded:
-            assert loaded.sizes["time"] == 30
-            assert set(loaded.data_vars) == {"Ax", "Ay"}
+class TestOpenProcessed:
+    """xr.open_dataset roundtrip on stored files (ensure_dim_scales: test_ensure_dim_scales_idempotent.py)."""
 
     def test_open_without_chunks(self, tmp_path):
         """Basic open returns Dataset with expected vars."""
@@ -250,7 +231,6 @@ class TestEnsureDimScales:
                 assert loaded.chunks is not None
 
 
-@pytest.mark.xr
 class TestIncrementalSkip:
     @pytest.mark.parametrize(
         ("offset", "expected"),
@@ -271,7 +251,6 @@ class TestIncrementalSkip:
         assert incremental_skip(Path("/nonexistent/file.nc"), 0.0) is False
 
 
-@pytest.mark.xr
 class TestStoreProcessedGrouped:
     """store_processed with group= writes per-probe groups."""
 
@@ -289,7 +268,6 @@ class TestStoreProcessedGrouped:
             assert g2.sizes["time"] == 20
 
 
-@pytest.mark.xr
 class TestOpenProcessedGrouped:
     """open_processed_grouped reads per-probe groups from shared file."""
 
@@ -312,7 +290,6 @@ class TestOpenProcessedGrouped:
         assert open_processed_grouped(path) == {}
 
 
-@pytest.mark.xr
 class TestPrepareCoefs:
     """prepare_coefs applies azimuth correction and zeroing rotation."""
 
@@ -410,7 +387,6 @@ class TestPrepareCoefs:
         )
 
 
-@pytest.mark.xr
 class TestCoefAzimuthFromData:
     """coef_azimuth_from_data computes azimuth from mag+accel unit vectors."""
 
@@ -460,7 +436,6 @@ class TestCoefAzimuthFromData:
         assert np.isfinite(result)
 
 
-@pytest.mark.xr
 class TestDiscoverTables:
     """_discover_tables finds groups in HDF5/NC files."""
 
@@ -528,7 +503,6 @@ def _sample_ds_tz_utc(n: int = 10) -> xr.Dataset:
     )
 
 
-@pytest.mark.xr
 class TestStripTzDatetime:
     """_strip_tz_datetime converts tz-aware datetime64 to naive."""
 
@@ -555,7 +529,6 @@ class TestStripTzDatetime:
         np.testing.assert_array_equal(result_ns, expected_ns)
 
 
-@pytest.mark.xr
 class TestStoreWithTzAwareDatetime:
     """store_raw / store_processed handle tz-aware datetime64[ns, UTC]."""
 
@@ -597,7 +570,6 @@ class TestStoreWithTzAwareDatetime:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestRunParamsAttr:
     """store_processed_incremental stores param_spans on NC file."""
 
@@ -699,7 +671,6 @@ class TestRunParamsAttr:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestEnsureDimScalesOSError:
     """ensure_dim_scales catches OSError (Windows file lock) gracefully."""
 

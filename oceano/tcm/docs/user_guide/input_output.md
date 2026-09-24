@@ -91,6 +91,19 @@ legacy header ``TP``/``TemprPress``) are loaded from raw CSV/TXT but **excluded 
 processed/binned outputs and TSV exports** — they live in ``*.raw.nc`` only.  See
 [Auxiliary columns handling](../reference/io_formats.md#auxiliary-columns-handling).
 
+## Veusz entry-points (opt-in via `out.vsz_targets`)
+
+449 B `*.vsz` stubs (behaviour in `veusz_helpers` loader/drawers, names carry the options):
+
+- `vsz/@{pcids}.vsz` — full-range combined `*.proc.nc` (drawer draws all `*_bin{N}s` groups found).
+- `_raw/vsz(range=1D)/{yymmdd_HHMM}@{pcid}.vsz` — 1D window at start/end of each input file, per probe
+  (binning on the fly via `~drawer@i.vsz`); `…_diagnostics.vsz` siblings use `~drawer@i_diagnostics.vsz`.
+- `_raw/vsz(range=full)/{yymmdd_HHMM}d{N}@{pcid}.vsz` — full-range raw with stride `d{N}` (slicing in
+  `ImportFile*`, `N = ceil(n/500_000)`), written only when the probe exceeds 500k points.
+
+GUI-saved (large) `*.vsz` are never overwritten. Field contract:
+[Configuration Schema](../reference/config_reference.md#out--output-configuration).
+
 ## See also
 
 - [Input / Output Format Specification](../reference/io_formats.md) — full format contracts

@@ -13,7 +13,8 @@ Two entry points
       run_calibration("experiment.raw.nc", tables=["incl63", "incl64"])
 
 * ``python -m tcm.calibration.run "_raw/*i*.txt"`` — CLI via
-  :func:`_hydra_main` (same pattern as ``scripts/tcm_proc.py``).
+  :func:`tcm.cli.call_in_raw_dir` (same pattern as ``scripts/tcm_proc.py``)
+  with primary config ``run.yaml`` (``tcm/cfg/cfg_proc/``).
 
 Structured configs
 ------------------
@@ -32,6 +33,7 @@ All calibration dataclasses inherit from the processing base schemas in
 - ``ConfigOutCalib`` — output paths (``db_paths`` only).
 - ``ConfigProgramCalib(ConfigProgram)`` — adds ``dask_scheduler``.
 """
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -51,6 +53,7 @@ from tcm.calibration import filtering, pipeline, robust, visualization
 from tcm.calibration.calibrate import to_unit_vector
 
 # ── Structured config ───────────────────────────────────────────────────────── #
+
 
 @dataclass
 class ConfigInCalib(schema.ConfigIn_InclProc):
@@ -83,11 +86,12 @@ class ConfigProgramCalib(schema.ConfigProgram):
 
 _cs_store_name = Path(__file__).stem  # "run"
 _cs = ConfigStore.instance()
-_cs.store(group="input", name="base", node=ConfigInCalib)
-_cs.store(group="out", name="base", node=ConfigOutCalib)
-_cs.store(group="filter", name="base", node=schema.ConfigFilterCalib)
-_cs.store(group="proc", name="calib", node=schema.ConfigProcCalib)
-_cs.store(group="program", name="base", node=ConfigProgramCalib)
+# ``calib`` names (never ``base``): processing owns the base nodes and both
+# entry points must compose in one process (tests, GUI) without clobbering.
+_cs.store(group="input", name="calib", node=ConfigInCalib)
+_cs.store(group="out", name="calib", node=ConfigOutCalib)
+_cs.store(group="program", name="calib", node=ConfigProgramCalib)
+# filter/calib + proc/calib already registered by tcm.schema — same nodes.
 
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
@@ -96,6 +100,7 @@ lf = utils.log_init.LoggingStyleAdapter(__name__)
 # =================================================================== #
 # Programmatic API — no hydra, no sys.argv
 # =================================================================== #
+
 
 def run_calibration(
     cfg: Mapping[str, Mapping[str, Any]],
@@ -137,16 +142,16 @@ def run_calibration(
     proc = cfg.get("proc") or {}
     # Freeform +override: +proc.field_magnitudes.M=52000 (not in structured schema)
     ch_field_magnitudes = proc.pop("field_magnitudes", None)
-    base_pc = pipeline.PipelineConfig(**{
-        k: v for k, v in proc.items() if k in pipeline.PipelineConfig.__dataclass_fields__
-    })
+    base_pc = pipeline.PipelineConfig(
+        **{k: v for k, v in proc.items() if k in pipeline.PipelineConfig.__dataclass_fields__}
+    )
 
     db_paths = [Path(p) for p in cfg["out"]["db_paths"] or []]
 
     cfg_in = cfg["input"]
     cfg_filter = cfg["filter"]
 
-    if not cfg_in["tables"] :
+    if not cfg_in["tables"]:
         raise ValueError("tables must list at least one table name")
     channels = list(cfg_in.get("channels", ["M", "A"]))
     (fig_dir := cfg_in["path"].parent / "images-channels_calibration").mkdir(exist_ok=True)
@@ -203,7 +208,10 @@ def run_calibration(
 
             # ── Plot filtered channels ───────────────────────────────────
             fig_filt, _ = visualization.plot_despiked_channels(
-                ds["time"].values, data_3d, mask_good=mask_good, fig=fig_filt,
+                ds["time"].values,
+                data_3d,
+                mask_good=mask_good,
+                fig=fig_filt,
                 fig_save_prefix=str(fig_dir / tbl) + f"-'{channel}'",
                 window_title=f"channel {channel}",
             )
@@ -218,38 +226,54 @@ def run_calibration(
 
             # ── Coverage diagnostic ──────────────────────────────────────
             query_dirs, density = robust.coverage_at(
-                data_3d_filt, result.calibration, query_directions=int(max(200, result.n_inliers/9))
+                data_3d_filt, result.calibration, query_directions=int(max(200, result.n_inliers / 9))
             )  # number of bins selected to get 9 points per segment (in average if ideal spread)
             n_zero = (density == 0).sum().item()
             lf.info(
                 "'{}' directional coverage: {}/{}, density range=[{:.3g}, {:.3g}]",
-                channel, query_dirs.shape[1] - n_zero, query_dirs.shape[1], density.min(), density.max(),
+                channel,
+                query_dirs.shape[1] - n_zero,
+                query_dirs.shape[1],
+                density.min(),
+                density.max(),
             )
 
             # ── Plot calibration result ──────────────────────────────────
-            if (fig_fit := visualization.calibrate_plot(
-                data_3d_filt, result.gain, result.bias,
-                fig=fig_fit, window_title=f'{tbl} "{channel}"-channel ellipse',
-                projection=pc.calibration_projection,
-                field_magnitude=pc.field_magnitude,
-            )) is not None:
+            if (
+                fig_fit := visualization.calibrate_plot(
+                    data_3d_filt,
+                    result.gain,
+                    result.bias,
+                    fig=fig_fit,
+                    window_title=f'{tbl} "{channel}"-channel ellipse',
+                    projection=pc.calibration_projection,
+                    field_magnitude=pc.field_magnitude,
+                )
+            ) is not None:
                 fig_fit.savefig(
                     fig_dir / f"{tbl} {channel}-channel ellipse.png", dpi=300, bbox_inches="tight"
                 )
 
             # ── Uncertainty diagnostic ──────────────────────────────────
             _, uncertainty = robust.uncertainty_at(
-                data_3d_filt, pc.field_magnitude, query_directions=query_dirs, weighted=pc.weighted,
+                data_3d_filt,
+                pc.field_magnitude,
+                query_directions=query_dirs,
+                weighted=pc.weighted,
             )
 
             # ── Plot coverage + uncertainty ──────────────────────────────
-            if (fig_cov := visualization.coverage_heatmap(
-                query_dirs, density,
-                fig=None, projection=pc.coverage_projection,
-                window_title=f"{tbl} '{channel}' coverage",
-                sample_directions=to_unit_vector(data_3d_filt, result.calibration),
-                uncertainty=uncertainty,
-            )) is not None:
+            if (
+                fig_cov := visualization.coverage_heatmap(
+                    query_dirs,
+                    density,
+                    fig=None,
+                    projection=pc.coverage_projection,
+                    window_title=f"{tbl} '{channel}' coverage",
+                    sample_directions=to_unit_vector(data_3d_filt, result.calibration),
+                    uncertainty=uncertainty,
+                )
+            ) is not None:
                 fig_cov.savefig(fig_dir / f"{tbl} '{channel}' coverage.png", dpi=300, bbox_inches="tight")
 
             coefs[tbl][channel] = {"A": result.gain, "b": result.bias}
@@ -275,6 +299,7 @@ def run_calibration(
 # --------------------------------------------------------------------------- #
 # Channel extraction helper
 # --------------------------------------------------------------------------- #
+
 
 def _extract_channel(ds: xr.Dataset, channel: str) -> np.ndarray | None:
     """Extract 3×N array ``(Mx,My,Mz)`` or ``(Ax,Ay,Az)`` from a Dataset.

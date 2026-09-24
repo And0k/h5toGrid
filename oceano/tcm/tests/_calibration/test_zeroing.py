@@ -52,7 +52,6 @@ def _make_heading_samples(
 # azimuth_shift — core algorithm
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestAzimuthShift:
     """``azimuth_shift(mag, cal, accel, cal)`` returns azimuth in degrees."""
 
@@ -113,7 +112,6 @@ class TestAzimuthShift:
 # Edge cases
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.calibration
 class TestAzimuthShiftEdgeCases:
 
     def test_vertical_instrument(self):

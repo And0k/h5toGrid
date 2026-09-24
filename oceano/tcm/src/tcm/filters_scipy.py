@@ -8,22 +8,22 @@ except ImportError:
 
     def gaussian_kernel1d(sigma, truncate=4.0):
         radius = int(truncate * sigma + 0.5)
-        x = np.arange(-radius, radius+1)
-        k = np.exp(-(x*x)/(2*sigma*sigma))
+        x = np.arange(-radius, radius + 1)
+        k = np.exp(-(x * x) / (2 * sigma * sigma))
         return k / k.sum()
 
     def gaussian_smooth(x, sigma):
         k = gaussian_kernel1d(sigma)
-        return np.convolve(x, k, mode='same')
+        return np.convolve(x, k, mode="same")
 
 
-
-from .filters import rolling_window
+_roll = np.lib.stride_tricks.sliding_window_view  # (x, block) → (..., N-block+1, block), read-only view
 
 if TYPE_CHECKING:
     from matplotlib.figure import Axes
 
-#@njit: gaussian_filter1d() not supported, todo: check simpler gaussian_smooth variants
+
+# @njit: gaussian_filter1d() not supported, todo: check simpler gaussian_smooth variants
 def despike(
     x: np.ndarray,
     offsets: Tuple[int, ...] = (2, 20),
@@ -52,7 +52,9 @@ def despike(
         return x, ax
     offsets_blocks = np.broadcast(offsets, blocks)
     # instead of using NaNs because of numpy warnings on compare below
-    y = np.ma.fix_invalid(x, copy=True)  # suppose the default fill value is big enough to be filtered by masked_where() below.  x.copy()
+    y = np.ma.fix_invalid(
+        x, copy=True
+    )  # suppose the default fill value is big enough to be filtered by masked_where() below.  x.copy()
     len_x = len(x)
     std = np.empty((len_x,), np.float64)
     mean = np.empty((len_x,), np.float64)
@@ -60,7 +62,7 @@ def despike(
     if __debug__:
         n_filtered = []
         if ax is not None:
-            colors = ['m', 'b', 'k']
+            colors = ["m", "b", "k"]
             if x_plot is None:
                 x_plot = np.arange(len_x)
 
@@ -70,8 +72,11 @@ def despike(
         sl = slice(start, end)
         # recompute the mean and std without the flagged values from previous pass
         # now removing the flagged y.
-        roll = np.ma.array(rolling_window(y.data, block)) if y.mask.size == 1 else (
-            np.ma.array(rolling_window(y.data, block), mask=rolling_window(y.mask, block)))
+        roll = (
+            np.ma.array(_roll(y.data, block))
+            if y.mask.size == 1
+            else (np.ma.array(_roll(y.data, block), mask=_roll(y.mask, block)))
+        )
         # 2nd row need because use of subok=True in .as_strided() not useful: not preserves mask (numpy surprise)
         # 1st need because y.mask == False if no masked values but rolling_window needs array
 
@@ -91,8 +96,13 @@ def despike(
         if __debug__:
             n_filtered.append(y.mask.sum().item())
             if ax is not None:
-                ax.plot(x_plot, mean, color=colors[i % 3], alpha=0.3,
-                        label='{}_mean({})'.format(label if label is not None else '', block))
+                ax.plot(
+                    x_plot,
+                    mean,
+                    color=colors[i % 3],
+                    alpha=0.3,
+                    label="{}_mean({})".format(label if label is not None else "", block),
+                )
     y = np.ma.filled(y, fill_value=np.nan)
     if __debug__:
         print(
@@ -101,7 +111,7 @@ def despike(
             " points",
         )
         if ax is not None:
-            ax.plot(x_plot, y, color='g', label=f'despike{blocks}{offsets}({label})', linewidth=0.5)
+            ax.plot(x_plot, y, color="g", label=f"despike{blocks}{offsets}({label})", linewidth=0.5)
             ax.set_xlim(x_plot[[0, -1]])
 
     return y, ax

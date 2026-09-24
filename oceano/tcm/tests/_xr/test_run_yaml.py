@@ -10,7 +10,6 @@ from tcm._constants import RAW_DIR_NAME
 from tcm.config_yaml import find_stale_cfgs, get_existed_cfgs, save_config_to_yaml
 
 
-@pytest.mark.xr
 class TestSaveRunYaml:
     """save_config_to_yaml writes to cfg_proc/run/{source_stem}.yaml."""
 
@@ -275,7 +274,6 @@ class TestSaveRunYaml:
         assert "@i_p05-маг — копия" in stems, f"{stems=!r}"
 
 
-@pytest.mark.xr
 class TestGetExistedCfgs:
     """get_existed_cfgs reads from cfg_proc/run/."""
 

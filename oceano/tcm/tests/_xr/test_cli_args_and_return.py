@@ -28,7 +28,6 @@ from tcm.schema import Return
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestCliOverrideParsing:
     """Hydra CLI overrides are correctly merged into the config.
 
@@ -101,7 +100,6 @@ class TestCliOverrideParsing:
         assert check(cfg), f"Override not applied: {extra_args}"
 
 
-@pytest.mark.xr
 class TestCliOverrideFullPropagation:
     """CLI Hydra overrides survive process_loading_yaml merge into run_processing.
 
@@ -155,7 +153,6 @@ class TestCliOverrideFullPropagation:
         )
 
 
-@pytest.mark.xr
 class TestMainInitPreservesExtraKeys:
     """``main_init`` → ``ini2dict`` must preserve structured config overrides.
 
@@ -217,7 +214,6 @@ def _raw_with_csv(tmp_path):
     return tmp_path, raw_dir
 
 
-@pytest.mark.xr
 class TestReturnCfgFromArgs:
     """``program.return_="<cfg_from_args>"`` — config composition only.
 
@@ -296,7 +292,6 @@ class TestReturnCfgFromArgs:
         )
 
 
-@pytest.mark.xr
 class TestReturnSavedRaw:
     """``program.return_="<saved_raw>"`` saves coefs, then stops."""
 
@@ -325,7 +320,6 @@ class TestReturnSavedRaw:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestDuplicateYamlBehaviour:
     """Multiple YAMLs for the same pcid → both processed, no data duplication."""
 
@@ -398,7 +392,6 @@ class TestDuplicateYamlBehaviour:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestLogFileNaming:
     """Log file name is derived from ``program.return_`` via ``_setup_file_handler``.
 

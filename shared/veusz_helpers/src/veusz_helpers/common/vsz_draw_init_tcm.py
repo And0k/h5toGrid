@@ -1,10 +1,46 @@
-from vsz_loader import NaT
+from vsz_ctx import NaT
+import logging
 import numpy as np
 import json
 import re
 from itertools import groupby
 
-import vsz_add_data
+try:
+    import vsz_load  # Veusz flat; loaders (was vsz_add_data), builtins via vsz_ctx
+except ImportError:  # package mode (tcm/tests): parent __init__ may not have flat-aliased it yet
+    from . import vsz_load
+
+l = logging.getLogger(__name__)
+
+#: Legacy Veusz-name prefixes for loaded bin datasets; bin sizes come from the file, not from here
+BIN_PREFIXES = ("", "bin_", *(f"bin{i}_" for i in range(2, 10)))
+#: Fallback bins [s] when the processed file carries no ``{type}_bin{N}s`` groups (docs: use_bins)
+DEFAULT_USE_BINS = {"": 2, "bin_": 600, "bin2_": 3600}
+_BIN_GROUP_RE = re.compile(r"[iw]_bin(\d+)s")
+
+
+def bins_from_proc_nc(db, max_bins=len(BIN_PREFIXES)) -> dict[str, int]:
+    """``{veusz_prefix: bin_s}`` for ``{type}_bin{N}s`` groups found in *db* (NC/H5).
+
+    Makes the default ``use_bins`` follow the actually written ``out.dt_bins`` instead of the
+    hardcoded legacy set. Prefixes (``""``, ``"bin_"``…) only distinguish datasets in Veusz names.
+    ``{}`` when the file is unreadable or has no bin groups (caller falls back to
+    :data:`DEFAULT_USE_BINS`).
+    """
+    try:
+        import h5py
+    except ImportError:
+        l.warning("h5py unavailable — cannot inspect {} for bin groups", db)
+        return {}
+    try:
+        with h5py.File(db, "r") as h:
+            sizes = sorted({int(m.group(1)) for name in h if (m := _BIN_GROUP_RE.fullmatch(name))})
+    except OSError:
+        l.exception(f"cannot read bin groups from {db}")
+        return {}
+    if not sizes:
+        return {}
+    return dict(zip(BIN_PREFIXES[:max_bins], sizes))
 
 
 def vsz_draw_init_tcm(
@@ -52,13 +88,15 @@ def vsz_draw_init_tcm(
     if b_old_format_in_h5:
         format_model_part_old = lambda model: "" if model in ["i", ""] else model
         ids_i_old = [  # f'_i{i}' for n in ''.split(',') if n '5,19,11,15'
-                "_{type}{_model}{number:02d}".format(**probe, _model=format_model_part_old(probe["model"]))
-                for pid, probe in probes["devices"].items() if pid
-            ]
-    ids_i = [  # f'_i{i}' for n in ''.split(',') if n '5,19,11,15'
-            "_{type}{_model}{number:02d}".format(**probe, _model=format_model_part(probe["model"]))
-            for pid, probe in probes["devices"].items() if pid
+            "_{type}{_model}{number:02d}".format(**probe, _model=format_model_part_old(probe["model"]))
+            for pid, probe in probes["devices"].items()
+            if pid
         ]
+    ids_i = [  # f'_i{i}' for n in ''.split(',') if n '5,19,11,15'
+        "_{type}{_model}{number:02d}".format(**probe, _model=format_model_part(probe["model"]))
+        for pid, probe in probes["devices"].items()
+        if pid
+    ]
     _ = set(f"_{k}" for k, v in probes["devices"].items() if hasattr(v, "get") and v.get("w"))
     if _:
         print(f"Devices in burst mode found from metadata: {_}")
@@ -67,7 +105,7 @@ def vsz_draw_init_tcm(
         cus.add_later(USE_bursts=set())
         # todo: autoget and use pulse ratio
 
-    if (ids_w := [pid for pid in ids_i if pid.startswith("_w")]):
+    if ids_w := [pid for pid in ids_i if pid.startswith("_w")]:
         ids_i = [pid for pid in ids_i if not pid.startswith("_w")]
         # f'_w{int(n):02d}' for n in ''.split(',') if n]
 
@@ -93,9 +131,7 @@ def vsz_draw_init_tcm(
                         # print([meta_devices[f'{id_to_load1[0]}{idl[-2:]}'] for idl in id_to_load1.split('_')])
                         meta_devices[id_to_load1] = [
                             # combine str items, use 1st item for numbers
-                            ",".join(vv)
-                            if isinstance(vv[0], str) and iparam != 0
-                            else vv[0]
+                            ",".join(vv) if isinstance(vv[0], str) and iparam != 0 else vv[0]
                             for iparam, vv in enumerate(
                                 zip(*[meta_devices_all[f"{id_to_load[0]}{idl[-2:]}"] for idl in idls])
                             )
@@ -114,11 +150,7 @@ def vsz_draw_init_tcm(
     # names different from ids_i to combine with
     ids_p = [n.replace("i_p", "p") for n in ids_ip]
     # For inclinometers with pressure sensor put pressure graphs before velocities
-    ids_order = [
-        i
-        for n in ids_order
-        for i in ([ids_p[ids_ip.index(n)], n] if n in ids_ip else [n])
-    ]
+    ids_order = [i for n in ids_order for i in ([ids_p[ids_ip.index(n)], n] if n in ids_ip else [n])]
     # ids_order = [i for n in ids_order for i in ([n, ids_p[ids_ip.index(n)]] if n in ids_ip else [n])]
     print("Devices draw order:", ids_order)
 
@@ -127,18 +159,15 @@ def vsz_draw_init_tcm(
     ## Define bin averaged data to load
 
     if use_bins is None:
-        use_bins = {"": 2, "bin_": 600, "bin2_": 3600}
+        # Follow the bins actually written to the processed file; legacy set only as fallback
+        use_bins = bins_from_proc_nc(db) or DEFAULT_USE_BINS
     # Use raw data sampling frequency if time range is small
     if any(np.isfinite(time_range)) and len(time_range) >= 2 and time_range[-1] is not NaT:
         dtime_range_s = np.diff(time_range).astype("m8[s]").astype(int).item()
         # <=> np.subtract(*time_range[::-1]).astype(int).item()
 
         # Exclude too big bins for our time range
-        use_bins = {
-                n: dt
-                for n, dt in use_bins.items()
-                if dt < dtime_range_s / 2
-            }
+        use_bins = {n: dt for n, dt in use_bins.items() if dt < dtime_range_s / 2}
         if dtime_range_s <= 3600 or not use_bins:  # < 1H  # may be need < 10min
             use_bins = {"": 0}  # , 'bin_': 2  # 0 means raw data sampling frequency
     else:
@@ -150,12 +179,12 @@ def vsz_draw_init_tcm(
     if cus.postponed["USE_bursts"]:
         use_bins["binB_"] = 1800
         if dtime_range_s and use_bins["binB_"] and dtime_range_s < use_bins["binB_"]:
-            cus.add_later(USE_bursts = set())
+            cus.add_later(USE_bursts=set())
     cus.add_postponed()
     _ = len(use_bins)
     # Define variables containing names of minimum and burst or (else) max bin for incl/wavegauges
     if _ > 1:
-        bin0name, bin_burst_name = list(use_bins)[::(_ - 1)]  # 'bin2_'
+        bin0name, bin_burst_name = list(use_bins)[:: (_ - 1)]  # 'bin2_'
     else:
         bin0name = bin_burst_name = list(use_bins)[0]
 
@@ -163,7 +192,7 @@ def vsz_draw_init_tcm(
 
     # load db with one table for all devices if binned data will be needed
 
-    b_one_table = db.stem.endswith('.proc')  # still may load other db with separate table for each device
+    b_one_table = db.stem.endswith(".proc")  # still may load other db with separate table for each device
     b_load_all_data = False
     if b_load_all_data:
         # try:
@@ -243,7 +272,7 @@ def vsz_draw_init_tcm(
                 cols_name_map = {t_orig_name: t_name}
                 if b_one_table:
                     h5_group_to_bin_prefix = {
-                        f"{'i' if ids!=ids_w else 'w'}_bin{dt_s}s": bin for bin, dt_s in ub
+                        f"{'i' if ids != ids_w else 'w'}_bin{dt_s}s": bin for bin, dt_s in ub
                     }
                     top_groups = list(h5_group_to_bin_prefix.keys())
 
@@ -301,6 +330,7 @@ def vsz_draw_init_tcm(
                         sfx = device_id
 
                     return f"{prefix}{bin}{col}{sfx}"
+
                 db_for_bin = db
             else:  # no binning (bin = 0 means this): loading from *.proc_noAvg.h5 db
                 cols_name_map = {t_orig_name: t_name, **dict(zip(params, params))}
@@ -311,18 +341,18 @@ def vsz_draw_init_tcm(
                 def f_table_cols_fmt(col, device_id):
                     """Add prefixes / suffixes for columns of each grp_d group"""
                     # old: col_out = col.replace("ip", "i_p").replace("ib", "i_b")
-                    if col == 'P':
-                        device_id = device_id.replace('i_', '')
+                    if col == "P":
+                        device_id = device_id.replace("i_", "")
                     return f"{col}_{device_id}"
 
                 db_for_bin = db.with_name(
                     db.name.replace(
-                        ".proc." if len(probes["devices"]) > 1  else ".proc_Avg.",
+                        ".proc." if len(probes["devices"]) > 1 else ".proc_Avg.",
                         ".proc_noAvg.",
                         1,
                     )
                 )
-            existed_devs, time_range_raw, i_ranges = vsz_add_data.veusz_load_hdf5(
+            existed_devs, time_range_raw, i_ranges = vsz_load.veusz_load_hdf5(
                 db_for_bin,
                 top_groups,
                 grp_d={"table": group_data},  # veusz_load_hdf5 defaults
@@ -450,7 +480,6 @@ def vsz_draw_init_tcm(
                         linked=True,
                     )
 
-
                     # Time for individual devices
                     SetDataExpression(
                         f"{bin}t0st{pid}",
@@ -535,7 +564,6 @@ def vsz_draw_init_tcm(
         )
     else:
         disp_time_range = []
-
 
     return (
         ids_i,

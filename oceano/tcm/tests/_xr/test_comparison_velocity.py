@@ -76,7 +76,6 @@ def _assert_vdir_close(actual, desired, *, atol=1e-10):
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 @pytest.mark.comparison
 class TestVelocityComparison:
     """_xr/physical.py::calc_velocity must match numpy reference."""
@@ -185,7 +184,6 @@ class TestVelocityComparison:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 @pytest.mark.comparison
 class TestPressureComparison:
     """_xr/physical.py::calc_pressure vs numpy polyval2d reference."""

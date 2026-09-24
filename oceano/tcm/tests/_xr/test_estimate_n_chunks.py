@@ -16,7 +16,6 @@ import pytest
 from tcm.csv_load import estimate_n_chunks
 
 
-@pytest.mark.xr
 class TestEstimateNChunks:
     """estimate_n_chunks samples first 1 MB, extrapolates total data lines."""
 

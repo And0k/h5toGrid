@@ -81,7 +81,6 @@ def _base_cfg(raw_dir, path=None):
     }
 
 
-@pytest.mark.xr
 class TestIntegrationDiscovery:
     """gen_metadata + save_config_to_yaml + find_stale_cfgs."""
 
@@ -157,7 +156,6 @@ class TestIntegrationDiscovery:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestPipelineIntegration:
     """Full pipeline: load_raw → prepare_coefs → _process_and_persist → proc.nc."""
 
@@ -313,7 +311,6 @@ class TestPipelineIntegration:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestCoefPersistence:
     """run_processing + zeroing → coefs persisted to NC or YAML."""
 

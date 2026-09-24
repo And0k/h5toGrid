@@ -1,4 +1,4 @@
-"""Style: test_coef_sheet.py, test_gui_actions.py (gui_project fixture).
+"""Style: test_coef_sheet.py, test_gui_scan_run.py (gui_project fixture).
 
 Reference: docs/reference/config_reference.md (metadata section)
 Guides: docs/project_developer_guide/GUI/architecture.md, docs/project_developer_guide/GUI/decisions.md
@@ -594,13 +594,15 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
         return sh, md_p
 
     # Case 1: time_ranges present → autofill seeds time_st/time_en (was passing)
-    sheet, md_path = _make_sheet({
-        "input": {
-            "path": "D:/x/_raw/dummy.txt",
-            "time_ranges": ["2026-07-11T12:20:12", "2026-07-11T12:20:13"],
-            "coefs": {},
-        },
-    })
+    sheet, md_path = _make_sheet(
+        {
+            "input": {
+                "path": "D:/x/_raw/dummy.txt",
+                "time_ranges": ["2026-07-11T12:20:12", "2026-07-11T12:20:13"],
+                "coefs": {},
+            },
+        }
+    )
     try:
         # separate dirty flags: new metadata dirty, coefs still clean
         assert sheet.is_metadata_dirty() is True, "autofilled metadata must be dirty (time_ranges branch)"
@@ -629,12 +631,14 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
     # was False here, so the metadata was reported clean even though the file
     # is absent and must be created on Run.  User must see ``*`` so any
     # prompt-before-close / branch-on-dirty works.
-    sheet2, md_path2 = _make_sheet({
-        "input": {
-            "path": "D:/x/_raw/dummy.txt",
-            "coefs": {},
-        },
-    })
+    sheet2, md_path2 = _make_sheet(
+        {
+            "input": {
+                "path": "D:/x/_raw/dummy.txt",
+                "coefs": {},
+            },
+        }
+    )
     try:
         assert sheet2.is_metadata_dirty() is True, (
             "autofilled metadata must be dirty even with no time_ranges to seed"
@@ -678,6 +682,7 @@ def _sheet_for(root, stem: str, tmp_path, md_path: Path | None = None) -> tuple:
     root.update_idletasks()
     root.update()
     return sh, md_p
+
 
 def test_metadata_sync_split_fanout(_session_tk_root, tmp_path):
     """Splitting on tab A mirrors the new setup structure to same-identity tab B."""

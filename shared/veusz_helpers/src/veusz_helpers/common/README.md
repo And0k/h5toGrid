@@ -1,5 +1,8 @@
 # Veusz plugins: pattern loader
 
+Authoritative integration contract: [`docs/vsz_contract.md`](../../../docs/vsz_contract.md)
+(name syntax, builtin bridge, exec policy, drawer chain, module map).
+
 This tool selects data files, determines which data parts to load, and defines how to display them in Veusz based on file path/name and data files. When a user opens a .vsz file containing only commands that call `vsz_loader.py`, the loader takes control of the execution logic.
 
 ## Usage
@@ -89,19 +92,27 @@ The .vsz filename structure `{yymmdd_HHMM}@{device_ids}.vsz` enables automated d
 - metadata.load_file_meta - loads device arrays from `info_devices.yaml`/`.json` (flat lists or nested station dicts collapsed to one list per device)
 - metadata.extract_devices_info - maps requested probe ids to labelled dicts via `_meta_array_to_dict`
 - metadata._meta_array_to_dict - converts a flat device array (up to 11 elements: `p, b, bd, s, lat, lon, time_st, time_en, burst_dt, bursts_t, comment`) to `p,b,d,s,c,r,t,T`; trailing comment and further extras are ignored, `?, -, "", ~` map to None
-- get_path_in_parents - searches for specified file in parent directories
-- get_fun_load_end_ext - determines the appropriate loading function based on device type and file extension
-- add_months - adds months to a numpy datetime64 object
-- search_time_range_indexes - finds time range indexes for data slicing
-- bool2ranges - converts boolean array to ranges ignoring short intervals between
-- zone_to_seconds_offset - converts time zone string to seconds offset
-- _info_json_item_array_to_dict - converts JSON array item to dictionary format
+- metadata.get_path_in_parents - searches for specified file in parent directories
+- vsz_loader.get_fun_load_end_ext - determines the appropriate loading function based on device type and file extension
+- vsz_loader.exec_document - executes a Veusz-native ``~drawer@*.vsz`` document in loader globals
+- vsz_names.get_info_from_filename - parses stub name into time range, devices, decimation
+- vsz_names.parse_dir_name - parses defaults from the `vsz*` parent folder name
+- vsz_names.add_months - adds months to a numpy datetime64 object
+- vsz_names.re_dt - name-syntax duration expression (shared with `tcm/vsz_gen` stub generation)
+- vsz_load.search_time_range_indexes - finds time range indexes for data slicing
+- vsz_func.filt.bool2ranges - converts boolean array to ranges ignoring short intervals between (single source; `vsz_load` copy removed)
+- vsz_loader.zone_to_seconds_offset - converts time zone string to seconds offset
+- vsz_draw_init_tcm.bins_from_proc_nc - `{prefix: bin_s}` from `{type}_bin{N}s` groups found in the processed file (default `use_bins` follows the file)
+- vsz_ctx.veusz_bridge - captures Veusz builtins once (`vsz_ctx.Custom` writes Custom Definitions through it)
 
 ## `vsz_loader` Dependent Modules
 
-- vsz_drawer - visualization module for creating plots and graphs in Veusz
-- vsz_drawer_cfg - configuration module for drawer parameters and settings
-- vsz_func - support module with various utility functions for Veusz operations
+- vsz_drawer - visualization module for creating plots and graphs in Veusz (document layer — see contract §4)
+- vsz_drawer_cfg - configuration module for drawer parameters and settings (document layer)
+- vsz_func - support **package** (`misc`, `dt`, `colors`, `num`, `filt`, `save`, `sea`); Veusz expressions keep `vf.*` names
+- vsz_load - loader **package** (`core`, `tcm`, `meteo`, `other`; was `vsz_add_data.py`)
+- vsz_ctx - the only injection point: `veusz_bridge()` + `Custom` + shared `NaT`
+- vsz_names - stub/folder name syntax (`get_info_from_filename`, `parse_dir_name`)
 
 ## Data Format Support
 
@@ -113,9 +124,9 @@ The system supports various data formats and loading mechanisms:
 
 ## Potential Issues and Areas for Improvement
 
-1. **Missing Error Handling**: Some functions may fail unexpectedly when data is missing or in unexpected formats. Better error handling and fallback mechanisms are needed.
+1. **Missing Error Handling**: Some functions may fail unexpectedly when data is missing or in unexpected formats. Better error handling and fallback mechanisms are needed. `vsz_names.parse_dir_name` already ignores unparseable folder defaults instead of crashing.
 
-2. **Hardcoded Values**: Several functions use hardcoded values that might not be appropriate for all datasets. These should be made configurable.
+2. **Hardcoded Values**: `use_bins` default now follows the `{type}_bin{N}s` groups found in the processed file (`vsz_draw_init_tcm.bins_from_proc_nc`); drawer stylesheet repetitions remain a candidate for data-driven `Set` loops.
 
 3. **Type Handling**: The system handles different device types (i, w, tr, ECMWF, CMEMS) with complex string manipulations that could be simplified with proper data structures.
 
@@ -125,13 +136,15 @@ The system supports various data formats and loading mechanisms:
 
 6. **Path Handling**: The system assumes specific directory structures which might not be present in all environments.
 
-7. **Custom Definitions Integration**: The tight coupling with Veusz Custom Definitions requires the code to be executed in specific contexts, limiting reusability.
+7. **Custom Definitions Integration**: Custom Definitions are now written exclusively through `vsz_ctx.Custom` after `veusz_bridge()`; GUI documents still need the Veusz execution context (see contract §3).
 
-8. **Incomplete File Loading**: Some loader functions are marked as incomplete or not implemented (e.g., loading with time ranges for CSV functions).
+8. **Incomplete File Loading**: `load_adv_sontek` is not implemented — `vsz_loader` raises `NotImplementedError` for ADV probes instead of an `AttributeError`.
 
 9. **Coordinate Logic**: The logic for finding the nearest meteorological data based on coordinates could be more robust.
 
-10. **Decimation Logic**: The data decimation feature implementation may need review for correctness and performance.
+10. **Decimation Logic**: Slicing stride `d{N}` comes from the stub name (`get_info_from_filename`) and is threaded through `ImportFile*` calls; `vsz_load` loaders call them as `ctx.ImportFile*`.
+
+11. **Drawer conversion** (`vsz_drawer.py` / `vsz_drawer_2d.py` / `vsz_drawer_cfg.py` → normal imports with `run(ctx)`, ~1500 bare builtin call sites) is the remaining exec-path work; regression guard is `tests/test_vsz_ctx.py::TestNoBareBuiltinsInPyModules`.
 
 # Format to load metadata (from files named `info_devices.json`)
 

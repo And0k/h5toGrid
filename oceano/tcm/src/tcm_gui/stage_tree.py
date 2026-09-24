@@ -16,10 +16,10 @@ from contextlib import contextmanager
 from tkinter import ttk
 from typing import Final
 
-from tcm.journal import ProbeState, parse_prefix
-
 from ._i18n import STRINGS as _S, fmt_status
-from .const import CELL_DEFAULT_VAL_FG, FG_DEFAULT, TAG_COLORS, set_widget_meta
+from .const import set_widget_meta
+from .journal import ProbeState, parse_prefix
+from .theme import CELL_DEFAULT_VAL_FG, FG_DEFAULT, TAG_COLORS
 
 _FIXED: Final = ((1, "load"), (2, "coefs"), (3, "proc"))
 

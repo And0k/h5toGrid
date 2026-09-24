@@ -63,7 +63,6 @@ def _assert_coefs_ovr_passthrough(call) -> None:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestPrepCfgForProbe:
     """prep_cfg_for_probe builds correct cfg1."""
 
@@ -169,7 +168,6 @@ _SAMPLE_COEFS: dict[str, Any] = {
 }
 
 
-@pytest.mark.xr
 class TestSaveCoefsToNc:
     """save_coefs_to_nc writes coefs dict to NetCDF4 /{tbl}/coef/ group."""
 
@@ -326,7 +324,6 @@ class TestSaveCoefsToNc:
         np.testing.assert_allclose(loaded["Rz"], Rz_new, atol=1e-10)
 
 
-@pytest.mark.xr
 class TestLoadCoefsFromNc:
     """load_coefs_from_nc reads coefs from /{tbl}/coef/ group in NC4 file."""
 
@@ -396,7 +393,6 @@ class TestLoadCoefsFromNc:
         assert load_coefs_from_nc(nc_path_factory(tmp_path), tbl) is None
 
 
-@pytest.mark.xr
 class TestVelocityCoefPersistence:
     """kVabs_switch_to_linear / calc_version roundtrip + legacy kVabs[5] split."""
 
@@ -455,7 +451,6 @@ class TestVelocityCoefPersistence:
         assert float(np.asarray(loaded["kVabs_switch_to_linear"]).flat[0]) == pytest.approx(45.0)
 
 
-@pytest.mark.xr
 class TestLoadCoefsNcIntegration:
     """load_coefs() dispatches to NC reader for .nc suffix."""
 
@@ -471,7 +466,6 @@ class TestLoadCoefsNcIntegration:
         np.testing.assert_array_equal(result_lc["Cg"], result_h5["Cg"])
 
 
-@pytest.mark.xr
 class TestGetCoefsPTsupersessionEndToEnd:
     """End-to-end: get_coefs + yaml_export for p-type probe with P_t."""
 
@@ -496,7 +490,6 @@ class TestGetCoefsPTsupersessionEndToEnd:
             )
 
 
-@pytest.mark.xr
 class TestCoefsCompatibility:
     """Load coefs from bundled calibration.h5, yaml_export, and verify NC roundtrip."""
 
@@ -574,7 +567,6 @@ def _read_yaml(path: Path) -> dict:
         return ry.load(f) or {}
 
 
-@pytest.mark.xr
 class TestUpdateCoefsInRunYaml:
     """config_yaml.update_coefs_in_run_yaml — YAML read/write/merge."""
 
@@ -763,7 +755,6 @@ class TestUpdateCoefsInRunYaml:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.xr
 class TestGetCoefZeroingMatrix:
     """get_coef_zeroing_matrix returns rotation from g0xyz or Rz."""
 
@@ -814,7 +805,6 @@ class TestGetCoefZeroingMatrix:
 from tcm.incl_calc.coefs import get_coef_azimuth_shift, mag_dec
 
 
-@pytest.mark.xr
 class TestMagDec:
     """mag_dec returns magnetic declination via pygeomag (WMM-2025)."""
 
@@ -842,7 +832,6 @@ class TestMagDec:
         assert abs(d_2029 - d_2025) > 0.1, "Declination should change over 4 years"
 
 
-@pytest.mark.xr
 class TestGetCoefAzimuthShift:
     """get_coef_azimuth_shift computes azimuth from coordinates + azimuth_add."""
 

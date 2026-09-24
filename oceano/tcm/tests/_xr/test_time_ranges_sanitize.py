@@ -16,7 +16,6 @@ from tcm import utils_time_corr
 from tcm.utils_time_corr import make_range_mask, sanitize_time_ranges
 
 
-@pytest.mark.xr
 class TestSanitizeTimeRanges:
     @pytest.mark.parametrize(
         ("ranges", "exp_valid", "exp_dropped", "case"),
@@ -80,7 +79,6 @@ class TestSanitizeTimeRanges:
         assert valid == ["2000-01-01T00:07:06", "2000-01-01T00:07:06"], f"kept as-is — {valid=!r}"
 
 
-@pytest.mark.xr
 class TestMakeRangeMaskInverted:
     def test_inverted_pair_matches_nothing(self):
         """Inverted pair yields all-False mask — documents why the fallback must drop it."""
@@ -89,7 +87,6 @@ class TestMakeRangeMaskInverted:
         assert not mask.any(), f"inverted pair must match nothing — {mask=!r}"
 
 
-@pytest.mark.xr
 class TestExtractedTimeRanges:
     """config_yaml.extracted_time_ranges: pure normalizer — the extractor self-repairs inverted edges."""
 
@@ -114,7 +111,6 @@ class TestExtractedTimeRanges:
         assert extracted_time_ranges("2000-01-01 00:07:06", None, "i_p01", "@i_p1.TXT") is None
 
 
-@pytest.mark.xr
 class TestSyncInvertedMetadata:
     """sync_yamls_devmeta_and_hydra keeps inverted info_devices ranges (main_init strips at Run)."""
 
@@ -149,7 +145,6 @@ class TestSyncInvertedMetadata:
         assert tr == ["2000-01-01T00:14:12", "2000-01-01T00:07:06"], f"YAML keeps pair — {tr=!r}"
 
 
-@pytest.mark.xr
 class TestRunProcessingEmptyGuard:
     def test_none_data_raises(self, pipeline_env, mock_pipeline, mocker):
         """load_raw → (None, None) fails the probe instead of reporting ok."""

@@ -25,7 +25,6 @@ from tcm.format_loaded import (
 # fill0 — pads byte arrays with leading zeros to a fixed width
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 @pytest.mark.parametrize(
     "values, width, expected",
     [
@@ -46,7 +45,6 @@ def test_fill0_pads_bytes(values, width, expected):
 # chars_array_to_datetimeindex — ISO byte-string → DatetimeIndex
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_chars_array_to_datetimeindex_keeps_good_strings():
     """PDF: byte strings → ISO 8601 → datetime64[ns] DatetimeIndex."""
     arr = np.array([b"2020-01-01T10:00:00", b"2020-01-02T10:00:00"])
@@ -59,7 +57,6 @@ def test_chars_array_to_datetimeindex_keeps_good_strings():
     )
 
 
-@pytest.mark.xr
 def test_chars_array_to_datetimeindex_fills_bad_strings():
     """Bad/unparseable entries must be forward-filled (Series input)."""
     # Note: only fills via Series path. ndarray input
@@ -77,7 +74,6 @@ def test_chars_array_to_datetimeindex_fills_bad_strings():
 # concat_to_iso8601 — byte-string date columns → ISO 8601 strings
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_concat_to_iso8601_builds_iso_strings():
     """Concat Date+Time byte columns → ISO 8601 strings (zfill on mm..SS)."""
     df = pd.DataFrame({
@@ -97,7 +93,6 @@ def test_concat_to_iso8601_builds_iso_strings():
 # f_repl_by_dict — last named group wins
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_f_repl_by_dict_preserves_named_match():
     """Matches with named groups survive; unmatched bytes deleted."""
     # Pattern: 'noise' alternatives without names → matched-but-unnamed → deleted.
@@ -115,7 +110,6 @@ def test_f_repl_by_dict_preserves_named_match():
 # mod_name — filename normalisation; leading zeros dropped (old behaviour)
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 @pytest.mark.parametrize(
     "stem, expect_model, expect_stem",
     [
@@ -144,7 +138,6 @@ def test_mod_name_returns_model_and_prefixed_stem(stem, expect_model, expect_ste
     )
 
 
-@pytest.mark.xr
 def test_mod_name_parse_false_only_adds_prefix():
     """parse=False skips regex — name is `prefix + stem` (prefix without leading fill)."""
     _, path_out = mod_name(Path("custom_name.txt"), parse=False, add_prefix="@")
@@ -153,7 +146,6 @@ def test_mod_name_parse_false_only_adds_prefix():
     )
 
 
-@pytest.mark.xr
 @pytest.mark.parametrize(
     "name",
     [
@@ -176,7 +168,6 @@ def test_mod_name_idempotent(name):
 # stem_to_pcid — strip @ prefix and -comment suffix
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 @pytest.mark.parametrize(
     "stem, expected",
     [
@@ -199,7 +190,6 @@ def test_stem_to_pcid_stem(stem, expected):
 # param_funs_closure — per-column fun/add suffix dispatcher
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_param_funs_closure_add_constant():
     """Suffixed ``_add`` adds a constant; assigns to a new column."""
     df = pd.DataFrame({"ax": [1.0, 2.0, 3.0]})
@@ -215,7 +205,6 @@ def test_param_funs_closure_add_constant():
 # loaded_corr — apply _add / _fun suffixes to df
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_loaded_corr_add_constant_assignment():
     """loaded_corr adds a constant to a column when ``col_add`` is set."""
     df = pd.DataFrame({"ax": [1.0, 2.0]})
@@ -229,7 +218,6 @@ def test_loaded_corr_add_constant_assignment():
 # loaded_tcm — Time conversion from byte-string date columns
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_loaded_tcm_assigns_Time_column():
     """loaded_tcm assigns a DatetimeIndex `Time` column from yyyy..SS bytes."""
     df = pd.DataFrame({
@@ -259,7 +247,6 @@ def test_loaded_tcm_assigns_Time_column():
 # correct_txt — raw-file regex replacement
 # --------------------------------------------------------------------------- #
 
-@pytest.mark.xr
 def test_correct_txt_writes_filtered_output():
     """correct_txt filters bad lines and writes to dir_out."""
     raw = b"time,A,B\r\n2020-01-01 line_bad_drop_me\r\n2020-01-02 keep_me\r\n"

@@ -160,6 +160,9 @@ class ConfigOut_InclProc:
     dt_bins: list[int] | None = field(default_factory=lambda: [0, 2, 600, 3600, 7200])
     dt_bins_min_save_text: int | None = 1
 
+    # ── Veusz entry-points (stub *.vsz names auto-generation) ──
+    vsz_targets: list[str] | None = field(default_factory=list)  # e.g. ["raw","proc","diagnostics"]; []=disabled
+
     # ── text output ──
     split_period: str = ""
     text_path: Path | None = Path("text_output")

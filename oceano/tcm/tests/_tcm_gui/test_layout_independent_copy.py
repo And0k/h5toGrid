@@ -117,7 +117,6 @@ class TestOnKeyPress:
 # ── integration: real Tk, real binding ───────────────────────────────────────
 
 
-@pytest.mark.gui
 class TestLayoutIndependentShortcutsIntegration:
     """End-to-end: synthetic non-Latin Ctrl+C reaches the copy handler."""
 

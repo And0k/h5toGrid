@@ -3,11 +3,26 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
 import pandas as pd
 import pytest
+
+# Directory ↔ suite marker — the single source of truth (per-file pytestmark for
+# suite membership is forbidden; feature markers like comparison/clipboard stay per-test)
+_SUITE_MARKERS = {"_xr": "xr", "_tcm_gui": "gui", "_calibration": "calibration"}
+
+
+def pytest_collection_modifyitems(items):
+    """Apply each test's suite marker from its directory under ``tests/``."""
+    for item in items:
+        item.add_marker(
+            getattr(
+                pytest.mark, _SUITE_MARKERS.get(item.path.relative_to(Path(__file__).parent).parts[0], "core")
+            )
+        )
 
 
 # ---------------------------------------------------------------------------

@@ -28,7 +28,6 @@ class _SampleSchema:
 # to_omegaconf_compatible_type
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestToOmegaconfCompatibleType:
     """Primitive type coercion for OmegaConf structured configs."""
 
@@ -88,7 +87,6 @@ class TestToOmegaconfCompatibleType:
 # to_omegaconf_merge_compatible
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xr
 class TestToOmegaconfMergeCompatible:
     """Full dict → structured config conversion."""
 

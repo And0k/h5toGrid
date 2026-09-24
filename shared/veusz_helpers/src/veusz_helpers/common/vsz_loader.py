@@ -7,6 +7,7 @@ Before digits and after units may be any characters that will not be used here (
 Date units: years 'Y', months 'M', weeks 'W', and days 'D',
 time units: hours 'h', minutes 'm', seconds 's'
 """
+
 import importlib.util
 import logging
 import re
@@ -18,28 +19,43 @@ from time import strptime
 from collections.abc import Callable, Iterable
 import vsz_func as vf
 import metadata
+import vsz_names
+import vsz_ctx
+from vsz_ctx import Custom, NaT  # CustomDefinitions + datetime64 NaT live in vsz_ctx
 import numpy as np
-import vsz_add_data  # namespace will be updated in runtime by definitions of Veusz functions
+
+try:
+    import vsz_load  # Veusz flat (common/ on sys.path); builtins come via vsz_ctx.veusz_bridge
+except ImportError:  # package mode (tcm/tests): parent __init__ may not have flat-aliased it yet
+    from . import vsz_load
 
 l = logging.getLogger(__name__)
-NaT = np.datetime64("NaT")
 cruise_dir = None
 wind_mean_uv = None  # todo: collect all statistics into one var
 sfx_db = [".h5", ".nc"]
+
+
+cus = Custom()
+
+
 def identity(x):
     return x
 
+
 def exec_module_into_globals(name: str, g: dict) -> None:
     """
-    Load with globals
+    Load with globals (Veusz-document layer: executes module code in the caller's globals).
 
-    Effect of exec_module_into_globals("vsz_add_data", globals()) equivalent to
+    Effect of exec_module_into_globals("vsz_load", globals()) equivalent to
     ```
-    globals_ = run_module("vsz_add_data", globals(), run_name=__name__)
+    globals_ = run_module("vsz_load", globals(), run_name=__name__)
     ```
-        :param name: _description_
-        :param g: _description_
-        :raises ImportError: _description_
+    Note: py modules are normally IMPORTED (builtins come via vsz_ctx bridge); this stays for
+    cruise-local/legacy ``vsz*`` modules and Veusz-native documents only (see docs/vsz_contract.md).
+
+    :param name: module name resolvable via ``sys.path``
+    :param g: globals to execute into
+    :raises ImportError: module not found
     """
     spec = importlib.util.find_spec(name)
     if spec is None or spec.loader is None:
@@ -56,53 +72,14 @@ def exec_module_into_globals(name: str, g: dict) -> None:
     exec(code, g)
 
 
-class Custom:
+def exec_document(path: Path) -> None:
+    """Execute a Veusz-native document (``~drawer@*.vsz``) in the loader's globals.
+
+    These files are GUI-saved documents whose code calls bare Veusz commands — the one place
+    where exec-into-globals is legitimate (see ``docs/vsz_contract.md`` §Exec policy). Py modules
+    are imported normally and reach builtins via :mod:`vsz_ctx`.
     """
-    Set Veusz `Custom Definition` through str representation and assign original value to instance attribute.
-    `add_later(key=value, ...)` used to accumulate attributes without adding them to Veusz, and be able to
-    use them through `postponed` attribute. Then use `add_postponed()` to add them to Veusz at once.
-    """
-    def __init__(self):
-        super().__setattr__("postponed", {})
-
-    def __setattr__(self, key, value, comment=""):
-        super().__setattr__(key, value)
-        if key != "postponed":
-            AddCustom("definition", key, str(value) if comment is None else f"{value}  # {comment}")
-        else:
-            raise NameError(
-                "`postponed` used internally, do not edit it directly. Use `add_later()` instead"
-            )
-
-    def add(self, comments=None, **kwargs):
-        """
-        Set Veusz `Custom Definition` through `str(value)` and assign `value` to
-        instance attribute for each item of `kwargs`
-        :param kwargs: {key: value} dict
-        """
-        n_kwargs = len(kwargs)
-
-        if comments:
-            comments = [comments] if isinstance(comments, str) else comments
-            n_comments = len(comments) if comments else 0
-            if n_kwargs != n_comments:
-                raise ValueError(
-                    f"Number of comments ({n_comments}) must be equal to number of kwargs ({n_kwargs})"
-                )
-            for (k, v), comment in zip(kwargs.items(), comments):
-                self.__setattr__(k, v, comment)
-        else:
-            for k, v in kwargs.items():
-                setattr(self, k, v)
-
-    def add_later(self, **kwargs):
-        self.postponed.update(kwargs)
-
-    def add_postponed(self, **kwargs):
-        self.add(**self.postponed)
-        super().__setattr__("postponed", {})  # clear postponed attribute
-
-cus = Custom()
+    exec(compile(path.read_text(encoding="utf-8"), path.name, "exec"))  # noqa: S102 — Veusz document layer
 
 
 def normalize_device_id(device_id: str) -> str:
@@ -128,7 +105,7 @@ def zone_to_seconds_offset(zone: str):
     hours = zone.removeprefix("UTC")
     if not hours:
         return 0
-    return strptime(f'{hours[0]}{f"{hours[1:]:>02s}":<04s}', "%z").tm_gmtoff
+    return strptime(f"{hours[0]}{f'{hours[1:]:>02s}':<04s}", "%z").tm_gmtoff
 
 
 def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_s=None, data_file_ext=None):
@@ -139,10 +116,10 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
     b_allow_many_sources = False
     if probe["model"] == "GMX500":
         data_file_ext = ".csv"
-        fun_load = partial(vsz_add_data.veusz_load_csv_gmx500, time_range=time_range, db=db)
+        fun_load = partial(vsz_load.veusz_load_csv_gmx500, time_range=time_range, db=db)
     elif probe["type"] in ("ECMWF", "CMEMS") and data_file_ext and data_file_ext != ".nc":
         data_file_ext = ".tsv"
-        fun_load = partial(vsz_add_data.veusz_load_csv_ecmwf, time_range=time_range, db=db)
+        fun_load = partial(vsz_load.veusz_load_csv_ecmwf, time_range=time_range, db=db)
     elif probe["model"] in ("ECMWF", "CMEMS"):
         data_file_ext = ".nc"
         fun_load = partial(  # or globals()["veusz_load_hdf5_{model}".format_map(probe).lower()]
@@ -152,8 +129,7 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
         )
         b_allow_many_sources = True
     elif probe["model"] == "Nortek_AquadoppDW":  # and probe['type'] == 'ADV'
-        data_file_ext = ".dat"
-        fun_load = partial(vsz_add_data.load_adv_sontek, time_range=time_range, db=db)
+        raise NotImplementedError("ADV (Sontek) probe loader is not implemented yet")
     elif probe["type"] == "CTD":  # and probe['type'] == 'ADV'
         data_file_ext = ".txt"
         # re_n_runs = '(?P<n_runs>\d*)(?:run)s?'
@@ -163,7 +139,7 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
                 probe["id"] = "#1253"
 
         # hdf5 data group name must be equal to dir name of current file?
-        time_range_raw = vsz_add_data.veusz_load_hdf5_ctd_profile(
+        time_range_raw = vsz_load.veusz_load_hdf5_ctd_profile(
             db,
             time_range,
             device="{type}_{model}{id}".format_map(probe),
@@ -182,21 +158,22 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
                 ).groupdict()
             except:
                 cruise = {"vessel": "", "num": ""}
-            probe_data["st_expr"] = "".join([
-                "'{}{}'.format(",
-                "LANG({{'ru': '{}', 'default': '{}'}}), ".format(
-                    vf.translit_en_ru(cruise["vessel"]), cruise["vessel"]
-                ),
-                "(lambda st: st if len(st) > 4 and st.startswith('{num}') else f'{num}{{st}}')".format_map(
-                    cruise
-                ),
-                "(DATA('_log_fileName_st')[0].split('/')[-1].split('st')[-1]"
-                ").replace('_', r'\\underline{ }'))",
-            ])
+            probe_data["st_expr"] = "".join(
+                [
+                    "'{}{}'.format(",
+                    "LANG({{'ru': '{}', 'default': '{}'}}), ".format(
+                        vf.translit_en_ru(cruise["vessel"]), cruise["vessel"]
+                    ),
+                    "(lambda st: st if len(st) > 4 and st.startswith('{num}') else f'{num}{{st}}')".format_map(
+                        cruise
+                    ),
+                    "(DATA('_log_fileName_st')[0].split('/')[-1].split('st')[-1]"
+                    ").replace('_', r'\\underline{ }'))",
+                ]
+            )
         else:
-            fun_load = (lambda x: [time_range_raw])
+            fun_load = lambda x: [time_range_raw]
             probe_data["st_expr"] = ""
-
 
         # AddCustom('import', 'importlib', 'util')
         # AddCustom('import', 'itertools', 'dropwhile')
@@ -221,7 +198,9 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
         AddCustom(
             "definition",
             "DISPinfo__",
-            "{{'id': {id_expr}, 'type': I['{type}'], 'model': '{model}', 'zone': 'UTC', 'st': {st_expr}}}".format_map(probe_data)
+            "{{'id': {id_expr}, 'type': I['{type}'], 'model': '{model}', 'zone': 'UTC', 'st': {st_expr}}}".format_map(
+                probe_data
+            ),
         )
 
         AddCustom(
@@ -245,7 +224,7 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
         #     return f"{name_prefix}@{{type}}_{{model}}{{number:0>2}}{name_suffix}.txt".format_map(probe)
         data_file_ext = ".txt"
         fun_load = partial(
-            vsz_add_data.veusz_load_csv_tcm_raw,
+            vsz_load.veusz_load_csv_tcm_raw,
             db=db,
             time_range=time_range,
             time_shift_s=time_shift_s,
@@ -257,6 +236,7 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
 
 
 device_wind = None
+
 
 def remove_meteo_device(basename):
     """Replace wind device part and store it the global variable"""
@@ -290,6 +270,7 @@ if __name__ in ("__main__", "builtins"):
         import os
 
         from veusz_helpers.veuszPropagate import load_vsz_closure
+
         try:
             parent, basename = (lambda p: (p.parent, p.name))(Path(sys.argv[1]))
         except IndexError as e:
@@ -306,30 +287,25 @@ if __name__ in ("__main__", "builtins"):
         vsze, ctd_dict = load_vsz()  # vsz_path, vsze, prefix=vsz_vars_prefixes
         globals().update(vsze.__dict__)
 
-        #  exec_module_into_globals("vsz_add_data", globals())
-    vsz_add_data.AddCustom = AddCustom
-    vsz_add_data.SetData = SetData
-    vsz_add_data.SetDataExpression = SetDataExpression
-    vsz_add_data.SetData2DExpression = SetData2DExpression
-    vsz_add_data.ImportFileCSV = ImportFileCSV
-    vsz_add_data.ImportFileHDF5 = ImportFileHDF5
-    vsz_add_data.TagDatasets = TagDatasets
-    vsz_add_data.ImportString2D = ImportString2D
-    vsz_add_data.ImportString = ImportString
+        #  exec_module_into_globals("vsz_load", globals()) — obsolete: normal import + vsz_ctx bridge below
+    import vsz_ctx
+
+    vsz_ctx.veusz_bridge(
+        globals()
+    )  # capture Veusz builtins once; loaders use ctx.* (see docs/vsz_contract.md)
 
     AddCustom("import", "logging", "warning")  # type: ignore
     AddCustom("import", "pathlib", "Path")  # type: ignore
     AddCustom("import", "sys", "argv")  # type: ignore
-    AddCustom("import", "vf", "*") # type: ignore
-    AddCustom("import", "vf", "I") # type: ignore
-
+    AddCustom("import", "vf", "*")  # type: ignore
+    AddCustom("import", "vf", "I")  # type: ignore
 
     # Common info in Custom Definitions
     ###################################
 
     # 1. `DISPdevice_info` (will be added to Custom Definition from updated `device_info` later)
     # Displaying time zone:
-    device_info = {"zone": "UTC"}    # "UTC+2"
+    device_info = {"zone": "UTC"}  # "UTC+2"
 
     # 2. `USE_timeShift_s`: Time shift to add to loading data
     if False:  # Set True to manual control time shift of source not UTC data to displaying time zone
@@ -347,70 +323,25 @@ if __name__ in ("__main__", "builtins"):
                 'Can not parse time shift to UTC from zone "{zone}"'.format_map(device_info)
             )
 
-
     # Default parameters from folder name (get if possible)
-    dt_0 = np.timedelta64(0)
-    if re.search(r"[=@\(]", parent.name):  # may be additional info in folder
-        print("Extracting from folder name", end=" ")
-
-        # Make folder match regex (?P<yy>\d\d)(?P<mm>\d\d)(?P<dd>\d\d)[_T](?P<HH>\d\d)(?P<MM>\d\d)
-        # for func. that works with such file names
-        fake_in_stem = (
-            parent.name.lstrip(".")
-            .removeprefix("vsz(")
-            .removeprefix("vsz")
-            .replace("txt", "", 1)
-            .replace("range", "dt", 1)
-            .replace(")", "")
-            .replace("__", "_")
-        )
-        ich_start_device = fake_in_stem.find("@")
-        b_dir_have_device = ich_start_device != -1
-        b_dir_have_date = fake_in_stem[:6].isdigit()
-        time_range_0, probes_0 = metadata.get_info_from_filename(
-            "{}{}{}.vsz".format(  # Add date to folder name if not present to match regex fields next to date
-                "" if b_dir_have_date else np.datetime64("now").item().strftime("%y%m%d"),
-                (
-                    fake_in_stem[:ich_start_device].replace(",", "_").removesuffix("_")
-                    + fake_in_stem[ich_start_device:]
-                )
-                if b_dir_have_device
-                else fake_in_stem,
-                ""  # if b_dir_have_device else "@i0",
-            )
-        )
-        if not b_dir_have_device:
-            del probes_0["devices"]
-        if all(np.isfinite(time_range_0)):
-            dt_0 = np.diff(time_range_0)[0]
-            print(f" (duration: {dt_0.item()})")
-            if not b_dir_have_date:
-                time_range_0 = []
-        else:
-            print()
-    else:
-        time_range_0, probes_0 = [], {}
+    time_range_0, dt_0, probes_0 = vsz_names.parse_dir_name(parent.name)
 
     basename = remove_meteo_device(basename)  # Assigns wind device to global variable for further processing
     if len(basename) <= 5:  # ".vsz" or @.vsz: no more info in basename => need draw wind only
         time_range, probes = time_range_0, {"devices": {}}
     else:
         print("Extracting time range, device from file name", end=" ")
-        time_range, probes = metadata.get_info_from_filename(basename=basename)
+        time_range, probes = vsz_names.get_info_from_filename(basename=basename)
         if not any(np.isfinite(time_range)):  # set to value from folder / default
             # warning(f'File name: "{basename}" not matches regex "{re_exp}"')
             time_range = time_range_0  # if any(time_range_0) else [time_start, time_start+np.timedelta64(3600 * 3, 's')]
         else:
             dt = np.diff(time_range)
             if (dt > np.timedelta64(0)).item():  # time_range obtained now
-                print(
-                    f": [{', '.join(f'{t.item()}' for t in time_range)}] (duration: {dt.item()})"
-                )
+                print(f": [{', '.join(f'{t.item()}' for t in time_range)}] (duration: {dt.item()})")
             elif (dt_0 > np.timedelta64(0)).item():  # start obtained now, duration earlier
                 dt = dt_0
-                print(
-                    f": [{', '.join(f'{t.item()}' for t in time_range)} + duration from folder name]"
-                )
+                print(f": [{', '.join(f'{t.item()}' for t in time_range)} + duration from folder name]")
                 time_range = [time_range[0], time_range[0] + dt]
             else:
                 time_range = [time_range[0], NaT]
@@ -460,7 +391,6 @@ if __name__ in ("__main__", "builtins"):
             data_dir = data_dir.with_name(m.group(1))  # if m else device_dir
     else:
         data_dir = device_dir
-
 
     # if any(probes["devices"]):
     #    # Probes have been determined from file name or parent dir - add common info to each probe?
@@ -514,23 +444,22 @@ if __name__ in ("__main__", "builtins"):
         b_use_db_raw = False
 
     time_range_raw = []  # time range from raw data
-    if (b_device_is_tcm := (
-        any(p for p in device_dir.parts if p.startswith("inclinometer"))
-        or probe["type"] == "i"
-    )):
+    if b_device_is_tcm := (
+        any(p for p in device_dir.parts if p.startswith("inclinometer")) or probe["type"] == "i"
+    ):
         # DB stem should not contain "_" (but dir can)
-        db_stem = db_stem.split('_', maxsplit=1)[0]
+        db_stem = db_stem.split("_", maxsplit=1)[0]
         if b_use_db_raw:
-            db_stem = f'{db_stem}.raw'
+            db_stem = f"{db_stem}.raw"
             for sfx in sfx_db:
                 db = device_dir / "_raw" / f"{db_stem}{sfx}"
-                if (b_db_ok := db.is_file()):
+                if b_db_ok := db.is_file():
                     break
             else:
-                raise (FileNotFoundError(f"{db.stem}{"|".join(sfx_db)} not found!"))
+                raise (FileNotFoundError(f"{db.stem}{'|'.join(sfx_db)} not found!"))
             # Load raw TCM data in Veusz
             existed_devs, time_range_raw, file, cols_namemap, grp_d_rename_funs, f_table_cols_fmt = (
-                vsz_add_data.veusz_load_hdf5_tcm_raw(
+                vsz_load.veusz_load_hdf5_tcm_raw(
                     db,
                     probes["devices"],
                     time_range,
@@ -538,7 +467,7 @@ if __name__ in ("__main__", "builtins"):
                     decimation=probes.get("decimation"),
                 )
             )
-        elif "_raw" not in parent.parts:  #?
+        elif "_raw" not in parent.parts:  # ?
             # Whether we need raw data sampling frequency? (i.e. set use_bins = {"": 0} to use .proc_noAvg.h5)
             if any(np.isfinite(time_range)) and len(time_range) >= 2 and time_range[-1] is not NaT:
                 dtime_range_s = np.diff(time_range).astype("m8[s]").astype(int).item()
@@ -571,7 +500,7 @@ if __name__ in ("__main__", "builtins"):
                 break
             else:
                 _ = len(dbs)
-                if (b_db_ok := _ > 0):
+                if b_db_ok := _ > 0:
                     if _ > 1:
                         dbs_check_1st = [
                             f
@@ -597,7 +526,6 @@ if __name__ in ("__main__", "builtins"):
             db = None
             b_db_ok = False
 
-
         if db.suffix == ".h5":
             t_name = "t_ns"
             t_orig_name = "index"
@@ -621,7 +549,7 @@ if __name__ in ("__main__", "builtins"):
                 if parent.name == "profiles_vsz"
                 else device_dir / ("_raw" if b_use_db_raw else "") / f"{db_stem}{sfx_last}"
             )
-            if (b_db_ok := db.is_file()):
+            if b_db_ok := db.is_file():
                 print("Raw data DB found:", db)
                 existed_devs = {}  # dict with existed data in db (fields [device_id][grp])
                 break
@@ -629,7 +557,6 @@ if __name__ in ("__main__", "builtins"):
             if not device_wind:
                 raise (FileNotFoundError(f"{db.stem}{'|'.join(sfx_db)} not found!"))
         # else we will search DBs specially for device_wind
-
 
         # if not b_use_db_raw:  # still need to load data
 
@@ -652,12 +579,8 @@ if __name__ in ("__main__", "builtins"):
                 if not data_file.is_file():
                     if "@" in basename:
                         # _type should be in dir or in data file name
-                        _type = re.match(
-                            "([^+&.-]+).*", basename.split("@", 1)[1]
-                        ).group(1)
-                        _type = (
-                            "" if data_dir.name.startswith(_type) else f"@{_type}*"
-                        )  # glob pattern part
+                        _type = re.match("([^+&.-]+).*", basename.split("@", 1)[1]).group(1)
+                        _type = "" if data_dir.name.startswith(_type) else f"@{_type}*"  # glob pattern part
                     else:  # _type not needed in data file name
                         _type = ""
                     # Data files named as starting part of vsz
@@ -665,7 +588,7 @@ if __name__ in ("__main__", "builtins"):
                     data_file = ""
                     name_splitted = [basename, ""]
                     while len(name_splitted) > 1:
-                        name_prefix = re.match('([^+&.-]+)*', name_splitted[0]).group(1)
+                        name_prefix = re.match("([^+&.-]+)*", name_splitted[0]).group(1)
                         data_file = list(
                             data_dir.glob(
                                 f"{name_prefix}*{_type}{data_file_ext}"
@@ -732,7 +655,6 @@ if __name__ in ("__main__", "builtins"):
                 if stats:
                     wind_mean_uv = stats[0]  # check me
 
-
     # Load device info `id: (p d s)` to `DISPdevice_info` from "info_devices.json":
     # p: point
     # d, s: device's depth and type symbol
@@ -755,7 +677,7 @@ if __name__ in ("__main__", "builtins"):
     else:
         meta_arrays = None
         if b_db_ok:
-            print(f'No {'|'.join(files_meta_possible)} files found')
+            print(f"No {'|'.join(files_meta_possible)} files found")
             try:
                 point_name = (
                     re.match(r"[\d_]*([^_@]*)", device_dir.stem).group(1)
@@ -801,11 +723,10 @@ if __name__ in ("__main__", "builtins"):
             dsprefix="area_",
         )
 
-
-    #%% Prepare TCM drawer or load other device specific drawer
+    # %% Prepare TCM drawer or load other device specific drawer
     models = set()  # to define drawers `~drawer@{model}.vsz`
     if b_device_is_tcm and b_db_ok and not b_use_db_raw:
-        b_one_table = db.stem.endswith('.proc')  # still may load other db with separate table for each device
+        b_one_table = db.stem.endswith(".proc")  # still may load other db with separate table for each device
         if b_one_table and db.suffix != ".h5":
             AddCustom("import", "types", "SimpleNamespace")
             cus.iprobe = 'SimpleNamespace(**{f"_{k}": i for i, k in enumerate(DATA("probe"))})'
@@ -817,10 +738,7 @@ if __name__ in ("__main__", "builtins"):
 
         exec_module_into_globals("vsz_draw_init_tcm", globals())
 
-        # from vsz_draw_init_tcm import vsz_draw_init_tcm
-        vsz_draw_init_tcm.vsz_add_data = vsz_add_data  # works
-        # vsz_draw_init_tcm.SetDataExpression = SetDataExpression  # not works
-        # vsz_draw_init_tcm.SetData = SetData
+        # vsz_draw_init_tcm does its own `import vsz_load` (module cached — no injection needed)
 
         (
             ids_i,
@@ -843,7 +761,6 @@ if __name__ in ("__main__", "builtins"):
             # b_old_format_in_h5 = True
         )
 
-
         # Load data that contains wind or useful for wave gauges P_a data
         if device_wind or ids_w or ids_p:
             try:
@@ -854,15 +771,13 @@ if __name__ in ("__main__", "builtins"):
                 t = "[not specified probe]"
             else:
                 coords_probe = device_info[t].get("c")  # Lat, Lon
-            device_wind, time_range_raw_wind, wind_mean_uv = (
-                vsz_add_data.veusz_load_meteo(
-                    time_range,
-                    coords_probe,
-                    zone_to_seconds_offset(device_info["zone"]),
-                    dev_wind=device_wind,
-                    dir_parent=cruise_dir / "meteo",
-                    msg_for=ids_w + ids_p,
-                )
+            device_wind, time_range_raw_wind, wind_mean_uv = vsz_load.veusz_load_meteo(
+                time_range,
+                coords_probe,
+                zone_to_seconds_offset(device_info["zone"]),
+                dev_wind=device_wind,
+                dir_parent=cruise_dir / "meteo",
+                msg_for=ids_w + ids_p,
             )
     else:
         # Gather used probe models. They are corresponds to specific raw drawer file names we will call.
@@ -882,12 +797,11 @@ if __name__ in ("__main__", "builtins"):
             except ValueError:
                 pass  # other models only
             if probes["is_type_mod"]:
-                models[0]= '-'.join([probe["type"], models[0]])
-
+                models[0] = "-".join([probe["type"], models[0]])
 
             # Custom Definitions of time ranges
             if device_wind and len(models) == 1:
-                device_wind, time_range_raw, wind_mean_uv = vsz_add_data.veusz_load_meteo(
+                device_wind, time_range_raw, wind_mean_uv = vsz_load.veusz_load_meteo(
                     time_range,
                     None,
                     zone_to_seconds_offset(device_info["zone"]),
@@ -914,7 +828,6 @@ if __name__ in ("__main__", "builtins"):
                     f"[{np.datetime_as_string(t).tolist()}]" if isinstance(t, np.ndarray) else [],
                 )
 
-
     # Draw loaded data
     if True:  # __name__ == "__main__":
         if models:
@@ -925,7 +838,7 @@ if __name__ in ("__main__", "builtins"):
                     print(f"Running {__name__} drawer specific to current pid {pid}...")
                     m = probe["model"] or probe["type"]
                     models.remove(m)
-                    exec(compile(_.read_text(encoding="utf-8"), _.name, "exec"))
+                    exec_document(_)
 
             print(f"Running {__name__} drawer for models {models}...")
 
@@ -935,8 +848,8 @@ if __name__ in ("__main__", "builtins"):
                     print("Drawer", f'"{model}": "{f.name}"')
                     for i_try in range(3):
                         try:
-                            exec(compile(f.read_text(encoding="utf-8"), f.name, "exec"))
-                        except ConnectionResetError as e:
+                            exec_document(f)
+                        except ConnectionResetError:
                             l.exception("Trying again because of weird error!")
                         else:
                             break

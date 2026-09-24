@@ -19,7 +19,7 @@ from io import StringIO
 from pathlib import Path, PurePath
 from types import FrameType, ModuleType
 from typing import Any, NamedTuple
-from omegaconf import DictConfig, MissingMandatoryValue, OmegaConf
+from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
 
 from tcm import format, policy, schema
 from tcm.utils_time_corr import sanitize_time_ranges
@@ -885,17 +885,18 @@ def main_init(
     """
     try:
         conf_, ignored_keys = to_omegaconf.to_omegaconf_merge_compatible(cfg, schema.Config)
-        conf_ignored = {
-            k0: (
-                {k1: v1 for k1, v1 in v0.items() if v1}
-                if hasattr(v0, "items")
-                else str(v0)
-                if isinstance(v0, PurePath)
-                else v0
-            )
-            for k0, v0 in cfg.items()
-            if k0 in ignored_keys
-        }
+        conf_ignored = {}
+        for k0, v0 in cfg.items():
+            if k0 not in ignored_keys:
+                continue
+            if isinstance(v0, (DictConfig, ListConfig)):
+                # Structured extras (e.g. calibration `proc`) arrive as OmegaConf
+                # nodes — plain containers or ruamel cannot represent them.
+                v0 = OmegaConf.to_container(v0, resolve=True)
+                v0 = {k1: v1 for k1, v1 in v0.items() if v1}
+            elif isinstance(v0, PurePath):
+                v0 = str(v0)
+            conf_ignored[k0] = v0
         ru = config_yaml._ry()
         with StringIO() as s:
             s.writelines("--- Configuration (defaults excluded) ---\n")

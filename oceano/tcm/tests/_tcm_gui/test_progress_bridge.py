@@ -47,7 +47,6 @@ def _clean_bridge():
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestGuiTqdmInit:
     """GuiTqdm must accept total as int (from TqdmCallback._start_state)."""
 
@@ -91,7 +90,6 @@ class TestGuiTqdmInit:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestGuiTqdmUpdate:
     """GuiTqdm.update writes (n, total, desc) to progress_stage."""
 
@@ -155,7 +153,6 @@ class TestGuiTqdmUpdate:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestGuiTqdmClose:
     """GuiTqdm.close sets progress_stage to (total, total, desc)."""
 
@@ -179,7 +176,6 @@ class TestGuiTqdmClose:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestGuiTqdmCompat:
     """GuiTqdm satisfies tqdm duck-type for TqdmCallback."""
 
@@ -217,7 +213,6 @@ class TestGuiTqdmCompat:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestGuiTqdmIterable:
     """GuiTqdm wraps an iterable like tqdm — for physical.py binning loop."""
 
@@ -273,7 +268,6 @@ class TestGuiTqdmIterable:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestTqdmCallbackIntegration:
     """TqdmCallback(tqdm_class=GuiTqdm) creates GuiTqdm and drives it."""
 
@@ -337,7 +331,6 @@ class TestTqdmCallbackIntegration:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestModuleLevelRuntime:
     """Module-level _runtime is visible across threads (same module object)."""
 
@@ -362,7 +355,6 @@ class TestModuleLevelRuntime:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestProgressState:
     """ProgressState.set/snapshot are thread-safe and correct."""
 
@@ -396,7 +388,6 @@ class TestProgressState:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestPollProgressLogic:
     """Verify the _poll_progress decision logic against ProgressState values."""
 
@@ -454,7 +445,6 @@ class TestPollProgressLogic:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestCanonStage:
     """canon_stage maps pipeline Stage enum values to bank canonical stages."""
 
@@ -495,7 +485,6 @@ class TestCanonStage:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestProgressBank:
     """ProgressBank tracks per-config progress through stages → frac."""
 
@@ -658,7 +647,6 @@ class TestProgressBank:
 # --------------------------------------------------------------------------- #
 
 
-@pytest.mark.gui
 class TestSetCfgBank:
     """set_cfg controls which config receives stage_desc and GuiTqdm ticks."""
 

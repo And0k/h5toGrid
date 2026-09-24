@@ -62,12 +62,13 @@ def detailed_prose():
 def _auto_use_h5_set():
     """Set use_h5 based on H5_AVAILABLE before each test.
 
-    Resets to the default after the test, preventing state leakage from tests
-    that call ``policy._io.set(value)`` explicitly.
+    Restores the previous value after the test (ContextVar token), preventing
+    state leakage into tests running after this suite (e.g. root tests' H5
+    discovery must not inherit a forced ``use_h5=False``).
     """
-    policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, _constants.H5_AVAILABLE))
+    token = policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, _constants.H5_AVAILABLE))
     yield
-    policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, False))  # reset to unavailable
+    policy._io.reset(token)
     import gc
 
     gc.collect()  # force HDF5 C-object cleanup while handles are still valid

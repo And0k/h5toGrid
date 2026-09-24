@@ -8,7 +8,6 @@ import pytest
 
 from tcm_gui.app import reload
 
-pytestmark = pytest.mark.gui
 
 
 class _ReloadSheet:

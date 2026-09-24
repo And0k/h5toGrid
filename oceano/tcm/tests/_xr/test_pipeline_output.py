@@ -20,7 +20,6 @@ from _xr.conftest import _mock_pipeline
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestPathLayoutWiring:
     """PathLayout.from_cfg + apply_to_cfg populates cfg.out paths."""
 
@@ -54,7 +53,6 @@ class TestPathLayoutWiring:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestSharedNCOutput:
     """Data goes into shared files with HDF5 groups, not per-probe files."""
 
@@ -108,7 +106,6 @@ class TestSharedNCOutput:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestCSVExport:
     """TSV files written to text_path for bins ≥ dt_bins_min_save_text."""
 
@@ -162,7 +159,6 @@ class TestCSVExport:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.xr
 class TestMultiProbeSharedFile:
     """Multiple probes write into the same shared NC file."""
 
