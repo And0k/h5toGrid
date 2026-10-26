@@ -28,20 +28,21 @@ Default semantics (single source — :meth:`SheetTintMixin._default_for_cell`):
 
 from __future__ import annotations
 
-import logging
-from collections.abc import Mapping
+from utils import log_init
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from tkinter import TclError
-from typing import Any
+from typing import Any, Final
 
 import tcm_gui.theme
 from tcm import _meta_pairs
 
-from .._cell_spec import any2str, iso_secs
+from .._cell_spec import any2str, iso_secs, parse_float
 from .._i18n import STRINGS as _S, fmt_status
 from ..cli_cfg import NO_DEFAULT, default_for_path
+from .patch import _base
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 _DATE_FMT = "YYYY-MM-DDTHH:MM:SS"  # ISO 8601 — ghost for empty date cells
 _DATE_PH_COL = 1  # 0-based tksheet col of the date cell (meta col 2, not tree col 0)
@@ -57,6 +58,20 @@ _PH_BY_FIELD: dict[str, list[str]] = {
     **{
         f"metadata.{lbl.replace(', ', '_').replace('/', '_')}": ex for lbl, ex in _meta_pairs.EXAMPLES.items()
     },
+}
+
+# Combine-enabling ``out`` rows → warning reason when the shown value disables
+# the combined output. Guards mirror tcm.processing._combine_probes skips:
+# db_path unset → no combined file target; avg_db_path unset → no merge source;
+# no positive dt_bins → noAvg (bin 0) is per-probe and never combined.
+_COMBINE_ROW_WARN: Final[dict[str, Callable[[list[str]], str]]] = {
+    "out.db_path": lambda vs: "out.db_path unset" if not vs[0].strip() else "",
+    "out.avg_db_path": lambda vs: "out.avg_db_path unset" if not vs[0].strip() else "",
+    "out.dt_bins": lambda vs: (
+        ""
+        if any((p := parse_float(v)) is not None and p.is_integer() and p > 0 for v in vs)
+        else "no positive out.dt_bins (noAvg is per-probe only)"
+    ),
 }
 
 
@@ -183,6 +198,68 @@ class SheetTintMixin:
             )
         self.sh.redraw()
 
+    # ── combine-disabled warning ──────────────────────────────────────
+
+    def _combine_detail(self) -> str:
+        """Hover detail listing the reasons combining is disabled (``""`` when enabled)."""
+        reasons: list[str] = []
+        for iid, m in self._meta.items():
+            if m.get("is_metadata"):
+                continue
+            base = _base(str(m.get("path") or ""))
+            if base not in _COMBINE_ROW_WARN:
+                continue
+            vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
+            if reason := _COMBINE_ROW_WARN[base](vals):
+                reasons.append(reason)
+        return "; ".join(reasons)
+
+    def _apply_combine_tint(self) -> None:
+        """Warning fg on ``out`` rows whose shown values disable the combined output.
+
+        Each of :data:`_COMBINE_ROW_WARN`'s rows (``out.db_path``,
+        ``out.avg_db_path``, ``out.dt_bins``) gets warning fg when its live
+        cells mirror one of the :func:`tcm.processing._combine_probes` skip
+        guards — notably a full-mode sheet showing a thin YAML auto-saved in
+        simplified mode (``db_path: ~``, ``dt_bins: [0]``).  An enabled row is
+        restyled back (gray at default, normal fg otherwise); ghost cells
+        keep their own dim fg.  Rows not present → no-op (simplified mode
+        never renders them).  Log the reasons once per call at INFO.
+        """
+        row_of = self._row_map()
+        ph = getattr(self, "_ph", None)
+        warn_fg = tcm_gui.theme.TAG_COLORS["warning"]
+        reasons: list[str] = []
+        for iid, m in self._meta.items():
+            if m.get("is_metadata") or (base := _base(str(m.get("path") or ""))) not in _COMBINE_ROW_WARN:
+                continue
+            if (r := row_of.get(iid)) is None:
+                continue
+            vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
+            if reason := _COMBINE_ROW_WARN[base](vals):
+                reasons.append(reason)
+            for j in range(self._own_cols(m)):
+                if ph is not None and ph.has(r, j):
+                    continue
+                dv = self._default_for_cell(iid, m, j)
+                at_def = bool(vals[j]) and dv is not NO_DEFAULT and any2str(vals[j]) == any2str(dv)
+                self.sh.highlight_cells(
+                    row=r,
+                    column=j,
+                    fg=warn_fg
+                    if reason
+                    else (tcm_gui.theme.CELL_DEFAULT_VAL_FG if at_def else self._fg_default),
+                    redraw=False,
+                )
+        if reasons:
+            key = (tuple(reasons),)
+            if getattr(self, "_combine_log_key", None) != key:
+                self._combine_log_key = key
+                _lf.info("Combine disabled — {}", "; ".join(reasons))
+        else:
+            self._combine_log_key = None
+        self.sh.redraw()
+
     # ── defaults ──────────────────────────────────────────────────────
 
     def _default_for_cell(self, iid: Any, m: dict, col_idx: int) -> Any:
@@ -307,6 +384,8 @@ class SheetTintMixin:
             self.sh.after_idle(self._apply_metadata_dirty_label)
         if m.get("label") == "time_ranges" and not m.get("is_metadata"):
             self.sh.after_idle(self._apply_time_ranges_tint)  # broader⇄normal may flip
+        if _base(str(m.get("path") or "")) in _COMBINE_ROW_WARN:
+            self.sh.after_idle(self._apply_combine_tint)  # combine-disabled state may flip
         if (ri := self._row_map().get(iid)) is None:
             return
 
@@ -365,12 +444,12 @@ class SheetTintMixin:
         iid = self._iid_at_row(r)
 
         if iid is None:
-            _l.debug("end_edit r=%s c=%s → no iid (invalid display row)", r, c)
+            _lf.debug("end_edit r={} c={} → no iid (invalid display row)", r, c)
             return
 
         new_val = str(event.value) if event.value is not None else ""
-        _l.debug(
-            "end_edit r=%s c=%s iid=%s path=%s val=%r",
+        _lf.debug(
+            "end_edit r={} c={} iid={} path={} val={!r}",
             r,
             c,
             iid,
@@ -472,7 +551,7 @@ class SheetTintMixin:
             try:
                 cb()
             except Exception:
-                _l.exception("on_edit_end callback failed")
+                _lf.exception("on_edit_end callback failed")
         with suppress(AttributeError, TypeError, IndexError, TclError):
             r, c = self.sh.MT.text_editor.coords
             if (iid := self._iid_at_row(r)) is not None and (int_row := self._internal_row(iid)) is not None:

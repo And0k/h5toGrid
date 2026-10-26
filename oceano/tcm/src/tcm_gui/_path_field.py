@@ -95,6 +95,8 @@ class PathField(ttk.Frame):
     """
 
     _MIN_W = 50  # minimum tksheet width during hover
+    _WAIT_CURSOR = "watch"  # shown while the browse button intent is pending (no action yet)
+    _IDLE_CURSOR = "xterm"  # normal cell cursor once an action (button/edit) is available
 
     def __init__(
         self,
@@ -194,6 +196,26 @@ class PathField(ttk.Frame):
                 ("end_edit_cell", self._on_end_edit),
             ]
         )
+        # tksheet binds paste only on the dead physical ``<Control-v>`` sequence
+        # (see widgets.md / _path_field doc) — a real Ctrl+V on the canvas
+        # never fires it. Re-bind ``<<Paste>>`` (which Tk's C layer actually
+        # emits on Ctrl+V) so single-click paste opens the Entry editor and
+        # inserts the clipboard, matching the double-click path.
+        # tksheet's own paste (``paste_bindings`` -> ``ctrl_v``) only writes
+        # into a selected cell without opening an editor - on a PathField that
+        # silently overwrites the path and never commits via ``_notify``. We own
+        # paste entirely: drop the physical sequences so a real Ctrl+V no longer
+        # calls ``ctrl_v``, and route the ``<<Paste>>`` virtual event (which Tk
+        # emits on Ctrl+V on every layout, incl. via keyboard.py on non-Latin)
+        # through ``_on_paste``, which opens the Entry editor + inserts the
+        # clipboard (matching the double-click -> Ctrl+V path).
+        for _w in (self.sh.MT, self.sh.MT.RI, self.sh.MT.CH, self.sh.MT.TL):
+            for _seq in ("<Control-v>", "<Control-V>", "<Control-Lock-v>", "<Control-Lock-V>"):
+                with suppress(TclError):
+                    _w.unbind(_seq)
+        self.sh.MT.paste_enabled = False
+        self.sh.MT.event_linker["<<Paste>>"] = self._on_paste
+        self.sh.MT.bind("<<Paste>>", self._on_paste, add="+")
         # Combobox UX: Up/Down on the cell expands an attached dropdown.
         # tksheet's own Up/Down navigation is bound first and returns "break",
         # swallowing later handlers — drop it on this 1×1 cell (selection has
@@ -233,6 +255,8 @@ class PathField(ttk.Frame):
         self._ov.schedule_show = self._patched_schedule_show
         self._orig_hide = self._ov.hide
         self._ov.hide = self._patched_hide
+        self._orig_do_show = self._ov._do_show
+        self._ov._do_show = self._patched_do_show
         # Esc/close of the tksheet editor or dropdown must never leave a
         # blank field: opening either scrolls the 4096 px column into view
         # (viewport jumps left) while the shrunk layout keeps right-aligned
@@ -303,9 +327,22 @@ class PathField(ttk.Frame):
         self.sh.redraw()  # explicit render — Configure alone may not suffice
         self._scroll_to_left()  # reset viewport — was at xview_moveto(1.0) from hover
 
+    def _set_wait(self, on: bool) -> None:
+        """Clock cursor while the browse intent is pending, else the idle cell cursor."""
+        for cur in [self._WAIT_CURSOR, "wait"] if on else [self._IDLE_CURSOR]:
+            with suppress(TclError):
+                self.sh.MT.config(cursor=cur)
+                return
+
     def _patched_schedule_show(self, *a: Any, **kw: Any) -> None:
         self._switch_to_hover_shrink()
+        if not self._ov.visible:  # committed button re-anchors instantly — no wait
+            self._set_wait(True)  # no action yet — button still in the intent window
         self._orig_ss(*a, **kw)
+
+    def _patched_do_show(self) -> None:
+        self._orig_do_show()
+        self._set_wait(False)  # button drawn — browse/edit actions available
 
     def _patched_hide(self) -> None:
         # Frozen while the dropdown list is open — restoring would scroll
@@ -317,6 +354,7 @@ class PathField(ttk.Frame):
             dd_open = False
         if not dd_open:
             self._restore_default_layout()
+        self._set_wait(False)  # intent cancelled — no pending action to wait for
         self._orig_hide()
 
     def _patched_hide_editor_dropdown(self, redraw: bool = True) -> None:
@@ -580,11 +618,29 @@ class PathField(ttk.Frame):
             # left edge — re-scroll once it is open so the right-aligned tail
             # stays visible (same post-open step as ``expand_dropdown``).
             self.after_idle(self._scroll_to_right)
+            self._set_wait(False)  # tksheet editor opens — edit action available
             self._orig_hide()  # button off, layout frozen full-width
             self._pre_edit = self.get()  # baseline for the end-edit commit check
             with suppress(Exception):
                 self.sh.MT._anchor_pick_pending = None  # stale pick must not mute this edit
             return self.get()  # let tksheet open its editor + list — no Entry, no side effects
+        self._begin_entry_edit()
+        # If a printable character triggered this edit (typing path), seed
+        # the Entry with it — tksheet's own editor consumes ``event.char``
+        # as the initial text, but we vetoed it and opened our own Entry.
+        if event is not None:
+            key = getattr(event, "key", None)
+            if isinstance(key, str) and len(key) == 1:
+                ent = self._entry
+                if ent is not None:
+                    ent.delete(0, "end")
+                    ent.insert(0, key)
+                    ent.icursor("end")
+                    ent.xview_moveto(1.0)
+        return None  # veto tksheet's tk.Text editor
+
+    def _begin_entry_edit(self) -> None:
+        """Shared tail: clear placeholder, open the Entry editor, set ``_editing``."""
         self._editing = True
         with suppress(Exception):
             self.sh.MT._anchor_pick_pending = None
@@ -607,7 +663,6 @@ class PathField(ttk.Frame):
             self._editing = False
             if self._on_end_edit_cb is not None:
                 self._on_end_edit_cb()
-        return None  # veto tksheet's tk.Text editor
 
     def _is_dropdown_expand(self, event) -> bool:
         """True for a programmatic expand or a click with the pointer on the cell's dropdown arrow.
@@ -739,6 +794,38 @@ class PathField(ttk.Frame):
         if actual != self._pre_edit:
             self._pre_edit = actual
             self._notify(actual)
+
+    def _on_paste(self, event=None) -> str | None:
+        """Single-click Ctrl+V: open the Entry editor and insert the clipboard.
+
+        tksheet's own paste binding (``<<Paste>>`` → ``ctrl_v``) only pastes
+        into a *selected cell* without opening an editor, which on a PathField
+        silently overwrites the path (and never commits via ``_notify``). We
+        instead open the custom Entry (same as a double-click) and insert the
+        clipboard text at the cursor — matching the double-click → Ctrl+V
+        behavior the user already relies on; Enter commits, Esc cancels.
+        """
+        if self._editing or self._entry is not None:
+            return None  # an open editor owns paste natively
+        try:
+            if self.sh.MT.dropdown.open:
+                return None  # open dropdown list owns its own editor
+        except Exception:
+            pass
+        try:
+            raw = self.sh.MT.clipboard_get()
+        except TclError:
+            return "break"
+        text = str(raw).splitlines()[0] if raw is not None else ""
+        if not text:
+            return "break"
+        self._begin_entry_edit()
+        ent = self._entry
+        if ent is not None:
+            ent.insert("insert", text)
+            ent.icursor("end")
+            ent.xview_moveto(1.0)
+        return "break"
 
     def _notify(self, value: str) -> None:
         if self._on_commit is not None:

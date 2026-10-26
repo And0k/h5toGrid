@@ -26,6 +26,7 @@ import tcm.calibration.orientation
 from tcm._xr import calc as calc_xr
 from tcm._xr.filters import filter_local
 from tcm.incl_calc import calc
+from tcm import stage_ctx as _stage_ctx
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -112,7 +113,9 @@ def calc_velocity(
         Vabs = xr.apply_ufunc(
             calc.v_abs_from_incl,
             incl,
-            kwargs=dict(coefs=kVabs, calc_version=calc_version, kVabs_switch_to_linear=kVabs_switch_to_linear),
+            kwargs=dict(
+                coefs=kVabs, calc_version=calc_version, kVabs_switch_to_linear=kVabs_switch_to_linear
+            ),
             dask="parallelized",
         )
 
@@ -294,6 +297,7 @@ def process(
         }
 
     # 2. Filter
+    _stage_ctx.set_sublevel("filter_local")
     ds = filter_local(ds_raw, cfg_filter, ignore_absent={"h_minus_1", "g_minus_1"})
     bad_p_period = cfg_filter.get("bad_p_at_bursts_starts_period", "") if cfg_filter else ""
 
@@ -319,6 +323,7 @@ def process(
         leave=False,
         disable=not show_progress,
     )
+    _stage_ctx.set_sublevel("binning", "%d bins", len(dt_bins))
     for dt_bin in pbar:
         bin_label = f"{int(dt_bin.total_seconds())}s"
         bin_before_physical = dt_bin <= dt_min_binning_proc

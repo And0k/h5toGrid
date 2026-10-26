@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from utils import log_init
 
-from tcm import _constants, format, policy
+from tcm import _constants, format, paths, policy
 from tcm.format_loaded import mod_name
 
 lf = log_init.LoggingStyleAdapter(__name__)
@@ -79,14 +79,29 @@ def search_csv_files_recursive(
     try:
         from meta_finder.file_finder import find_device_dirs, find_raw_files_recursive, is_valid_device_dir
     except Exception as exc:  # pragma: no cover — meta_finder not installed
-        raise FileNotFoundError(f"No input files found matching {parent} (recursive: meta_finder unavailable: {exc}) from trigger={_trigger}") from exc
+        raise FileNotFoundError(
+            f"No input files found matching {parent} (recursive: meta_finder unavailable: {exc}) from trigger={_trigger}"
+        ) from exc
 
     entries: list[tuple[Path, PurePosixPath]] = []
-    if parent.is_dir() and parent.name.lower() == _constants.RAW_DIR_NAME.lower():
-        # Single _raw anchor — direct enumeration, no device_dirs fan-out
+    # If the input sits inside a ``_raw`` directory (subfolder selected by the
+    # user), scope the recursive scan to that subfolder instead of fanning out
+    # to the whole ``_raw`` (or to sibling device dirs). The enclosing ``_raw``
+    # is the anchor; entries are filtered to the selected relative prefix.
+    raw_anc = paths.find_dir_raw(parent) if parent.is_dir() else None
+    scoped: Path | None = None
+    if raw_anc is not None and raw_anc.resolve() != parent.resolve():
+        scoped = parent.resolve().relative_to(raw_anc.resolve())
+        all_entries = find_raw_files_recursive(raw_anc, ptn)
+        entries = [
+            (da, rel)
+            for da, rel in all_entries
+            if PurePosixPath(rel).parts[: len(scoped.parts)] == scoped.parts
+        ]
+    elif parent.is_dir() and parent.name.lower() == _constants.RAW_DIR_NAME.lower():
         entries = find_raw_files_recursive(parent, ptn)
     else:
-        # Parent/cruise — filtered device dirs only, no unfiltered rglob
+        # Cruise root / device parent — filtered device dirs, no unfiltered rglob
         try:
             device_dirs = find_device_dirs(parent)
         except Exception as exc:
@@ -99,7 +114,12 @@ def search_csv_files_recursive(
                     before = len(entries)
                     entries.extend(find_raw_files_recursive(raw, ptn))
                     if len(entries) == before:
-                        lf.info("Anchor {} has no files matching /{}/ — skip (trigger={})", raw, ptn.pattern, _trigger)
+                        lf.info(
+                            "Anchor {} has no files matching /{}/ — skip (trigger={})",
+                            raw,
+                            ptn.pattern,
+                            _trigger,
+                        )
                 else:
                     lf.info("Device dir {} has no _raw — skip (trigger={})", dd, _trigger)
             lf.debug(
@@ -113,7 +133,9 @@ def search_csv_files_recursive(
             raw = Path(parent) / _constants.RAW_DIR_NAME
             entries = find_raw_files_recursive(raw, ptn)
         else:
-            raise FileNotFoundError(f"No input files found matching {parent} (recursive, no device dirs) from trigger={_trigger}")
+            raise FileNotFoundError(
+                f"No input files found matching {parent} (recursive, no device dirs) from trigger={_trigger}"
+            )
     # Gate H5/NC by effective policy (meta_finder may still return them).
     allowed = policy.effective_data_exts()
     # Keep only allowed data extensions; archives already filtered to text members.
@@ -140,7 +162,9 @@ def search_csv_files_recursive(
             lf.debug("Skipping %s — probe_from_name failed for %s", composite, rel.name)
 
     if not raw_files:
-        raise FileNotFoundError(f"No input files found matching {parent} (no probe identity) from trigger={_trigger}")
+        raise FileNotFoundError(
+            f"No input files found matching {parent} (no probe identity) from trigger={_trigger}"
+        )
 
     # Group by identity; per-file pairing via canonical stem (mod_name normalization)
     by_identity: dict[tuple[str, int], list[Path]] = defaultdict(list)

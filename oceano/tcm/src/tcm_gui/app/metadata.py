@@ -4,12 +4,12 @@ Device metadata I/O (``_load_device_meta``/``_write_metadata``) + allowed-dir co
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 from contextlib import suppress
 from pathlib import Path
 from tcm import format, paths
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class AppMetadataMixin:
@@ -139,7 +139,7 @@ class AppMetadataMixin:
                 try:
                     existing = io_info_files.read_metadata_file(info_path)
                 except Exception:
-                    lf.warning("Failed to read %s — will overwrite", info_path, exc_info=True)
+                    _lf.warning("Failed to read {} — will overwrite", info_path, exc_info=True)
             if existing:
                 merged = _merge_device_metadata(existing, group_content)
                 # Forced-dirty overwrite: user edits win over existing file values
@@ -152,7 +152,7 @@ class AppMetadataMixin:
             else:
                 merged = group_content
             io_info_files.write_metadata_file(device_dir, info_path, merged)
-            lf.info("Wrote metadata for %s to %s", ", ".join(group_content), info_path)
+            _lf.info("Wrote metadata for {} to {}", ", ".join(group_content), info_path)
             for cs in self._pages.values():
                 # Only mark clean for stems that contributed to this group
                 try:
@@ -173,7 +173,7 @@ class AppMetadataMixin:
                 except Exception:
                     pass
         except Exception:
-            lf.exception("Failed to write metadata to %s", device_dir)
+            _lf.exception("Failed to write metadata to {}", device_dir)
 
     def _resolve_write_target(self, browsed: Path | None, anchors: list[Path], p_str: str, cs) -> Path | None:
         """Device dir a page writes to — the browsed file's parent, else the page's ``_raw`` anchor.
@@ -199,7 +199,11 @@ class AppMetadataMixin:
                 if p_str
                 else None
             )
-        return anchor.parent if anchor is not None and anchor.name.lower() == "_raw" else self._load_device_meta()[1]
+        return (
+            anchor.parent
+            if anchor is not None and anchor.name.lower() == "_raw"
+            else self._load_device_meta()[1]
+        )
 
     def _write_metadata(self) -> None:
         """Write edited ``metadata`` rows back to ``info_devices.yaml``.
@@ -233,7 +237,7 @@ class AppMetadataMixin:
             except Exception:
                 anchors = []
         if browsed is not None and anchors and len(anchors) > 1:
-            lf.debug("Browsed info file overrides multi-anchor parent — single write to {}", browsed)
+            _lf.debug("Browsed info file overrides multi-anchor parent — single write to {}", browsed)
         from meta_finder.config import DEVICES_FILE_NAME_YAML as _Y
 
         # Group dirty pages by device dir; dedup by actual VALUES so synced tabs

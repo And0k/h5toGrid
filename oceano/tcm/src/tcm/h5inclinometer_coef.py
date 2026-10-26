@@ -23,6 +23,7 @@ import utils.log_init
 
 lf = utils.log_init.my_logging(__name__)
 
+
 def h5savecoef(h5file_dest, path, coef):
     """
 
@@ -305,7 +306,8 @@ def h5copy_coef(
     b_ok = True
     if dict_matrices:
         with (
-            h5py.File(h5file_dest, "r") if isinstance(h5file_dest, (str, PurePath))
+            h5py.File(h5file_dest, "r")
+            if isinstance(h5file_dest, (str, PurePath))
             else nullcontext(h5file_dest)
         ) as h5dest:
             # with FakeContextIfOpen(lambda f: h5py.File(f, "r"), h5file_dest) as h5dest:
@@ -400,7 +402,7 @@ def dict_matrices_for_h5(coefs=None, tbl=None, channels=None, msg="Saving coeffi
     if tbl:
         # Coping probe number to coefficient to can manually check when copy manually
 
-        if (i_search := re.search(r"\d*$", tbl)):
+        if i_search := re.search(r"\d*$", tbl):
             try:
                 dict_matrices["//coef//i"] = int(i_search.group(0))
             except Exception:
@@ -430,7 +432,9 @@ def h5copy_coef_to_db(db, **kwards):
     is_db_a_pandas_store = not isinstance(db, h5py.File)  # so it is isinstance(db, pd.HDFStore)
     if is_db_a_pandas_store:  # is_db_a_pandas_store:
         db.close()
-    table_written = h5inclinometer_coef.h5copy_coef(None, db.filename if is_db_a_pandas_store else db, **kwards)
+    table_written = h5inclinometer_coef.h5copy_coef(
+        None, db.filename if is_db_a_pandas_store else db, **kwards
+    )
     if is_db_a_pandas_store:
         db.open()
     return table_written

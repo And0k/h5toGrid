@@ -25,7 +25,12 @@ handlers:
   console:
     class: logging.StreamHandler
     formatter: colorlog
-    stream: ext://sys.stdout
+    # `sys.__stdout__`, never `sys.stdout`: the latter is the *live* attribute, and a host that
+    # replaces it (marimo's cell-bound `ThreadSafeStdout`, debugpy, PyInstaller) hands every log
+    # record a stream that raises outside its own cell — the write fails, `handleError` prints to
+    # the same broken stream, and the second failure escapes into whatever callback logged.
+    # `__stdout__` is the interpreter's own file object and cannot be swapped out from under us.
+    stream: ext://sys.__stdout__
     level: INFO
     filters: [stage_ctx]
 

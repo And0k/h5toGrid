@@ -4,7 +4,7 @@
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 import traceback
 import tkinter as tk
 from queue import Empty
@@ -21,7 +21,7 @@ from ..const import (
 )
 from ..log_bridge import drain
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 # Worker→GUI result dispatch — static map, not a per-tick rebuilt dict (O5).
 # Holder classes own the named methods; instance binding happens at call via
@@ -110,7 +110,11 @@ class AppEngineMixin:
 
     def _poll_logs(self) -> None:
         self._log.config(state="normal")
-        if drain(self.rt.log_queue, self._log, self._allowed_dir()) and self._log_autoscroll:
+        _on_rec = self._stage_tree.observe if getattr(self, "_stage_tree", None) is not None else None
+        if (
+            drain(self.rt.log_queue, self._log, self._allowed_dir(), on_record=_on_rec)
+            and self._log_autoscroll
+        ):
             self._log.see("end")
         self._log.config(state="disabled")
 
@@ -195,6 +199,8 @@ class AppEngineMixin:
             # text; _poll_progress must not clobber it on the next 300 ms tick.
             if cur < tot and not self._error_active:
                 self._prog_stage_text.config(text=self._translate_desc(desc) or "")
+            if getattr(self, "_stage_tree", None) is not None:
+                self._stage_tree.set_live_progress(self._translate_desc(desc), cur, tot)
             # Delayed show avoids flashing the row for very short operations.
             if not self._stage_hovering and not self._stage_shown and self._prog_show_job is None:
                 self._prog_show_job = self.root.after(400, self._show_prog_stage)
@@ -267,13 +273,13 @@ class AppEngineMixin:
         """Tkinter callback exception → logging → ``_log`` (and console/file handlers).
 
         Tkinter passes the already-caught ``(exc, val, tb)`` — we are NOT inside
-        an active exception, so ``lf.exception`` (implicit ``sys.exc_info()``)
+        an active exception, so ``_lf.exception`` (implicit ``sys.exc_info()``)
         would lose the traceback: embed it in the message instead.
         Also surfaces in the GUI log panel via ``_surface_error`` so every
         Tk callback failure is visible to the user without needing the console.
         """
         msg = "".join(traceback.format_exception(exc, val, tb))
-        lf.error("Exception in Tkinter callback\n%s", msg)
+        _lf.error("Exception in Tkinter callback\n{}", msg)
         # Mirror to GUI log + status tip — general, no per-call try/except needed.
         try:
             self._surface_error(val, _S.get("error.run", "Run: {p}"))

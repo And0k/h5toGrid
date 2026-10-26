@@ -1,0 +1,130 @@
+"""Combine-disabled warning fg on the config sheet's ``out`` rows.
+
+Regresses full mode showing thin YAMLs auto-saved in simplified mode without
+any signal that combined output (``.proc.nc`` / combined TSV) is disabled —
+``out.db_path`` / ``out.avg_db_path`` / ``out.dt_bins`` rows must tint with
+the shared ``sheet_warning`` fg while the live values mirror one of the
+:func:`tcm.processing._combine_probes` skip guards.
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+
+import tcm_gui.sheet as sheet_mod
+from tcm_gui import theme
+from tcm_gui.sheet import ConfigSheet
+
+
+class _EmitLog(logging.Handler):
+    """Rendered-record capture at emit time.
+
+    ``LoggingStyleAdapter`` logs a SHARED ``Message`` singleton — every later
+    call on the same adapter rewrites ``fmt``/``args`` of already-emitted
+    records, so deferred readers (pytest caplog) see only the last message.
+    Rendering in ``emit`` freezes the record's own content.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=0)
+        self.texts: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        # Message holds loguru-{} fmt/args; plain records render %-style
+        self.texts.append(
+            record.msg.fmt.format(*record.msg.args) if hasattr(record.msg, "fmt") else record.getMessage()
+        )
+
+
+@pytest.fixture
+def tint_log() -> list[str]:
+    """Rendered ``tcm_gui.sheet.tint`` log texts for the current test."""
+    lg = logging.getLogger("tcm_gui.sheet.tint")
+    handler = _EmitLog()
+    old = lg.level
+    lg.addHandler(handler)
+    lg.setLevel(logging.DEBUG)
+    yield handler.texts
+    lg.removeHandler(handler)
+    lg.setLevel(old)
+
+
+_DB, _AVG, _BINS = "out.db_path", "out.avg_db_path", "out.dt_bins"
+_META = {
+    "db": {"path": _DB, "type": "scalar"},
+    "avg": {"path": _AVG, "type": "scalar"},
+    "bins": {"path": _BINS, "max_col": 2},
+}
+_ROWS = {"db": 3, "avg": 4, "bins": 5}
+
+
+def _sheet(values: dict[str, tuple[Any, ...]]) -> ConfigSheet:
+    """Headless ConfigSheet stub with the three ``out`` rows and their cell strings."""
+    with patch.object(sheet_mod, "Sheet"):
+        cs = ConfigSheet.__new__(ConfigSheet)
+    cs.sh = MagicMock()
+    cs._meta = dict(_META)
+    cs._int_row_of = dict(_ROWS)  # cached row map — _row_map() returns it verbatim
+    cs.sh.item.side_effect = lambda iid: {"values": values[iid]}
+    cs._nv = 6
+    cs._fg_default = "#000000"
+    return cs
+
+
+def _fg_calls(cs) -> dict[tuple[int, int], str]:
+    """row,col → fg of every highlight_cells call made by the tint application."""
+    return {
+        (kw["row"], kw["column"]): kw["fg"] for kw in (c.kwargs for c in cs.sh.highlight_cells.call_args_list)
+    }
+
+
+class TestApplyCombineTint:
+    """Warning on combine-disabling values; back to default/gray when enabled."""
+
+    def test_all_disabled_warns_and_logs(self, tint_log):
+        """Simplified-mode carry-over (db unset, dt_bins [0]) tints all three rows."""
+        cs = _sheet({"db": ("",), "avg": ("",), "bins": ("0", "")})
+        cs._apply_combine_tint()
+
+        calls = _fg_calls(cs)
+        assert calls == {
+            (3, 0): theme.TAG_COLORS["warning"],
+            (4, 0): theme.TAG_COLORS["warning"],
+            (5, 0): theme.TAG_COLORS["warning"],
+            (5, 1): theme.TAG_COLORS["warning"],
+        }, f"all three rows must tint with warning fg, got {calls!r}"
+        logged = [t for t in tint_log if "Combine disabled" in t]
+        assert any("out.db_path unset" in t and "no positive out.dt_bins" in t for t in logged), (
+            f"every disable reason must reach the log once per tint, got {logged!r}"
+        )
+
+    def test_enabled_rows_repainted_defaults(self):
+        """Enabled values never warn; at-default cells keep (or regain) gray."""
+        cs = _sheet({"db": ("D:/x.proc.nc",), "avg": ("D:/x.proc_Avg.nc",), "bins": ("0", "600")})
+        cs._apply_combine_tint()
+
+        calls = _fg_calls(cs)
+        assert all(fg != theme.TAG_COLORS["warning"] for fg in calls.values()), (
+            f"enabled rows must carry no warning fg, got {calls!r}"
+        )
+        # db/avg have empty-string dataclass defaults but non-empty values → normal fg
+        assert calls[(3, 0)] == cs._fg_default and calls[(4, 0)] == cs._fg_default, (
+            f"enabled non-default cells restore normal fg, got {calls!r}"
+        )
+        # dt_bins col 0 ("0") equals the dataclass default list head → gray
+        assert calls[(5, 0)] == theme.CELL_DEFAULT_VAL_FG, (
+            f"enabled at-default dt_bins cell returns to gray, got {calls!r}"
+        )
+
+    def test_rows_absent_noop(self):
+        """Sheet without the ``out`` section (simplified mode) does nothing."""
+        cs = _sheet({})
+        cs._meta = {}
+        cs._int_row_of = {}
+        cs._apply_combine_tint()
+
+        assert not cs.sh.highlight_cells.called, "absent rows must not produce highlight calls"

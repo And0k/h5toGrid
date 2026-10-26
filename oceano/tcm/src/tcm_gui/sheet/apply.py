@@ -4,12 +4,12 @@ Instant-apply trigger boxes: read/pending state, checkbox rendering, clear/write
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any, Final
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 _INSTANT_KINDS: Final[tuple[str, ...]] = ("g0xyz", "coordinates", "azimuth_add")  # one box per trigger row
 
@@ -94,7 +94,7 @@ class SheetApplyMixin:
     def _set_apply_box(self, kind: str, iid: Any, col: int, state: str) -> None:
         """(Re)create checkbox: ready → enabled ☐, else disabled (☑ if empty).
 
-        *state* is ``empty`` | ``incomplete`` | ``ready``. Only a complete,
+        :param state: ``empty`` | ``incomplete`` | ``ready``. Only a complete,
         numeric trigger enables the box — partial input stays disabled instead
         of erroring on click.
         """
@@ -113,7 +113,7 @@ class SheetApplyMixin:
                 redraw=False,
             )
         except Exception:
-            _l.debug("apply box create failed", exc_info=True)
+            _lf.debug("apply box create failed", exc_info=True)
             return
         self._apply_boxes[kind] = {"iid": iid, "col": col, "pending": pending, "state": state}
 

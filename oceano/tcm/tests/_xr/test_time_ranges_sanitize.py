@@ -1,6 +1,6 @@
 """Tests for inverted time_ranges fallback — sanitize, mask primitive, fail-fast guard.
 
-Covers: utils_time_corr.sanitize_time_ranges (drop start > end pairs, keep open
+Covers: utils_time_corr.drop_inverted_pairs (drop start > end pairs, keep open
 bounds, multi-pair partial, odd-length padding), make_range_mask inverted-pair
 primitive (all-False — the reason the fallback exists), and run_processing
 raising FileNotFoundError on None / 0-row data (never reported as ok).
@@ -13,7 +13,7 @@ import pytest
 import xarray as xr
 
 from tcm import utils_time_corr
-from tcm.utils_time_corr import make_range_mask, sanitize_time_ranges
+from tcm.utils_time_corr import make_range_mask, drop_inverted_pairs
 
 
 class TestSanitizeTimeRanges:
@@ -67,14 +67,14 @@ class TestSanitizeTimeRanges:
         ],
     )
     def test_sanitize(self, ranges, exp_valid, exp_dropped, case):
-        """sanitize_time_ranges splits valid vs inverted pairs without mutating input."""
-        valid, dropped = sanitize_time_ranges(ranges)
+        """drop_inverted_pairs splits valid vs inverted pairs without mutating input."""
+        valid, dropped = drop_inverted_pairs(ranges)
         assert valid == exp_valid, f"{case}: valid mismatch — {valid=!r}, {exp_valid=!r}"
         assert dropped == exp_dropped, f"{case}: dropped mismatch — {dropped=!r}, {exp_dropped=!r}"
 
     def test_equal_bounds_kept(self):
         """Zero-width pair (start == end) is not inverted — downstream decides."""
-        valid, dropped = sanitize_time_ranges(["2000-01-01T00:07:06", "2000-01-01T00:07:06"])
+        valid, dropped = drop_inverted_pairs(["2000-01-01T00:07:06", "2000-01-01T00:07:06"])
         assert dropped == [], f"equal bounds must not drop — {dropped=!r}"
         assert valid == ["2000-01-01T00:07:06", "2000-01-01T00:07:06"], f"kept as-is — {valid=!r}"
 

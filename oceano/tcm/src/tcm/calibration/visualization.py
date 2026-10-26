@@ -5,6 +5,7 @@ All matplotlib code is isolated here so that core math modules
 (:mod:`tcm.calibration.calibrate`, :mod:`tcm.calibration.spatial_binning`)
 stay dependency-free.
 """
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -29,20 +30,22 @@ except ImportError:
     MATPLOTLIB_AVAILABLE = False
 else:
     from tcm.calibration.vis_coverage import render_spherical_voronoi
-    matplotlib.rcParams['axes.linewidth'] = 1.5
-    matplotlib.rcParams['figure.figsize'] = (16, 7)
+
+    matplotlib.rcParams["axes.linewidth"] = 1.5
+    matplotlib.rcParams["figure.figsize"] = (16, 7)
     try:
-        matplotlib.use('Qt5Agg')
+        matplotlib.use("Qt5Agg")
     except ImportError:
         pass
     matplotlib.interactive(True)
-    plt.style.use('bmh')
+    plt.style.use("bmh")
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
 # --------------------------------------------------------------------------- #
 # 3-D ellipsoid rendering
 # --------------------------------------------------------------------------- #
+
 
 def plot_ellipsoid(
     center: np.ndarray,
@@ -82,7 +85,7 @@ def plot_ellipsoid(
     make_ax = ax is None
     if make_ax:
         fig = plt.figure()
-        ax = fig.add_subplot(111, projection='3d')
+        ax = fig.add_subplot(111, projection="3d")
 
     u = np.linspace(0.0, 2.0 * np.pi, n_u)
     v = np.linspace(0.0, np.pi, n_v)
@@ -113,6 +116,7 @@ def plot_ellipsoid(
 # Connected 3-D axes (sync camera rotation between two panels)
 # --------------------------------------------------------------------------- #
 
+
 def axes_connect_on_move(
     ax1: matplotlib.axes.Axes,
     ax2: matplotlib.axes.Axes,
@@ -132,7 +136,7 @@ def axes_connect_on_move(
             return
         canvas.draw_idle()
 
-    return canvas.mpl_connect('motion_notify_event', on_move)
+    return canvas.mpl_connect("motion_notify_event", on_move)
 
 
 def _add_cbar(fig, ax, mappable):
@@ -152,6 +156,7 @@ def _add_cbar(fig, ax, mappable):
 # --------------------------------------------------------------------------- #
 # Calibration result — 3-D source / calibrated panels
 # --------------------------------------------------------------------------- #
+
 
 def calibrate_plot(
     raw3d: np.ndarray,
@@ -231,62 +236,88 @@ def calibrate_plot(
     # DRY: signed residuals + TwoSlopeNorm via vis_common
     calibrated = gain @ (raw3d - bias)
     raw_c, cal_c, raw_n, cal_n, cmap_name = residual_colors(
-        raw3d, calibrated, reference_magnitude=field_magnitude,
+        raw3d,
+        calibrated,
+        reference_magnitude=field_magnitude,
     )
 
     if projection == "mollweide":
         # ── Left panel: raw data (normalized to unit vectors) ───────────
         raw_unit = raw3d / np.maximum(np.linalg.norm(raw3d, axis=0), 1e-30)
         sc1 = ax1.scatter(
-            *to_lonlat(raw_unit), c=raw_c, norm=raw_n, cmap=cmap_name,
-            marker='.', s=marker_size, alpha=0.7, edgecolors="none",
+            *to_lonlat(raw_unit),
+            c=raw_c,
+            norm=raw_n,
+            cmap=cmap_name,
+            marker=".",
+            s=marker_size,
+            alpha=0.7,
+            edgecolors="none",
         )
         _add_cbar(fig, ax1, sc1)
-        ax1.set_title('Source (mean(‖r‖) − ‖r‖)')
+        ax1.set_title("Source (mean(‖r‖) − ‖r‖)")
 
         if raw3d_other is not None:
             other_unit = raw3d_other / np.maximum(np.linalg.norm(raw3d_other, axis=0), 1e-30)
             ax1.scatter(
-                *to_lonlat(other_unit), c=raw3d_other_color, s=4, marker='.',
-                alpha=0.5, edgecolors="none",
+                *to_lonlat(other_unit),
+                c=raw3d_other_color,
+                s=4,
+                marker=".",
+                alpha=0.5,
+                edgecolors="none",
             )
 
         # ── Right panel: calibrated data ────────────────────────────────
         sc2 = ax2.scatter(
-            *to_lonlat(calibrated / field_magnitude), c=cal_c, norm=cal_n, cmap=cmap_name,
-            marker='.', s=marker_size, alpha=0.7, edgecolors="none",
+            *to_lonlat(calibrated / field_magnitude),
+            c=cal_c,
+            norm=cal_n,
+            cmap=cmap_name,
+            marker=".",
+            s=marker_size,
+            alpha=0.7,
+            edgecolors="none",
         )
         _add_cbar(fig, ax2, sc2)
-        ax2.set_title(f'Calibrated ({field_magnitude} − ‖cal‖)')
+        ax2.set_title(f"Calibrated ({field_magnitude} − ‖cal‖)")
 
     else:  # sphere (3D)
         # ── Left panel: source + ellipsoid fit ───────────────────────────
-        ax1.set_title('Source (mean(‖r‖) − ‖r‖)')
-        sc1 = ax1.scatter(*raw3d, c=raw_c, norm=raw_n, cmap=cmap_name, marker='.', s=marker_size)
+        ax1.set_title("Source (mean(‖r‖) − ‖r‖)")
+        sc1 = ax1.scatter(*raw3d, c=raw_c, norm=raw_n, cmap=cmap_name, marker=".", s=marker_size)
         _add_cbar(fig, ax1, sc1)
 
         if raw3d_other is not None:
-            ax1.scatter(*raw3d_other, c=raw3d_other_color, s=4, marker='.')
+            ax1.scatter(*raw3d_other, c=raw3d_other_color, s=4, marker=".")
 
         # Draw fitted ellipsoid (semi-axes = field_magnitude * singular values)
         try:
             U, s, rotation = np.linalg.svd(np.linalg.inv(gain))
             plot_ellipsoid(
-                bias.flatten(), field_magnitude * s, rotation,
-                ax=ax1, plot_axes=True, cage_color='r', cage_alpha=0.1,
+                bias.flatten(),
+                field_magnitude * s,
+                rotation,
+                ax=ax1,
+                plot_axes=True,
+                cage_color="r",
+                cage_alpha=0.1,
             )
         except np.linalg.LinAlgError:
             lf.debug("Singular gain matrix — cannot plot ellipsoid")
 
         # ── Right panel: calibrated on sphere of radius field_magnitude ─
-        ax2.set_title(f'Calibrated ({field_magnitude} − ‖cal‖)')
-        sc2 = ax2.scatter(*calibrated, c=cal_c, norm=cal_n, cmap=cmap_name, marker='.', s=marker_size)
+        ax2.set_title(f"Calibrated ({field_magnitude} − ‖cal‖)")
+        sc2 = ax2.scatter(*calibrated, c=cal_c, norm=cal_n, cmap=cmap_name, marker=".", s=marker_size)
         _add_cbar(fig, ax2, sc2)
 
         # Reference sphere of radius field_magnitude
         plot_ellipsoid(
-            np.zeros(3), field_magnitude * np.ones(3), np.eye(3),
-            ax=ax2, plot_axes=True,
+            np.zeros(3),
+            field_magnitude * np.ones(3),
+            np.eye(3),
+            ax=ax2,
+            plot_axes=True,
         )
 
         axes_connect_on_move(ax1, ax2)
@@ -297,6 +328,7 @@ def calibrate_plot(
 # --------------------------------------------------------------------------- #
 # Coverage visualisation (delegates to vis_coverage.py for surface patches)
 # --------------------------------------------------------------------------- #
+
 
 def coverage_heatmap(
     directions: np.ndarray,
@@ -358,8 +390,13 @@ def coverage_heatmap(
     d_norm = LogNorm(vmin=max(finite.min(), 1e-10), vmax=finite.max()) if finite.size else None
 
     render_spherical_voronoi(
-        directions, density_plot, projection=projection, cmap="viridis",
-        edgecolor="none", norm=d_norm, ax=ax_cov,
+        directions,
+        density_plot,
+        projection=projection,
+        cmap="viridis",
+        edgecolor="none",
+        norm=d_norm,
+        ax=ax_cov,
     )
 
     if sample_directions is not None:
@@ -383,8 +420,13 @@ def coverage_heatmap(
             z_norm = TwoSlopeNorm(vmin=-z_emax, vcenter=0, vmax=z_emax)
 
         render_spherical_voronoi(
-            directions, z_plot, projection=projection, cmap="RdBu_r",
-            edgecolor="none", norm=z_norm, ax=ax_unc,
+            directions,
+            z_plot,
+            projection=projection,
+            cmap="RdBu_r",
+            edgecolor="none",
+            norm=z_norm,
+            ax=ax_unc,
         )
         ax_unc.set_title("Uncertainty (systematic z-score)")
         if z_norm is not None:
@@ -398,6 +440,7 @@ def coverage_heatmap(
 # --------------------------------------------------------------------------- #
 # Channel despiking diagnostics
 # --------------------------------------------------------------------------- #
+
 
 def plot_despiked_channels(
     time_index: np.ndarray,
@@ -444,20 +487,18 @@ def plot_despiked_channels(
         for ax in axes_list:
             ax.clear()
 
-    for i, (label, color_source, color_kept) in enumerate(
-        zip(labels, ['r', 'c', 'm'], ['g', 'b', 'k'])
-    ):
+    for i, (label, color_source, color_kept) in enumerate(zip(labels, ["r", "c", "m"], ["g", "b", "k"])):
         ax = axes_list[i]
-        ax.set_title(f'despike({label})')
-        ax.plot(time_index, data_3d[i], color=color_source, alpha=0.4, label='source', linewidth=0.5)
+        ax.set_title(f"despike({label})")
+        ax.plot(time_index, data_3d[i], color=color_source, alpha=0.4, label="source", linewidth=0.5)
         kept = np.ma.masked_where(~mask_good, data_3d[i].copy())
-        ax.plot(time_index, kept, color=color_kept, alpha=0.7, label='kept', linewidth=0.5)
-        ax.legend(prop={'size': 10}, loc='upper right')
+        ax.plot(time_index, kept, color=color_kept, alpha=0.7, label="kept", linewidth=0.5)
+        ax.legend(prop={"size": 10}, loc="upper right")
         axes.append(ax)
 
         if fig_save_prefix:
             try:
-                fig.savefig(f'{fig_save_prefix}despike({label}).png', dpi=300, bbox_inches="tight")
+                fig.savefig(f"{fig_save_prefix}despike({label}).png", dpi=300, bbox_inches="tight")
             except Exception as e:
                 lf.warning("Cannot save fig: {}", init.standard_error_info(e))
 

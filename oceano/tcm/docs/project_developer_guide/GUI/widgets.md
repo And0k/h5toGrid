@@ -124,9 +124,9 @@ tksheet mechanism for custom editor implementations.
 ### Edit lifecycle
 
 ```
-_double-click / keypress_
-  → tksheet fires begin_edit_cell
-  → _on_begin_edit:
+_double-click / keypress / Ctrl+V (single click)_.
+  → tksheet fires begin_edit_cell (typing/Return/F2/click) or _on_paste (Ctrl+V)
+  → _on_begin_edit / _begin_entry_edit:
       _is_dropdown_expand?       # click + pointer in arrow band + dropdown kwargs
         → return get()           # YIELD: tksheet opens its editor + list, no Entry
       _editing = True
@@ -135,6 +135,11 @@ _double-click / keypress_
       _on_begin_edit_cb()         # coef_sheet: cancel hide, hide btn, expand field
       _open_entry()               # ttk.Entry fills PathField frame
       return None                 # VETO tksheet's tk.Text editor
+
+  Ctrl+V path: _on_paste unbinds tksheet's own paste (paste_bindings) and
+  routes <<Paste>> here - opens the Entry and inserts the clipboard at the
+  cursor; the underlying cell stays untouched until commit. tksheet's paste
+  would otherwise silently overwrite the path and never _notify (no rescan).
 
 _Enter_ → _commit_entry:
       read Entry value

@@ -267,7 +267,11 @@ def tick(stage_name: str = "") -> None:
         if idx == n_active:
             _lf.debug(
                 "tick 100%%: idx=%d/%d, base=%d, total=%d → overall=%d",
-                idx, n_active, base, total, base + frac,
+                idx,
+                n_active,
+                base,
+                total,
+                base + frac,
             )
 
 
@@ -311,11 +315,7 @@ def _build_prefix() -> str:
         parts.append(f"{pi}.{ci}/{np_}.{nc}" if nc > 1 else f"{pi}/{np_}")
     sn, sname = _cv_stage_num.get(), _cv_stage_name.get()
     if sname:
-        na = _cv_n_active.get()
-        idx = _cv_tick_idx.get()
-        if sn and na:
-            parts.append(f"stage {idx}/{na} {sname}")
-        elif sn:
+        if sn:
             parts.append(f"stage {sn} {sname}")
         else:
             parts.append(sname)

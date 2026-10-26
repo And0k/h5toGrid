@@ -632,7 +632,12 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             # GuiTqdm ticks don't re-run the last config's finished bank cell.
             progress_bridge.set_cfg(None)
             stage_ctx.set_stage(0, Stage.COMBINE, "Combining %d probes", len(distinct_pcids))
-            _combine_probes(distinct_pcids, last_cfg)
+            # Logged + swallowed (burst-write precedent): a combine crash must
+            # not erase the run summary — per-probe data is already persisted.
+            try:
+                _combine_probes(distinct_pcids, last_cfg)
+            except Exception:
+                lf.exception("Combine failed")
 
     lf.debug(
         "Run stats: cfgs_existed={}, cfgs_to_run={}, processed={}, failed={}, distinct={}, last_cfg={}",
@@ -1273,38 +1278,50 @@ def _combine_probes(pcids: list[str], cfg: dict) -> None:
     cfg_out = cfg["out"]
     _noavg_path, avg_path, combined_path = _output_nc_paths(cfg_out)
     if not combined_path:
+        lf.info("Combine skipped — out.db_path not configured")
+        return
+    # noAvg (bin 0) is per-probe only — combine needs ≥1 positive bin
+    if not (dt_bins := [dt for dt in _dt_bins(cfg_out) if dt > timedelta(0)]):
+        lf.info("Combine skipped — no positive out.dt_bins (noAvg is per-probe only)")
+        return
+    if not (avg_path and avg_path.exists()):
+        lf.info(
+            "Combine skipped — avg file {} not found",
+            avg_path.name if avg_path else "(out.avg_db_path unset)",
+        )
         return
 
     text_path = cfg_out.get("text_path")
     text_columns = cfg_out.get("text_columns") or []
-    dt_bins = _dt_bins(cfg_out)
     joined = ",".join(pcids)
     probe_type = pcids[0][0] if pcids else "i"
     if any(p[0] != probe_type for p in pcids):
         lf.debug("Combined probes have mixed types — using type '{}' from first pcid", probe_type)
 
-    # Combine binned groups from proc_Avg.nc → proc.nc
-    # (noAvg is not combined — per-probe only)
-    if avg_path and avg_path.exists():
-        storage.ensure_dim_scales(avg_path)
-        for dt_bin in dt_bins:
-            bin_s = int(dt_bin.total_seconds())
-            if bin_s <= 0:
-                continue
-            combined_group = f"/{probe_type}_bin{bin_s}s/"
-            _merge_groups_to_combined(
-                avg_path, pcids, combined_group, f"bin{bin_s}s", bin_s=bin_s, combined_nc_path=combined_path
-            )
+    lf.info("Combine {} probes → {}", len(pcids), combined_path.name)
+    # Combine binned groups from proc_Avg.nc → proc.nc; combined TSVs are
+    # exported below from the freshly merged groups (never from a stale file).
+    storage.ensure_dim_scales(avg_path)
+    n_merged = 0
+    for dt_bin in dt_bins:
+        bin_s = int(dt_bin.total_seconds())
+        n_merged += _merge_groups_to_combined(
+            avg_path,
+            pcids,
+            f"/{probe_type}_bin{bin_s}s/",
+            f"bin{bin_s}s",
+            bin_s=bin_s,
+            combined_nc_path=combined_path,
+        )
 
     # Combined TSV (for each binned result only — no noAvg combined TSV)
-    if text_path and combined_path:
+    n_tsv = 0
+    if text_path:
         dt_min_save = _dt_min_save(cfg_out)
         for dt_bin in dt_bins:
             if dt_bin < dt_min_save:
                 continue
             bin_s = int(dt_bin.total_seconds())
-            if bin_s <= 0:
-                continue
             combined_group = f"/{probe_type}_bin{bin_s}s/"
             try:
                 ds_combined = xr.open_dataset(
@@ -1328,6 +1345,14 @@ def _combine_probes(pcids: list[str], cfg: dict) -> None:
             )
             lf.info("Saved combined TSV {} to {}", joined, csv_out.name)
             ds_combined.close()
+            n_tsv += 1
+
+    lf.info(
+        "Combine complete: {} bin group(s) merged, {} combined TSV → {}",
+        n_merged,
+        n_tsv,
+        combined_path.name,
+    )
 
 
 def _combined_group_is_current(
@@ -1419,12 +1444,14 @@ def _merge_groups_to_combined(
     *,
     bin_s: int = 0,
     combined_nc_path: Path | None = None,
-) -> None:
+) -> bool:
     """Read per-probe groups from *nc_path*, merge with probe dimension, write combined group.
 
     *combined_nc_path* (default: same as *nc_path*) is where the combined
     group is written — allows per-probe data to live in a different file
     (e.g. ``.proc_Avg.nc``) from the combined output (``.proc.nc``).
+    Returns ``True`` when the combined group was (re)written, ``False`` when
+    it was already current or fewer than 2 per-probe groups were found.
     """
 
     combined_grp = combined_group.strip("/")
@@ -1435,7 +1462,7 @@ def _merge_groups_to_combined(
     # fail the h5netcdf readability test → rewrite.
     if _combined_group_is_current(out_path, nc_path, combined_grp, pcids, bin_s):
         lf.debug("Combined group {} is current — skipping", combined_grp)
-        return
+        return False
 
     groups_to_merge = []
     for pcid in pcids:
@@ -1450,7 +1477,8 @@ def _merge_groups_to_combined(
     if len(groups_to_merge) < 2:
         for ds in groups_to_merge:
             ds.close()
-        return
+        lf.debug("Combine {}: {} group(s) found — need ≥2, nothing merged", label, len(groups_to_merge))
+        return False
 
     combined = xr.concat(groups_to_merge, dim="probe", join="outer")
     for ds in groups_to_merge:
@@ -1466,6 +1494,7 @@ def _merge_groups_to_combined(
     enc = {**tcm._xr.nc_utils.force_epoch(combined), **tcm._xr.nc_utils.compression_encoding(combined)}
     combined.to_netcdf(out_path, group=combined_grp, mode="a", engine=_constants.nc_engine, encoding=enc)
     lf.info("Combined {} to {} (probe dim with {} probes)", label, out_path.name, len(groups_to_merge))
+    return True
 
 
 # ---------------------------------------------------------------------------

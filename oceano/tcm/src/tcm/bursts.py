@@ -16,7 +16,7 @@ from typing import Any
 from omegaconf import OmegaConf
 from utils import log_init
 
-from tcm import _constants, format
+from tcm import format
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -43,9 +43,7 @@ def _extract_burst(dir_archive: Path, rel: PurePosixPath, avg: Any) -> tuple[Any
     return None
 
 
-def _resolve_burst_path(
-    path_str: str, dir_raw: Path
-) -> tuple[Path, PurePosixPath] | None:
+def _resolve_burst_path(path_str: str, dir_raw: Path) -> tuple[Path, PurePosixPath] | None:
     """Resolve ``input.path`` (loose or archive composite) to ``(dir_archive, rel)``."""
     from tcm.search import is_archive_composite, split_archive_path
 
@@ -77,7 +75,11 @@ def collect_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) -> dict
     lf.debug("Burst GET: scanning {} stems", len(collected))
     for stem, _, cfg_dc in collected:
         try:
-            cfg = OmegaConf.to_container(cfg_dc, resolve=True) if OmegaConf.is_config(cfg_dc) else dict(cfg_dc or {})
+            cfg = (
+                OmegaConf.to_container(cfg_dc, resolve=True)
+                if OmegaConf.is_config(cfg_dc)
+                else dict(cfg_dc or {})
+            )
         except Exception:
             continue
         path_str = (cfg.get("input", {}) or {}).get("path", "")
@@ -94,7 +96,13 @@ def collect_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) -> dict
         burst_dt, bursts_t = burst
         out[stem] = (burst_dt, bursts_t)
         if burst_dt != "-" or bursts_t != "-":
-            lf.info("Burst GET for {} ({}): burst_dt={} bursts_t={}", stem, Path(str(path_str)).name, burst_dt, bursts_t)
+            lf.info(
+                "Burst GET for {} ({}): burst_dt={} bursts_t={}",
+                stem,
+                Path(str(path_str)).name,
+                burst_dt,
+                bursts_t,
+            )
         else:
             lf.debug("Burst GET for {}: continuous (-/-) in {}", stem, Path(str(path_str)).name)
     return out
@@ -110,7 +118,10 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         lf.debug("meta_finder not available — skip burst autofill")
         return
 
-    device_dir = dir_raw.parent if dir_raw.name == _constants.RAW_DIR_NAME else dir_raw
+    # Device dir = anchor's parent — same rule as GUI metadata write and
+    # sync_yamls_devmeta_and_hydra: the anchor holds raw files + cfg_proc only,
+    # ``info_devices.yaml`` is never written inside the anchor.
+    device_dir = dir_raw.parent
     info_file: Path | None = None
     existing: dict = {}
     for nm in ("info_devices.yaml", "info_devices.json"):
@@ -171,7 +182,11 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         cfg: dict[str, Any] = {}
         if cfg_dc is not None:
             try:
-                cfg = OmegaConf.to_container(cfg_dc, resolve=True) if OmegaConf.is_config(cfg_dc) else dict(cfg_dc or {})
+                cfg = (
+                    OmegaConf.to_container(cfg_dc, resolve=True)
+                    if OmegaConf.is_config(cfg_dc)
+                    else dict(cfg_dc or {})
+                )
             except Exception:
                 cfg = {}
         if not cfg and yaml_path_str:
@@ -197,8 +212,10 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
             continue
         burst_dt, bursts_t = burst
 
-        need = base_arr is None or _is_placeholder(base_arr[8] if len(base_arr) > 8 else None) or _is_placeholder(
-            base_arr[9] if len(base_arr) > 9 else None
+        need = (
+            base_arr is None
+            or _is_placeholder(base_arr[8] if len(base_arr) > 8 else None)
+            or _is_placeholder(base_arr[9] if len(base_arr) > 9 else None)
         )
         if base_arr is not None and not need:
             # Check string difference to avoid no-op write of "-"/"-"
@@ -211,7 +228,14 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         if not need:
             continue
 
-        lf.info("Burst for {} ({}): burst_dt={} bursts_t={} from {}", pcid, stem, burst_dt, bursts_t, Path(str(path_str)).name)
+        lf.info(
+            "Burst for {} ({}): burst_dt={} bursts_t={} from {}",
+            pcid,
+            stem,
+            burst_dt,
+            bursts_t,
+            Path(str(path_str)).name,
+        )
         if base_arr is None:
             base_arr = [None] * 11
             tr = (cfg.get("input", {}) or {}).get("time_ranges") or []

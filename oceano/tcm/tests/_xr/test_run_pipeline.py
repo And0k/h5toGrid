@@ -654,3 +654,57 @@ class TestSafeCfgDir:
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "executable", str(exe))
         assert _constants._repo_root() == exe.parent.resolve()
+
+
+class TestRunDirWithoutRaw:
+    """Arbitrary data dir without ``_raw`` on path — scan then yaml-trigger Run.
+
+    Regression: Run re-derived the anchor from the ``cfg_proc/run/(stems).yaml``
+    trigger (built by ``tcm_gui.worker._run``); without a ``_raw`` ancestor the
+    fallback returned the config dir itself, so run() found 0 configs and
+    nothing was processed. Anchor inside ``cfg_proc`` resolves to its parent.
+    """
+
+    @pytest.fixture()
+    def data_dir(self, tmp_path, mocker):
+        """Temp dir (no ``_raw``) with a device file; gen_metadata stubbed."""
+        data_dir = tmp_path / "incoming"
+        data_dir.mkdir()
+        src = data_dir / "INKL_P01.TXT"
+        src.write_text("dummy\n", encoding="utf-8")
+        cfg1 = {"input": {"path": str(src), "coefs": {}, "corr_time_mode": True}, "filter": {}}
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i_p01", None))]),
+        )
+        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        return data_dir
+
+    @staticmethod
+    def _cfg(path: str, return_: Return) -> DictConfig:
+        return DictConfig(
+            {
+                "input": {"path": path, "ids": None},
+                "out": {"dt_bins": [0]},
+                "filter": {},
+                "program": {"return_": return_, "verbose": "INFO"},
+            }
+        )
+
+    def test_scan_then_yaml_trigger_run(self, data_dir, mocker):
+        """Scan generates configs; Run via the (stems).yaml trigger processes them."""
+        # Scan (as GUI does): CFG_FROM_ARGS discovers + generates configs without processing.
+        processing.run(self._cfg(str(data_dir), Return.CFG_FROM_ARGS))
+        run_dir = data_dir / "cfg_proc" / "run"
+        stems = sorted(f.stem for f in run_dir.glob("*.yaml"))
+        assert stems == ["@i_p01"], f"scan must generate the config, got {stems}"
+
+        # Run (worker._run): trigger = cfg_proc/run/(stems).yaml under dir_raw.
+        trigger = run_dir / f"({'|'.join(stems)}).yaml"
+        mock_run_processing = mocker.patch("tcm.processing.run_processing")
+        processed, failed, last_cfg, _ = processing.run(self._cfg(str(trigger), Return.END))
+
+        assert processed == ["i_p01"], f"failed: {failed!r}"  # NOT [] — probe found and processed
+        assert processed and not failed
+        mock_run_processing.assert_called_once()
+        assert Path(last_cfg.input.path) == data_dir / "INKL_P01.TXT"

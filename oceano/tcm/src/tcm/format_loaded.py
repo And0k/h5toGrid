@@ -9,6 +9,7 @@ Public API (re-exported by :mod:`tcm.csv_load`):
 - :func:`correct_txt`  — raw-file regex replacement → corrected file
 - :func:`mod_name`     — filename normalization (translit → latin, @-prefix)
 """
+
 from __future__ import annotations
 
 import io
@@ -74,7 +75,7 @@ def chars_array_to_datetimeindex(
     try:
         date = pd.to_datetime(date, format=format, errors="coerce")
         t_is_bad = date.isna()
-        if (t_is_bad_sum := t_is_bad.sum()):
+        if t_is_bad_sum := t_is_bad.sum():
             lf.warning("replacing {:d} bad strings with previous", t_is_bad_sum)
             date.ffill(inplace=True)
         if date.dtype != dtype:
@@ -104,9 +105,7 @@ def out_fields(
     return {**add_before, **{k: v for k, v in types if k not in keys_del}, **add_after}
 
 
-def log_csv_specific_param_operation(
-    key_logged: str, functions_str: Sequence[str], cfg_in
-) -> None:
+def log_csv_specific_param_operation(key_logged: str, functions_str: Sequence[str], cfg_in) -> None:
     """Log csv_specific_param operations once per cfg_in session."""
     key_logged_full = f"csv_specific_param_logged{'-' if key_logged else ''}{key_logged}"
     if not cfg_in.get(key_logged_full):
@@ -134,12 +133,15 @@ def param_funs_closure(
                 params_closure = f.__code__.co_varnames
 
                 if len(params_closure) <= 1:
+
                     def fun_closure(x):
                         return v_closure(x[param_closure])
                 else:
                     params_closure = list(params_closure)
+
                     def fun_closure(x):
                         return v_closure(*x[params_closure].T.values)
+
                 return fun_closure
 
         elif fun_id == "add":
@@ -147,8 +149,10 @@ def param_funs_closure(
             def fun(prm, const):
                 param_closure = prm
                 v_closure = const
+
                 def fun_closure(x):
                     return x[param_closure] + v_closure
+
                 return fun_closure
         else:
             continue
@@ -200,7 +204,8 @@ def day_jumps_correction(
         for bjU, jSt, jEn in zip(bjumpU[::2], jumps[:-1:2], jumps[1::2]):
             t_datetime = (
                 datetime.fromtimestamp(t[jSt].astype(datetime) * 1e-9, UTC)
-                if isinstance(t, np.ndarray) else t[jSt]
+                if isinstance(t, np.ndarray)
+                else t[jSt]
             )
             if bjU:
                 t[jSt:jEn] -= dT_day_jump
@@ -215,7 +220,9 @@ def day_jumps_correction(
         if t_orig is not None and path_save_image:
             try:
                 # Pass int64 nanoseconds — same convention as time_corr's call at utils_time_corr:872
-                save_time_corr_diagnostics(t_orig.view("i8"), t.view("i8"), np.ones_like(t, np.bool_), cfg_in, "day_jumps_corr")
+                save_time_corr_diagnostics(
+                    t_orig.view("i8"), t.view("i8"), np.ones_like(t, np.bool_), cfg_in, "day_jumps_corr"
+                )
             except Exception:
                 lf.debug("failed to save diagnostics", exc_info=True)
     return t
@@ -233,6 +240,7 @@ def concat_to_iso8601(a: pd.DataFrame) -> pd.Series:
     t = a["HH"].str.decode("utf-8").str.zfill(2)
     t = t.str.cat([a[c].str.decode("utf-8").str.zfill(2) for c in ["MM", "SS"]], sep=":")
     return d.str.cat(t, sep="T")
+
 
 # =========================================================================== #
 # Public API — loaded_tcm
@@ -282,7 +290,10 @@ def loaded_tcm(
                 tim_index = pd.DatetimeIndex(time_st + dt)
                 lf.info(
                     "{} applied: replacing time by series of {:g} Hz from {:%y-%m-%d %H:%M:%S} + {}",
-                    key, linear_len / dt_full.total_seconds(), time_st, dt0 or "0s",
+                    key,
+                    linear_len / dt_full.total_seconds(),
+                    time_st,
+                    dt0 or "0s",
                 )
             else:
                 dt_end = pd.Timedelta(cfg_dt.get("dt_end", pd.NaT))
@@ -294,7 +305,10 @@ def loaded_tcm(
                         lf.info(
                             "Can not apply {} to data: (time_en and time_raw_en) or dt_end must be specified. "
                             "time_raw_st={:%y-%m-%d %H:%M:%S}, dt0={}, linear_len={}",
-                            key, time_raw_st, dt0 or "0s", linear_len,
+                            key,
+                            time_raw_st,
+                            dt0 or "0s",
+                            linear_len,
                         )
                 else:
                     time_raw_en = time_en - dt_end
@@ -305,7 +319,10 @@ def loaded_tcm(
                 tim_index += dt0 + dt
                 lf.info(
                     "{} applied. Parameters: time_st={:%y-%m-%d %H:%M:%S} + {}, dt_end={}",
-                    key, time_raw_st, dt0 or "0s", dt_end or "0s",
+                    key,
+                    time_raw_st,
+                    dt0 or "0s",
+                    dt_end or "0s",
                 )
 
         try:
@@ -359,9 +376,7 @@ def loaded_corr(
 # =========================================================================== #
 
 
-def f_repl_by_dict(
-    replist: Iterable[AnyStr], binary_str: bool = True
-) -> Callable[[Match[AnyStr]], AnyStr]:
+def f_repl_by_dict(replist: Iterable[AnyStr], binary_str: bool = True) -> Callable[[Match[AnyStr]], AnyStr]:
     """Build a regex-substitution function from a list of alternative patterns.
 
     The returned ``fsub(line)`` keeps the last named capture group and
@@ -455,9 +470,7 @@ def correct_txt(
     file_in: str | Path | BinaryIO | TextIO,
     file_out: Path | None = None,
     dir_out: PurePath | None = None,
-    mod_file_name: Callable[[PurePath], PurePath] = lambda n: Path(
-        n.name.replace(".", "_clean.")
-    ),
+    mod_file_name: Callable[[PurePath], PurePath] = lambda n: Path(n.name.replace(".", "_clean.")),
     sub_str_list: Sequence[bytes] = None,
     **kwargs,
 ) -> Path:
@@ -509,7 +522,9 @@ def correct_txt(
         if sum_deleted:
             lf.warning("{} bad lines deleted", sum_deleted)
     else:
-        lf.warning(f"skipping of pre-correcting csv file {msg_file_in} to {file_out.name}: just extracting to output dir")
+        lf.warning(
+            f"skipping of pre-correcting csv file {msg_file_in} to {file_out.name}: just extracting to output dir"
+        )
         block_size = 1000000
         the_end = b"" if binary_mode else ""
         with open(file_out, "w") as fout:
@@ -557,9 +572,7 @@ def _parse_name(name: str):
         return m.groupdict()
 
     # 3. Unusual i/w (e.g. voln_v)
-    m = re.match(
-        r"@?(?P<type>voln_v)(?P<chars2>\D*0*)(?P<number>\d\d)(?P<comment>.*)", name
-    )
+    m = re.match(r"@?(?P<type>voln_v)(?P<chars2>\D*0*)(?P<number>\d\d)(?P<comment>.*)", name)
     if m:
         m = m.groupdict()
         m["chars0"] = m["chars1"] = ""
@@ -570,9 +583,7 @@ def _parse_name(name: str):
     return None
 
 
-def mod_name(
-    file_in: str | PurePath, add_prefix: str = "", parse: bool = True
-) -> tuple[str, Path]:
+def mod_name(file_in: str | PurePath, add_prefix: str = "", parse: bool = True) -> tuple[str, Path]:
     """Normalize inclinometer filename → ``{add_prefix}{pcid}-{comment}.{ext}``.
 
     Extracts ``(type, model, number, comment)`` probe identity via :func:`_parse_name`,
@@ -589,8 +600,8 @@ def mod_name(
     file_in = PurePath(file_in)
     name = file_in.stem.lower().replace("inkl", "incl")
     if parse:
-        b_pattern = ("*" in name or "?" in name)
-        if (m := _parse_name(name)):
+        b_pattern = "*" in name or "?" in name
+        if m := _parse_name(name):
             if not (model := m["model"]):
                 model = m["type"]
             if b_pattern:
@@ -599,18 +610,22 @@ def mod_name(
             else:
                 # Regular stem: pcid + optional -comment
                 name = "{type}_{model}{number}".format_map(m)
-                if (comment := m.get("comment", "").lstrip("_-")):
+                if comment := m.get("comment", "").lstrip("_-"):
                     name = f"{name}-{comment}"
             if not b_pattern and not m["number"]:
-                log_init.LoggingStyleAdapter(__name__).debug("Bad probe name {}: probe number not detected", file_in)
+                log_init.LoggingStyleAdapter(__name__).debug(
+                    "Bad probe name {}: probe number not detected", file_in
+                )
         else:
             model = None
             if not b_pattern:
                 log_init.LoggingStyleAdapter(__name__).debug("Not known probe name: {}", file_in)
 
         if add_prefix:
+
             def prefix_target(matchobj):
                 return f"{add_prefix}{matchobj.group(0)}"
+
             name = re.sub(r"^\*?([^*.]*)", prefix_target, name)
     else:
         model = None

@@ -47,11 +47,12 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from utils import log_init
+
 from tcm._constants import REPO_ROOT, resource_root
 from tcm_gui.browser.server import _VEND_DIR, _kind_of, _rel_error, _Server
 
-_l = os.path.basename(__name__)  # module logger name
-_lf = __import__("logging").getLogger(_l)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class DocumentationBrowser:
@@ -111,14 +112,14 @@ class DocumentationBrowser:
             thread.start()
             self._server = server
             self._thread = thread
-            _lf.debug("Documentation server started at %s:%s", *server.server_address)
+            _lf.debug("Documentation server started at {}:{}", *server.server_address)
             return server.server_address
 
     def open(self, path: str | os.PathLike[str], *, anchor: str | None = None) -> None:
         """Open a supported local document in the system default browser.
 
         Starts the localhost server on the first call and reuses it afterwards.
-        *anchor* — an optional heading id (GitHub-slug) or ``L42`` source-line
+        :param anchor: an optional heading id (GitHub-slug) or ``L42`` source-line
         anchor — becomes the ``#fragment`` of the served URL, which the viewer
         resolves and scrolls to.
         """
@@ -140,7 +141,7 @@ class DocumentationBrowser:
         if anchor:
             url += f"#{urllib.parse.quote(anchor, safe='')}"
         webbrowser.open_new_tab(url)
-        _lf.debug("Opened in browser: %s (%s)", file_path.name, _kind_of(file_path))
+        _lf.debug("Opened in browser: {} ({})", file_path.name, _kind_of(file_path))
 
     def close(self) -> None:
         """Stop the localhost server."""
@@ -192,7 +193,7 @@ def open_os_target(target: str) -> None:
         else:
             subprocess.Popen(["xdg-open", target])
     except OSError:
-        _lf.exception("Failed to open with OS application: %s", target)
+        _lf.exception("Failed to open with OS application: {}", target)
 
 
 def open_md_link(url: str, base: str | os.PathLike[str] | None = None) -> None:
@@ -224,7 +225,7 @@ def open_md_link(url: str, base: str | os.PathLike[str] | None = None) -> None:
     try:
         get_documentation_browser().open(path, anchor=anchor or None)
     except (OSError, ValueError):
-        _lf.exception("Failed to open doc link: %s", target)
+        _lf.exception("Failed to open doc link: {}", target)
 
 
 # ─────────────────────────────────────────────────────────────────────────────

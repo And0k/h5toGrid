@@ -50,6 +50,10 @@ while processing is running; a fresh Scan clears all disables.
 
 If the search fails (the path cannot be resolved), the top search field turns
 **red**; a new search or a successful scan restores the normal color.
+Hovering the search field shows a **clock cursor** while the browse button is
+still appearing (no action available yet); closing the window asks first when
+processing runs (**Close / Cancel**) or tabs have unsaved edits (**Yes = close
+saving configs + metadata, the default; No = close; Cancel = stay**).
 
 ### Parent paths and the anchor dropdown
 
@@ -153,7 +157,9 @@ processed set.
   stages load → coefs → process → NC write → TSV write
 - **Status row**: current stage progress (bar + description) — the same stage
   the pipeline is on (load / coefs / process / save…)
-- **Log panel**: all pipeline log messages with color-coded severity. File
+- **Log panel**: all pipeline log messages with color-coded severity. Drag the
+  thin divider above it to resize (never below one row); double-click the
+  divider to collapse to one row, double-click again to restore. File
   paths in log lines render as links — files show their file name, directories
   the full path; hovering a link shows the full path in the status bar, and
   clicking one opens it with its OS-associated application (Ctrl+C copies a

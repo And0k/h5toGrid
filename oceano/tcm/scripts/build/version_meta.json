@@ -1,10 +1,10 @@
 {
   "name": "TCM",
   "product": "tcm_gui",
-  "version": "2026.09+bin-optim-tcm",
+  "version": "2026.10+noh5-tcm-gui",
   "filevers": [
     2026,
-    9,
+    10,
     0,
     0
   ],
@@ -14,7 +14,7 @@
   "company_name": "Atlantic Branch of Shirshov Institute of Oceanology, Russian Academy of Sciences (AB SIO RAS)",
   "company_url": "https://atlantic.ocean.ru/",
   "legal_copyright": "© Andrey Korzh <ao.korzh@gmail.com>",
-  "product_name": "TCM calculations",
+  "product_name": "TCM",
   "repo_url": "https://github.com/And0k/h5toGrid",
   "docs_url": "https://github.com/And0k/h5toGrid/tree/master/oceano/tcm/docs"
 }

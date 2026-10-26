@@ -27,7 +27,7 @@ paragraph, so every distinct metadata field must be its own block
 
 from __future__ import annotations
 
-import logging
+from utils import log_init
 import re
 import tkinter as tk
 from collections import defaultdict
@@ -49,7 +49,7 @@ from .const import UIScale, work_area
 from .md_label import MarkdownLabel, bind_link_hover
 from .theme import _opt_into_dark_titlebar, mix_hex
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 _RE_HEADING = re.compile(r"^#\s+(.+?)\s*$")
 
@@ -104,7 +104,7 @@ def discover_docs(root: Path | None = None, lang: str | None = None) -> list[tup
     """
     docs_root = root or DOC_DIR
     if not docs_root.is_dir():
-        _l.warning("Docs root not found: %s", docs_root)
+        _lf.warning("Docs root not found: {}", docs_root)
         return []
 
     results = []
@@ -380,16 +380,29 @@ class AboutDialog(tk.Toplevel):
         # Reflow text heights on window resize (wrap width changes)
         self.bind("<Configure>", self._on_resize, add="+")
 
-        # Center on the SCREEN work area (taskbar excluded; _refit re-centers
-        # whenever the fitted height changes); show only when fully laid out.
+        # Chrome-aware pre-show: measure borders/title bar while withdrawn
+        # (same trick as const.fit_to_workarea — rootx/y valid pre-show), center
+        # the OUTER rect, THEN deiconify once — FIRST show lands final, no jump.
+        self.geometry(f"{_W}x{_H}")
         self.update_idletasks()
-        left, top, right, bottom = work_area(self)
-        x = left + max(right - left - _W, 0) // 2
-        y = top + max(bottom - top - _H, 0) // 2
-        self.geometry(f"{_W}x{_H}+{x}+{y}")
+        if (pos := re.fullmatch(r"\d+x\d+([+-]\d+)([+-]\d+)", self.wm_geometry())) is not None:
+            gx, gy = int(pos[1]), int(pos[2])
+            b = max(self.winfo_rootx() - gx, 0)  # side border px
+            t = max(self.winfo_rooty() - gy, 0)  # title bar + top border px
+            left, top, right, bottom = work_area(self)
+            w, h = min(_W, right - left - 2 * b), min(_H, bottom - top - t - b)
+            x = left + max(right - left - w - 2 * b, 0) // 2
+            y = top + max(bottom - top - h - t - b, 0) // 2
+            self.geometry(f"{w}x{h}+{x}+{y}")
+        else:  # size-only wm string (shouldn't happen) — plain work-area center
+            left, top, right, bottom = work_area(self)
+            x = left + max(right - left - _W, 0) // 2
+            y = top + max(bottom - top - _H, 0) // 2
+            self.geometry(f"{_W}x{_H}+{x}+{y}")
         self.deiconify()
         self.update()  # pump <Configure> → text relayout at final width
         self._refit()  # exact pixel fit now that the window is mapped
+        self.geometry(f"{self.winfo_width()}x{self.winfo_height()}")  # release +x+y
         self.update()
         self.grab_set()
         self.focus_set()
@@ -565,13 +578,17 @@ class AboutDialog(tk.Toplevel):
         docs_px = h1 + max(lines - 1, 0) * row_px
 
         # chrome = pads only (no separator, no window spare → no feedback)
+        # x/y from wm_geometry (position truth); outer bottom = y + need + t + b
+        # must clear the taskbar — clamp the CLIENT height to the work area minus chrome.
         left, top, right, bottom = work_area(self)
-        need = min(hdr_px + docs_px + sum(_PADS), bottom - top)
-        x, _y = self._pos()
-        x = max(left, min(x, right - self.winfo_width()))  # stay on the monitor
-        y = top + max(bottom - top - need, 0) // 2  # vertically centered
+        x, yy = self._pos()
+        b = max(self.winfo_rootx() - x, 0)  # side border px
+        t = max(self.winfo_rooty() - yy, 0)  # title bar + top border px
+        need = min(hdr_px + docs_px + sum(_PADS), bottom - top - t - b)
+        x = max(left, min(x, right - self.winfo_width() - 2 * b))  # outer stays on-monitor
+        y = top + max(bottom - top - need - t - b, 0) // 2  # outer centered
         # ±2: no px-jitter resizing; wm_geometry() is the position truth
-        if abs(need - self.winfo_height()) > 2 or abs(y - _y) > 2:
+        if abs(need - self.winfo_height()) > 2 or abs(y - yy) > 2:
             self.geometry(f"{self.winfo_width()}x{need}+{x}+{y}")
             self.update()
 
@@ -677,8 +694,16 @@ class AboutDialog(tk.Toplevel):
             label.configure(height=h)
             # px per unit ≈ alloc/h (last line draws at h ⇒ not squeezed)
             unit = max(label.winfo_height() // max(h, 1), 1)
-            if bottom is not None:  # never grow past the work area bottom
-                unit = min(unit, bottom - self._pos()[1] - self.winfo_height())
+            if bottom is not None:  # outer bottom = y + h + t + b clears the taskbar
+                x0, y0 = self._pos()
+                unit = min(
+                    unit,
+                    bottom
+                    - y0
+                    - self.winfo_height()
+                    - max(self.winfo_rooty() - y0, 0)
+                    - max(self.winfo_rootx() - x0, 0),
+                )
             if unit <= 0:
                 break
             x, y = self._pos()

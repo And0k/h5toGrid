@@ -4,7 +4,7 @@ Row-space caches, selection residency, column geometry.
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 import operator
 from collections.abc import Mapping
 from contextlib import nullcontext, suppress
@@ -13,7 +13,7 @@ from typing import Any
 from .tint import _DATE_COL, _DATE_FMT, _DATE_PH_COL
 from .resize import _safe_select
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class SheetRowsMixin:
@@ -68,7 +68,7 @@ class SheetRowsMixin:
                         self.sh.item(parent, open_=True)
                 new_iid = self.sh.insert(parent=parent or "", text="", values=[""] * self._nv)
         except Exception:
-            _l.exception("Add row failed")
+            _lf.exception("Add row failed")
             return None
         self._user_row_set().add(new_iid)
         self._rebuild_row_caches()

@@ -23,6 +23,7 @@ threshold -> refit on what remains -> repeat. MAD matters here specifically beca
 outliers inflate a std-based threshold enough to hide themselves; the median-based scale estimate does
 not have that failure mode.
 """
+
 import numpy as np
 from scipy.spatial import cKDTree
 from utils import log_init
@@ -34,12 +35,15 @@ from tcm.calibration.moments import fibonacci_sphere
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
-MAD_TO_STD = 1.4826                                 # scale making MAD consistent with std, Gaussian data
+MAD_TO_STD = 1.4826  # scale making MAD consistent with std, Gaussian data
 
 
-def moment_condition_sensitivity(directions: np.ndarray, weights: np.ndarray,
-                                  test_directions: np.ndarray | None = None,
-                                  perturbation: float = 1e-3) -> np.ndarray:
+def moment_condition_sensitivity(
+    directions: np.ndarray,
+    weights: np.ndarray,
+    test_directions: np.ndarray | None = None,
+    perturbation: float = 1e-3,
+) -> np.ndarray:
     """
     (55,) sensitivity of the *calibrated direction* at a reference set of test points to each
     half-vectorized moment condition — how much does the predicted unit vector move if this one
@@ -76,7 +80,7 @@ def moment_condition_sensitivity(directions: np.ndarray, weights: np.ndarray,
 
     Scope: this covers only the tilt/direction term (alpha) of J_application above, not the azimuth
     term (beta) — the simpler of the two, since it needs only one sensor. The azimuth term needs a
-    *joint* sensitivity across the accelerometer and magnetometer together (heading depends on both
+    :param joint: sensitivity across the accelerometer and magnetometer together (heading depends on both
     simultaneously, via `orientation._bearing`) and is not implemented here.
 
     Honest empirical finding, not a claimed improvement: feeding this into `condition_weights` (three
@@ -118,18 +122,24 @@ def moment_condition_sensitivity(directions: np.ndarray, weights: np.ndarray,
         try:
             Qk, nk, _ = cal._extract_quadric_from_S(perturbed_S)
         except np.linalg.LinAlgError:
-            continue                                           # leave sensitivity[k] = 0: no usable signal here
+            continue  # leave sensitivity[k] = 0: no usable signal here
         shifted_direction = cal._estimate_directions(test_directions, Qk, nk)
-        angular_shift = np.arccos(np.clip((baseline_direction * shifted_direction).sum(0), -1., 1.))
-        sensitivity[k] = np.mean(angular_shift ** 2) / delta ** 2
+        angular_shift = np.arccos(np.clip((baseline_direction * shifted_direction).sum(0), -1.0, 1.0))
+        sensitivity[k] = np.mean(angular_shift**2) / delta**2
 
-    lf.debug("moment_condition_sensitivity: range=[{:.3g}, {:.3g}] ratio={:.3g} n_test={:d}",
-              sensitivity.min(), sensitivity.max(),
-              sensitivity.max() / max(sensitivity.min(), 1e-300), test_directions.shape[1])
+    lf.debug(
+        "moment_condition_sensitivity: range=[{:.3g}, {:.3g}] ratio={:.3g} n_test={:d}",
+        sensitivity.min(),
+        sensitivity.max(),
+        sensitivity.max() / max(sensitivity.min(), 1e-300),
+        test_directions.shape[1],
+    )
     return sensitivity
 
 
-def radial_residuals(raw: np.ndarray, calibration: cal.SensorCalibration, field_magnitude: float) -> np.ndarray:
+def radial_residuals(
+    raw: np.ndarray, calibration: cal.SensorCalibration, field_magnitude: float
+) -> np.ndarray:
     """
     Relative deviation of each calibrated sample's radius from field_magnitude — ~0 for a sample that
     truly lies on the calibrated ellipsoid, regardless of which direction it's in.
@@ -140,7 +150,7 @@ def radial_residuals(raw: np.ndarray, calibration: cal.SensorCalibration, field_
     :return: (N,) (radius / field_magnitude) - 1.
     """
     radius = np.linalg.norm(calibration.a2d @ (raw - calibration.bias), axis=0)
-    return radius / field_magnitude - 1.
+    return radius / field_magnitude - 1.0
 
 
 def _mad_outlier_mask(values: np.ndarray, threshold: float) -> np.ndarray:
@@ -150,8 +160,9 @@ def _mad_outlier_mask(values: np.ndarray, threshold: float) -> np.ndarray:
     return np.abs(values - center) <= threshold * max(scale, 1e-12)
 
 
-def reject_outliers(raw: np.ndarray, calibration: cal.SensorCalibration, field_magnitude: float,
-                     mad_threshold: float = 4.) -> np.ndarray:
+def reject_outliers(
+    raw: np.ndarray, calibration: cal.SensorCalibration, field_magnitude: float, mad_threshold: float = 4.0
+) -> np.ndarray:
     """
     Keep-mask from a robust threshold on `radial_residuals` — points whose calibrated radius is
     implausibly far from field_magnitude, however "normal" their raw X/Y/Z looked individually.
@@ -164,12 +175,19 @@ def reject_outliers(raw: np.ndarray, calibration: cal.SensorCalibration, field_m
     keep = _mad_outlier_mask(radial_residuals(raw, calibration, field_magnitude), mad_threshold)
     n = raw.shape[1]
     n_rejected = n - keep.sum()
-    lf.debug("reject_outliers: {}/{} rejected ({:.1g}%)", n_rejected, raw.shape[1], 100 * n_rejected / max(n, 1))
+    lf.debug(
+        "reject_outliers: {}/{} rejected ({:.1g}%)", n_rejected, raw.shape[1], 100 * n_rejected / max(n, 1)
+    )
     return keep
 
 
-def autocalibrate(raw: np.ndarray, field_magnitude: float, max_iterations: int = 5,
-                   mad_threshold: float = 4., weighted: bool = True) -> tuple[cal.SensorCalibration, list[dict]]:
+def autocalibrate(
+    raw: np.ndarray,
+    field_magnitude: float,
+    max_iterations: int = 5,
+    mad_threshold: float = 4.0,
+    weighted: bool = True,
+) -> tuple[cal.SensorCalibration, list[dict]]:
     """
     Fit -> reject outliers (by the fit's own residuals) -> refit -> repeat until nothing new is
     rejected or `max_iterations` is reached, logging/returning a quality snapshot at every stage.
@@ -189,7 +207,7 @@ def autocalibrate(raw: np.ndarray, field_magnitude: float, max_iterations: int =
     """
     keep = np.ones(raw.shape[1], dtype=bool)
     history = []
-    calibration = cal.calibrate(raw, field_magnitude, weighted=weighted)   # placeholder, overwritten below
+    calibration = cal.calibrate(raw, field_magnitude, weighted=weighted)  # placeholder, overwritten below
     for iteration in range(max_iterations):
         calibration = cal.calibrate(raw[:, keep], field_magnitude, weighted=weighted)
         residual = np.abs(radial_residuals(raw[:, keep], calibration, field_magnitude))
@@ -210,9 +228,14 @@ def autocalibrate(raw: np.ndarray, field_magnitude: float, max_iterations: int =
     return calibration, history
 
 
-def uncertainty_at(raw: np.ndarray, field_magnitude: float, query_directions: np.ndarray | None = None,
-                    n_regions: int = 20, min_region_samples: int = 30,
-                    weighted: bool = True) -> tuple[np.ndarray, dict]:
+def uncertainty_at(
+    raw: np.ndarray,
+    field_magnitude: float,
+    query_directions: np.ndarray | None = None,
+    n_regions: int = 20,
+    min_region_samples: int = 30,
+    weighted: bool = True,
+) -> tuple[np.ndarray, dict]:
     """
     Local calibration uncertainty at each of `query_directions`, decomposed into three separately
     interpretable pieces rather than a single density number (density alone cannot say whether an
@@ -263,8 +286,9 @@ def uncertainty_at(raw: np.ndarray, field_magnitude: float, query_directions: np
     """
     query_directions = fibonacci_sphere(200) if query_directions is None else query_directions
     full_calibration = cal.calibrate(raw, field_magnitude, weighted=weighted)
-    synthetic_raw = (np.linalg.solve(full_calibration.a2d, field_magnitude * query_directions)
-                      + full_calibration.bias)
+    synthetic_raw = (
+        np.linalg.solve(full_calibration.a2d, field_magnitude * query_directions) + full_calibration.bias
+    )
 
     sample_directions = to_unit_vector(raw, full_calibration)
     region_centers = fibonacci_sphere(n_regions)
@@ -283,10 +307,10 @@ def uncertainty_at(raw: np.ndarray, field_magnitude: float, query_directions: np
         jackknife_directions.append(to_unit_vector(synthetic_raw, jackknife_calibration))
         region_used[region] = True
 
-    jackknife_directions = np.stack(jackknife_directions)                  # (n_used, 3, M)
+    jackknife_directions = np.stack(jackknife_directions)  # (n_used, 3, M)
     mean_direction = jackknife_directions.mean(0)
     mean_direction /= np.linalg.norm(mean_direction, axis=0)
-    angles = np.arccos(np.clip(np.einsum("rcm,cm->rm", jackknife_directions, mean_direction), -1., 1.))
+    angles = np.arccos(np.clip(np.einsum("rcm,cm->rm", jackknife_directions, mean_direction), -1.0, 1.0))
     jackknife_spread = angles.std(0)
 
     residual = radial_residuals(raw, full_calibration, field_magnitude)
@@ -294,11 +318,13 @@ def uncertainty_at(raw: np.ndarray, field_magnitude: float, query_directions: np
     sample_tree = cKDTree(sample_directions.T)
     nearest_other = sample_tree.query(sample_directions.T, k=2)[0][:, 1]
     local_radius = 4 * np.quantile(nearest_other, 0.9)
-    neighbors = cKDTree(query_directions.T).sparse_distance_matrix(sample_tree, max_distance=local_radius,
-                                                                     output_type="coo_matrix")
+    neighbors = cKDTree(query_directions.T).sparse_distance_matrix(
+        sample_tree, max_distance=local_radius, output_type="coo_matrix"
+    )
     n_local = np.bincount(neighbors.row, minlength=query_directions.shape[1])
-    local_mean_residual = np.bincount(neighbors.row, weights=residual[neighbors.col],
-                                       minlength=query_directions.shape[1]) / np.maximum(n_local, 1)
+    local_mean_residual = np.bincount(
+        neighbors.row, weights=residual[neighbors.col], minlength=query_directions.shape[1]
+    ) / np.maximum(n_local, 1)
     expected_scale = noise_floor / np.sqrt(np.maximum(n_local, 1))
     safe_scale = np.maximum(expected_scale, 1e-12)
     systematic_z_score = np.where(n_local > 0, local_mean_residual / safe_scale, np.nan)
@@ -307,7 +333,7 @@ def uncertainty_at(raw: np.ndarray, field_magnitude: float, query_directions: np
         "uncertainty estimated from {:d} samples ({:d}/{:d} jackknife regions used): noise_floor={:.4g},"
         "median local sample count={:.1f}",
         raw.shape[1],
-        (n_regions_used:=region_used.sum().item()),
+        (n_regions_used := region_used.sum().item()),
         n_regions,
         noise_floor,
         np.median(n_local).item(),
@@ -322,20 +348,25 @@ def uncertainty_at(raw: np.ndarray, field_magnitude: float, query_directions: np
     }
 
 
-ANGULAR_ERROR_FACTOR = 2. ** .5     # radial residual -> angle, isotropic-noise approximation (see below)
+ANGULAR_ERROR_FACTOR = 2.0**0.5  # radial residual -> angle, isotropic-noise approximation (see below)
 
 
 def _direction_to_tilt_azimuth_deg(direction: np.ndarray) -> tuple[float, float]:
     """Human-readable (tilt from +Z, azimuth from +X toward +Y) for one (3,) unit vector, degrees."""
-    tilt = np.degrees(np.arccos(np.clip(direction[2], -1., 1.)))
+    tilt = np.degrees(np.arccos(np.clip(direction[2], -1.0, 1.0)))
     azimuth = np.degrees(np.arctan2(direction[1], direction[0])) % 360
     return tilt, azimuth
 
 
-def expected_direction_error(raw: np.ndarray, field_magnitude: float,
-                              query_directions: np.ndarray | None = None,
-                              target_directions: np.ndarray | None = None, n_regions: int = 20,
-                              min_region_samples: int = 30, weighted: bool = True) -> tuple[np.ndarray, dict]:
+def expected_direction_error(
+    raw: np.ndarray,
+    field_magnitude: float,
+    query_directions: np.ndarray | None = None,
+    target_directions: np.ndarray | None = None,
+    n_regions: int = 20,
+    min_region_samples: int = 30,
+    weighted: bool = True,
+) -> tuple[np.ndarray, dict]:
     """
     Estimated calibrated-direction error, in degrees, at each of `query_directions` — turns
     `uncertainty_at`'s relative diagnostics into an actual, interpretable error estimate, decomposed
@@ -368,19 +399,22 @@ def expected_direction_error(raw: np.ndarray, field_magnitude: float,
         query_directions' column count), worst_direction (3,), worst_error_deg (scalar)).
     """
     query_directions = fibonacci_sphere(300) if query_directions is None else query_directions
-    evaluate_at = query_directions if target_directions is None \
-        else np.hstack([query_directions, target_directions])
+    evaluate_at = (
+        query_directions if target_directions is None else np.hstack([query_directions, target_directions])
+    )
     _, unc = uncertainty_at(raw, field_magnitude, evaluate_at, n_regions, min_region_samples, weighted)
 
     angular_noise = ANGULAR_ERROR_FACTOR * unc["noise_floor"]
     precision_deg = np.degrees(angular_noise / np.sqrt(np.maximum(unc["n_local"], 1e-6)))
     systematic_deg = np.degrees(ANGULAR_ERROR_FACTOR * np.abs(unc["local_mean_residual"]))
-    total_deg = np.sqrt(precision_deg ** 2 + systematic_deg ** 2)
+    total_deg = np.sqrt(precision_deg**2 + systematic_deg**2)
 
     def summary(label, indices):
         worst = indices[np.argmax(total_deg[indices])]
         tilt, azimuth = _direction_to_tilt_azimuth_deg(evaluate_at[:, worst])
-        dominant = "thin coverage" if precision_deg[worst] >= systematic_deg[worst] else "a local model mismatch"
+        dominant = (
+            "thin coverage" if precision_deg[worst] >= systematic_deg[worst] else "a local model mismatch"
+        )
         (lf.warning if total_deg[worst] > 3 * np.median(total_deg[indices]) else lf.info)(
             "calibration quality ({:s}): typical estimated direction error {:.2f}°; worst is {:.2f}° "
             "near tilt={:.1f}/azimuth={:.1f}°, mainly due to {:s}",
@@ -398,10 +432,15 @@ def expected_direction_error(raw: np.ndarray, field_magnitude: float,
         summary("stated target region", np.arange(n_query, evaluate_at.shape[1]))
 
     worst_overall = np.argmax(total_deg[:n_query])
-    result = {"precision_deg": precision_deg[:n_query], "systematic_deg": systematic_deg[:n_query],
-              "total_deg": total_deg[:n_query], "worst_direction": query_directions[:, worst_overall],
-              "worst_error_deg": float(total_deg[worst_overall])}
+    result = {
+        "precision_deg": precision_deg[:n_query],
+        "systematic_deg": systematic_deg[:n_query],
+        "total_deg": total_deg[:n_query],
+        "worst_direction": query_directions[:, worst_overall],
+        "worst_error_deg": float(total_deg[worst_overall]),
+    }
     return query_directions, result
+
 
 def coverage_at(
     raw: np.ndarray,
@@ -436,11 +475,12 @@ def coverage_at(
     sample_tree, query_tree = cKDTree(directions.T), cKDTree(query_directions.T)
     nearest_other = sample_tree.query(directions.T, k=2)[0][:, 1]
     bandwidth = bandwidth_fraction * np.quantile(nearest_other, 0.9)
-    neighbors = query_tree.sparse_distance_matrix(sample_tree, max_distance=4 * bandwidth,
-                                                    output_type="coo_matrix")
+    neighbors = query_tree.sparse_distance_matrix(
+        sample_tree, max_distance=4 * bandwidth, output_type="coo_matrix"
+    )
     density = np.bincount(
         neighbors.row,
-        weights=np.exp(-neighbors.data**2 / (2 * bandwidth**2)),
+        weights=np.exp(-(neighbors.data**2) / (2 * bandwidth**2)),
         minlength=query_directions.shape[1],
     )
     lf.debug(
@@ -455,9 +495,14 @@ def coverage_at(
     return query_directions, density
 
 
-def anomalous_time_windows(raw: np.ndarray, calibration: cal.SensorCalibration, field_magnitude: float,
-                            window_size: int = 50, n_direction_bins: int = 100,
-                            mad_threshold: float = 4.) -> list[dict]:
+def anomalous_time_windows(
+    raw: np.ndarray,
+    calibration: cal.SensorCalibration,
+    field_magnitude: float,
+    window_size: int = 50,
+    n_direction_bins: int = 100,
+    mad_threshold: float = 4.0,
+) -> list[dict]:
     """
     Time windows whose residual is anomalously large *relative to other windows that visited nearly
     the same direction* — distinguishes "this direction is inherently hard to calibrate" (would show
@@ -488,30 +533,38 @@ def anomalous_time_windows(raw: np.ndarray, calibration: cal.SensorCalibration, 
     flagged = []
     for b in np.unique(bin_of_window):
         in_bin = np.flatnonzero(bin_of_window == b)
-        if in_bin.size < 3:                              # need enough peers in this bin to judge "anomalous"
+        if in_bin.size < 3:  # need enough peers in this bin to judge "anomalous"
             continue
         bin_values = window_residual[in_bin]
         keep = _mad_outlier_mask(bin_values, mad_threshold)
         bin_median = np.median(bin_values)
         bin_scale = max(MAD_TO_STD * np.median(np.abs(bin_values - bin_median)), 1e-12)
         for window_index in in_bin[~keep]:
-            flagged.append({
-                "window_index": int(window_index), "sample_slice": window_bounds[window_index],
-                "residual": float(window_residual[window_index]), "bin_residual_median": float(bin_median),
-                "z_score": float((window_residual[window_index] - bin_median) / bin_scale),
-            })
+            flagged.append(
+                {
+                    "window_index": int(window_index),
+                    "sample_slice": window_bounds[window_index],
+                    "residual": float(window_residual[window_index]),
+                    "bin_residual_median": float(bin_median),
+                    "z_score": float((window_residual[window_index] - bin_median) / bin_scale),
+                }
+            )
     flagged.sort(key=lambda item: -abs(item["z_score"]))
     lf.debug("anomalous time windows: {}/{}", len(flagged), len(window_bounds))
     return flagged
 
 
-MIN_FIELD_SAMPLES = 200                             # below this, even a full-sphere fit is unreliable
-MIN_FIELD_DIRECTION_SPREAD_DEG = 15.                # below this, treat coverage as effectively a point
+MIN_FIELD_SAMPLES = 200  # below this, even a full-sphere fit is unreliable
+MIN_FIELD_DIRECTION_SPREAD_DEG = 15.0  # below this, treat coverage as effectively a point
 
 
-def field_autocalibrate(raw: np.ndarray, field_magnitude: float,
-                         tilt_reference_cos: np.ndarray | None = None, max_iterations: int = 5,
-                         mad_threshold: float = 4.) -> dict:
+def field_autocalibrate(
+    raw: np.ndarray,
+    field_magnitude: float,
+    tilt_reference_cos: np.ndarray | None = None,
+    max_iterations: int = 5,
+    mad_threshold: float = 4.0,
+) -> dict:
     """
     Autocalibration from field/operational data rather than a dedicated multi-position rotation
     session — for deployments where a deliberate calibration rotation is not practical, and the only
@@ -562,27 +615,40 @@ def field_autocalibrate(raw: np.ndarray, field_magnitude: float,
         own directions)}.
     """
     if tilt_reference_cos is not None:
-        raise NotImplementedError("field_autocalibrate: tilt_reference_cos quadrupole correction has no "
-                                   "implementation in this codebase yet (fit_tilt_quadrupole_correction "
-                                   "does not exist here) — pass None, or port that function in first.")
+        raise NotImplementedError(
+            "field_autocalibrate: tilt_reference_cos quadrupole correction has no "
+            "implementation in this codebase yet (fit_tilt_quadrupole_correction "
+            "does not exist here) — pass None, or port that function in first."
+        )
 
     if raw.shape[1] < MIN_FIELD_SAMPLES:
-        lf.warning("field_autocalibrate: only {} samples (need >= {}); refusing to calibrate",
-                    raw.shape[1], MIN_FIELD_SAMPLES)
+        lf.warning(
+            "field_autocalibrate: only {} samples (need >= {}); refusing to calibrate",
+            raw.shape[1],
+            MIN_FIELD_SAMPLES,
+        )
         return {"status": "insufficient data", "reason": "too few samples", "n_samples": raw.shape[1]}
 
     raw_centered = raw - raw.mean(1, keepdims=True)
-    deviation = np.linalg.norm(raw_centered, axis=0)                    # raw units, magnitude preserved
+    deviation = np.linalg.norm(raw_centered, axis=0)  # raw units, magnitude preserved
     spread_deg = np.degrees(np.percentile(deviation, 90) / field_magnitude)
     if spread_deg < MIN_FIELD_DIRECTION_SPREAD_DEG:
-        lf.warning("field_autocalibrate: orientation spread only {:.1f} deg (need >= {:.1f}); "
-                    "refusing to calibrate", spread_deg, MIN_FIELD_DIRECTION_SPREAD_DEG)
-        return {"status": "insufficient data", "reason": "orientation range too narrow",
-                "spread_deg": float(spread_deg)}
+        lf.warning(
+            "field_autocalibrate: orientation spread only {:.1f} deg (need >= {:.1f}); refusing to calibrate",
+            spread_deg,
+            MIN_FIELD_DIRECTION_SPREAD_DEG,
+        )
+        return {
+            "status": "insufficient data",
+            "reason": "orientation range too narrow",
+            "spread_deg": float(spread_deg),
+        }
 
-    calibration, history = autocalibrate(raw, field_magnitude, max_iterations=max_iterations,
-                                          mad_threshold=mad_threshold, weighted=True)
+    calibration, history = autocalibrate(
+        raw, field_magnitude, max_iterations=max_iterations, mad_threshold=mad_threshold, weighted=True
+    )
     target_directions = cal.to_unit_vector(raw, calibration)
-    _, expected_error = expected_direction_error(raw, field_magnitude, target_directions=target_directions,
-                                                   weighted=True)
+    _, expected_error = expected_direction_error(
+        raw, field_magnitude, target_directions=target_directions, weighted=True
+    )
     return {"status": "ok", "calibration": calibration, "history": history, "expected_error": expected_error}

@@ -11,7 +11,7 @@ live in :mod:`tcm_gui.const`.
 """
 
 import ctypes
-import logging
+from utils import log_init
 import sys
 import tkinter as tk
 from contextlib import suppress
@@ -19,7 +19,7 @@ from tkinter import ttk
 
 from tcm_gui.const import COLOR_MODE, UI_SCALE
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 # ── single source for transparent (same as widget bg) ─────────────────────
 _TRANSPARENT: str = ""  # Tk ``background=""`` → inherit widget bg
@@ -195,12 +195,7 @@ def _apply_ttk_dark(root: tk.Tk) -> None:
     )
     # Root window bg — used by tk.Frame/Label as implicit parent color.
     root.configure(bg=bg)
-    _l.debug(
-        "ttk.Style switched to 'clam' for dark mode: bg=%s, fg=%s, entry_bg=%s",
-        bg,
-        fg,
-        entry_bg,
-    )
+    _lf.debug("ttk.Style switched to 'clam' for dark mode: bg={}, fg={}, entry_bg={}", bg, fg, entry_bg)
 
 
 def _opt_into_dark_titlebar(root: tk.Tk) -> None:
@@ -241,8 +236,8 @@ def _opt_into_dark_titlebar(root: tk.Tk) -> None:
         dwm.DwmSetWindowAttribute.restype = ctypes.c_long  # HRESULT
         value = ctypes.c_int(1)
         hr = dwm.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(value), ctypes.sizeof(value))
-        _l.debug(
-            "DwmSetWindowAttribute(HWND=%#x, DWMWA_USE_IMMERSIVE_DARK_MODE=TRUE) → HRESULT=%#010x",
+        _lf.debug(
+            "DwmSetWindowAttribute(HWND={:#x}, DWMWA_USE_IMMERSIVE_DARK_MODE=TRUE) → HRESULT={:#010x}",
             hwnd,
             hr & 0xFFFFFFFF,
         )
@@ -280,8 +275,8 @@ def apply_theme_defaults(root: tk.Tk) -> str:
     # means "honor system dark mode", not "force dark".  On a light system
     # this produces a light title bar; on a dark system, a dark one.
     _opt_into_dark_titlebar(root)
-    _l.debug(
-        "Theme detected: %s → FUNC_COLOR=%s, FRAME_BG_FALLBACK=%s, ENTRY_BG_FALLBACK=%s",
+    _lf.debug(
+        "Theme detected: {} → FUNC_COLOR={}, FRAME_BG_FALLBACK={}, ENTRY_BG_FALLBACK={}",
         theme,
         FUNC_COLOR,
         FRAME_BG_FALLBACK,

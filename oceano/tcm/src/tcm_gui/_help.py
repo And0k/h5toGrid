@@ -62,7 +62,7 @@ to ``config_reference.md``.
 from __future__ import annotations
 
 import dataclasses
-import logging
+from utils import log_init
 import re
 from collections import defaultdict
 from collections.abc import Mapping
@@ -76,7 +76,7 @@ from tcm._md_parse import split_table_row
 from ._cell_spec import _unwrap
 from ._i18n import resolve_lang
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 # Sections whose ``## ``{section}```` heading opens table-driven field scanning,
 # inferred from the structured schema: top-level ``Config`` groups plus nested
@@ -441,7 +441,7 @@ def parse_reference(text: str) -> dict[str, HelpEntry]:
             if st.section != path and path in _FIELD_SECTIONS:
                 st.section, st.in_field_section = path, True
                 # Heading level of ``### `path_field` `` is 3; derive generically if needed.
-                if (hm2 := _RE_HEADING.match(line)):
+                if hm2 := _RE_HEADING.match(line):
                     st.section_level = len(hm2.group("hashes"))
                 else:
                     st.section_level = 3
@@ -484,7 +484,12 @@ def parse_reference(text: str) -> dict[str, HelpEntry]:
         # path.  Equivalent to a separate ``### `field` <mode>dirs</mode>`` heading
         # but nests the mode detail under the general field description.
         # Its child details use ``#####`` (one level deeper).
-        if not st.fence and st.mode_path is not None and st.mode_path in entries and (m := _RE_MODE_IN_DETAIL.match(line)):
+        if (
+            not st.fence
+            and st.mode_path is not None
+            and st.mode_path in entries
+            and (m := _RE_MODE_IN_DETAIL.match(line))
+        ):
             flush_any_detail()
             # Save current mode content (general description under _NO_MODE).
             if st.mode_tag is not None:
@@ -683,12 +688,12 @@ def _load(lang: str | None = None) -> Mapping[str, HelpEntry]:
     try:
         entries = parse_reference(path.read_text(encoding="utf-8"))
     except OSError:
-        _l.error("config_reference not found at %s — hover disabled", path)
+        _lf.error("config_reference not found at {} — hover disabled", path)
         entries = {}
     except Exception:  # noqa: BLE001 — parse failure is non-fatal for tooltips
-        _l.error("config_reference parse error at %s — hover disabled", path, exc_info=True)
+        _lf.error("config_reference parse error at {} — hover disabled", path, exc_info=True)
         entries = {}
-    _l.debug("Loaded %d config help entries from %s (lang=%s)", len(entries), path, lang)
+    _lf.debug("Loaded {} config help entries from {} (lang={})", len(entries), path, lang)
     _CACHE[lang] = entries
     return entries
 
@@ -780,13 +785,13 @@ def help_for_path(
                     break
             if sub_map:
                 important_parts = [
-                    sv.strip()
-                    for sk, sv in sub_map.items()
-                    if sk.lower() == "important" and sv.strip()
+                    sv.strip() for sk, sv in sub_map.items() if sk.lower() == "important" and sv.strip()
                 ]
                 if important_parts:
-                    body = (base.strip() + "\n" + "\n".join(important_parts)) if base.strip() else "\n".join(
-                        important_parts
+                    body = (
+                        (base.strip() + "\n" + "\n".join(important_parts))
+                        if base.strip()
+                        else "\n".join(important_parts)
                     )
                 else:
                     body = base
@@ -821,9 +826,7 @@ def _filter_h5_lines(text: str) -> str:
     """Drop lines mentioning HDF5/NetCDF when H5 is unavailable."""
     if _constants.H5_AVAILABLE:
         return text
-    return "\n".join(
-        line for line in text.split("\n") if not re.search(r"HDF5|NetCDF", line, re.IGNORECASE)
-    )
+    return "\n".join(line for line in text.split("\n") if not re.search(r"HDF5|NetCDF", line, re.IGNORECASE))
 
 
 def _clean_text(text: str) -> str:

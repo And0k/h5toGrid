@@ -16,7 +16,8 @@ from contextlib import contextmanager
 from tkinter import ttk
 from typing import Final
 
-from ._i18n import STRINGS as _S, fmt_status
+from ._i18n import STRINGS as _S
+from ._i18n import fmt_status
 from .const import set_widget_meta
 from .journal import ProbeState, parse_prefix
 from .theme import CELL_DEFAULT_VAL_FG, FG_DEFAULT, TAG_COLORS
@@ -37,11 +38,35 @@ _PRIOR: Final = {
 
 class StageTree(ttk.Treeview):
     def __init__(self, parent, pcid: str, on_pick) -> None:
-        super().__init__(parent, columns=("status",), show="tree headings", selectmode="browse")
+        super().__init__(
+            parent, style="Stage.Treeview", columns=("status",), show="tree headings", selectmode="browse"
+        )
         self.pcid, self._on_pick = pcid, on_pick
+        from tkinter import ttk as _ttk
+
+        import tcm_gui.theme as _th
+
+        _st = _ttk.Style()
+        _st.configure(
+            "Stage.Treeview",
+            background=_th.ENTRY_BG_FALLBACK,
+            foreground=_th.FG_DEFAULT,
+            fieldbackground=_th.ENTRY_BG_FALLBACK,
+            borderwidth=0,
+            relief="flat",
+        )
+        _st.configure(
+            "Stage.Treeview.Heading",
+            background=_th.ENTRY_BG_FALLBACK,
+            foreground=_th.FG_DEFAULT,
+            relief="flat",
+            borderwidth=0,
+        )
+        _st.map("Stage.Treeview.Heading", relief=[("active", "flat"), ("pressed", "flat")])
         self.heading("#0", text=_S.get("stage_tree.heading.stage", "Stage"))
         self.heading("status", text=_S.get("stage_tree.heading.status", "Status"))
-        self.column("status", width=90, anchor="e")
+        self.column("#0", width=170, minwidth=80, stretch=False)
+        self.column("status", width=80, minwidth=60, anchor="e", stretch=False)
         self.tag_configure("pending", foreground=CELL_DEFAULT_VAL_FG)
         self.tag_configure("done", foreground=FG_DEFAULT)
         self.tag_configure("running", foreground=FG_DEFAULT)

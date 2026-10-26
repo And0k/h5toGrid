@@ -114,9 +114,7 @@ class CellPlaceholder:
         with suppress(TclError):
             sheet.dehighlight_cells(row=row, column=col, canvas="table", redraw=False)
 
-    def restore(
-        self, sheet: Sheet, row: int, col: int, text: str, dim_fg: str
-    ) -> None:
+    def restore(self, sheet: Sheet, row: int, col: int, text: str, dim_fg: str) -> None:
         """Re-show placeholder after an edit committed an empty value.
 
         Reads the current cell content; if non-empty, does nothing (the

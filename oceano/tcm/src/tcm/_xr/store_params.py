@@ -128,7 +128,9 @@ def append_param(text: str, params: xr.Dataset) -> xr.Dataset:
             "meta": ("interval", np.array(["{}"], dtype=object)),
         },
     )
-    return new_entry if params.sizes.get("interval", 0) == 0 else xr.concat([params, new_entry], dim="interval")
+    return (
+        new_entry if params.sizes.get("interval", 0) == 0 else xr.concat([params, new_entry], dim="interval")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -198,12 +200,16 @@ def trim_param_spans(
     if time_end is not None:
         keep &= starts <= time_end
 
-    return EMPTY_PARAM_SPANS if not keep.any() else xr.Dataset(
-        coords={"start": ("interval", starts[keep])},
-        data_vars={
-            "params": ("interval", params["params"].values[keep]),
-            "meta": ("interval", params["meta"].values[keep]),
-        },
+    return (
+        EMPTY_PARAM_SPANS
+        if not keep.any()
+        else xr.Dataset(
+            coords={"start": ("interval", starts[keep])},
+            data_vars={
+                "params": ("interval", params["params"].values[keep]),
+                "meta": ("interval", params["meta"].values[keep]),
+            },
+        )
     )
 
 

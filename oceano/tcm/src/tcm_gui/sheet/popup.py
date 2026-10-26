@@ -29,7 +29,7 @@ child under the selected node, never a top-level node.  A read-only sheet
 
 from __future__ import annotations
 
-import logging
+from utils import log_init
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
@@ -37,7 +37,7 @@ from typing import Any
 from .._i18n import STRINGS as _S, fmt_status
 from .undo import GroupUndoBridge, MetadataTree, suspend_native_pushes
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 __all__ = [
     "OFF_BINDINGS",
@@ -377,7 +377,7 @@ class SheetGuard:
         def wrapped(*args: Any, _orig: Any = orig, _ok: Any = allowed, **kwargs: Any) -> Any:
             if not self._bypassed() and not _ok():
                 self._bell()
-                lf.debug("sheet-guard: denied %s", wrapped.__name__)
+                _lf.debug("sheet-guard: denied {}", wrapped.__name__)
                 return None
             return _orig(*args, **kwargs)
 
@@ -564,7 +564,7 @@ def _install_rc_hook(tree: MetadataTree, policy: RowPolicy, side: str) -> bool:
             for menu in _all_menus(tree):
                 refresh_menu_state(menu, tree, policy)
         except Exception:
-            lf.exception("sheet-popup: pre-popup refresh failed")
+            _lf.exception("sheet-popup: pre-popup refresh failed")
 
     hook._meta_labels_hooked = True  # type: ignore[attr-defined]
     with suppress(Exception):
@@ -627,7 +627,7 @@ def disable_unsafe_menus(sheet: Any) -> bool:
     """Switch sort + native column-insert entries off — re-applied after each ``enable_bindings(["all"])``."""
     with suppress(Exception):
         sheet.disable_bindings(list(OFF_BINDINGS))
-        # lf.debug("sheet-popup: unsafe bindings disabled: %s", OFF_BINDINGS)
+        # _lf.debug("sheet-popup: unsafe bindings disabled: {}", OFF_BINDINGS)
         return True
     return False
 
@@ -658,7 +658,7 @@ def _register_extras(tree: MetadataTree) -> bool:
 def install_menu_patch(meta: Any, bridge: GroupUndoBridge | None = None) -> bool:
     """Patch once: unsafe bindings off, append-only extras, guard, per-popup state.
 
-    *meta* is a ``MetadataTree`` (``MetadataTree(sheet, rows=...)``) or a
+    :param meta: a ``MetadataTree`` (``MetadataTree(sheet, rows=...)``) or a
     ``ConfigSheet`` directly; *bridge* defaults to a new ``GroupUndoBridge``.
     Safe to call once per sheet — repeat calls only re-link the bridge.
     """
@@ -693,5 +693,5 @@ def install_menu_patch(meta: Any, bridge: GroupUndoBridge | None = None) -> bool
     _install_structure_hook(tree)
     with suppress(Exception):
         tree.sheet._meta_menu_installed = True
-    # lf.debug("sheet-popup: menu patch installed (guard=%s)", guard._patched)
+    # _lf.debug("sheet-popup: menu patch installed (guard={})", guard._patched)
     return True

@@ -9,7 +9,8 @@ handlers:
   console:
     class: logging.StreamHandler
     formatter: colorlog
-    stream: ext://sys.stdout
+    # See job_logging/colorlog.yaml: `sys.__stdout__` survives a host swapping `sys.stdout`.
+    stream: ext://sys.__stdout__
 root:
   level: INFO
   handlers: [console]

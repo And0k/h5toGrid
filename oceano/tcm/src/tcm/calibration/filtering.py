@@ -8,6 +8,7 @@ Channel filtering — per-channel despiking for calibration.
 
 (plotting parts moved to :mod:`tcm.calibration.visualization`).
 """
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -53,7 +54,7 @@ def despike_channels(
     mask_good = np.ones(n, dtype=bool)
     per_ch = [x, y, z]
 
-    for i, (label, ch_cfg) in enumerate(zip('xyz', per_ch)):
+    for i, (label, ch_cfg) in enumerate(zip("xyz", per_ch)):
         a = data_3d[i]
         mask_good &= ~np.isnan(a)
 
@@ -61,11 +62,11 @@ def despike_channels(
             continue
 
         ch_blocks = np.minimum(
-            ch_cfg.get('blocks', blocks) if ch_cfg else blocks,
+            ch_cfg.get("blocks", blocks) if ch_cfg else blocks,
             mask_good.sum(),
         )
-        ch_offsets = ch_cfg.get('offsets', offsets) if ch_cfg else offsets
-        ch_sigma = ch_cfg.get('std_smooth_sigma', std_smooth_sigma) if ch_cfg else std_smooth_sigma
+        ch_offsets = ch_cfg.get("offsets", offsets) if ch_cfg else offsets
+        ch_sigma = ch_cfg.get("std_smooth_sigma", std_smooth_sigma) if ch_cfg else std_smooth_sigma
 
         cfg = dict(offsets=ch_offsets, blocks=ch_blocks, std_smooth_sigma=ch_sigma)
 
@@ -81,7 +82,10 @@ def despike_channels(
         mask_good &= ~b_nan
         lf.info(
             "despike({:s}, offsets={}, blocks={}): deleted={:d}",
-            label, ch_offsets, ch_blocks, n_before - mask_good.sum(),
+            label,
+            ch_offsets,
+            ch_blocks,
+            n_before - mask_good.sum(),
         )
 
     return data_3d[:, mask_good], mask_good

@@ -27,6 +27,7 @@ from tcm.processing import run_processing
 import tcm.cli as _cli
 from tcm._xr import io as _xr_io
 import tcm.processing as _processing
+from tcm.incl_calc import coefs as _coefs
 
 
 @pytest.fixture()

@@ -36,7 +36,7 @@ from utils import log_init
 
 from tcm_gui._cell_spec import parse_float
 
-lf = log_init.LoggingStyleAdapter(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 State = Literal["empty", "incomplete", "ready"]
 

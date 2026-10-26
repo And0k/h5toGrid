@@ -96,6 +96,7 @@ At WARNING level only when anomalies exceed thresholds:
 | `Inverted extracted time_ranges [...] — keeping pair ...` | **Error**: inverted pair with no readable file (metadata sync, unreadable file) — kept so `main_init` strips it at Run into a full load | Fix the run YAML `time_ranges` or the source; full file is loaded instead |
 | `Inverted time_ranges {...} ignored for {...} — full-file load to determine min/max` | **Warning**: inverted pair reached load (e.g. hand-edited YAML) — filter dropped | Fix the run YAML `time_ranges`; full file is loaded instead and its range logged |
 | `No data loaded for {pcid} — processing aborted` | **Error**: all rows filtered out (or file empty) — the probe is marked **failed**, never `ok` | Inspect `time_ranges` vs file range, `min`/`max` DROP bounds, and diagnostics |
+| `No time selected: all N points outside input.time_ranges[...] while file times start YYYY-MM-DD HH:MM:SS (UTC)` | **Error**: the window excludes every row (e.g. a wrongly extracted/degenerate range) — data work is **refused before starting**, `Fix time_ranges in cfg_proc/run YAML or metadata` | Fix `time_ranges` in the run YAML (or metadata step) so it overlaps the file times |
 
 
 ## meta_finder log origins (tcm-visible)

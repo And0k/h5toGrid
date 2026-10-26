@@ -13,6 +13,7 @@ import sys
 
 _base = sys._MEIPASS
 sys.path[:0] = [
+    os.path.join(_base, "shared", "data_layout", "src"),
     os.path.join(_base, "shared", "utils", "src"),
     os.path.join(_base, "shared", "veusz_helpers", "src"),
     os.path.join(_base, "oceano", "tcm", "src"),  # tcm + tcm_gui — as in dev, both under oceano/tcm/src

@@ -17,7 +17,7 @@ Two independent reference events, each usable on its own:
     from when a chosen sensor axis was known to point at north, at whatever tilt it happened to be at
     — the accelerometer at that same moment supplies the local horizontal plane, so this event does
     not also need to be level. Unlike zero-tilt, this is *not* folded into a2d: heading needs the
-    *current* horizontal plane at read time (both sensors, every reading), and that plane changes as
+    :param current: horizontal plane at read time (both sensors, every reading), and that plane changes as
     the instrument tilts, so no single fixed rotation could absorb it the way `zeroing_rotation` does
     for tilt; it stays a separate scalar offset applied at read time instead (see calibration_wiki.md,
     "Heading offset: why not folded in").
@@ -35,6 +35,7 @@ built on the tilt's own horizontal components, correctly, since there is no flow
 Both use the same accelerometer+magnetometer fusion underneath; which one is wanted depends on whether
 the instrument has a meaningful fixed heading of its own, or reports flow/drag direction instead.
 """
+
 import logging
 
 import numpy as np
@@ -43,10 +44,7 @@ from tcm.calibration.calibrate import SensorCalibration, to_unit_vector
 
 log = logging.getLogger(__name__)
 
-FORWARD_AXIS = np.array([1., 0., 0.])                     # default heading-reference axis, sensor frame
-
-
-
+FORWARD_AXIS = np.array([1.0, 0.0, 0.0])  # default heading-reference axis, sensor frame
 
 
 def rotate(r_from: np.ndarray, r_to: np.ndarray) -> np.ndarray:
@@ -101,6 +99,8 @@ def zeroing_rotation(
 def apply_zeroing_rotation(calibration: SensorCalibration, rotation: np.ndarray) -> SensorCalibration:
     """Fold a `zeroing_rotation` result into a calibration once, so it needn't be reapplied at read time."""
     return SensorCalibration(calibration.bias, rotation @ calibration.a2d)
+
+
 def _project_horizontal(vector: np.ndarray, up: np.ndarray) -> np.ndarray:
     """Component of `vector` perpendicular to `up`, normalized — both (3, N)."""
     horizontal = vector - (vector * up).sum(0) * up
@@ -125,16 +125,20 @@ def _bearing(field: np.ndarray, up: np.ndarray, reference_axis: np.ndarray) -> n
     return np.arctan2((np.cross(reference_h, field_h, axis=0) * up).sum(0), (reference_h * field_h).sum(0))
 
 
-def calibrate_heading_reference(mag_at_north: np.ndarray, mag_calibration: SensorCalibration,
-                                 accel_at_north: np.ndarray, accel_calibration: SensorCalibration,
-                                 forward_axis: np.ndarray = FORWARD_AXIS) -> float:
+def calibrate_heading_reference(
+    mag_at_north: np.ndarray,
+    mag_calibration: SensorCalibration,
+    accel_at_north: np.ndarray,
+    accel_calibration: SensorCalibration,
+    forward_axis: np.ndarray = FORWARD_AXIS,
+) -> float:
     """
     Heading offset (radians) between `forward_axis` and (true or magnetic, per whichever was used
     when pointing the instrument — see module docstring) north, from sample(s) recorded while
     `forward_axis` was known to point there.
 
     :param mag_at_north, accel_at_north: (3, N) raw magnetometer/accelerometer samples recorded
-        *simultaneously* during the north-pointing event(s); the accelerometer establishes the local
+        :param simultaneously: during the north-pointing event(s); the accelerometer establishes the local
         horizontal plane at that same moment, so the event need not also be level.
     :param mag_calibration, accel_calibration: each sensor's calibration (`accel_calibration` may or
         may not have a zeroing rotation folded in already — either is fine here, `_bearing` reads
@@ -147,16 +151,25 @@ def calibrate_heading_reference(mag_at_north: np.ndarray, mag_calibration: Senso
     """
     field = to_unit_vector(mag_at_north, mag_calibration)
     up = to_unit_vector(accel_at_north, accel_calibration)
-    offset = -_bearing(field, up, forward_axis)          # heading convention: north -> forward, see docstring
+    offset = -_bearing(field, up, forward_axis)  # heading convention: north -> forward, see docstring
     heading_offset = np.arctan2(np.sin(offset).mean(), np.cos(offset).mean())
-    log.info("calibrate_heading_reference: n=%d offset=%.2f deg angular_spread=%.3g deg",
-              field.shape[1], np.degrees(heading_offset), np.degrees(offset.std()))
+    log.info(
+        "calibrate_heading_reference: n=%d offset=%.2f deg angular_spread=%.3g deg",
+        field.shape[1],
+        np.degrees(heading_offset),
+        np.degrees(offset.std()),
+    )
     return heading_offset
 
 
-def heading_and_tilt(mag_raw: np.ndarray, mag_calibration: SensorCalibration, accel_raw: np.ndarray,
-                      accel_calibration: SensorCalibration, heading_offset: float,
-                      forward_axis: np.ndarray = FORWARD_AXIS) -> tuple[np.ndarray, np.ndarray]:
+def heading_and_tilt(
+    mag_raw: np.ndarray,
+    mag_calibration: SensorCalibration,
+    accel_raw: np.ndarray,
+    accel_calibration: SensorCalibration,
+    heading_offset: float,
+    forward_axis: np.ndarray = FORWARD_AXIS,
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Compass heading (radians, counterclockwise from north around vertical) and tilt (radians from
     vertical) for arbitrary samples, using the reference from `calibrate_heading_reference` and an
@@ -173,14 +186,16 @@ def heading_and_tilt(mag_raw: np.ndarray, mag_calibration: SensorCalibration, ac
     """
     field = to_unit_vector(mag_raw, mag_calibration)
     up = to_unit_vector(accel_raw, accel_calibration)
-    tilt = np.arccos(np.clip(up[2], -1., 1.))
+    tilt = np.arccos(np.clip(up[2], -1.0, 1.0))
     heading = (_bearing(field, up, forward_axis) - heading_offset) % (2 * np.pi)
     return heading, tilt
 
 
 def azimuth_shift(
-    mag_raw: np.ndarray, mag_calibration: SensorCalibration,
-    accel_raw: np.ndarray, accel_calibration: SensorCalibration,
+    mag_raw: np.ndarray,
+    mag_calibration: SensorCalibration,
+    accel_raw: np.ndarray,
+    accel_calibration: SensorCalibration,
     forward_axis: np.ndarray = FORWARD_AXIS,
 ) -> float:
     """Azimuth of magnetic North relative to *forward_axis* (degrees).
@@ -204,6 +219,12 @@ def azimuth_shift(
     :param forward_axis: (3,) sensor-frame axis; default = x.
     :return: shift in degrees.
     """
-    return -np.degrees(calibrate_heading_reference(
-        mag_raw, mag_calibration, accel_raw, accel_calibration, forward_axis,
-    ))
+    return -np.degrees(
+        calibrate_heading_reference(
+            mag_raw,
+            mag_calibration,
+            accel_raw,
+            accel_calibration,
+            forward_axis,
+        )
+    )

@@ -13,6 +13,7 @@ import xarray as xr
 
 # from tcm._xr.storage import _time_values_to_int64
 
+
 def _time_values_to_int64(time_coord: xr.DataArray) -> np.ndarray:
     """Extract int64 nanoseconds from time coordinate (tz-aware safe).
 

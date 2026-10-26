@@ -259,7 +259,7 @@ by key:
 |--------|--------|----------------|--------|
 | `filter.` | Process-stage NaN-out thresholds | `filter` (`ConfigFilter_InclProc`) | `min.<var>`, `max.<var>`, `bad_p_at_bursts_starts_period` |
 | `input.` | Load-stage window / thresholds | `input` (`ConfigIn_InclProc`) | `time_ranges`, `min.<var>`, `max.<var>`, `dt_min_binning_proc` |
-| `coef.` | Prepared coefficients | `coefs` dict (post `prepare_coefs()`) | All keys except `dates`, `Rz` |
+| `coef.` | Prepared coefficients | `coefs` dict (post `prepare_coefs()`) | All keys except `dates`, `Rz`; default-valued entries are filtered on write |
 
 The comparison on skip strips `input.time_ranges` lines before comparing —
 so changing only the time window (e.g. narrowing `time_ranges`) does NOT

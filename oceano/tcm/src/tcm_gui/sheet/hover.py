@@ -15,7 +15,7 @@ Mixin for :class:`tcm_gui.sheet.ConfigSheet`.
 
 from __future__ import annotations
 
-import logging
+from utils import log_init
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -35,6 +35,9 @@ from .._browse_button import (
 )
 from .._i18n import STRINGS as _S, fmt_status
 
+from .patch import _base
+from .tint import _COMBINE_ROW_WARN
+
 _INTENT_MS: Final[int] = 120  # hover-intent delay for the floated PathField (ms)
 
 # Coef rows with ``has_date=True`` fall back to the generic ``input.coefs.dates``
@@ -49,7 +52,7 @@ _COEF_DATE_LABELS: dict[str, str] = {
     "kVabs": "input.coefs.date.velocity",
 }
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class SheetHoverMixin:
@@ -101,7 +104,7 @@ class SheetHoverMixin:
         otherwise the node's own ``path``.  Tree motion shows the first field
         only; data-cell hover fans both.
 
-        *col* selects the field for metadata paired rows: the candidate whose
+        :param col: selects the field for metadata paired rows: the candidate whose
         column is hovered is tried first, so col 1 (``symbol``) shows the
         ``metadata.symbol`` short instead of always the first field.
         """
@@ -321,7 +324,7 @@ class SheetHoverMixin:
         Tree-column hover is handled by ``_on_tree_motion`` which always uses
         the section-level path.
 
-        *col* selects which field of a metadata paired row is shown — without
+        :param col: selects which field of a metadata paired row is shown — without
         it the first field always wins.
         """
         if self.on_hover_status is None:
@@ -364,6 +367,24 @@ class SheetHoverMixin:
                     return
             self._hover_detail = ""
             self.on_hover_status(sync, False)
+            return
+
+        # Combine-enabling out rows: append the live disable reason (warning fg)
+        # so the status bar describes why the row is tinted, like time_ranges.
+        base = _base(str(m.get("path") or ""))
+        if base in _COMBINE_ROW_WARN:
+            sync = self._combine_detail()
+            for cand in self._help_candidates(iid, tree=False, col=col):
+                if cand and (h := _help.help_for_path(cand)) and (txt := _help.section_body_short(h)):
+                    txt = f"{txt} — {sync}" if sync else txt
+                    self._hover_detail = self._resolve_detail(cand) or self._resolve_detail(
+                        str(m.get("path") or "")
+                    )
+                    self.on_hover_status(txt, sync is not None and bool(sync))
+                    return
+            self._hover_detail = ""
+            if sync:
+                self.on_hover_status(sync, False)
             return
 
         # Mode-aware: input.coefs (path) shows dir/file content from config_reference.md
@@ -763,7 +784,7 @@ class SheetHoverMixin:
             try:
                 cb()
             except Exception:
-                _l.exception("on_edit_end callback failed")
+                _lf.exception("on_edit_end callback failed")
         self._restore_hover_placement()
 
     def _restore_hover_placement(self) -> None:

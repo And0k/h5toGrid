@@ -57,6 +57,7 @@ def get_data_exts() -> set[str]:
 def get_all_data_exts() -> set[str]:
     return _all_data_exts()
 
+
 COEF_FILETYPES = [(_S["dialog.filter_coefs"], "*.h5 *.nc *.yaml"), (_S["dialog.filter_all"], "*.*")]
 # Top PathField: data files + YAML configs (configs loadable into tabs directly).
 SEARCH_FILETYPES = [(_S["dialog.filter_search"], _ALL_DATA_GLOB), (_S["dialog.filter_all"], "*.*")]
@@ -109,7 +110,7 @@ def browse_button_width(parent) -> int:
 class BrowseOverlay:
     """Host-agnostic floating browse button.
 
-    *host* parents the button and lends ``after()``; *write*/*read*
+    :param host: parents the button and lends ``after()``; ``write``/``read``
     decouple the text sink (Text editor, Entry, sheet cell) from widget
     code.  Placement is caller-supplied — right-edge convention:
     ``in_=anchor, relx=1.0`` (button extends right of the anchor).

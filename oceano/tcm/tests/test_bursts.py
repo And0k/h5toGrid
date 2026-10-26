@@ -115,6 +115,26 @@ class TestFillMissingBursts:
         bursts.fill_missing_bursts(raw, _collected(f))
         assert not (tmp_path / "dev" / "info_devices.yaml").exists()
 
+    def test_fallback_anchor_writes_sibling(self, tmp_path, monkeypatch):
+        """Non-``_raw`` anchor dir → info_devices.yaml in anchor.parent (sibling).
+
+        Regression: ``device_dir`` used to be the anchor itself when no ``_raw``
+        subdir existed — duplicating ``info_devices.yaml`` inside the data dir
+        while the GUI metadata write targeted ``anchor.parent``.
+        """
+        raw = tmp_path / "data"
+        raw.mkdir()
+        f = raw / "i_p05-маг.TXT"
+        f.write_text(_CSV, encoding="utf-8")
+        collected = [(_STEM, "", {"input": {"path": str(f), "time_ranges": [_T0, _T1]}})]
+        monkeypatch.setattr(bursts, "_extract_burst", lambda *a: ("2024-06-13T12:00:00", "burst-x"))
+        bursts.fill_missing_bursts(raw, collected)
+        from meta_finder import io_info_files as _io
+
+        assert not (raw / "info_devices.yaml").exists()
+        info = _io.read_metadata_file(tmp_path / "info_devices.yaml")
+        assert (info["i_p05"]["0"][8], info["i_p05"]["0"][9]) == ("2024-06-13T12:00:00", "burst-x")
+
     def test_write_new_entry(self, tmp_path, monkeypatch):
         """Absent info file → 11-array created: bursts at [8,9], time_ranges at [6,7]."""
         raw, f = _raw_csv(tmp_path)

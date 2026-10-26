@@ -64,7 +64,9 @@ def collect_anchors(path_in: Path, dir_raw: Path) -> list[Path]:
         mf_anchors = _anchors_via_meta_finder(path_in)
     except Exception as exc:
         # meta_finder unavailable — fail fast, do not fabricate anchors.
-        raise FileNotFoundError(f"Anchor discovery requires meta_finder (trigger dir={path_in}): {exc}") from exc
+        raise FileNotFoundError(
+            f"Anchor discovery requires meta_finder (trigger dir={path_in}): {exc}"
+        ) from exc
     if mf_anchors is not None:
         lf.info(
             "Trigger dir contains {} _raw anchors via meta_finder: {}",
@@ -82,9 +84,9 @@ def merge_existed_cfgs(anchors: list[Path]) -> tuple[dict[str, list[str]], Path]
         raise ValueError("anchors must not be empty")
     merged: dict[str, list[str]] = {}
     for a in anchors:
-        if (d := a / "cfg_proc" / "run").is_dir():
+        if (d := a / _constants.CFG_PROC_DIR_NAME / "run").is_dir():
             for k, v in config_yaml.get_existed_cfgs(d).items():
                 merged.setdefault(k, []).extend(v)
     for k in merged:
         merged[k] = sorted(set(merged[k]))
-    return merged, anchors[0] / "cfg_proc" / "run"
+    return merged, anchors[0] / _constants.CFG_PROC_DIR_NAME / "run"

@@ -24,6 +24,7 @@ _RESET_BITS: Final[int] = int(DiagBit.BACKWARD | DiagBit.OUT_OF_RANGE)
 # Diagnostics – two-row event matrix + colormap  (feeds Panel 2 of the plot below)
 # =============================================================================
 
+
 def build_show_diag(n: int, idx: NDArray[np.intp], act: NDArray[np.uint8]) -> NDArray[np.uint8]:
     """Scatter sparse (idx, act) events into a dense (2, n) row-split matrix for imshow.
 
@@ -57,24 +58,30 @@ def build_diag_cmap() -> ListedColormap:  # noqa: F821  (matplotlib imported laz
 
     from matplotlib.colors import ListedColormap  # lazy: mirrors plot fn's optional-dep guard
 
-    row0_basis = np.array([                    # aligned to DiagBit bits 0..3 (row 0)
-        [0.80, 0.10, 0.10, 1.0],   # HOLE          — warm red
-        [1.00, 0.50, 0.00, 1.0],   # ALARM         — orange
-        [0.20, 0.20, 0.80, 1.0],   # OUT_OF_RANGE  — cool blue
-        [0.50, 0.50, 0.50, 1.0],   # NOT_MONO      — grey
-    ], dtype=np.float32)
-    row0_bits   = (1 << np.arange(4)).astype(np.uint8)
-    row0_active = (np.arange(16, dtype=np.uint8)[:, None] & row0_bits).astype(bool)   # (16, 4)
-    row0_colors = np.einsum("ij,jk->ik", row0_active, row0_basis)                      # (16, 4)
-    row0_colors[:, :3] = np.clip(row0_colors[:, :3], 0.0, 1.0)     # additive RGB can exceed 1.0
-    row0_colors[:, 3]  = row0_active.any(axis=1).astype(np.float32)  # opaque iff any bit set
+    row0_basis = np.array(
+        [  # aligned to DiagBit bits 0..3 (row 0)
+            [0.80, 0.10, 0.10, 1.0],  # HOLE          — warm red
+            [1.00, 0.50, 0.00, 1.0],  # ALARM         — orange
+            [0.20, 0.20, 0.80, 1.0],  # OUT_OF_RANGE  — cool blue
+            [0.50, 0.50, 0.50, 1.0],  # NOT_MONO      — grey
+        ],
+        dtype=np.float32,
+    )
+    row0_bits = (1 << np.arange(4)).astype(np.uint8)
+    row0_active = (np.arange(16, dtype=np.uint8)[:, None] & row0_bits).astype(bool)  # (16, 4)
+    row0_colors = np.einsum("ij,jk->ik", row0_active, row0_basis)  # (16, 4)
+    row0_colors[:, :3] = np.clip(row0_colors[:, :3], 0.0, 1.0)  # additive RGB can exceed 1.0
+    row0_colors[:, 3] = row0_active.any(axis=1).astype(np.float32)  # opaque iff any bit set
 
     # Row-1 has 3 possible bits (TRIM, SPIKE, BACKWARD) ⟹ 8 states after shifting by 4;
     # state 0 (no fate) stays transparent, states 1..7 get distinct hues.
-    row1_colors = np.array([
-        (0.0, 0.0, 0.0, 0.0) if state == 0 else (*colorsys.hsv_to_rgb(state / 8, 0.9, 0.85), 1.0)
-        for state in range(8)
-    ], dtype=np.float32)
+    row1_colors = np.array(
+        [
+            (0.0, 0.0, 0.0, 0.0) if state == 0 else (*colorsys.hsv_to_rgb(state / 8, 0.9, 0.85), 1.0)
+            for state in range(8)
+        ],
+        dtype=np.float32,
+    )
 
     cmap = np.empty((128, 4), dtype=np.float32)
     for i in range(128):
@@ -93,11 +100,11 @@ def segmented_cumsum(dt_s: NDArray[np.float64], act: NDArray[np.uint8]) -> NDArr
     it. Fed by Panel 3 of plot_time_corr_diagnostics; NaN at each reset point breaks the plotted
     line there (matplotlib skips NaN in line plots — a visual discontinuity, not an artifact).
     """
-    reset  = (act & _RESET_BITS) != 0
-    seg_id = np.cumsum(reset & ~np.r_[False, reset[:-1]])       # +1 at each reset run's first point
+    reset = (act & _RESET_BITS) != 0
+    seg_id = np.cumsum(reset & ~np.r_[False, reset[:-1]])  # +1 at each reset run's first point
 
     # the idiomatic vectorised tool for grouped-cumsum — no manual loop or offset arithmetic):
-    cum    = pd.Series(np.where(reset, 0.0, dt_s)).groupby(seg_id).cumsum().to_numpy(copy=True)
+    cum = pd.Series(np.where(reset, 0.0, dt_s)).groupby(seg_id).cumsum().to_numpy(copy=True)
     cum[reset] = np.nan
     return cum
 
@@ -105,6 +112,7 @@ def segmented_cumsum(dt_s: NDArray[np.float64], act: NDArray[np.uint8]) -> NDArr
 # =============================================================================
 # Diagnostics – plot  (3-panel: correction magnitude, event timeline, cumsum)
 # =============================================================================
+
 
 def plot_time_corr_diagnostics(
     npz_path: Path | str,
@@ -150,39 +158,56 @@ def plot_time_corr_diagnostics(
     index = d["index"].astype(np.int64)
     act = d["action"]
     dt_s = d["dt_s"].astype(np.float64)
-    freq      = d["freq"].item()
-    rms_q     = d["rms_theory"].item()
-    n         = d["n"].item()          # full series length — exact column↔index map in Panel 2
+    freq = d["freq"].item()
+    rms_q = d["rms_theory"].item()
+    n = d["n"].item()  # full series length — exact column↔index map in Panel 2
     # Must match _correct_time's DiagBit.ALARM formula exactly (see that function's comment)
     alarm_thr = (round(freq) - 1) * (1.0 / freq) if freq else 0.0
 
     # Event-only x positions (panels 1 & 3, scatter/line — irregular spacing handled natively)
-    x_ev = ((t_obs_ns[index] - t_obs_ns[0]).astype(float) / (NS_F * 3600) if t_obs_ns is not None
-            else index.astype(float))
+    x_ev = (
+        (t_obs_ns[index] - t_obs_ns[0]).astype(float) / (NS_F * 3600)
+        if t_obs_ns is not None
+        else index.astype(float)
+    )
     # Full-series x domain (panel 2 imshow extent — must span all n columns, not just events)
-    x_full = ((0.0, (t_obs_ns[-1] - t_obs_ns[0]).astype(float) / (NS_F * 3600)) if t_obs_ns is not None
-              else (0.0, float(n - 1)))
+    x_full = (
+        (0.0, (t_obs_ns[-1] - t_obs_ns[0]).astype(float) / (NS_F * 3600))
+        if t_obs_ns is not None
+        else (0.0, float(n - 1))
+    )
     xlabel = "Wall-clock (h from start)" if t_obs_ns is not None else "Sample index"
 
-    corr = (act & _ROW_MASKS[1]) == 0   # row-1 unbounded-gap points, corrected
+    corr = (act & _ROW_MASKS[1]) == 0  # row-1 unbounded-gap points, corrected
 
-    fig, axes  = plt.subplots(3, 1, figsize=(14, 10), sharex=True)
+    fig, axes = plt.subplots(3, 1, figsize=(14, 10), sharex=True)
     alarm_flag = (act & DiagBit.ALARM).any()
     fig.suptitle(
         f"Time-correction diagnostics | freq={freq:.4g}Hz | "
-        f"RMS_max={np.nanmax(np.abs(dt_s)):.3f}s (×{np.nanmax(np.abs(dt_s))/max(rms_q,1e-9):.1f}·RMS_q)"
+        f"RMS_max={np.nanmax(np.abs(dt_s)):.3f}s (×{np.nanmax(np.abs(dt_s)) / max(rms_q, 1e-9):.1f}·RMS_q)"
         + (" | ALARM" if alarm_flag else ""),
-        fontsize=11, fontweight="bold", color="red" if alarm_flag else "black")
+        fontsize=11,
+        fontweight="bold",
+        color="red" if alarm_flag else "black",
+    )
 
     # Panel 1: correction magnitude
     ax1 = axes[0]
     if corr.any():
         vmax = max(np.nanmax(np.abs(dt_s[corr])), alarm_thr * 2)
-        sc   = ax1.scatter(x_ev[corr], dt_s[corr], c=np.abs(dt_s[corr]), cmap="RdYlGn_r", s=1.5,
-                           norm=mcolors.LogNorm(vmin=max(1e-4, rms_q * 0.1), vmax=vmax))
+        sc = ax1.scatter(
+            x_ev[corr],
+            dt_s[corr],
+            c=np.abs(dt_s[corr]),
+            cmap="RdYlGn_r",
+            s=1.5,
+            norm=mcolors.LogNorm(vmin=max(1e-4, rms_q * 0.1), vmax=vmax),
+        )
         plt.colorbar(sc, ax=ax1, label="|dt|, s")
-    for val, col, ls, lbl in ((rms_q, "green", "--", f"RMS_q={rms_q:.4f}s"),
-                               (alarm_thr, "red", ":", f"alarm={alarm_thr:.4f}s")):
+    for val, col, ls, lbl in (
+        (rms_q, "green", "--", f"RMS_q={rms_q:.4f}s"),
+        (alarm_thr, "red", ":", f"alarm={alarm_thr:.4f}s"),
+    ):
         ax1.axhline(val, color=col, lw=0.9, ls=ls, label=lbl)
         ax1.axhline(-val, color=col, lw=0.9, ls=ls)
     ax1.axhline(0, color="gray", lw=0.5)
@@ -191,29 +216,39 @@ def plot_time_corr_diagnostics(
     ax1.set_title("Per-sample correction (flat≈0=good; ramp=drift; gap=backward removed)", fontsize=9)
 
     # Panel 2: two-row diagnostic matrix — one imshow call, colour encodes full action byte
-    ax2       = axes[1]
+    ax2 = axes[1]
     show_diag = build_show_diag(n, index, act)
-    cmap      = build_diag_cmap()
-    ax2.imshow(show_diag, aspect="auto", cmap=cmap, vmin=0, vmax=127, interpolation="none",
-               extent=[*x_full, -0.5, 1.5])
-    ax2.set_yticks([0, 1]); ax2.set_yticklabels(["properties", "fate"])
-    handles = [mpatches.Patch(color=cmap.colors[bit.value], label=bit.name)
-               for bit in DiagBit if (act & bit).any()]         # legend limited to bits present
+    cmap = build_diag_cmap()
+    ax2.imshow(
+        show_diag,
+        aspect="auto",
+        cmap=cmap,
+        vmin=0,
+        vmax=127,
+        interpolation="none",
+        extent=[*x_full, -0.5, 1.5],
+    )
+    ax2.set_yticks([0, 1])
+    ax2.set_yticklabels(["properties", "fate"])
+    handles = [
+        mpatches.Patch(color=cmap.colors[bit.value], label=bit.name) for bit in DiagBit if (act & bit).any()
+    ]  # legend limited to bits present
     ax2.legend(handles=handles, fontsize=7, loc="upper right", ncol=len(handles) or 1)
-    ax2.set_title("Row 0 properties (blend on co-occurrence) · Row 1 fate (exclusive hue)",
-                  fontsize=9)
+    ax2.set_title("Row 0 properties (blend on co-occurrence) · Row 1 fate (exclusive hue)", fontsize=9)
 
     # Panel 3: segmented cumulative correction — resets at each BACKWARD/OUT_OF_RANGE boundary
     ax3 = axes[2]
     cum = segmented_cumsum(dt_s, act)
     ax3.plot(x_ev, cum, "r-", lw=0.8)
     ax3.axhline(0, color="gray", lw=0.5)
-    net     = np.where(act & _RESET_BITS, 0.0, dt_s).sum().item()   # same exclusion as segmented_cumsum
+    net = np.where(act & _RESET_BITS, 0.0, dt_s).sum().item()  # same exclusion as segmented_cumsum
     dt_step = 1.0 / freq if freq else None
     caption = f"Net={net:.2f}s"
     if dt_step and abs(net) > dt_step:
-        caption += (f"  ≈{abs(net)/dt_step:.0f} extra/missing samples"
-                    f"  implied_rate≈{freq + net / (index.size / max(freq, 1e-9)):.5g}Hz")
+        caption += (
+            f"  ≈{abs(net) / dt_step:.0f} extra/missing samples"
+            f"  implied_rate≈{freq + net / (index.size / max(freq, 1e-9)):.5g}Hz"
+        )
     ax3.annotate(caption, xy=(0.02, 0.07), xycoords="axes fraction", fontsize=8)
     ax3.set_xlabel(xlabel)
     ax3.set_ylabel("Σ(correction), s")

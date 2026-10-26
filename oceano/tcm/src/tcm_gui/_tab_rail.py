@@ -27,10 +27,14 @@ from __future__ import annotations
 import tkinter as tk
 import tkinter.font as tkfont
 
+from utils import log_init
+
+from tcm_gui import rail_sizing, theme
+
+_lf = log_init.LoggingStyleAdapter(__name__)
+
 from ._i18n import STRINGS as _S
 from .const import set_widget_meta
-from .theme import scaled, strip_palette
-import tcm_gui.theme as theme
 
 
 class TabRail(tk.Canvas):
@@ -48,7 +52,7 @@ class TabRail(tk.Canvas):
         self._on_select = on_select
         self._on_hover = on_hover  # (name | None) → status bar update
         self._on_context = on_context  # (name, x_root, y_root) → App context menu
-        self._pal = strip_palette(self)
+        self._pal = theme.strip_palette(self)
         self.configure(bg=self._pal["base"])
         _base = tkfont.nametofont("TkDefaultFont")
         _actual = _base.actual()
@@ -63,7 +67,7 @@ class TabRail(tk.Canvas):
         self._base_pt = _sz if _sz > 0 else 10  # fallback when actual reports 0 in headless
         self._font_cache: dict[int, tkfont.Font] = {self._base_pt: self._font}
         self._ls = self._font.metrics("linespace")
-        self._rail_w = scaled(self.PROG_W) + self._ls + 2 * scaled(self.PAD_X)
+        self._rail_w = theme.scaled(self.PROG_W) + self._ls + 2 * theme.scaled(self.PAD_X)
         self.configure(width=self._rail_w)
         self._names: list[str] = []
         self._cells: dict[str, dict] = {}  # name → geometry + item ids
@@ -206,13 +210,13 @@ class TabRail(tk.Canvas):
         Guarantees the active tab stays readable (>~4 chars) even under
         extreme compression; tiny tabs lose their margins first (see _refresh).
         """
-        return self._font_at(8).measure("n" * 4) + 2 * scaled(self.PAD_Y)
+        return self._font_at(8).measure("n" * 4) + 2 * theme.scaled(self.PAD_Y)
 
     def _needed_selected_h(self) -> int:
         """Height for selected tab to show its FULL label at 8 pt, no truncation.
 
-        ``_refresh`` budgets ``h - scaled(8)`` for text when ``h >= _min_selected_h``,
-        so the cell needs ``full_8 + scaled(8)``; never below ``_min_selected_h``.
+        ``_refresh`` budgets ``h - theme.scaled(8)`` for text when ``h >= _min_selected_h``,
+        so the cell needs ``full_8 + theme.scaled(8)``; never below ``_min_selected_h``.
         Activating a tab re-layouts (``set_selected → _layout``), so the newly
         active tab steals room from inactive ones and its stripped prefix
         becomes visible.
@@ -222,123 +226,30 @@ class TabRail(tk.Canvas):
         _full = self._full_label(self._selected)
         return max(
             self._min_selected_h(),
-            self._font_at(8).measure(_full) + scaled(8),
+            self._font_at(8).measure(_full) + theme.scaled(8),
         )
 
+    # The arithmetic itself lives in ``tcm_gui.rail_sizing`` — shared with the workbench's
+    # Panel rail, which needs the identical policy. What stays here is the Tk part: the
+    # font metrics that turn a label into an ideal height, and the DPI scaling.
     def _heights(self, H: int) -> dict[str, int]:
-        """Content-based heights: capped grow on surplus, waterfill on shortage.
+        """Content-based heights for a rail of height *H* — see ``allocate``.
 
-        Ideal = rotated label length + padding; surplus grows tabs capped at
-        ``min(GROW_CAP, 35%)`` with the remainder left empty below; shortage
-        protects the selected tab only when there's room for the rest at MIN_H;
-        otherwise compresses ALL tabs together (selected gets a remainder pixel).
-        Selected is always forced to at least ~4 chars (see _min_selected_h).
+        Ideal = rotated label length + padding; the selected tab is forced to its
+        full-label need before the budget math, and ``allocate`` guarantees it back
+        afterwards.
         """
-        ideal = {n: self._font.measure(self._full_label(n)) + 2 * scaled(self.PAD_Y) for n in self._names}
-        # Enforce selected >= full label (no truncation) before any budget math
-        _sel_need = self._needed_selected_h()
-        if self._selected in ideal:
-            ideal[self._selected] = max(ideal[self._selected], _sel_need)
-        total = sum(ideal.values())
-        n = len(self._names)
-        if total < H:  # grow, capped
-            surplus = H - total
-            return {
-                n_: h + min(min(scaled(self.GROW_CAP), h * 35 // 100), h * surplus // max(total, 1))
-                for n_, h in ideal.items()
-            }
-        sel = self._selected if self._selected in ideal and n > 1 else None
-        floor = scaled(self.MIN_H)
-        if sel and ideal[sel] + (n - 1) * floor <= H:
-            # Enough room: protect selected at ideal, compress the rest.
-            sel_h = min(ideal[sel], H)
-            heights = {sel: sel_h}
-            heights.update(self._compress({k: v for k, v in ideal.items() if k != sel}, H - sel_h, sel))
-            return self._ensure_selected_full(heights, sel, _sel_need, H)
-        # Shortage: compress ALL tabs together — every tab stays visible,
-        # but re-raise selected to its full-label need if squeezed below.
-        heights = self._compress(ideal, H, sel)
-        return self._ensure_selected_full(heights, sel, _sel_need, H)
-
-    def _ensure_selected_full(
-        self, heights: dict[str, int], sel: str | None, need: int, H: int
-    ) -> dict[str, int]:
-        """Steal room from inactive tabs so selected reaches *need* (full label).
-
-        Others keep >=1 px; tallest shrink first (fair). When even that cannot
-        fit (``H < need + n - 1``), selected takes all but 1 px per inactive tab
-        and still truncates (middle-ellipsis fallback in ``_resolve_label_font``).
-        """
-        if not sel or heights.get(sel, 0) >= need:
-            return heights
-        n = len(heights)
-        if H >= need + (n - 1):
-            _deficit = need - heights[sel]
-            heights[sel] = need
-            # Steal evenly (round-robin 1 px) so inactive tabs shrink together —
-            # tallest-first would squeeze one tab to 1 px while siblings keep 44.
-            _others = [k for k in heights if k != sel]
-            while _deficit > 0 and any(heights[k] > 1 for k in _others):
-                for k in _others:
-                    if _deficit <= 0:
-                        break
-                    if heights[k] > 1:
-                        heights[k] -= 1
-                        _deficit -= 1
-            return heights
-        # Window too short for full selected — best effort: others at 1 px
-        for k in heights:
-            if k != sel:
-                heights[k] = 1
-        heights[sel] = max(H - (n - 1), 1)
-        return heights
-
-    @staticmethod
-    def _compress(ideal: dict[str, int], budget: int, selected: str | None = None) -> dict[str, int]:
-        """Distribute *budget* across tabs — waterfill above floor, even split below.
-
-        When ``budget >= n * MIN_H``: smaller tabs freeze at ideal first,
-        rest share the remainder with a ``MIN_H`` floor (waterfill).
-        When ``budget < n * MIN_H``: every tab gets a share proportional to
-        its ideal height (so larger labels get more space), with the selected
-        tab receiving a 20% bonus (floored to 1 extra pixel minimum).
-        No tab is invisible.
-        """
-        n = len(ideal)
-        if n == 0:
-            return {}
-        floor = scaled(TabRail.MIN_H)
-        if budget < n * floor:
-            # Extreme shortage — equal base, selected gets ~20% bonus.
-            # Every tab visible; selected is noticeably taller.
-            sel_count = 1 if selected and selected in ideal else 0
-            n_others = n - sel_count
-            # bonus = 20% of per-tab share, min 1 px, capped so others stay >= 1
-            per_tab = budget // (n_others + sel_count * 6 // 5)  # 6/5 = 1.2x weight for selected
-            bonus = max(per_tab // 5, 1)
-            sel_h = min(per_tab + bonus, budget - n_others) if sel_count else 0
-            remaining = budget - sel_h
-            base_others = remaining // max(n_others, 1)
-            rem = remaining - base_others * n_others
-            result: dict[str, int] = {}
-            if selected and selected in ideal:
-                result[selected] = max(sel_h, 1)
-            for name in ideal:
-                if name == selected:
-                    continue
-                result[name] = base_others + (1 if rem > 0 else 0)
-                rem -= 1
-            return result
-        # Normal shortage — waterfill with MIN_H floor.
-        pool = sorted(ideal, key=ideal.__getitem__)
-        heights: dict[str, int] = {}
-        remaining = budget
-        for i, name in enumerate(pool):
-            share = remaining // max(n - i, 1)
-            h = min(ideal[name], max(share, floor))
-            heights[name] = h
-            remaining -= h
-        return heights
+        ideal = {
+            n: self._font.measure(self._full_label(n)) + 2 * theme.scaled(self.PAD_Y) for n in self._names
+        }
+        return rail_sizing.allocate(
+            ideal,
+            H,
+            selected=self._selected,
+            min_h=theme.scaled(self.MIN_H),
+            grow_cap=theme.scaled(self.GROW_CAP),
+            need_selected=self._needed_selected_h(),
+        )
 
     # ── geometry ──────────────────────────────────────────────────────
     def _layout(self) -> None:
@@ -349,10 +260,10 @@ class TabRail(tk.Canvas):
         heights = self._heights(H)
         self.delete("all")
         self._cells.clear()
-        pal, PW = self._pal, scaled(self.PROG_W)
+        pal, PW = self._pal, theme.scaled(self.PROG_W)
         tx0, tx1 = PW, self._rail_w
         tx_center = (tx0 + tx1) // 2
-        tx_right = tx1 - scaled(self.PAD_X)  # right edge padded — for overflow case
+        tx_right = tx1 - theme.scaled(self.PAD_X)  # right edge padded — for overflow case
         y = 0
         for i, name in enumerate(self._names):
             y0, y1 = y, y + heights[name]
@@ -371,7 +282,12 @@ class TabRail(tk.Canvas):
                 # tab column
                 "face": self.create_rectangle(tx0, y0, tx1, y1, fill=pal["track"], width=0),
                 "acc": self.create_rectangle(
-                    tx1 - scaled(4), y0 + scaled(2), tx1 - scaled(1), y1 - scaled(2), fill=pal["sel"], width=0
+                    tx1 - theme.scaled(4),
+                    y0 + theme.scaled(2),
+                    tx1 - theme.scaled(1),
+                    y1 - theme.scaled(2),
+                    fill=pal["sel"],
+                    width=0,
                 ),
             }
             if i:  # hairline separator — exact shared boundary of two configs
@@ -388,8 +304,8 @@ class TabRail(tk.Canvas):
             # Dirty marker — top left corner of tab, separate from label
             # Horizontal, small, color indicates which is dirty
             c["dirty"] = self.create_text(
-                tx0 + scaled(3),
-                y0 + scaled(3),
+                tx0 + theme.scaled(3),
+                y0 + theme.scaled(3),
                 text="",
                 anchor="nw",
                 font=self._font_at(8),
@@ -403,7 +319,7 @@ class TabRail(tk.Canvas):
         if c is None:
             return
         front = c["y0"] + int(c["h"] * self._st[name]["shown"])  # grows top→down
-        self.coords(c["fill"], 0, c["y0"], scaled(self.PROG_W), front)
+        self.coords(c["fill"], 0, c["y0"], theme.scaled(self.PROG_W), front)
 
     # ── rendering ─────────────────────────────────────────────────────
     def _refresh(self, name: str) -> None:
@@ -419,7 +335,7 @@ class TabRail(tk.Canvas):
         self.itemconfigure(c["acc"], state="normal" if sel else "hidden")
         # Available vertical length — remove 8px margins when tab <~4 chars (more room for text)
         _min_h = self._min_selected_h()
-        _max_vert = c["h"] if c["h"] < _min_h else c["h"] - scaled(8)
+        _max_vert = c["h"] if c["h"] < _min_h else c["h"] - theme.scaled(8)
         # Bold + shrink-to-fit (min 8 pt); right-align only on overflow, with left ellipsis;
         # rotate to 0° when vertical room <~2 chars (tiny tab) — cheap branch, not hard
         _font, _txt, _anchor, _angle = self._resolve_label_font(name, _max_vert)
@@ -516,7 +432,7 @@ class TabRail(tk.Canvas):
         Selected → full label; inactive → middle-ellipsis (head…tail).
         """
         # Tab-column inner width (rail width minus progress column minus small pads)
-        _avail_w = self._rail_w - scaled(self.PROG_W) - scaled(4)
+        _avail_w = self._rail_w - theme.scaled(self.PROG_W) - theme.scaled(4)
         if base_f.measure(full) <= _avail_w:
             return base_f, full, "center", 0
         for pt in range(self._base_pt - 1, 7, -1):
@@ -571,42 +487,13 @@ class TabRail(tk.Canvas):
         return ell + s if s else ""
 
     def _fit_middle_at(self, s: str, max_len: int, font: tkfont.Font) -> str:
-        """Middle-ellipsize *s* to *max_len* using *font* metrics (head…tail).
+        """Middle-ellipsize *s* to *max_len* using *font* metrics — see ``fit_middle``.
 
-        Keeps the date prefix (head) + device suffix (tail): config stems share
-        long prefixes (``230615_…``), so head-only truncation hides the device
-        and tail-only hides the date — middle keeps both partly visible.
-        Head gets the extra char on odd splits (date prefix priority).
-        When *max_len* cannot accommodate ~6 characters, the ellipsis is
-        suppressed and the fitting suffix is returned raw (device id wins —
-        all heads look identical there; the full date shows on selection).
+        The policy (keep head **and** tail, date priority on odd splits, drop the
+        ellipsis below ~6 characters) lives in ``tcm_gui.rail_sizing`` and is shared with
+        the workbench's Panel rail; only the measurement is Tk's here.
         """
-        if font.measure(s) <= max_len:
-            return s
-        # Suppress ellipsis when not enough room for ~6 characters
-        if font.measure("…" + "n" * 5) > max_len:
-            t = s
-            while t and font.measure(t) > max_len:
-                t = t[1:]
-            return t
-        ell = "…"
-        # Binary search: max kept chars k with head + ell + tail fitting.
-        # head = s[: (k+1)//2] (date side, gets odd extra), tail = s[-(k//2):].
-        lo, best = 0, 0
-        hi = len(s)
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            _hl, _tl = (mid + 1) // 2, mid // 2
-            _cand = s[:_hl] + ell + (s[len(s) - _tl :] if _tl else "")
-            if font.measure(_cand) <= max_len:
-                best = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
-        if best <= 0:
-            return ""
-        _hl, _tl = (best + 1) // 2, best // 2
-        return s[:_hl] + ell + (s[len(s) - _tl :] if _tl else "")
+        return rail_sizing.fit_middle(s, font.measure, max_len)
 
     # Backward-compat shims — keep old names delegating to new helpers
     def _label(self, name: str) -> str:  # pragma: no cover
@@ -615,7 +502,7 @@ class TabRail(tk.Canvas):
         if c is None:
             return name
         _min_h = self._min_selected_h()
-        _max = c["h"] if c["h"] < _min_h else c["h"] - scaled(8)
+        _max = c["h"] if c["h"] < _min_h else c["h"] - theme.scaled(8)
         return self._resolve_label_font(name, _max)[1]
 
     def _fit(self, s: str, max_len: int) -> str:  # pragma: no cover
@@ -648,20 +535,18 @@ class TabRail(tk.Canvas):
         if self._disabled:
             return
         # Tab column is the button; progress column stays display-only.
-        if e.x >= scaled(self.PROG_W) and (name := self._at(e.y)) is not None:
+        if e.x >= theme.scaled(self.PROG_W) and (name := self._at(e.y)) is not None:
             self._on_select(name)
 
     def _context(self, e: tk.Event) -> None:
         """Right-click → App menu for *name* (left-click still selects)."""
-        if self._disabled or e.x < scaled(self.PROG_W) or self._on_context is None:
+        if self._disabled or e.x < theme.scaled(self.PROG_W) or self._on_context is None:
             return
         if (name := self._at(e.y)) is not None:
             try:
                 self._on_context(name, e.x_root, e.y_root)
             except Exception:  # menu build must never break the rail
-                import logging
-
-                logging.getLogger(__name__).exception("tab context menu failed for %s", name)
+                _lf.exception("tab context menu failed for {}", name)
 
     def _motion(self, e: tk.Event) -> None:
         name = self._at(e.y)  # hover over both columns
@@ -671,7 +556,9 @@ class TabRail(tk.Canvas):
         for n in (old, name):
             if n in self._cells:
                 self._refresh(n)
-        self.configure(cursor="hand2" if name and not self._disabled and e.x >= scaled(self.PROG_W) else "")
+        self.configure(
+            cursor="hand2" if name and not self._disabled and e.x >= theme.scaled(self.PROG_W) else ""
+        )
         if self._on_hover:
             self._on_hover(name)
 

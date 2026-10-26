@@ -1,10 +1,10 @@
 """LogRecord → queue → ScrolledText color tags.  No ANSI parsing.
 
 Records buffered in the queue may be drained long after their originating
-``lf.debug(...)`` call returned.  :class:`utils.init.LoggingStyleAdapter`
+``_lf.debug(...)`` call returned.  :class:`utils.log_init.LoggingStyleAdapter`
 mutates a single ``Message`` instance across log calls (its ``fmt``/``args``
 overwrite in place), so a deferred ``rec.getMessage()`` would render the
-*latest* message instead of the one recorded at emit time — every record
+:param latest: message instead of the one recorded at emit time — every record
 from a given logger collapses to the last text it produced.
 
 Hydra's ``job_logging/colorlog`` formatter sidesteps this by rendering
@@ -21,7 +21,7 @@ stray ``%`` in user content) still reaches the queue with its raw text — a
 logging bug must never crash the GUI callback that produced it (the About
 dialog used to die this way).  ``drain`` additionally renders ``exc_info``
 records' **full traceback** (``traceback.format_exception``) so worker-side
-``lf.exception(...)`` errors surface their exact location (file:line of each
+``_lf.exception(...)`` errors surface their exact location (file:line of each
 frame) in the GUI log.
 
 Message and traceback chunks render through :meth:`LogText.insert_linked`
@@ -102,7 +102,7 @@ def install(q: Queue, gate, level: int = logging.DEBUG) -> QueueHandler:
     return h
 
 
-def drain(q: Queue, w, root: str = "") -> int:
+def drain(q: Queue, w, root: str = "", on_record=None) -> int:
     """Drain queue → Text.  Returns count of appended records.
 
     Boundary marks (``stage_fresh > 0``) are already baked into
@@ -125,6 +125,11 @@ def drain(q: Queue, w, root: str = "") -> int:
             rec = q.get_nowait()
         except Empty:
             break
+        if on_record is not None:
+            try:
+                on_record(rec)
+            except Exception:
+                pass
         n += 1
         ts = time.strftime("%H:%M:%S", time.localtime(rec.created))
         tag = rec.levelname.lower()

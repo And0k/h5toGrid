@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-import logging
+from utils import log_init
 from collections.abc import Iterable
 from typing import Any
 
@@ -12,7 +12,7 @@ import omegaconf
 from tcm import config_yaml, format, schema
 from tcm_gui import cli_cfg
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 def meta_for_stem(stem: str, device_meta: dict | None) -> list | None:
@@ -71,7 +71,7 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
         if callable(is_metadata_dirty):
             is_metadata_dirty = is_metadata_dirty()
         if sheet.is_dirty or is_metadata_dirty:
-            lf.info("Skipping post-run reload for tab %s with unsaved edits", stem)
+            _lf.info("Skipping post-run reload for tab {} with unsaved edits", stem)
             return False
         if not isinstance(prev_cfg := getattr(sheet, "_cfg", None), dict):
             return False
@@ -90,7 +90,7 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
         )
         return True
     except Exception:
-        lf.warning("Post-run reload failed for tab %s", stem, exc_info=True)
+        _lf.warning("Post-run reload failed for tab {}", stem, exc_info=True)
         return False
 
 

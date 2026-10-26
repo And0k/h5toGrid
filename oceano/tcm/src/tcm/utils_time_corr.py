@@ -146,7 +146,7 @@ def make_range_mask(
     # return b
 
 
-def sanitize_time_ranges(
+def drop_inverted_pairs(
     time_ranges: Sequence[str | pd.Timestamp | None] | None,
 ) -> tuple[list, list[tuple[Any, Any]]]:
     """Drop inverted ``[start, end]`` pairs (`start > end`) from flat *time_ranges*.

@@ -14,7 +14,7 @@ from utils import log_init
 
 from tcm import _constants, csv_load, format, metadata, paths, policy, schema, to_omegaconf
 from tcm.incl_calc.coefs import get_coefs_from_cfg
-from tcm.utils_time_corr import sanitize_time_ranges
+from tcm.utils_time_corr import drop_inverted_pairs
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -26,22 +26,20 @@ def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: st
     inverted pair here only means repair was impossible (unreadable file) — keep
     it with an error; ``main_init`` strips it at Run so the probe degrades to a
     full load instead of filtering 100% out.
-    Pure validator is :func:`tcm.utils_time_corr.sanitize_time_ranges`.
+    Pure validator is :func:`tcm.utils_time_corr.drop_inverted_pairs`.
     """
     if not t_st or not t_en:
         return None
     # " "→"T" keeps YAML byte-identical to the old edge path (cosmetic only)
     norm = [t.replace(" ", "T") if " " in t else t for t in (t_st, t_en)]
-    if sanitize_time_ranges(norm)[1]:
+    if drop_inverted_pairs(norm)[1]:
         lf.error(
             "Inverted extracted time_ranges [{}, {}] for {} from {} — keeping pair "
             "(main_init strips it at Run: full load, no silent empty)",
-            norm[0],
-            norm[1],
+            *norm,
             pcid,
             src,
         )
-        return norm
     return norm
 
 
@@ -169,9 +167,10 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                 lf.debug("  {}: no time ranges in metadata", pcid)
                 continue
             time_ranges_devmeta = [
-                datetime.fromisoformat(t).strftime("%Y-%m-%dT%H:%M:%S") for t in str_time_ranges_devmeta_pcid
+                datetime.fromisoformat(t).strftime("%Y-%m-%dT%H:%M:%S") if t else None
+                for t in str_time_ranges_devmeta_pcid
             ]
-            valid_meta, dropped_meta = sanitize_time_ranges(time_ranges_devmeta)
+            valid_meta, dropped_meta = drop_inverted_pairs(time_ranges_devmeta)
             if dropped_meta:
                 if len(time_ranges_devmeta) == 2:
                     # Single inverted pair matches nothing downstream and its file
@@ -180,7 +179,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                     # it at Run so the probe degrades to a full load.
                     lf.warning(
                         "Inverted time_ranges [{}, {}] for {} in info_devices metadata — "
-                        "keeping pair (main_init strips it at Run: full load, no silent empty)",
+                        "keeping pair (main_init strips it at Run: full load)",
                         time_ranges_devmeta[0],
                         time_ranges_devmeta[1],
                         pcid,
@@ -204,29 +203,32 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                     continue
                 tr_existing = (cfg_cur or {}).get("input", {}).get("time_ranges")
                 # Bidirectional: device time_range → input.time_ranges for absent ends
-                if time_ranges_devmeta[0] and time_ranges_devmeta[-1]:
-                    if not tr_existing or len(tr_existing) < 2 or not tr_existing[0] or not tr_existing[-1]:
-                        filled = list(tr_existing or [])
-                        if not filled or not filled[0]:
-                            filled = [time_ranges_devmeta[0]] + (filled[1:] if len(filled) > 1 else [])
-                            if len(filled) == 1:
-                                filled.append(time_ranges_devmeta[-1])
-                        if len(filled) < 2 or not filled[-1]:
-                            if len(filled) >= 2:
-                                filled[-1] = time_ranges_devmeta[-1]
-                            else:
-                                filled.append(time_ranges_devmeta[-1])
-                        if filled != (tr_existing or []):
-                            cfg_cur.setdefault("input", {})["time_ranges"] = filled
-                            ry.dump(cfg_cur, stream=cfg_path)
-                            tr_existing = filled
-                            updated_stems.append(stem)
-                            sync_result[stem] = {"status": "written", "meta_tr": time_ranges_devmeta}
-                            continue
+                if (
+                    time_ranges_devmeta[0]
+                    and time_ranges_devmeta[-1]
+                    and (not tr_existing or len(tr_existing) < 2 or not tr_existing[0] or not tr_existing[-1])
+                ):
+                    filled = list(tr_existing or [])
+                    if not filled or not filled[0]:
+                        filled = [time_ranges_devmeta[0]] + (filled[1:] if len(filled) > 1 else [])
+                        if len(filled) == 1:
+                            filled.append(time_ranges_devmeta[-1])
+                    if len(filled) < 2 or not filled[-1]:
+                        if len(filled) >= 2:
+                            filled[-1] = time_ranges_devmeta[-1]
+                        else:
+                            filled.append(time_ranges_devmeta[-1])
+                    if filled != (tr_existing or []):
+                        cfg_cur.setdefault("input", {})["time_ranges"] = filled
+                        ry.dump(cfg_cur, stream=cfg_path)
+                        tr_existing = filled
+                        updated_stems.append(stem)
+                        sync_result[stem] = {"status": "written", "meta_tr": time_ranges_devmeta}
+                        continue
                 if tr_existing:
                     kept_stems.append(stem)
-                    broader = (
-                        tr_existing[0] < time_ranges_devmeta[0] or tr_existing[-1] > time_ranges_devmeta[-1]
+                    broader = (time_ranges_devmeta[0] and tr_existing[0] < time_ranges_devmeta[0]) or (
+                        time_ranges_devmeta[-1] and tr_existing[-1] > time_ranges_devmeta[-1]
                     )
                     sync_result[stem] = {
                         "status": "broader" if broader else "kept",
@@ -808,7 +810,7 @@ def save_config_to_yaml(
     # Single-anchor: dir_cfg_proc derived from trigger (processing.run enforces one _raw)
     in_path = Path(cfg["input"]["path"])
     lf.info("save_config_to_yaml trigger={} input_paths={}", in_path, input_paths)
-    dir_cfg_proc = paths.find_dir_raw_absolute(in_path) / "cfg_proc" / "run"
+    dir_cfg_proc = paths.find_dir_raw_absolute(in_path) / _constants.CFG_PROC_DIR_NAME / "run"
 
     ry = _ry()
 
@@ -1011,6 +1013,55 @@ def _deep_merge(target: MutableMapping, patch: Mapping) -> None:
             target[k] = v
 
 
+def _backup_run_yaml(yaml_path: Path) -> None:
+    """Create a timestamped backup of *yaml_path* — at most one per YAML file.
+
+    The backup name carries a second-resolution timestamp, so repeated edits
+    within the same second would otherwise pile up copies. An existing backup
+    of the same YAML is reused instead of creating another one.
+    """
+    import shutil
+
+    if not yaml_path.exists():
+        return
+    ts = datetime.now().strftime("%y%m%d_%H%M%S")
+    stem = yaml_path.stem
+    if list(yaml_path.parent.glob(f"{stem} - backup*.yaml")):
+        return  # backup already exists — keep the first (original) state
+    backup = yaml_path.with_stem(f"{stem} - backup{ts}")
+    shutil.copy2(yaml_path, backup)
+    lf.info("Backup created: {}", backup.name)
+
+
+def filter_default_coefs(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Drop coef entries whose value equals the schema default.
+
+    Generalized: any key in ``ConfigInCoefs_InclProc`` with a default is
+    removed when its value matches that default; unknown keys (overrides) are
+    kept. ``dates`` is always preserved.
+    """
+    if not coefs:
+        return {}
+    result: dict[str, Any] = {}
+    for k, v in coefs.items():
+        if k == "dates":
+            result[k] = v
+            continue
+        fld = schema.ConfigInCoefs_InclProc.__dataclass_fields__.get(k)
+        if fld is not None:
+            default = to_omegaconf.get_field_default(fld)
+            cur = (
+                v.tolist()
+                if hasattr(v, "tolist") and getattr(v, "ndim", 0) > 0
+                else (v.item() if hasattr(v, "item") and not isinstance(v, (list, dict, str)) else v)
+            )
+            dv = default
+            if cur == dv:
+                continue
+        result[k] = v
+    return result
+
+
 def update_run_yaml(yaml_path: Path, patch: dict[str, object]) -> None:
     """Deep-merge *patch* into the run YAML at *yaml_path* (round-trip safe).
 
@@ -1028,21 +1079,17 @@ def update_run_yaml(yaml_path: Path, patch: dict[str, object]) -> None:
     ry = _ry()
     existing: dict[str, Any] = {}
     if yaml_path.exists():
-        # Create timestamped backup before first modification
-        ts = datetime.now().strftime("%y%m%d_%H%M%S")
-        backup = yaml_path.with_stem(f"{yaml_path.stem} - backup{ts}")
-        if not backup.exists():
-            import shutil
-
-            shutil.copy2(yaml_path, backup)
-            lf.info("Backup created: {}", backup.name)
-
+        _backup_run_yaml(yaml_path)
         try:
             with yaml_path.open("r", encoding="utf-8") as f:
                 existing = ry.load(f) or {}
         except Exception:
             lf.warning("Could not read {} — creating fresh", yaml_path.name)
 
+    patch = dict(patch)
+    if isinstance(patch.get("input"), dict) and isinstance(patch["input"].get("coefs"), dict):
+        patch["input"] = dict(patch["input"])
+        patch["input"]["coefs"] = filter_default_coefs(patch["input"]["coefs"])
     _deep_merge(existing, to_omegaconf_compatible_types(patch))
 
     yaml_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1103,13 +1150,7 @@ def update_coefs_in_run_yaml(
     ry = _ry()
     existing: dict[str, Any] = {}
     if Path(yaml_path).exists():
-        ts = datetime.now().strftime("%y%m%d_%H%M%S")
-        backup = Path(yaml_path).with_stem(f"{Path(yaml_path).stem} - backup{ts}")
-        if not backup.exists():
-            import shutil
-
-            shutil.copy2(yaml_path, backup)
-            lf.info("Backup created: {}", backup.name)
+        _backup_run_yaml(Path(yaml_path))
         try:
             with Path(yaml_path).open("r", encoding="utf-8") as f:
                 existing = ry.load(f) or {}

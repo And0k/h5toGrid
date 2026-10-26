@@ -26,13 +26,13 @@ Sketch API::
 
 from __future__ import annotations
 
-import logging
+from utils import log_init
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from typing import Any
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 __all__ = ["GROUP_EVENT", "GroupUndoBridge", "MetadataTree", "suspend_native_pushes"]
 
@@ -227,7 +227,7 @@ class GroupUndoBridge:
         mt.undo_stack.append(
             {"name": GROUP_EVENT, "data": {"eventname": GROUP_EVENT, "before": before, "after": after}}
         )
-        # lf.debug("group-undo: pushed marker (undo depth=%d)", len(mt.undo_stack))
+        # _lf.debug("group-undo: pushed marker (undo depth={})", len(mt.undo_stack))
 
     def can_undo(self) -> bool:
         """True when the native stack (group markers included) can undo."""
@@ -259,18 +259,18 @@ class GroupUndoBridge:
                     try:
                         br._undo_group(mt)
                     except Exception:
-                        lf.exception("group-undo: restore on undo failed")
+                        _lf.exception("group-undo: restore on undo failed")
                     raise _VetoNativeUndo()
                 if name == "begin_redo" and _top_is_group(getattr(mt, "redo_stack", None)):
                     try:
                         br._redo_group(mt)
                     except Exception:
-                        lf.exception("group-undo: restore on redo failed")
+                        _lf.exception("group-undo: restore on redo failed")
                     raise _VetoNativeUndo()
         except _VetoNativeUndo:
             raise
         except Exception:
-            lf.exception("group-undo: hook routing failed; delegating to native")
+            _lf.exception("group-undo: hook routing failed; delegating to native")
         if (prev := getattr(mt, "_group_undo_prev", None)) is not None:
             result = prev(event)
             # Native undo/redo of a value edit — notify peers (hash guard in

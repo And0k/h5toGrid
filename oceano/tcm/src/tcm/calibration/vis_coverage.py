@@ -31,6 +31,7 @@ from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
 try:  # lightweight HEALPix geometry library
     import hpgeom as hg
+
     HPGEOM_AVAILABLE = True
 except Exception:
     hg = None
@@ -38,6 +39,7 @@ except Exception:
 
 # Spherical Voronoi (fallback for patch-based rendering)
 from scipy.spatial import SphericalVoronoi
+
 
 # -------------------------
 # Adapter functions for HEALPix geometry (hpgeom)
@@ -59,6 +61,7 @@ def pix2ang_hpgeom(nside, ipix):
     theta, phi = hg.pix2ang(nside, np.asarray(ipix), nest=False)
     return np.asarray(theta), np.asarray(phi)
 
+
 def boundaries_hpgeom(nside, ipix, step=1):
     """
     3-D corner points of each HEALPix pixel's boundary, for drawing pixels as filled polygons (see
@@ -76,6 +79,7 @@ def boundaries_hpgeom(nside, ipix, step=1):
     b = hg.boundaries(nside, np.asarray(ipix), step=step, nest=False)
     return b  # (n_vertices, npix, 3)
 
+
 # -------------------------
 # Existing utilities (Fibonacci, grid, Voronoi) reused
 # -------------------------
@@ -92,12 +96,13 @@ def fibonacci_sphere_vectors(n: int) -> np.ndarray:
     :return: (3, n) unit vectors.
     """
     i = np.arange(n) + 0.5
-    incl = np.arccos(1 - 2 * i / n)        # theta (0..pi)
-    az = np.pi * (1 + 5 ** 0.5) * i       # golden angle times i
+    incl = np.arccos(1 - 2 * i / n)  # theta (0..pi)
+    az = np.pi * (1 + 5**0.5) * i  # golden angle times i
     x = np.sin(incl) * np.cos(az)
     y = np.sin(incl) * np.sin(az)
     z = np.cos(incl)
-    return np.vstack([x, y, z])           # shape (3, n)
+    return np.vstack([x, y, z])  # shape (3, n)
+
 
 def choose_lonlat_res_for_fibonacci(N, alpha=4, lon_max=4096, lat_max=2048):
     """
@@ -116,7 +121,10 @@ def choose_lonlat_res_for_fibonacci(N, alpha=4, lon_max=4096, lat_max=2048):
     n_lat = int(min(lat_max, max(32, int(np.ceil(M / n_lon)))))
     return n_lon, n_lat
 
-def make_map_from_samples(vecs, values, target="grid", grid_lon_res=720, grid_lat_res=360, healpix_nside=None):
+
+def make_map_from_samples(
+    vecs, values, target="grid", grid_lon_res=720, grid_lat_res=360, healpix_nside=None
+):
     """
     Fill a regular lon/lat grid or HEALPix map from scattered `(vecs, values)` samples by
     nearest-neighbor assignment: each output cell gets the `values` entry of whichever input `vecs`
@@ -139,7 +147,7 @@ def make_map_from_samples(vecs, values, target="grid", grid_lon_res=720, grid_la
     values = np.asarray(values)
     if target == "grid":
         lon = np.linspace(-np.pi, np.pi, grid_lon_res, endpoint=False)
-        lat = np.linspace(-np.pi/2, np.pi/2, grid_lat_res)
+        lat = np.linspace(-np.pi / 2, np.pi / 2, grid_lat_res)
         lon2d, lat2d = np.meshgrid(lon, lat)
         cx = np.cos(lat2d) * np.cos(lon2d)
         cy = np.cos(lat2d) * np.sin(lon2d)
@@ -166,11 +174,13 @@ def make_map_from_samples(vecs, values, target="grid", grid_lon_res=720, grid_la
         return healpix_map
     raise ValueError("target must be 'grid' or 'healpix'")
 
+
 # -------------------------
 # Voronoi rendering (exact ownership)
 # -------------------------
-def render_spherical_voronoi(vecs, values, projection="mollweide", cmap="viridis", edgecolor=None,
-                              norm=None, ax=None):
+def render_spherical_voronoi(
+    vecs, values, projection="mollweide", cmap="viridis", edgecolor=None, norm=None, ax=None
+):
     """Render Voronoi patches colored by *values* — exact tessellation of the whole sphere into one
     cell per site, unlike `make_map_from_samples`'s nearest-neighbor grid fill (see module docstring
     for when to reach for which). Best for a modest site count (thousands); `SphericalVoronoi`'s cost
@@ -232,6 +242,7 @@ def render_spherical_voronoi(vecs, values, projection="mollweide", cmap="viridis
 
     if projection == "mollweide":
         import matplotlib.patches as mpatches
+
         created_fig = ax is None
         if created_fig:
             fig = plt.figure(figsize=(10, 5))
@@ -243,11 +254,13 @@ def render_spherical_voronoi(vecs, values, projection="mollweide", cmap="viridis
             lon = np.arctan2(verts[:, 1], verts[:, 0])
             lat = np.arcsin(verts[:, 2])
             poly_coords = np.column_stack([lon, lat])
-            patch = mpatches.Polygon(poly_coords, closed=True, facecolor=colors[i], edgecolor=edgecolor,
-                                     linewidth=0.2)
+            patch = mpatches.Polygon(
+                poly_coords, closed=True, facecolor=colors[i], edgecolor=edgecolor, linewidth=0.2
+            )
             ax.add_patch(patch)
         return fig, ax
     raise ValueError("unknown projection")
+
 
 # -------------------------
 # HEALPix plotting via hpgeom boundaries (3D)
@@ -270,32 +283,41 @@ def plot_healpix_on_sphere_hpgeom(healpix_map, nside, cmap="viridis", title=None
     npix = hg.nside2npix(nside)
     # hpgeom.boundaries returns (n_vertices, npix, 3)
     b = boundaries_hpgeom(nside, np.arange(npix), step=1)
-    verts = b.transpose(1,0,2)   # (npix, n_vertices, 3)
+    verts = b.transpose(1, 0, 2)  # (npix, n_vertices, 3)
     vals = healpix_map
     norm = plt.Normalize(vmin=np.nanmin(vals), vmax=np.nanmax(vals))
     cmap_obj = plt.get_cmap(cmap)
     colors = cmap_obj(norm(vals))
-    fig = plt.figure(figsize=(7,7))
+    fig = plt.figure(figsize=(7, 7))
     ax = fig.add_subplot(111, projection="3d")
     polys = Poly3DCollection(verts, facecolors=colors, linewidths=0, edgecolors=None)
     ax.add_collection3d(polys)
-    ax.auto_scale_xyz([-1,1], [-1,1], [-1,1])
+    ax.auto_scale_xyz([-1, 1], [-1, 1], [-1, 1])
     mappable = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm)
     mappable.set_array(vals)
     fig.colorbar(mappable, ax=ax, shrink=0.6, label="coverage")
-    ax.set_box_aspect([1,1,1])
+    ax.set_box_aspect([1, 1, 1])
     ax.view_init(elev=elev, azim=azim)
     ax.set_axis_off()
     if title:
         ax.set_title(title)
     return fig, ax
 
+
 # -------------------------
 # High-level API (uses hpgeom if method='healpix')
 # -------------------------
-def plot_coverage(method="fibonacci", n_or_nside=1024, values=None,
-                  plot_mode="mollweide", grid_res=None, alpha_grid=4,
-                  patch_based=False, cmap="viridis", edgecolor=None):
+def plot_coverage(
+    method="fibonacci",
+    n_or_nside=1024,
+    values=None,
+    plot_mode="mollweide",
+    grid_res=None,
+    alpha_grid=4,
+    patch_based=False,
+    cmap="viridis",
+    edgecolor=None,
+):
     """
     One-call entry point: build a sampling grid, optionally fill it with `values`, and render a
     coverage map. For a quick look at any per-direction quantity, this is normally the only function
@@ -345,13 +367,16 @@ def plot_coverage(method="fibonacci", n_or_nside=1024, values=None,
 
     if method == "fibonacci":
         if patch_based:
-            return render_spherical_voronoi(vecs, values, projection=plot_mode, cmap=cmap, edgecolor=edgecolor)
+            return render_spherical_voronoi(
+                vecs, values, projection=plot_mode, cmap=cmap, edgecolor=edgecolor
+            )
         if grid_res is None:
             lon_res, lat_res = choose_lonlat_res_for_fibonacci(N, alpha=alpha_grid)
         else:
             lon_res, lat_res = grid_res
-        lon, lat, map_vals = make_map_from_samples(vecs, values, target="grid",
-                                                  grid_lon_res=lon_res, grid_lat_res=lat_res)
+        lon, lat, map_vals = make_map_from_samples(
+            vecs, values, target="grid", grid_lon_res=lon_res, grid_lat_res=lat_res
+        )
         title = f"Fibonacci N={N} grid {lon_res}x{lat_res}"
         if plot_mode == "mollweide":
             return plot_mollweide_from_grid(lon, lat, map_vals, cmap=cmap, title=title)
@@ -366,7 +391,7 @@ def plot_coverage(method="fibonacci", n_or_nside=1024, values=None,
             # convert healpix_map to lon/lat grid for Mollweide plotting
             lon_res, lat_res = 720, 360
             lon = np.linspace(-np.pi, np.pi, lon_res, endpoint=False)
-            lat = np.linspace(-np.pi/2, np.pi/2, lat_res)
+            lat = np.linspace(-np.pi / 2, np.pi / 2, lat_res)
             # map healpix pixels to grid by nearest pixel center
             lon2d, lat2d = np.meshgrid(lon, lat)
             cx = np.cos(lat2d) * np.cos(lon2d)
@@ -384,7 +409,10 @@ def plot_coverage(method="fibonacci", n_or_nside=1024, values=None,
             map_vals = healpix_map[idx].reshape(lat_res, lon_res)
             return plot_mollweide_from_grid(lon, lat, map_vals, cmap=cmap, title=f"HEALPix nside={nside}")
         else:
-            return plot_healpix_on_sphere_hpgeom(healpix_map, nside, cmap=cmap, title=f"HEALPix nside={nside} Sphere")
+            return plot_healpix_on_sphere_hpgeom(
+                healpix_map, nside, cmap=cmap, title=f"HEALPix nside={nside} Sphere"
+            )
+
 
 # -------------------------
 # Helper plotting functions reused (pcolormesh / sphere)
@@ -402,17 +430,18 @@ def plot_mollweide_from_grid(lon, lat, map_vals, cmap="viridis", title=None):
     :param title: optional plot title.
     :return: (fig, ax).
     """
-    lon_edges = np.concatenate([lon, [lon[0] + 2*np.pi/len(lon)]])
+    lon_edges = np.concatenate([lon, [lon[0] + 2 * np.pi / len(lon)]])
     lat_step = lat[1] - lat[0]
-    lat_edges = np.linspace(lat[0] - lat_step/2, lat[-1] + lat_step/2, len(lat)+1)
+    lat_edges = np.linspace(lat[0] - lat_step / 2, lat[-1] + lat_step / 2, len(lat) + 1)
     LonE, LatE = np.meshgrid(lon_edges, lat_edges)
-    fig = plt.figure(figsize=(10,5))
+    fig = plt.figure(figsize=(10, 5))
     ax = fig.add_subplot(111, projection="mollweide")
     pcm = ax.pcolormesh(LonE, LatE, map_vals, cmap=cmap, shading="flat")
     fig.colorbar(pcm, ax=ax, orientation="horizontal", pad=0.05, label="coverage")
     if title:
         ax.set_title(title)
     return fig, ax
+
 
 def plot_sphere_from_grid(lon, lat, map_vals, cmap="viridis", title=None, elev=30, azim=60):
     """
@@ -435,19 +464,21 @@ def plot_sphere_from_grid(lon, lat, map_vals, cmap="viridis", title=None, elev=3
     norm = plt.Normalize(vmin=np.nanmin(map_vals), vmax=np.nanmax(map_vals))
     cmap_obj = plt.get_cmap(cmap)
     facecolors = cmap_obj(norm(map_vals))
-    fig = plt.figure(figsize=(7,7))
+    fig = plt.figure(figsize=(7, 7))
     ax = fig.add_subplot(111, projection="3d")
-    ax.plot_surface(X, Y, Z, rstride=1, cstride=1, facecolors=facecolors,
-                           linewidth=0, antialiased=False, shade=False)
+    ax.plot_surface(
+        X, Y, Z, rstride=1, cstride=1, facecolors=facecolors, linewidth=0, antialiased=False, shade=False
+    )
     mappable = plt.cm.ScalarMappable(cmap=cmap_obj, norm=norm)
     mappable.set_array(map_vals)
     fig.colorbar(mappable, ax=ax, shrink=0.6, label="coverage")
-    ax.set_box_aspect([1,1,1])
+    ax.set_box_aspect([1, 1, 1])
     ax.view_init(elev=elev, azim=azim)
     ax.set_axis_off()
     if title:
         ax.set_title(title)
     return fig, ax
+
 
 # -------------------------
 # Example usage

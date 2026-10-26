@@ -34,7 +34,7 @@ undo step (``_snapshot_group``/``_restore_group`` below are its protocol).
 from __future__ import annotations
 
 import copy
-import logging
+from utils import log_init
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
@@ -43,7 +43,7 @@ from typing import Any
 from tcm import _constants, _meta_pairs
 from tcm_gui._cell_spec import iso_secs
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class MetadataNodeMixin:
@@ -245,18 +245,18 @@ class MetadataNodeMixin:
         next real mutation to publish.
         """
         stem = getattr(self, "_page_stem", "?")
-        # lf.debug("_notify_metadata_changed called on %s", stem)
+        # _lf.debug("_notify_metadata_changed called on {}", stem)
         if getattr(self, "_sync_guard", False):
-            # lf.debug("  -> suppressed by sync_guard")
+            # _lf.debug("  -> suppressed by sync_guard")
             return
         snap = self._meta_snap()
-        # lf.debug("  -> snap=%s", snap)
+        # _lf.debug("  -> snap={}", snap)
         if snap == getattr(self, "_metadata_pub", None):
-            # lf.debug("  -> snap unchanged, skipping")
+            # _lf.debug("  -> snap unchanged, skipping")
             return
         self._metadata_pub = snap
         cb = getattr(self, "on_metadata_changed", None)
-        # lf.debug("  -> publishing (cb=%s)", "set" if cb else "None")
+        # _lf.debug("  -> publishing (cb={})", "set" if cb else "None")
         if cb is not None:
             with suppress(Exception):
                 cb()
@@ -264,12 +264,12 @@ class MetadataNodeMixin:
     def apply_metadata_setups(self, setups: list[list[Any]], *, dirty: bool = True) -> None:
         """Peer mirror: replace the model with *setups* and rebuild the subtree.
 
-        *dirty* propagates the source tab's metadata-dirty flag — a sync that
+        :param dirty: propagates the source tab's metadata-dirty flag — a sync that
         carries a user edit must mark the peer dirty too, so its Run writes
         the new metadata.  Structural-only syncs (splits on a clean tab) pass
         ``dirty=False`` — the peer keeps its prior dirty state.
         """
-        # lf.debug("apply_metadata_setups on %s setups=%s dirty=%s", getattr(self, "_page_stem", "?"), len(setups), dirty)
+        # _lf.debug("apply_metadata_setups on {} setups={} dirty={}", getattr(self, "_page_stem", "?"), len(setups), dirty)
         self._sync_guard = True
         prior_unsaved = getattr(self, "_metadata_unsaved", False)
         try:
@@ -278,7 +278,7 @@ class MetadataNodeMixin:
             self._cur_setup = 0
             self._rebuild_metadata_rows()
             self._metadata_pub = self._meta_snap()
-            # lf.debug("  -> applied, new snap=%s", self._metadata_pub)
+            # _lf.debug("  -> applied, new snap={}", self._metadata_pub)
         finally:
             self._sync_guard = False
             # Dirty if source was dirty OR peer was already dirty
@@ -565,11 +565,11 @@ class MetadataNodeMixin:
             self._rebuild_metadata_rows()
             self._notify_metadata_changed()
         except Exception:
-            lf.exception("Failed to reload metadata from %s", path_str)
+            _lf.exception("Failed to reload metadata from {}", path_str)
 
     def _rebuild_metadata_rows(self) -> None:
         """Rebuild only the metadata subtree — keep node expanded and ghosts visible."""
-        # lf.debug("_rebuild_metadata_rows on %s: _setups=%s", getattr(self, "_page_stem", "?"), [(n, arr[:3] if arr else None) for n, arr in (self._setups or [])])
+        # _lf.debug("_rebuild_metadata_rows on {}: _setups={}", getattr(self, "_page_stem", "?"), [(n, arr[:3] if arr else None) for n, arr in (self._setups or [])])
         # Discard stale placeholders before structural change — row indices will shift
         self._ph.clear_all(self.sh)
         guard = getattr(self, "_row_guard", None)

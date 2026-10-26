@@ -57,17 +57,19 @@ the correct calibration values, then re-run.
 ## What you get
 
 ```text
-data_dir/_raw/        ← raw files (conventional name)
-    i_01.txt
-    @i_01.txt           ← corrected (auto-generated)
-    cfg_proc/           ← Hydra config directory
-        run/            ← Per-probe config YAMLs — edit these
-        log/            ← Program and hydra logs
-    *.raw.nc            ← Raw data + coefficients (incremental)
-    *.proc_noAvg.nc     ← Non-averaged processed output
-    *.proc_Avg.nc       ← Binned processed output
-    *.proc.nc           ← Combined multi-probe output
-    text_output/        ← TSV text exports
+data_dir/             ← deployment dir
+├── _raw/             ← anchor: raw files (conventional name)
+│   ├── i_01.txt
+│   ├── @i_01.txt       ← corrected (auto-generated)
+│   ├── *.raw.nc        ← raw data + coefficients (incremental)
+│   └── cfg_proc/       ← Hydra config directory
+│       ├── run/        ← Per-probe config YAMLs — edit these
+│       └── log/        ← Program and hydra logs
+├── *.proc_noAvg.nc     ← Non-averaged processed output (sibling of _raw)
+├── *.proc_Avg.nc       ← Binned processed output
+├── *.proc.nc           ← Combined multi-probe output
+├── info_devices.yaml   ← Device deployment metadata
+└── text_output/        ← TSV text exports
 ```
 
 ## Next steps

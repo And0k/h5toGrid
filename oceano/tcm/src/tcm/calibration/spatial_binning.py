@@ -10,6 +10,7 @@ Bins by **both** inclination (θ) and azimuth (φ) via
 ``scipy.stats.binned_statistic_2d``, unlike the azimuth-only
 ``spatial_bin_avg`` previously in :mod:`tcm.calibration.calibrate`.
 """
+
 from __future__ import annotations
 
 import numpy as np
@@ -22,6 +23,7 @@ lf = log_init.LoggingStyleAdapter(__name__)
 # --------------------------------------------------------------------------- #
 # Coordinate conversion
 # --------------------------------------------------------------------------- #
+
 
 def xyz2spherical(xyz: np.ndarray) -> np.ndarray:
     """Cartesian → spherical coordinates.
@@ -41,9 +43,9 @@ def xyz2spherical(xyz: np.ndarray) -> np.ndarray:
     """
     rtp = np.empty_like(xyz)
     xy = xyz[0] ** 2 + xyz[1] ** 2
-    rtp[0] = np.sqrt(xy + xyz[2] ** 2)            # radius
-    rtp[1] = np.arctan2(np.sqrt(xy), xyz[2])       # inclination from Z
-    rtp[2] = np.arctan2(xyz[1], xyz[0])            # azimuth
+    rtp[0] = np.sqrt(xy + xyz[2] ** 2)  # radius
+    rtp[1] = np.arctan2(np.sqrt(xy), xyz[2])  # inclination from Z
+    rtp[2] = np.arctan2(xyz[1], xyz[0])  # azimuth
     return rtp
 
 
@@ -62,16 +64,19 @@ def spherical2xyz(rtp: np.ndarray) -> np.ndarray:
     """
     r, t, p = rtp
     st = np.sin(t)
-    return np.array([
-        r * st * np.cos(p),
-        r * st * np.sin(p),
-        r * np.cos(t),
-    ])
+    return np.array(
+        [
+            r * st * np.cos(p),
+            r * st * np.sin(p),
+            r * np.cos(t),
+        ]
+    )
 
 
 # --------------------------------------------------------------------------- #
 # 2-D bin averaging on the sphere
 # --------------------------------------------------------------------------- #
+
 
 def bin_avg_3d(
     data_3d: np.ndarray,
@@ -128,45 +133,43 @@ def bin_avg_3d(
     if n_bins > bins_min:
         lf.info(
             "n_bins=%d > sqrt(N)=%d — many bins will be empty",
-            n_bins, bins_min,
+            n_bins,
+            bins_min,
         )
 
     # Bin statistic: φ on x-axis, cos θ on y-axis, radius as the value
     bin_stat = stats.binned_statistic_2d(
-        rtp[2],                    # φ
-        np.cos(rtp[1]),            # cos θ  → uniform du = sin(θ)dθ
-        rtp[0],                    # radius (averand)
+        rtp[2],  # φ
+        np.cos(rtp[1]),  # cos θ  → uniform du = sin(θ)dθ
+        rtp[0],  # radius (averand)
         bins=n_bins,
         range=[range_phi, range_cosphi],
     )
 
     # Sort by bin number to group co-located points
-    i_sort = np.argsort(bin_stat.binnumber, kind='stable')
+    i_sort = np.argsort(bin_stat.binnumber, kind="stable")
     binnum_sorted = bin_stat.binnumber[i_sort]
     data_sorted = data_3d[:, i_sort]
 
     # Find run boundaries (where bin number changes)
     edge = np.flatnonzero(np.diff(binnum_sorted)) + 1
-    bounds = np.column_stack(
-        [np.concatenate([[0], edge]),
-         np.concatenate([edge, [len(i_sort)]])]
-    )
+    bounds = np.column_stack([np.concatenate([[0], edge]), np.concatenate([edge, [len(i_sort)]])])
     n_in_cell = np.diff(bounds, axis=1).ravel()
 
     # Identify bins with > 1 point
     b_multi = n_in_cell > 1
 
     # All original points that get averaged away
-    multi_idx = np.concatenate(
-        [np.arange(st, en) for (st, en), multi in zip(bounds, b_multi) if multi]
-    )
+    multi_idx = np.concatenate([np.arange(st, en) for (st, en), multi in zip(bounds, b_multi) if multi])
     raw3d_other = data_sorted[:, multi_idx]
 
     # Build output: mean per multi-point bin, lone point otherwise
-    centers = np.column_stack([
-        data_sorted[:, st:en].mean(axis=1) if multi else data_sorted[:, st]
-        for (st, en), multi in zip(bounds, b_multi)
-    ])
+    centers = np.column_stack(
+        [
+            data_sorted[:, st:en].mean(axis=1) if multi else data_sorted[:, st]
+            for (st, en), multi in zip(bounds, b_multi)
+        ]
+    )
     # counts = n_in_cell (all bins represented)
     return centers, n_in_cell, raw3d_other, n_in_cell
 
@@ -174,6 +177,7 @@ def bin_avg_3d(
 # --------------------------------------------------------------------------- #
 # Simple 2-D bin centres (for quick visualisation, no averaging)
 # --------------------------------------------------------------------------- #
+
 
 def bin_centers_2d(
     data_3d: np.ndarray,

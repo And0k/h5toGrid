@@ -46,6 +46,7 @@
 
 - [Справочник по полям схемы конфигурации и метаданным устройств](docs/reference/config_reference_Ru.md)
 - [Config Tuning — Decision Tables & Behavior](docs/reference/config_tuning.md)
+- [Run YAML Write Path](docs/reference/config_yaml.md)
 - [CLI Reference](docs/reference/cli.md)
 - [Input / Output Format Specification](docs/reference/io_formats.md)
 - [meta_finder Integration](docs/reference/meta_finder_integration.md)

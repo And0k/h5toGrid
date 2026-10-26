@@ -4,6 +4,7 @@ xarray-native filtering for Dataset time-series — load-stage DROP + process-st
 Replaces ``filter_global_minmax`` and ``filter_local`` with fixed
 ``ds.where()`` equivalents that read nested ``cfg['min']`` / ``cfg['max']`` dicts.
 """
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -24,6 +25,7 @@ lf = log_init.LoggingStyleAdapter(__name__)
 # --------------------------------------------------------------------------- #
 # Load-stage DROP: rows removed when raw-column values exceed bounds
 # --------------------------------------------------------------------------- #
+
 
 def filter_global_minmax(
     ds: xr.Dataset,
@@ -79,6 +81,7 @@ def filter_global_minmax(
 # --------------------------------------------------------------------------- #
 # Process-stage NaN-out: values exceeding thresholds set to NaN (shape preserved)
 # --------------------------------------------------------------------------- #
+
 
 def filter_local(
     ds: xr.Dataset,
@@ -223,6 +226,7 @@ def apply_load_time_ranges(
 # Post-load gap warning: log if maximum data hole exceeds threshold
 # --------------------------------------------------------------------------- #
 
+
 def warn_on_holes(
     ds: xr.Dataset,
     dt_hole_warning: float | timedelta | None = None,
@@ -248,9 +252,7 @@ def warn_on_holes(
     if dt_hole_warning is None:
         return
     warning_s = (
-        dt_hole_warning.total_seconds()
-        if isinstance(dt_hole_warning, timedelta)
-        else float(dt_hole_warning)
+        dt_hole_warning.total_seconds() if isinstance(dt_hole_warning, timedelta) else float(dt_hole_warning)
     )
     if warning_s <= 0:
         return
@@ -265,7 +267,9 @@ def warn_on_holes(
     if max_hole_s > warning_s:
         lf.warning(
             "Data gap {:.1f}s exceeds dt_hole_warning={}s at index {} (max gap position)",
-            max_hole_s, warning_s, diffs.argmax(),
+            max_hole_s,
+            warning_s,
+            diffs.argmax(),
         )
     else:
         lf.debug("Max data gap {:.3f}s (OK, ≤ {}s)", max_hole_s, warning_s)

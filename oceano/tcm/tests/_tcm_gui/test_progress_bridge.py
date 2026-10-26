@@ -690,3 +690,51 @@ class TestSetCfgBank:
         # Processing stage: done_before = 20 (Scan+Load+Prepare), cur = 60*0.5 = 30
         # frac = (20 + 30) / 100 = 0.5
         assert abs(frac - 0.5) < 0.01
+
+    def test_a_multi_stem_run_attributes_each_stem_independently(self, rt):
+        """A Run over several probes must move *every* row's fill, not just one.
+
+        The GUI submits one composite run-YAML — ``(a|b).yaml`` — and
+        :func:`tcm.cli.process_loading_yaml` then calls :func:`set_cfg` with each
+        *individual* stem, so ``run_start``'s keys and the attribution keys agree.
+        This is the whole reason the rail bars animate: a key that misses leaves
+        the cell ``pending``, which :meth:`ProgressBank._frac` reports as 0.0
+        forever, so both the ``--fill`` and the ``▰▱`` caption glyphs stay empty
+        for the whole Run even though the pipeline reached its last stage.
+        """
+        stems = ["probe_a", "probe_b", "probe_c"]
+        set_runtime(rt)
+        rt.progress_bank.run_start(stems)
+
+        for i, stem in enumerate(stems, start=1):
+            set_cfg(stem)
+            stage_desc("proc")
+            bar = GuiTqdm(total=100, desc=stem)
+            bar.update(50)
+
+        snaps = rt.progress_bank.snapshot_all()
+        assert set(snaps) == set(stems), "every started stem is represented in the bank"
+        for stem in stems:
+            state, frac, stage, _ = snaps[stem]
+            assert state == "running", f"{stem} never left pending — attribution missed"
+            assert stage == "Processing", f"{stem} got no stage boundary"
+            assert frac > 0, f"{stem} fill stuck at 0 — the rail bar would not move"
+
+    def test_set_cfg_with_an_unregistered_key_does_not_poison_the_others(self, rt):
+        """A composite key must not consume the ticks meant for a real stem.
+
+        Regression guard for the composite ``(a|b).yaml`` name: if a caller ever
+        attributes under the joined name, ``_frac`` would still read 0.0 for the
+        real stems and the bars would silently freeze again.
+        """
+        set_runtime(rt)
+        rt.progress_bank.run_start(["probe_a"])
+        set_cfg("(probe_a|probe_b).yaml")  # the composite, not a stem
+        stage_desc("proc")
+
+        assert rt.progress_bank.snapshot_all()["probe_a"][0] == "pending"
+
+        set_cfg("probe_a")  # the real per-stem attribution the pipeline does
+        stage_desc("proc")
+        assert rt.progress_bank.snapshot_all()["probe_a"][0] == "running"
+

@@ -16,6 +16,7 @@ Mutable runtime state (colors, :data:`THEME`, :data:`TAG_COLORS`,
 
 from __future__ import annotations
 
+import re
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
@@ -167,33 +168,47 @@ def work_area(widget: tk.Misc) -> tuple[int, int, int, int]:
     return 0, 0, widget.winfo_screenwidth(), widget.winfo_screenheight()
 
 
-def fit_to_workarea(root: tk.Misc, width: int, height: int) -> None:
-    """Place *root* in the visible work area ONCE at startup — no handler left
-    behind, so the user's mouse resize/move is never touched again.
+def _geo_pos(g: str) -> tuple[int, int] | None:
+    """Parse trailing ``+x+y`` from a ``wm_geometry`` string (``None`` if size-only)."""
+    if m := re.search(r"\+(-?\d+)\+(-?\d+)", g):
+        return int(m[1]), int(m[2])
+    return None
 
-    ``geometry`` sets the CLIENT rect while the work area bounds the OUTER
-    window, so we map first, measure the chrome (title bar + borders) and
-    re-clamp the client size to fit.  The last call writes SIZE-ONLY geometry:
-    an explicit ``+x+y`` stays stored in Tk and is re-applied on every later
-    content resize — the window would jump back after the user drags it.
+
+def fit_to_workarea(root: tk.Misc, width: int, height: int) -> None:
+    """Place *root* inside the visible work area with ONE pre-show placement.
+
+    Chrome is measured while withdrawn: ``update_idletasks()`` lays out without
+    pixels, so ``rootx/y`` is valid pre-show (withdrawn ``winfo_x/y`` stays stale
+    at 0,0 — the live ``+x+y`` is parsed from ``wm_geometry()`` instead).  All
+    geometry is final BEFORE ``deiconify()`` — the FIRST show never lands below
+    the taskbar on small screens and never jumps after (outer rect centered, so
+    clamped sizes pin flush to the work-area origin).  No handler left behind —
+    user resize/move untouched.  Final size-only pass releases ``+x+y`` so Tk
+    won't teleport back to it on later resizes; no ``maxsize`` cap (breaks
+    Windows edge-drag/Snap).
     """
     left, top, right, bottom = work_area(root)
 
-    def _center(_dx: int, _dy: int) -> tuple[int, int, int, int]:
-        w = max(min(width, right - left - _dx), 1)
-        h = max(min(height, bottom - top - _dy), 1)
-        _x, _y = left + (right - left - w) // 2, top + (bottom - top - h) // 2
-        return w, h, _x, _y
+    def _place(_b: int, _t: int) -> tuple[int, int, int, int]:
+        w = max(min(width, right - left - 2 * _b), 1)
+        h = max(min(height, bottom - top - _t - _b), 1)
+        # +x+y IS the outer origin (probed on Windows: mapped winfo_x/y and
+        # GetWindowRect TL equal the written +x+y, withdrawn == mapped) and the
+        # outer frame spans [x, x+w+2b]×[y, y+h+t+b] — center it with no step-back.
+        x = left + (right - left - w - 2 * _b) // 2  # noqa: E501
+        y = top + (bottom - top - h - _t - _b) // 2
+        return w, h, x, y
 
-    w, h, x, y = _center(0, 0)  # chrome unknown pre-map — first guess
+    root.withdraw()  # no-op at startup (already withdrawn) — never flash
+    root.geometry(f"{width}x{height}")  # size request only, still unmapped
+    root.update_idletasks()  # layout w/o show → rootx/y valid, no pixels
+    gx, gy = _geo_pos(root.wm_geometry()) or (0, 0)
+    b = max(root.winfo_rootx() - gx, 0)  # side border px
+    t = max(root.winfo_rooty() - gy, 0)  # title bar + top border px
+    w, h, x, y = _place(b, t)  # chrome-accurate FINAL placement, still withdrawn
     root.geometry(f"{w}x{h}+{x}+{y}")
-    root.deiconify()
-    root.update()  # map → chrome measurable
-
-    b = max(root.winfo_rootx() - root.winfo_x(), 0)  # side border px
-    dy = max(root.winfo_rooty() - root.winfo_y(), 0) + b  # title bar + border
-    w, h, _x, _y = _center(2 * b, dy)
-    root.geometry(f"{w}x{h}+{_x}+{_y}")  # chrome-accurate final placement
+    root.deiconify()  # FIRST show — geometry final, nothing moves after
     root.geometry(f"{w}x{h}")  # size-only → release position: free dragging
 
 

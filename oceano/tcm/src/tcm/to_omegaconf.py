@@ -4,6 +4,7 @@
 Base dataclasses and OmegaConf helpers shared by the xr-native pipeline.
 
 """
+
 import sys
 
 from dataclasses import Field, fields, is_dataclass, MISSING
@@ -22,6 +23,7 @@ from numpy import ndarray
 # OmegaConf conversion utilities
 # ---------------------------------------------------------------------------
 
+
 def timedelta_to_iso8601(timedelta_obj):
     """Convert a :class:`timedelta` to an ISO-8601 duration string."""
     total_seconds = int(timedelta_obj.total_seconds())
@@ -34,7 +36,7 @@ def to_omegaconf_compatible_types(value):
     """Recursively convert value to OmegaConf-compatible primitives."""
     # numpy scalars (np.float64, np.int64, etc.) pass isinstance(x, float/int)
     # but are not representable by ruamel.yaml or OmegaConf — convert to native.
-    if hasattr(value, 'dtype') and value.ndim == 0:
+    if hasattr(value, "dtype") and value.ndim == 0:
         return value.item()
     match value:
         case None | int() | float() | str() | bool():
@@ -48,7 +50,7 @@ def to_omegaconf_compatible_types(value):
         case timedelta():
             return timedelta_to_iso8601(value)
         case ndarray():
-        # case _ if type(value).__name__ == "ndarray" and type(value).__module__.startswith("numpy"):
+            # case _ if type(value).__name__ == "ndarray" and type(value).__module__.startswith("numpy"):
             return value.tolist() if value.size > 1 else value.item()
         case _:
             return str(value)
@@ -93,7 +95,9 @@ def get_field_default(fld: Field):
             return None
 
 
-def to_omegaconf_compatible_type(value, field_type, default_value=None) -> None | int | float | str | bool | list | dict:
+def to_omegaconf_compatible_type(
+    value, field_type, default_value=None
+) -> None | int | float | str | bool | list | dict:
     """Convert *value* to an OmegaConf-compatible type matching *field_type*.
 
     Handles Optional, dataclass, Annotated, collection, numpy, datetime, and
@@ -111,7 +115,8 @@ def to_omegaconf_compatible_type(value, field_type, default_value=None) -> None 
                 _, value_type = field_type
                 for k, v in value.items():
                     v = to_omegaconf_compatible_type(
-                        v, value_type,
+                        v,
+                        value_type,
                         default_value.get(k) if default_value not in (MISSING, None) else None,
                     )
                     if v is None:
@@ -119,7 +124,7 @@ def to_omegaconf_compatible_type(value, field_type, default_value=None) -> None 
                     converted_dict[k] = v
                 return converted_dict
             else:
-                if hasattr(value, 'dtype'):
+                if hasattr(value, "dtype"):
                     value = value.tolist()
                 return [to_omegaconf_compatible_type(item, field_type[0]) for item in value]
 

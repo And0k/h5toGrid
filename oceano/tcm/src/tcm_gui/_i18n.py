@@ -6,7 +6,7 @@ Chrome i18n strings (:data:`STR`) are loaded from :file:`str{_lang}.yaml`
 from __future__ import annotations
 
 import locale
-import logging
+from utils import log_init
 import re
 from collections.abc import Mapping
 from functools import cache
@@ -17,7 +17,7 @@ import yaml
 
 from tcm_gui.const import LANG
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 _LANG_SEP = re.compile(r"[._\-]")
 _LANGS = frozenset({"en", "ru"})  # actually supported translations
 
@@ -59,7 +59,7 @@ def load_str() -> Mapping[str, str]:
     if not all(isinstance(k, str) and isinstance(v, str) for k, v in data.items()):
         raise TypeError(f"{path} must contain only string keys and string values")
 
-    _l.debug("i18n: loaded %s (lang=%s)", path.name, lang)
+    _lf.debug("i18n: loaded {} (lang={})", path.name, lang)
     return MappingProxyType(data)
 
 

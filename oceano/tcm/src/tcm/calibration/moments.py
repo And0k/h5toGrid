@@ -55,6 +55,7 @@ References
 .. [3] K. Kanatani, "Statistical Bias of Conic Fitting and Renormalization", IEEE PAMI 16(3), 1994.
 .. [4] Sphere moment closed form: https://en.wikipedia.org/wiki/Solid_harmonics#Moments
 """
+
 import logging
 
 import numpy as np
@@ -63,19 +64,29 @@ from scipy.spatial import cKDTree
 
 log = logging.getLogger(__name__)
 
-SPHERE_AREA = 4 * np.pi                                     # integral_{S^2} dOmega; also target Sum(w_i)
-MIN_EFFECTIVE_FRACTION = 0.1                          # solve_optimal_weights("auto"): min accepted n_eff/N
+SPHERE_AREA = 4 * np.pi  # integral_{S^2} dOmega; also target Sum(w_i)
+MIN_EFFECTIVE_FRACTION = 0.1  # solve_optimal_weights("auto"): min accepted n_eff/N
 
 # phi(x) = [x^2, y^2, z^2, 2yz, 2xz, 2xy, 2x, 2y, 2z, 1] — single source of truth for both `monomial`
 # (numeric) and `analytic_moment_matrix` (symbolic exponents), so the two can't drift apart.
-_PHI_EXPONENTS = np.array([
-    [2, 0, 0], [0, 2, 0], [0, 0, 2], [0, 1, 1], [1, 0, 1],
-    [1, 1, 0], [1, 0, 0], [0, 1, 0], [0, 0, 1], [0, 0, 0],
-])                                                         # (10, 3): (px, py, pz) exponents per monomial
-_PHI_COEFS = np.array([1, 1, 1, 2, 2, 2, 2, 2, 2, 1])      # (10,): each monomial's scalar prefactor
+_PHI_EXPONENTS = np.array(
+    [
+        [2, 0, 0],
+        [0, 2, 0],
+        [0, 0, 2],
+        [0, 1, 1],
+        [1, 0, 1],
+        [1, 1, 0],
+        [1, 0, 0],
+        [0, 1, 0],
+        [0, 0, 1],
+        [0, 0, 0],
+    ]
+)  # (10, 3): (px, py, pz) exponents per monomial
+_PHI_COEFS = np.array([1, 1, 1, 2, 2, 2, 2, 2, 2, 1])  # (10,): each monomial's scalar prefactor
 
-_TRIU_ROWS, _TRIU_COLS = np.triu_indices(10)              # 55 unique entries of symmetric 10x10 (w/ diag)
-_TRIU_SCALE = np.where(_TRIU_ROWS == _TRIU_COLS, 1., np.sqrt(2))   # off-diag counted twice in full matrix
+_TRIU_ROWS, _TRIU_COLS = np.triu_indices(10)  # 55 unique entries of symmetric 10x10 (w/ diag)
+_TRIU_SCALE = np.where(_TRIU_ROWS == _TRIU_COLS, 1.0, np.sqrt(2))  # off-diag counted twice in full matrix
 
 
 def monomial(point: np.ndarray) -> np.ndarray:
@@ -85,7 +96,7 @@ def monomial(point: np.ndarray) -> np.ndarray:
     :param point: (3, N) — x, y, z rows, N samples.
     :return: (10, N) phi, one column per sample.
     """
-    powers = point[np.newaxis] ** _PHI_EXPONENTS[..., np.newaxis]     # (10,3,N): coord**exp per monomial
+    powers = point[np.newaxis] ** _PHI_EXPONENTS[..., np.newaxis]  # (10,3,N): coord**exp per monomial
     return _PHI_COEFS[:, np.newaxis] * powers.prod(axis=1)
 
 
@@ -113,16 +124,17 @@ def analytic_moment_matrix() -> np.ndarray:
 
     :return: (55,) analytic b.
     """
-    exponents = _PHI_EXPONENTS[_TRIU_ROWS] + _PHI_EXPONENTS[_TRIU_COLS]    # (55,3): summed (px,py,pz) pair
-    coefs = _PHI_COEFS[_TRIU_ROWS] * _PHI_COEFS[_TRIU_COLS]               # (55,): matching scalar prefactor
-    vanishes = (exponents % 2 != 0).any(axis=-1)                            # any odd exponent => zero moment
-    shifted = np.where(exponents == 0, 1, exponents - 1)                # (p-1); 0->1 => factorial2(1)=1
+    exponents = _PHI_EXPONENTS[_TRIU_ROWS] + _PHI_EXPONENTS[_TRIU_COLS]  # (55,3): summed (px,py,pz) pair
+    coefs = _PHI_COEFS[_TRIU_ROWS] * _PHI_COEFS[_TRIU_COLS]  # (55,): matching scalar prefactor
+    vanishes = (exponents % 2 != 0).any(axis=-1)  # any odd exponent => zero moment
+    shifted = np.where(exponents == 0, 1, exponents - 1)  # (p-1); 0->1 => factorial2(1)=1
     moment = 4 * np.pi * special.factorial2(shifted).prod(axis=-1) / special.factorial2(exponents.sum(-1) + 1)
-    return coefs * _TRIU_SCALE * np.where(vanishes, 0., moment)
+    return coefs * _TRIU_SCALE * np.where(vanishes, 0.0, moment)
 
 
-def restricted_moment_matrix(directions: np.ndarray, n_reference: int = 8000,
-                              coverage_bandwidths: float = 4.) -> np.ndarray:
+def restricted_moment_matrix(
+    directions: np.ndarray, n_reference: int = 8000, coverage_bandwidths: float = 4.0
+) -> np.ndarray:
     """
     b = vec(S_R), R being whatever region `directions` spans — generalizes `analytic_moment_matrix`
     (R = S^2, the whole sphere) to an arbitrary R, detected numerically: a dense reference grid is kept
@@ -158,13 +170,17 @@ def restricted_moment_matrix(directions: np.ndarray, n_reference: int = 8000,
     nearest_distance, nearest_sample = sample_tree.query(reference.T, k=1)
     covered = reference[:, nearest_distance <= coverage_bandwidths * local_spacing[nearest_sample]]
     solid_angle_per_point = SPHERE_AREA / n_reference
-    log.debug("estimated angular coverage from %d samples: %.1f%% of the sphere reached",
-               directions.shape[1], 100 * covered.shape[1] / n_reference)
+    log.debug(
+        "estimated angular coverage from %d samples: %.1f%% of the sphere reached",
+        directions.shape[1],
+        100 * covered.shape[1] / n_reference,
+    )
     return solid_angle_per_point * outer_product(monomial(covered)).sum(axis=1)
 
 
-def achievable_condition_weights(directions: np.ndarray, target: np.ndarray,
-                                  discrepancy_threshold: float = 0.5) -> np.ndarray:
+def achievable_condition_weights(
+    directions: np.ndarray, target: np.ndarray, discrepancy_threshold: float = 0.5
+) -> np.ndarray:
     """
     (55,) near-binary weight per moment condition: ~1 where `target` is realistically reachable given
     `directions`' own coverage, ~0 where it structurally is not (e.g. an odd-in-z moment that must be
@@ -197,14 +213,17 @@ def achievable_condition_weights(directions: np.ndarray, target: np.ndarray,
     relative_discrepancy = np.abs(target - achievable) / (np.abs(target) + np.abs(achievable) + 1e-12)
     unreachable = relative_discrepancy > discrepancy_threshold
     if unreachable.any():
-        log.debug("%.0f%% of the fit's internal constraints cannot be matched by the current angular "
-                   "coverage; calibration accuracy will be reduced in under-sampled directions",
-                   100 * unreachable.mean())
-    return np.where(unreachable, 1e-6, 1.)
+        log.debug(
+            "%.0f%% of the fit's internal constraints cannot be matched by the current angular "
+            "coverage; calibration accuracy will be reduced in under-sampled directions",
+            100 * unreachable.mean(),
+        )
+    return np.where(unreachable, 1e-6, 1.0)
 
 
-def build_linear_system(directions: np.ndarray,
-                         target: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
+def build_linear_system(
+    directions: np.ndarray, target: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray]:
     """
     Assemble A w ~ b: A's N columns are each direction's half-vectorized phi @ phi.T, b is `target` —
     what their weighted sum should reproduce.
@@ -233,20 +252,24 @@ def build_linear_system(directions: np.ndarray,
 def fibonacci_sphere(n: int) -> np.ndarray:
     """Near-uniform point set on S^2 (Fibonacci-sphere construction) — a standard low-discrepancy
     default, used both as a query grid (`robust_calibration.expected_direction_error`) and in tests."""
-    i = np.arange(n) + .5
+    i = np.arange(n) + 0.5
     inclination = np.arccos(1 - 2 * i / n)
-    azimuth = np.pi * (1 + 5 ** .5) * i
-    return np.stack([np.sin(inclination) * np.cos(azimuth),
-                      np.sin(inclination) * np.sin(azimuth),
-                      np.cos(inclination)])
+    azimuth = np.pi * (1 + 5**0.5) * i
+    return np.stack(
+        [np.sin(inclination) * np.cos(azimuth), np.sin(inclination) * np.sin(azimuth), np.cos(inclination)]
+    )
 
 
-def local_density_baseline(directions: np.ndarray, bandwidth_fraction: float = 0.25,
-                            cutoff_bandwidths: float = 4., spacing_quantile: float = 0.9) -> np.ndarray:
+def local_density_baseline(
+    directions: np.ndarray,
+    bandwidth_fraction: float = 0.25,
+    cutoff_bandwidths: float = 4.0,
+    spacing_quantile: float = 0.9,
+) -> np.ndarray:
     """
     w0_i ~ 1 / (Gaussian-kernel density at direction i), normalized to sum to 4*pi — the standard
     inverse-density weighting heuristic (see calibration_wiki.md, "Local density baseline"), used
-    *only* as `solve_optimal_weights`'s ridge baseline, never as the final answer: flattening local
+    :param only: as `solve_optimal_weights`'s ridge baseline, never as the final answer: flattening local
     density is not quite the same target as matching Li-Griffiths' specific moments (see module
     docstring) — e.g. it has no way to know that x^4's moment matters to the fit while x^3*y's doesn't
     (always 0 on a sphere, regardless of sampling). Depends only on the sample's own geometry, so it
@@ -255,7 +278,7 @@ def local_density_baseline(directions: np.ndarray, bandwidth_fraction: float = 0
     Density uses *all* neighbors within `cutoff_bandwidths` * bandwidth (scipy's sparse distance
     matrix, not a fixed k): a fixed-k version saturates once a duplicated cluster exceeds k (every
     member then sees k identical neighbors regardless of how many more exist), letting a cluster's
-    *total* baseline weight grow with its size instead of staying fixed.
+    :param total: baseline weight grow with its size instead of staying fixed.
 
     `bandwidth` is `bandwidth_fraction` times the `spacing_quantile`-th quantile of nearest-neighbor
     distance, not the median: with the median, once a dense cluster or near-duplicate group is close
@@ -282,16 +305,22 @@ def local_density_baseline(directions: np.ndarray, bandwidth_fraction: float = 0
     tree = cKDTree(directions.T)
     nearest_other = tree.query(directions.T, k=2)[0][:, 1]
     bandwidth = bandwidth_fraction * np.quantile(nearest_other, spacing_quantile)
-    neighbors = tree.sparse_distance_matrix(tree, max_distance=cutoff_bandwidths * bandwidth,
-                                             output_type="coo_matrix")
-    kernel = np.exp(-neighbors.data ** 2 / (2 * bandwidth ** 2))
+    neighbors = tree.sparse_distance_matrix(
+        tree, max_distance=cutoff_bandwidths * bandwidth, output_type="coo_matrix"
+    )
+    kernel = np.exp(-(neighbors.data**2) / (2 * bandwidth**2))
     density = np.bincount(neighbors.row, weights=kernel, minlength=directions.shape[1])
-    inverse_density = 1. / density
+    inverse_density = 1.0 / density
     return SPHERE_AREA * inverse_density / inverse_density.sum()
 
 
-def _solve_for_lambda(A: np.ndarray, b: np.ndarray, baseline: np.ndarray, relative_regularization: float,
-                       condition_weights: np.ndarray):
+def _solve_for_lambda(
+    A: np.ndarray,
+    b: np.ndarray,
+    baseline: np.ndarray,
+    relative_regularization: float,
+    condition_weights: np.ndarray,
+):
     """Core solve at one fixed lambda — see `solve_optimal_weights` for the objective/method."""
     c = A @ baseline - b
 
@@ -310,14 +339,22 @@ def _solve_for_lambda(A: np.ndarray, b: np.ndarray, baseline: np.ndarray, relati
         bounds=optimize.Bounds(-1.0, np.inf),
     )
     if not result.success:
-        log.warning("sample-weight optimization did not fully converge at regularization=%.2g (%s); "
-                     "resulting weights may be unreliable", relative_regularization, result.message)
+        log.warning(
+            "sample-weight optimization did not fully converge at regularization=%.2g (%s); "
+            "resulting weights may be unreliable",
+            relative_regularization,
+            result.message,
+        )
     return baseline * (1 + result.x), result.nit
 
 
-def solve_optimal_weights(A: np.ndarray, b: np.ndarray, baseline: np.ndarray,
-                           relative_regularization: float | str = "auto",
-                           condition_weights: np.ndarray | None = None) -> np.ndarray:
+def solve_optimal_weights(
+    A: np.ndarray,
+    b: np.ndarray,
+    baseline: np.ndarray,
+    relative_regularization: float | str = "auto",
+    condition_weights: np.ndarray | None = None,
+) -> np.ndarray:
     """
     min_w  ||A w - b||^2 + lambda * ||w/w0 - 1||^2   s.t.  w >= 0
     reparametrized as u = w/w0 - 1 (so bounds become the simple u >= -1), w0 = `baseline`.
@@ -366,16 +403,20 @@ def solve_optimal_weights(A: np.ndarray, b: np.ndarray, baseline: np.ndarray,
     """
     condition_weights = np.ones(55) if condition_weights is None else condition_weights
     if relative_regularization == "auto":
-        candidates = np.geomspace(1e-6, 1e-1, 12)               # tightest fit first, relax until n_eff safe
+        candidates = np.geomspace(1e-6, 1e-1, 12)  # tightest fit first, relax until n_eff safe
         for relative_regularization in candidates:
             weights, _ = _solve_for_lambda(A, b, baseline, relative_regularization, condition_weights)
-            if weights.sum() ** 2 / (weights ** 2).sum() >= MIN_EFFECTIVE_FRACTION * weights.size:
+            if weights.sum() ** 2 / (weights**2).sum() >= MIN_EFFECTIVE_FRACTION * weights.size:
                 break
         log.debug("regularization auto-selected: %.2g", relative_regularization)
 
     weights, n_iterations = _solve_for_lambda(A, b, baseline, relative_regularization, condition_weights)
-    effective_sample_size = weights.sum() ** 2 / (weights ** 2).sum()
-    log.debug("sample weights solved: n_samples=%d effective_sample_size=%.1f weight_cv=%.3g "
-               "solver_iterations=%d", weights.size, effective_sample_size,
-               weights.std() / weights.mean(), n_iterations)
+    effective_sample_size = weights.sum() ** 2 / (weights**2).sum()
+    log.debug(
+        "sample weights solved: n_samples=%d effective_sample_size=%.1f weight_cv=%.3g solver_iterations=%d",
+        weights.size,
+        effective_sample_size,
+        weights.std() / weights.mean(),
+        n_iterations,
+    )
     return weights

@@ -27,7 +27,7 @@ writing ``600.0`` (the old ``parse_float``-for-everything bug).
 
 from __future__ import annotations
 
-import logging
+from utils import log_init
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -42,7 +42,7 @@ from typing import Any, Final, get_args, get_origin
 from tcm_gui._cell_spec import _unwrap, as_bool, iso_secs, parse_float, resolve_dataclass_field
 from tcm_gui.cli_cfg import NO_DEFAULT, default_for_path
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 _LEAF_RE: Final = re.compile(r"\[\d+\]")
 _SKIP_TOP: Final = frozenset({"defaults", "hydra", "metadata"})
@@ -243,8 +243,8 @@ def build_patch(
             # verbatim cell strings carry the space-separated display form, and a
             # mixed space/T list crashes pd.to_datetime at load.
             if any(v and iso_secs(v) is None for v in vals):
-                lf.warning(
-                    "Unparseable date cell(s) %s in %s — row write skipped, stored value kept", vals, path
+                _lf.warning(
+                    "Unparseable date cell(s) {} in {} — row write skipped, stored value kept", vals, path
                 )
                 continue
             vals_conv = [iso_secs(v) or v for v in vals]

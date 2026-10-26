@@ -227,9 +227,11 @@ Coefs are stored in `/{tbl}/coef/` groups within `*.raw.nc` files:
 └─ date  (string attr)         — calibration date
 ```
 
-Numeric scalars persist as 1-elem datasets (never 0-d); strings persist as
-group attributes (fixed-width string datasets would truncate them).
-Legacy 6-element `Vabs0` files split on load — the last element becomes
+Numeric scalars are stored as 1-elem datasets (never 0-d); strings are stored as
+group attributes. On read, 1-elem numeric datasets collapse to Python scalars
+(`_decode_scalar()`), so the in-memory coefficient form matches the YAML form.
+
+6-element `Vabs0` files are split on load — the last element becomes
 `kVabs_switch_to_linear` when unset — see [§Velocity computation](../methodology/velocity.md).
 
 Write: `save_coefs_to_nc()` in [`_xr/coefs.py`](../../src/tcm/_xr/coefs.py) —

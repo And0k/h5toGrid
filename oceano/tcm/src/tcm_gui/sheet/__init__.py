@@ -24,7 +24,7 @@ and enforces a visible-row invariant before status or overlay publication.
 from __future__ import annotations
 
 import dataclasses
-import logging
+from utils import log_init
 from collections.abc import Callable
 from contextlib import suppress
 from tkinter import TclError
@@ -49,7 +49,7 @@ from .edit import SheetEditMixin
 from .resize import CellBoundaryColumnResize
 from .rows import SheetRowsMixin
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 # Derive field order from dataclass declaration — single source of truth.
 # Exclude `dates` / `date` / `path` which are not numeric coef rows (path is string attribute on coef group).
@@ -283,6 +283,7 @@ class ConfigSheet(
             self._apply_placeholders()
             self._apply_default_fg()
             self._apply_time_ranges_tint()
+            self._apply_combine_tint()
             self._apply_validations()
             self.sh.redraw()
 
@@ -459,11 +460,17 @@ class ConfigSheet(
         ``MainTable`` (not ``Sheet``) is the wrap target: ``Sheet.set_cell_data``
         delegates to it *and* undo/redo mutate cells through it directly, so one
         wrapper covers both layers.
+
+        A non-empty write also drops any ghost placeholder on the cell: paste,
+        native undo/redo and programmatic writes bypass the begin-edit lifecycle,
+        so without this the ghost stays tracked and masks the fresh value on read
+        (:meth:`SheetTintMixin._cell_str`) and blanks it on the next begin-edit.
         """
         mt = self.sh.MT
         orig_set, orig_get = mt.set_cell_data, mt.get_cell_data
 
         def _tracked_set_cell_data(*args: Any, **kwargs: Any) -> Any:
+            r = c = value = None
             try:
                 r = args[0] if args else kwargs["datarn"]
                 c = args[1] if len(args) > 1 else kwargs["datacn"]
@@ -474,6 +481,14 @@ class ConfigSheet(
             out = orig_set(*args, **kwargs)
             if changed:
                 self._rev += 1
+                if (
+                    r is not None
+                    and value is not None
+                    and str(value).strip()
+                    and (ph := getattr(self, "_ph", None)) is not None
+                ):
+                    with suppress(Exception):
+                        ph.untrack(self.sh, r, c)
             return out
 
         mt.set_cell_data = _tracked_set_cell_data

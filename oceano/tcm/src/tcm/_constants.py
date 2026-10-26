@@ -63,7 +63,13 @@ EXT_DATA_AVAILABLE = EXT_CSV | EXT_HDF5_AVAILABLE | EXT_NC_AVAILABLE
 # ---------------------------------------------------------------------------
 
 # Canonical name for the directory that anchors all relative processing paths.
-RAW_DIR_NAME: str = "_raw"
+from data_layout import constants as dlc
+
+RAW_DIR_NAME: str = dlc.raw_dir
+
+# Per-config output subtree of the anchor: ``cfg_proc/run`` (configs),
+# ``cfg_proc/log`` (Hydra logs).  An anchor never sits inside ``cfg_proc``.
+CFG_PROC_DIR_NAME: str = dlc.cfg_proc_dir
 
 # Package directory (``…/tcm/src/tcm`` in the src layout) — home of the
 # bundled ``cfg/`` tree; NOT the repo root (see :data:`REPO_ROOT`).

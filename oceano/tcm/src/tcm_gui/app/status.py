@@ -4,7 +4,7 @@ Chrome/status engine: chrome help registration + hover, status label with deboun
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 import tkinter as tk
 from .._browse_button import _is_shift_pressed
 from .._help import doc_path, help_for_path, help_general_for_path
@@ -21,7 +21,7 @@ from ..const import (
     widget_meta,
 )
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 def _tip_body(path: str, **kwargs: str) -> str:
@@ -334,7 +334,7 @@ class AppStatusMixin:
 
         Sets ``_error_active`` so ``_poll_progress`` keeps the floater on screen
         until a fresh ok scan/run clears it.  The independently-logged exception
-        (worker's ``lf.exception``) is already in ``_log``; here we add the
+        (worker's ``_lf.exception``) is already in ``_log``; here we add the
         localized prefix line + the markdown detail block rendered in
         ``_status_lbl`` (bottom-left overlay) via :meth:`_show_tip`.
         The dwell tip shows only for an explicit *tip_path* (scan → ``path_field``;
@@ -479,7 +479,7 @@ class AppStatusMixin:
         Only armed when *text* is non-empty.  Cancels any pending dwell job
         first (widget changed or re-entry).  The actual show is done by
         :meth:`_show_dwell_tip` which fires from the ``after()`` callback.
-        *anchor* is frozen via the ``after`` lambda so F1 resolves the section
+        :param anchor: frozen via the ``after`` lambda so F1 resolves the section
         for what is actually shown when the tip fires.
         """
         self._cancel_dwell_job()
@@ -508,7 +508,7 @@ class AppStatusMixin:
         When the pointer is within the dwelling widget's hierarchy (the
         widget itself, an ancestor frame, or the root background), the dwell
         is NOT cancelled — the tip stays so the user can keep reading.
-        *force* bypasses this guard (Esc key)."""
+        :param force: bypasses this guard (Esc key)."""
         if not force and self._pointer_in_dwell_hierarchy():
             self._cancel_dwell_hide_job()  # drop any pending linger — tip stays
             return

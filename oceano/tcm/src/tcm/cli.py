@@ -22,7 +22,7 @@ from typing import Any, NamedTuple
 from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
 
 from tcm import format, policy, schema
-from tcm.utils_time_corr import sanitize_time_ranges
+from tcm.utils_time_corr import drop_inverted_pairs
 from utils.log_init import LoggingStyleAdapter
 from utils.logging_config import SafeStringFormatter, upgrade_loggers
 
@@ -928,12 +928,11 @@ def main_init(
     sugar_expand_m(cfg_t["input"])
     sugar_condense_lim_date(cfg_t["input"])
 
-    # Drop inverted time_ranges pairs (start > end match nothing downstream —
-    # make_range_mask yields all-False → 100% filtered out). Fall back to
-    # full-file load for their scope and stash the dropped pairs so
+    # Drop inverted time_ranges pairs (start > end match nothing downstream).
+    # Fall back to full-file load for their scope and stash the dropped pairs so
     # run_processing can report file min/max in the warning.
     if tr := cfg_t["input"].get("time_ranges"):
-        valid_tr, dropped_tr = sanitize_time_ranges(tr)
+        valid_tr, dropped_tr = drop_inverted_pairs(tr)
         if dropped_tr:
             lf.warning(
                 "Inverted time_ranges {} ignored for {} — full-file load to determine min/max",

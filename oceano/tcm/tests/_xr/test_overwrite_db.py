@@ -71,9 +71,7 @@ def _assert_latest_run_params(nc_path, group, expected):
 
     params = read_param_spans(nc_path, group)
     actual = get_latest_params(params)
-    assert actual == expected, (
-        f"Latest param_spans mismatch: expected {expected!r}, got {actual!r}"
-    )
+    assert actual == expected, f"Latest param_spans mismatch: expected {expected!r}, got {actual!r}"
 
 
 # ---------------------------------------------------------------------------
@@ -303,6 +301,29 @@ class TestRunParamsAttr:
         result = store_processed_incremental(ds, path, group="g", filter_params=run_new)
         assert result == path
 
+    def test_no_error_scalar_vs_size1_array(self, tmp_path):
+        """Scalar and 1-element array renderings of one coefficient compare equal.
+
+        Multi-element arrays keep brackets, so real changes stay visible.
+        """
+        from tcm._xr.storage import _canon_params
+
+        assert _canon_params("coef.azimuth_shift_deg=[180]") == _canon_params("coef.azimuth_shift_deg=180")
+        assert _canon_params("coef.kVabs_switch_to_linear=[79.4566]") == _canon_params(
+            "coef.kVabs_switch_to_linear=79.4566"
+        )
+        assert _canon_params("coef.Cg=[1, 2]") != _canon_params("coef.Cg=[1, 3]")
+
+        ds = _make_ds(50)
+        path = tmp_path / "test.nc"
+        bracketed = "filter.min.Ax=-5\ncoef.azimuth_shift_deg=[180]"
+        scalar = "filter.min.Ax=-5\ncoef.azimuth_shift_deg=180"
+        store_processed_incremental(ds, path, group="g", filter_params=bracketed)
+        result = store_processed_incremental(ds, path, group="g", filter_params=scalar)
+        assert result == path
+        with xr.open_dataset(path, group="g", engine=_constants.nc_engine) as existing:
+            assert existing.sizes["time"] == 50
+
     def test_force_reprocess_splices(self, tmp_path):
         """force_reprocess splices data instead of delete+rewrite (cases 2, 3)."""
         ds_full = _make_ds(100, start="2024-01-01")
@@ -310,9 +331,7 @@ class TestRunParamsAttr:
         store_processed_incremental(ds_full, path, group="g", filter_params=_RUN_A)
 
         ds_mid = _make_ds(50, start="2024-01-01 00:00:25", seed=99)
-        store_processed_incremental(
-            ds_mid, path, group="g", filter_params=_RUN_B, force_reprocess=True
-        )
+        store_processed_incremental(ds_mid, path, group="g", filter_params=_RUN_B, force_reprocess=True)
 
         with xr.open_dataset(path, group="g", engine=_constants.nc_engine) as result:
             assert result.sizes["time"] == 100  # 25 head + 50 new + 25 tail
@@ -325,9 +344,7 @@ class TestRunParamsAttr:
         store_processed_incremental(ds_orig, path, group="g", filter_params=_RUN_A)
 
         ds_new = _make_ds(50, start="2024-01-01 00:00:20", seed=99)
-        store_processed_incremental(
-            ds_new, path, group="g", filter_params=_RUN_B, force_reprocess=True
-        )
+        store_processed_incremental(ds_new, path, group="g", filter_params=_RUN_B, force_reprocess=True)
 
         with xr.open_dataset(path, group="g", engine=_constants.nc_engine) as result:
             assert result.sizes["time"] == 70  # 20 head + 50 new
@@ -459,12 +476,20 @@ class TestBehaviorMatrix:
             # Case 4: error — data contained, coefs changed
             with pytest.raises(ValueError, match="Coefficients/params changed"):
                 store_processed_incremental(
-                    ds_new, path, group="g", filter_params=run_p, force_reprocess=False,
+                    ds_new,
+                    path,
+                    group="g",
+                    filter_params=run_p,
+                    force_reprocess=False,
                 )
             return
 
         store_processed_incremental(
-            ds_new, path, group="g", filter_params=run_p, force_reprocess=force_reprocess,
+            ds_new,
+            path,
+            group="g",
+            filter_params=run_p,
+            force_reprocess=force_reprocess,
         )
 
         with xr.open_dataset(path, group="g", engine=_constants.nc_engine) as result:

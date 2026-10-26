@@ -21,17 +21,18 @@ def root():
 
 
 def _placed(root: tk.Tk) -> tuple[int, int, int, int, int, int]:
-    """Map *root*, let the ``<Map>`` re-fit settle, return ``(w, h, x, y, dx, dy)``.
+    """Map *root*, let the window manager settle, return ``(w, h, x, y, b, t)``.
 
-    ``dx``/``dy`` are the measured chrome px (side borders ×2 / title bar +
-    bottom border) that ``fit_to_workarea`` subtracts from the work area.
+    ``b``/``t`` are the measured chrome px (side border / title bar + top
+    border; bottom border == ``b``) that ``fit_to_workarea`` subtracts from
+    the work area.  Outer frame = ``[x, x+w+2b]×[y, y+h+t+b]``.
     """
     root.deiconify()
     root.update()
     b = max(root.winfo_rootx() - root.winfo_x(), 0)
-    dx, dy = 2 * b, max(root.winfo_rooty() - root.winfo_y(), 0) + b
+    t = max(root.winfo_rooty() - root.winfo_y(), 0)
     w, h, x, y = map(int, root.winfo_geometry().replace("x", "+").split("+"))
-    return w, h, x, y, dx, dy
+    return w, h, x, y, b, t
 
 
 def test_clamps_oversized_window_inside_chrome(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
@@ -45,17 +46,37 @@ def test_clamps_oversized_window_inside_chrome(root: tk.Tk, monkeypatch: pytest.
     left, top, right, bottom = 100, 50, 900, 650
     monkeypatch.setattr(const, "work_area", lambda _w: (left, top, right, bottom))
     const.fit_to_workarea(root, 1100, 800)
-    w, h, x, y, dx, dy = _placed(root)
-    assert (w, h) == (right - left - dx, bottom - top - dy)
-    assert left <= x and top <= y and x + w <= right and y + h <= bottom  # fits inside
+    w, h, x, y, b, t = _placed(root)
+    assert (w, h) == (right - left - 2 * b, bottom - top - t - b)
+    assert (x, y) == (left, top)  # outer pinned flush — no spill below
+    assert x + w + 2 * b <= right and y + h + t + b <= bottom  # outer fits inside
 
 
 def test_centers_within_workarea(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
-    """Fitting window → centered inside the taskbar-excluded area."""
-    monkeypatch.setattr(const, "work_area", lambda _w: (100, 50, 900, 650))
+    """Fitting window → OUTER frame centered inside the taskbar-excluded area."""
+    left, top, right, bottom = 100, 50, 900, 650
+    monkeypatch.setattr(const, "work_area", lambda _w: (left, top, right, bottom))
     const.fit_to_workarea(root, 400, 300)
-    w, h, x, y, _dx, _dy = _placed(root)
-    assert (w, h, x, y) == (400, 300, 100 + (800 - 400) // 2, 50 + (600 - 300) // 2)
+    w, h, x, y, b, t = _placed(root)
+    assert (w, h) == (400, 300)
+    assert (x, y) == (
+        left + (right - left - w - 2 * b) // 2,
+        top + (bottom - top - h - t - b) // 2,
+    )
+
+
+def test_clamped_window_fills_workarea(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
+    """Oversized window → OUTER frame fills the work area edge to edge.
+
+    Regression: the old code centered the CLIENT rect, so the title bar pushed
+    the outer bottom ``t`` px below the taskbar on small screens.
+    """
+    left, top, right, bottom = 0, 0, 1200, 750
+    monkeypatch.setattr(const, "work_area", lambda _w: (left, top, right, bottom))
+    const.fit_to_workarea(root, 1300, 800)
+    w, h, x, y, b, t = _placed(root)
+    assert (w, h) == (right - left - 2 * b, bottom - top - t - b)
+    assert (x, y) == (left, top)  # no spill below
 
 
 def test_no_maxsize_cap(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
@@ -66,14 +87,49 @@ def test_no_maxsize_cap(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
     root.maxsize = lambda *a: (calls.append(a), orig(*a))[1]  # type: ignore[method-assign]
     try:
         const.fit_to_workarea(root, 400, 300)
-        _placed(root)  # <Map> recap pass included
+        _placed(root)  # settle pass included
     finally:
         del root.maxsize
     assert calls == []
 
 
+def test_single_show_at_final_geometry(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
+    """FIRST pixels already final: one ``deiconify``, ``winfo_ismapped`` only after it.
+
+    Regression: the old map → measure → move path flashed the window below the
+    taskbar on small screens before yanking it up.  Chrome is measured while
+    withdrawn, so the mapped position never changes between pre- and post-show.
+    """
+    monkeypatch.setattr(const, "work_area", lambda _w: (100, 50, 900, 650))
+    orig_geo, geos = root.geometry, []
+    orig_deic, shows = root.deiconify, []
+
+    def spy_geo(g=None):
+        geos.append(g)
+        return orig_geo(g)
+
+    def spy_deic():
+        shows.append(root.wm_geometry())  # geometry string AT first show
+        return orig_deic()
+
+    root.geometry = spy_geo  # type: ignore[method-assign]
+    root.deiconify = spy_deic  # type: ignore[method-assign]
+    try:
+        root.withdraw()
+        assert not root.winfo_ismapped()
+        const.fit_to_workarea(root, 400, 300)
+        assert len(shows) == 1  # exactly one show, geometry already centered
+        root.update()
+        shown, now = shows[0].split("+"), root.wm_geometry().split("+")
+        assert shown[0] == now[0] == "400x300"  # size stable across the show
+        assert shown[1:] == now[1:]  # position stable across the show
+    finally:
+        del root.geometry
+        del root.deiconify
+
+
 def test_recap_releases_position(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
-    """Final ``<Map>`` re-fit writes SIZE-ONLY geometry — a stored ``+x+y``
+    """Final chrome-measured pass writes SIZE-ONLY geometry — a stored ``+x+y``
     would make Tk teleport the window back to it on every later resize."""
     monkeypatch.setattr(const, "work_area", lambda _w: (0, 0, 1024, 768))
     orig, calls = root.geometry, []
@@ -85,7 +141,7 @@ def test_recap_releases_position(root: tk.Tk, monkeypatch: pytest.MonkeyPatch):
     root.geometry = spy  # type: ignore[method-assign]
     try:
         const.fit_to_workarea(root, 400, 300)
-        _placed(root)  # drive <Map> → after_idle recap
+        _placed(root)  # drive the settle pass
     finally:
         del root.geometry
     assert calls and calls[-1] and "+" not in calls[-1]
@@ -107,7 +163,7 @@ def test_nudge_after_position_release(root: tk.Tk):
     live ``winfo_x/y`` instead of failing to parse it."""
     root.geometry("400x300+50+50")
     root.update()
-    root.geometry("400x300")  # what fit_to_workarea's <Map> pass writes
+    root.geometry("400x300")  # what fit_to_workarea's final pass writes
     root.update()
     const.nudge_window(root, -80, -120)
     root.update()

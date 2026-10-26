@@ -282,6 +282,18 @@ TCM processing started.
 
 ## Этап 3: Итог
 
+Перед строкой `Done —` выполняется объединение датчиков
+(`tcm.processing._combine_probes`, этап `combine`); его исход всегда пишется в
+лог на уровне INFO: причина пропуска
+(`Combine skipped — out.db_path not configured` / `… no positive out.dt_bins (noAvg is per-probe only)` /
+`… avg file … not found`), цель запуска с именем файла
+(`Combine N probes → …proc.nc`) и итог со счётчиками
+(`Combine complete: N group(s) merged, M combined TSV → …proc.nc`); сбой
+логируется как `Combine failed` и не убирает строку `Done —`.
+В GUI строки `out.db_path` / `out.avg_db_path` / `out.dt_bins` подсвечиваются
+цветом предупреждения, пока их значения выключают объединение
+(см. [Process logs](processing.md#combined-multi-probe-output)).
+
 ```
 14:52:41|run|Done — 2 probes: i90, i67 ok
 ```

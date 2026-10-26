@@ -4,7 +4,7 @@ Run/Pause/Resume driver + pre-Run writes (coefs YAML, instant-apply triggers).
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 from contextlib import suppress
 from tcm import config_yaml
 from .._i18n import (
@@ -12,7 +12,7 @@ from .._i18n import (
 )  # Chrome with auto-detection of OS locale if LANG=auto
 from ..sheet import ConfigSheet
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class AppRunMixin:
@@ -63,10 +63,15 @@ class AppRunMixin:
                 self._write_coefs(s, self._pages[s])
             self._write_metadata()
         except Exception as exc:
-            lf.exception("Run pre-write failed")
+            _lf.exception("Run pre-write failed")
             self._surface_error(exc, _S.get("error.run", "Run: {p}"))
             return
         self._clear_log()  # resets _error_active + hides tip
+        if getattr(self, "_stage_tree", None) is not None:
+            try:
+                self._stage_tree.reset()
+            except Exception:
+                pass
         self._cfg_detail = ""
         self._run_btn.config(text=_S["run_btn.pause"])
         self.rt.progress_bank.run_start(stems)
@@ -143,7 +148,7 @@ class AppRunMixin:
                 cs.write_instant_shift(_ic.shift_with_tuning(float(base), add, None), kind)
                 self._set_status(_S.get("instant.ok.add", "azimuth_shift_deg updated — saved on Run"))
         except Exception as e:
-            lf.exception("Instant apply failed")
+            _lf.exception("Instant apply failed")
             try:
                 cs._sync_apply_boxes()
             except Exception:

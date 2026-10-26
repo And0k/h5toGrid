@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import logging
+from utils import log_init
 import os
 import sys
 import tkinter as tk
@@ -30,6 +31,7 @@ from .._path_field import PathField
 from .._tab_rail import TabRail
 from ..browser import get_documentation_browser, open_md_link
 from ..sheet import ConfigSheet
+from ..stage_tree import StageTree
 from ..const import (
     UIScale,
     configure_ui,
@@ -42,13 +44,14 @@ from ..md_label import MarkdownLabel, bind_link_hover
 from ..runtime import Runtime
 from ..theme import apply_theme_defaults
 from ..worker import Worker
+from .close import AppCloseMixin
 from .engine import AppEngineMixin
 from .metadata import AppMetadataMixin
 from .pages import AppPagesMixin
 from .run import AppRunMixin
 from .status import AppStatusMixin
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 if sys.platform == "win32":
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -102,7 +105,7 @@ def main(argv: list[str] | None = None) -> None:
     App(argv).run()
 
 
-class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngineMixin):
+class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngineMixin, AppCloseMixin):
     """Tk root composition base — construction, chrome, F1 dispatch, lifecycle."""
 
     APP_ID = "Vendor.Product"  # todo: Fix, not hardcode here
@@ -192,6 +195,10 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self.rt.full_mode = self._full_mode  # worker injects simplified-mode `out` defaults per mode
         self._chrome_hovering: tk.Widget | None = None  # generic chrome hover guard
         self._browse_hovering: bool = False  # browse button Shift-hint hover guard
+        self._stage_tree: StageTree | None = None
+        self._stage_tree_pcid: str | None = None
+        self._stage_tree_hovering: bool = False
+        self._stage_tree_hide_job: str | None = None
 
         self._build()
         self._status_font_fitted = False  # one-shot flag for _fit_status_font
@@ -224,8 +231,61 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # handler is left behind, so the user's mouse resize/move is untouched;
         # its deiconify() reveals the built window — first pixels on screen
         fit_to_workarea(self.root, *self.GEOMETRY)
-        lf.debug("Root geometry %s after work-area clamp", self.root.geometry())
+        _lf.debug("Root geometry {} after work-area clamp", self.root.geometry())
+        self._capture_split_default()
         self._poll()
+
+    def _log_min_h(self) -> int:
+        """Minimum log-pane height: one text row + frame padding."""
+        try:
+            import tkinter.font as tkfont
+
+            return tkfont.Font(self._log, self._log.cget("font")).metrics("linespace") + 4
+        except Exception:
+            return 20
+
+    def _split_sash_y(self) -> int | None:
+        """Current sash y (px from the paned top) — None when not laid out yet."""
+        try:
+            _x, y = self._split.sash_coord(0)
+            return y
+        except Exception:
+            return None
+
+    def _capture_split_default(self) -> None:
+        """Record the initial sash position + clamp the log pane to one row (once laid out)."""
+        try:
+            self.root.update_idletasks()
+            if self._split_default is None:
+                self._split_default = self._split_sash_y()
+            self._split.paneconfigure(self._split.panes()[1], minsize=self._log_min_h())
+            self.root.after(300, self._capture_split_default_once)
+        except Exception:
+            pass
+
+    def _capture_split_default_once(self) -> None:
+        """Late re-capture: first show may settle at a different sash position."""
+        try:
+            if self._split_default is None:
+                self._split_default = self._split_sash_y()
+        except Exception:
+            pass
+
+    def _on_split_dbl(self, event) -> str | None:
+        """Sash double-click: below default → default (initial), else → 1-row minimum."""
+        try:
+            if self._split.identify(event.x, event.y)[1] != "sash":
+                return None
+            cur, default, min_h = (self._split_sash_y(), self._split_default, self._log_min_h())
+            if cur is None or default is None:
+                return None
+            if cur > default + 2:  # sash dragged down (log shrunk) → restore initial
+                self._split.sash_place(0, 0, default)
+            else:  # at/above default → collapse log to one row
+                self._split.sash_place(0, 0, self._split.winfo_height() - min_h)
+            return "break"
+        except Exception:
+            return None
 
     def _on_nudge(self, event: tk.Event, d: tuple[int, int]) -> str:
         """Alt+Arrow → shift the window by 10 px (Shift = ×10) in *d* direction."""
@@ -235,8 +295,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
     def _build(self) -> None:
         r = self.root
-        r.grid_rowconfigure(2, weight=2)  # notebook
-        r.grid_rowconfigure(3, weight=1)  # log
+        r.grid_rowconfigure(2, weight=1)  # §3+§5 PanedWindow (main + log panes)
         r.grid_columnconfigure(0, weight=1)
 
         # §1 input.path
@@ -317,10 +376,21 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # Last-seen stage snapshot — a change = progress advanced (see _poll_progress).
         self._stage_last: tuple[int, int, str] = (0, 0, "")
 
-        # §3 Main area — vertical rail left, page stack right.
+        # §3+§5 Main area + Log in one vertical PanedWindow — thin sash (4 px),
+        # zero border (gap visually unchanged vs the old grid rows 2/3).
+        # tk.PanedWindow (not ttk): working identify()/sash_coord() for the
+        # double-click toggle + enforced minsize for the 1-row log minimum.
         # No notebook: rail owns selection entirely, tkraise() switches pages.
-        self._main = ttk.Frame(r)
-        self._main.grid(row=2, column=0, sticky="nsew", padx=4, pady=(0, 2))
+        self._split = tk.PanedWindow(
+            r,
+            orient="vertical",
+            sashwidth=4,
+            borderwidth=0,
+            sashrelief="flat",
+            background=tcm_gui.theme.FRAME_BG_FALLBACK,
+        )
+        self._split.grid(row=2, column=0, rowspan=2, sticky="nsew", padx=4, pady=2)
+        self._main = ttk.Frame(self._split)
         self._main.columnconfigure(1, weight=1)
         self._main.rowconfigure(0, weight=1)
         self._rail = TabRail(
@@ -343,8 +413,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # §5 Log — tk.Text + ttk.Scrollbar in a ttk.Frame (ScrolledText uses a
         # classic tk.Scrollbar that can't be styled via ttk.Style; a manual
         # container gives us a real ttk.Scrollbar matching tksheet's scrollbars).
-        _log_frame = ttk.Frame(r)
-        _log_frame.grid(row=3, column=0, sticky="nsew", padx=4, pady=2)
+        _log_frame = ttk.Frame(self._split)
+        self._split.add(self._main, minsize=100, stretch="always")
+        self._split.add(_log_frame, minsize=20, stretch="always")
         _log_frame.grid_rowconfigure(0, weight=1)
         _log_frame.grid_columnconfigure(0, weight=1)
         self._log = LogText(
@@ -398,6 +469,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # (installed in ``__init__``): it re-emits ``<<Copy>>`` from the
         # physical C key, which lands here the same way.
         self.root.bind("<<Copy>>", self._on_copy_rich, add="+")
+        # Splitter double-click: below default → default, else → 1-row minimum.
+        self._split_default: int | None = None  # captured after first layout (see below)
+        self._split.bind("<Double-Button-1>", self._on_split_dbl, add="+")
         # F1 — context help: top path_field / focused-or-current sheet row
         # (selection first) / readme fallback.  One root binding — pages
         # bind nothing (per-sheet F1 bindings fired once per opened tab).
@@ -444,6 +518,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # Once hidden, only programmatic activation restores (progress advance /
         # explicit placement) — pointer leave alone never re-shows.
         r.bind("<Motion>", self._on_status_motion, add="+")
+        r.bind("<Motion>", self._on_stage_tree_motion, add="+")
         # Root <Leave> fires when the pointer exits the window from the gap
         # between widgets (root border).  Without it, a dwell tip shown while
         # hovering a widget would never start its linger if the pointer left
@@ -457,6 +532,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # from the registry get no help ("не ко всему").  Help is opt-in via STR.
         self._register_chrome_help()
         self._bind_chrome_hover()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     @staticmethod
     def _pointer_inside(event: tk.Event, w: tk.Widget) -> bool:
@@ -470,6 +546,176 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         """Topmost widget under the pointer, or ``None`` if outside the window."""
         x, y = self.root.winfo_pointerxy()
         return self.root.winfo_containing(x, y)
+
+    @property
+    def _stage_tree_shown(self) -> bool:
+        st = getattr(self, "_stage_tree", None)
+        if st is None or getattr(self, "_stage_tree_hovering", False):
+            return False
+        try:
+            return bool(st.place_info())
+        except Exception:
+            return getattr(self, "_stage_tree_shown_state", False)
+
+    def _in_stage_tree_trigger(self, event: tk.Event) -> bool:
+        rail = getattr(self, "_rail", None)
+        if rail is None:
+            return False
+        try:
+            import tcm_gui.theme as _th
+            from tcm_gui._tab_rail import TabRail as _TR
+
+            x0 = rail.winfo_rootx()
+            y0 = rail.winfo_rooty()
+            w = _th.scaled(_TR.PROG_W)
+            h = rail.winfo_height()
+            return x0 <= event.x_root <= x0 + w and y0 <= event.y_root <= y0 + h
+        except Exception:
+            return False
+
+    def _show_stage_tree(self) -> None:
+        if getattr(self, "_stage_tree_shown", False):
+            return
+        try:
+            from tcm import format as _fmt
+
+            pcid = (
+                _fmt.to_pcid_from_name(_fmt.stem_to_pcid(self._current))
+                if getattr(self, "_current", None)
+                else None
+            )
+        except Exception:
+            pcid = getattr(self, "_current", None)
+        if pcid is None:
+            pcid = getattr(self, "_stage_tree_pcid", None)
+        if pcid is None:
+            pcid = "test"
+        if (
+            self._stage_tree is not None
+            and getattr(self, "_stage_tree_pcid", None) not in (None, pcid)
+            and self._stage_tree_pcid != pcid
+        ):
+            try:
+                self._stage_tree.destroy()
+            except Exception:
+                pass
+            self._stage_tree = None
+        if self._stage_tree is None:
+            try:
+                self._stage_tree = StageTree(self.root, pcid=str(pcid), on_pick=self._on_tree_pick)
+            except Exception:
+                # Allow pre-created/fake trees in tests to be reused as-is.
+                pass
+            self._stage_tree_pcid = str(pcid)
+            if self._stage_tree is not None:
+                self._bind_stage_tree_hover(self._stage_tree)
+        self._stage_tree_hovering = False
+        if not getattr(self, "_yaml_paths", {}):
+            return
+        try:
+            self._stage_tree.place(x=0, y=0, relheight=1.0, width=260)
+            self._stage_tree.lift()
+            if hasattr(self, "_status_lbl"):
+                self._status_lbl.lift()
+        except Exception:
+            pass
+        self._stage_tree_shown_state = True
+
+    def _hide_stage_tree(self) -> None:
+        if getattr(self, "_stage_tree_hovering", False) and not getattr(self, "_stage_tree_shown", False):
+            return
+        self._stage_tree_hovering = True
+        st = getattr(self, "_stage_tree", None)
+        if st is not None:
+            try:
+                st.place_forget()
+            except Exception:
+                pass
+        self._stage_tree_shown_state = False
+
+    def _on_stage_tree_motion(self, event: tk.Event) -> None:
+        if not getattr(self, "_yaml_paths", {}):
+            return
+        if self._in_stage_tree_trigger(event):
+            # Cancel any pending delayed hide — pointer returned to trigger.
+            if self._stage_tree_hide_job is not None:
+                try:
+                    self.root.after_cancel(self._stage_tree_hide_job)
+                except Exception:
+                    pass
+                self._stage_tree_hide_job = None
+            if self._stage_tree_hovering or not self._stage_tree_shown:
+                self._show_stage_tree()
+            return
+        rail = getattr(self, "_rail", None)
+        try:
+            right_edge = rail.winfo_rootx() + rail.winfo_width() if rail is not None else None
+        except Exception:
+            right_edge = None
+        # Hide (with dwell delay) only once the pointer is to the RIGHT of the whole tab rail.
+        if right_edge is not None and event.x_root > right_edge:
+            if (
+                (not self._stage_tree_hovering)
+                and self._stage_tree_shown
+                and self._stage_tree_hide_job is None
+            ):
+                self._stage_tree_hide_job = self.root.after(
+                    getattr(self, "_STATUS_SETTLE_MS", 300),
+                    self._hide_stage_tree_delayed,
+                )
+
+    def _hide_stage_tree_delayed(self) -> None:
+        self._stage_tree_hide_job = None
+        if getattr(self, "_stage_tree_shown", False):
+            self._hide_stage_tree()
+
+    def _on_tree_pick(self, pcid, num, sub) -> None:
+        try:
+            self._set_status(f"{pcid} stage {num}" + (f" {sub}" if sub else ""), raw=True)
+        except Exception:
+            pass
+        # Show the selected stage's log segment in the log panel.
+        try:
+            rd = getattr(self, "_reader", None)
+            if rd is not None and pcid in getattr(rd, "probes", {}):
+                lines = list(rd.segment(pcid, num, sub))
+                self._log.config(state="normal")
+                self._log.delete("1.0", "end")
+                for line in lines:
+                    self._log.insert("end", line)
+                self._log.config(state="disabled")
+        except Exception:
+            pass
+
+    def _bind_stage_tree_hover(self, tree) -> None:
+        try:
+            from .._i18n import STRINGS as _S
+
+            set_status = lambda msg: self._set_status(msg, raw=True)
+            tree.bind("<Motion>", lambda e, t=tree: self._on_stage_tree_hover(t, e), add="+")
+            tree.bind("<Leave>", lambda _e: self._set_status("", raw=True), add="+")
+        except Exception:
+            pass
+
+    def _on_stage_tree_hover(self, tree, event) -> None:
+        try:
+            from .._i18n import STRINGS as _S
+
+            item = tree.identify("item", event.x, event.y)
+            if item:
+                text = tree.item(item, "text")
+                if ":" in item:
+                    status = _S.get("stage_tree.sub_hover", "Sublevel within this stage: {name}").format(
+                        name=text
+                    )
+                else:
+                    status = _S.get("stage_tree.stage_hover", "Processing stage: {name}").format(name=text)
+            else:
+                pcid = getattr(tree, "pcid", "")
+                status = _S.get("stage_tree.status", "Stage journal: {pcid}").format(pcid=pcid)
+            self._set_status(status, raw=True)
+        except Exception:
+            pass
 
     def _on_help(self) -> None:
         """Open the About dialog (version, runtime info, docs browser)."""
@@ -531,7 +777,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             else:
                 br.open(local_readme())
         except (OSError, ValueError):
-            lf.exception("F1: failed to open documentation")
+            _lf.exception("F1: failed to open documentation")
 
     def run(self) -> None:
         self.root.mainloop()

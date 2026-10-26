@@ -41,6 +41,7 @@ REPO_ROOT = PROJECTS_ROOT.parent  # repository root — shared/* packages live h
 FIRST_PARTY_PKGS: dict[str, Path] = {
     rel: REPO_ROOT / rel
     for rel in (
+        "shared/data_layout/src/data_layout",
         "shared/utils/src/utils",
         "shared/veusz_helpers/src/veusz_helpers",
         "oceano/meta_finder/src/meta_finder",
@@ -49,7 +50,7 @@ FIRST_PARTY_PKGS: dict[str, Path] = {
 
 # Pure-module prefixes shipped as datas instead (avoids duplication at freeze);
 # "tcm" covers tcm_gui too
-DATA_PKG_PREFIXES = ("tcm", "utils", "veusz_helpers", "meta_finder")
+DATA_PKG_PREFIXES = ("tcm", "utils", "data_layout", "veusz_helpers", "meta_finder")
 
 
 def collect_first_party_pkgs() -> list[tuple[str, str]]:
@@ -285,4 +286,18 @@ def collect_docs(exclude: set[str] | None = None) -> list[tuple[str, str]]:
                 docs.append(
                     (str(p), f"{PROJECTS_ROOT.name}/{p.parent.relative_to(PROJECTS_ROOT).as_posix()}")
                 )
+    # Shared-package docs (e.g. data_layout) — under shared/ like their sources
+    shared_root = REPO_ROOT / "shared"
+    if shared_root.is_dir():
+        for sibling in sorted(shared_root.iterdir()):
+            if not sibling.is_dir() or sibling.name.startswith((".", "_")):
+                continue
+            docs_root = sibling / "docs"
+            if not docs_root.is_dir():
+                continue
+            for p in docs_root.rglob("*"):
+                if p.is_file() and p.name not in exclude:
+                    docs.append(
+                        (str(p), f"shared/{p.parent.relative_to(shared_root).as_posix()}")
+                    )
     return docs

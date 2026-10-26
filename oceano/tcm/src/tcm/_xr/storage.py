@@ -7,6 +7,7 @@ Replaces HDF5-based storage with netCDF4.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from enum import IntEnum
 from pathlib import Path
@@ -219,7 +220,7 @@ def _drop_aux(ds: xr.Dataset) -> xr.Dataset:
     Both retained in ``*.raw.nc`` for completeness but excluded
     from all processed/binned outputs and TSV exports.
     """
-    if (aux := [v for v in ("Battery", "TempP") if v in ds.data_vars]):
+    if aux := [v for v in ("Battery", "TempP") if v in ds.data_vars]:
         ds = ds.drop_vars(aux)
     return ds
 
@@ -372,7 +373,7 @@ def store_processed_incremental(
                             if (
                                 filter_params
                                 and stored_latest
-                                and strip_time_ranges(stored_latest) != strip_time_ranges(filter_params)
+                                and _canon_params(stored_latest) != _canon_params(filter_params)
                             ):
                                 raise ValueError(
                                     f"Coefficients/params changed for {path.name}//{group} since "
@@ -394,7 +395,7 @@ def store_processed_incremental(
                             and not force_reprocess
                             and filter_params
                             and stored_latest
-                            and strip_time_ranges(stored_latest) != strip_time_ranges(filter_params)
+                            and _canon_params(stored_latest) != _canon_params(filter_params)
                         ):
                             lf.warning(
                                 "{}//{}: existing data has different params — "
@@ -1464,6 +1465,24 @@ def _resume_append(
 # ---------------------------------------------------------------------------
 # Run-params text helpers — used by storage and store_params modules.
 # ---------------------------------------------------------------------------
+def _canon_params_value(value: str) -> str:
+    """Canonical form of one ``key=value`` line of the run-params text.
+
+    A bracketed single number is reduced to the bare number.
+    """
+    key, sep, val = value.partition("=")
+    if not sep:
+        return value
+    if m := re.fullmatch(r"\[\s*([+-]?[\d.eE]+)\s*\]", val.strip()):
+        return f"{key}={m.group(1)}"
+    return value
+
+
+def _canon_params(params: str) -> str:
+    """Apply :func:`_canon_params_value` line-wise, then strip time ranges."""
+    return strip_time_ranges("\n".join(_canon_params_value(ln) for ln in params.splitlines()))
+
+
 def strip_time_ranges(params: str) -> str:
     """Remove ``input.time_ranges=...`` lines from *params* text.
 

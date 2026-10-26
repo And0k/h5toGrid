@@ -10,7 +10,7 @@ pages:
 ## Per-package module maps
 
 - [GUI `app/` package](app.md) — `App` mixin composition: `status` chrome/tooltip helpers, `pages` tab lifecycle + scan/run handlers + lazy per-row fill, `metadata` device-metadata I/O + allowed-dir, `run` Run/Pause path + pre-Run writes, `engine` 300 ms poll dispatcher + log widget
-- [GUI `sheet/` package](sheet.md) — `ConfigSheet` composition root + mixins (`resize`/`rows`/`apply`/`edit`/`tint`/`hover`/`style`/`metadata_node`), revision-guarded dirty tracking, edit-commit post-refresh, cross-tab metadata sync
+- [GUI `sheet/` package](sheet.md) — `ConfigSheet` composition root + mixins (`resize`/`rows`/`apply`/`edit`/`tint`/`hover`/`style`/`metadata_node`), revision-guarded dirty tracking + ghost untrack on external writes, edit-commit post-refresh, cross-tab metadata sync
 
 ## Cross-cutting
 

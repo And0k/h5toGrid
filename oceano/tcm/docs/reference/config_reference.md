@@ -138,7 +138,7 @@ When generating the configuration, they are copied to it from the coefficients f
 | `kVabs_switch_to_linear` = `70` | Extreme tilt angle° (Θ_last) where the velocity curve switches to the linear tangent [§Velocity computation](../methodology/velocity.md). |
 | `calc_version` = `'trigonometric(incl)'` | Velocity calculation method. `trigonometric(incl)` (formulas (1)–(3)) is standard; other variants are experimental — see [§Velocity computation](../methodology/velocity.md). |
 
-Field types and shapes: [`ConfigInCoefs_InclProc` dataclass](../../src/tcm/schema.py).
+Field types and shapes: [`ConfigInCoefs_InclProc` dataclass](../../src/tcm/schema.py). Scalar coefs are stored as 1-elem NC datasets and read back as Python scalars; default-valued coefs are filtered on write.
 Resolution priority (own config > `input.coefs.path` file > bundled `yaml_export/` >
 dataclass defaults): see [§Coefficient source priority](io_formats.md#coefficient-source-priority).
 

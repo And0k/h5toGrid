@@ -19,7 +19,7 @@ from utils import log_init
 from tcm_gui.const import tk_font_family
 from tcm_gui.theme import tk_color_to_rgb
 
-lf = log_init.LoggingStyleAdapter(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 RGB: TypeAlias = tuple[int, int, int]
 # (start, end, foreground RGB | None, link URL | None) — one styled span
@@ -192,7 +192,7 @@ def copy_rich(widget: tk.Text) -> None:
         rtf_bytes = build_rtf(widget).encode("ascii")
         html_bytes = build_html(widget)
     except Exception:  # noqa: BLE001 — never crash Ctrl+C; fall back.
-        lf.warning("RTF/HTML build failed; copying plain text only", exc_info=True)
+        _lf.warning("RTF/HTML build failed; copying plain text only", exc_info=True)
         widget.clipboard_clear()
         widget.clipboard_append(plain)
         return
@@ -210,7 +210,7 @@ def copy_rich(widget: tk.Text) -> None:
             widget.update()
             time.sleep(0.05)
     else:
-        lf.warning("OpenClipboard stayed locked after retries; copying plain text only")
+        _lf.warning("OpenClipboard stayed locked after retries; copying plain text only")
         widget.clipboard_clear()
         widget.clipboard_append(plain)
         return

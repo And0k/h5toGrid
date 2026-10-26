@@ -34,7 +34,7 @@ tcm/
                               chunked loading (load_from_csv_gen, open_csv_chunks)
     format.py               ← probe identity mapping (pcid, pcid_from_parts, parse_name, stem_to_pcid,
                               to_pcid_from_name, probe_from_name, normalize_probes, pcid_key)
-    paths.py                ← PathLayout — declarative, lazy path resolver; find_dir_raw, _infer_proc_dir,
+    paths.py                ← PathLayout — declarative, lazy path resolver; find_dir_raw, _fallback_anchor,
                               find_dir_raw_absolute
     _constants.py           ← RAW_DIR_NAME, version info, optional-dependency flags
     to_omegaconf.py         ← to_omegaconf_merge_compatible, to_omegaconf_compatible_types
@@ -102,22 +102,36 @@ Two-layer architecture in `tcm/paths.py`:
 | Function | Purpose | Returns |
 |----------|---------|---------|
 | `find_dir_raw(path_in)` | Walk ancestors for `_raw/` (case-insensitive) | `_raw/` dir or `None` |
-| `_infer_proc_dir(path_in)` | Walk up to digit/inclinometer parent | inferred `proc_dir` or `path_in.parent` |
-| `find_dir_raw_absolute(path_in)` | CLI bootstrap anchor (`os.chdir`, `cfg_proc/` search) | `_raw/` dir or fallback (always valid, never `None`) |
+| `_fallback_anchor(path_in)` | The single no-`_raw` fallback rule: deepest dir; inside `cfg_proc/` → `cfg_proc.parent` | anchor dir (always valid) |
+| `find_dir_raw_absolute(path_in)` | CLI bootstrap anchor (`os.chdir`, `cfg_proc/` search): warns, then delegates to `_fallback_anchor` | `_raw/` dir or fallback (always valid, never `None`) |
 
 `find_dir_raw_absolute` resolution:
 1. `find_dir_raw` → `_raw/` ancestor found → return it
-2. Not found → warn, return *path_in* if directory else its parent
+2. Not found → warn, anchor = *path_in* if directory else its parent
+3. Anchor inside `cfg_proc/` → `cfg_proc`'s parent (mirrors the `_raw` layout
+   where configs live in the anchor's `cfg_proc/run`; a Run trigger
+   `…/cfg_proc/run/(stems).yaml` built by `tcm_gui.worker._run` must anchor
+   above `cfg_proc`, else Run finds 0 configs — regression guard:
+   `test_path_resolution.py::test_fallback_inside_cfg_proc_anchors_above_it`,
+   `test_run_pipeline.py::TestRunDirWithoutRaw`)
 
 **Layer 2 — Output paths** (`PathLayout`):
 Uses Layer 1 primitives internally for anchor detection — never re-implements
 ancestor scanning.  `PathLayout._resolve_anchors` applies this order:
 1. `find_dir_raw` → `_raw/` found: `raw_dir = _raw`, `proc_dir = parent`
 2. `.proc`/`.proc_noAvg` suffix: `proc_dir = parent`, `raw_dir = parent/_raw`
-3. Fallback: `_infer_proc_dir` → digit/inclinometer ancestor or `path_in.parent`
+3. Fallback: `_fallback_anchor` plays the `_raw` role — `raw_dir = anchor`,
+   `proc_dir = anchor.parent` (same function Layer 1 uses; no divergence possible)
 
-Layer 1 and Layer 2 fallbacks may differ when `_raw/` is absent — by design,
-they serve different purposes (CLI CWD vs output path roots).
+**Output placement rule** — anchor vs its parent, one convention for all
+writers (`PathLayout`, `bursts.fill_missing_bursts`, GUI `_write_metadata`,
+`sync_yamls_devmeta_and_hydra`): raw files, `cfg_proc/` and `raw_db` (`.raw.nc`)
+stay INSIDE the anchor; `info_devices.yaml`, `text_output/` and proc DBs
+(`.proc.nc` family) are SIBLINGS in `anchor.parent`. Proc DBs of devices under
+one deployment dir share the file: each probe writes its own group/table
+(time-scoped append via `_xr/storage.py::append_to_nc`), never a per-device file.
+Regression guard: `test_path_resolution.py::TestPathLayoutFallback`,
+`test_bursts.py::TestFillMissingBursts::test_fallback_anchor_writes_sibling`.
 
 **Single-anchor `processing.run` + anchor discovery** (`tcm/anchors.py`,
 `tcm/search.py`): `run(cfg)` handles exactly one `_raw`. A parent directory
@@ -766,7 +780,11 @@ part of the per-text-file config sweep.
    — loads each YAML, merges on top of `cfg`, validates stem match, calls `run_processing(cfg_dc)`.
    Returns `(processed_pcids, failed_pcids, last_cfg)`.
 7. Combined output: `_combine_probes()` merges per-probe groups with `probe`
-   dim (if >1 probe)
+   dim (if >1 probe). Every outcome is logged at INFO — skip reason
+   (`out.db_path` unset / no positive `out.dt_bins` / avg file missing),
+   start target (`Combine N probes → file`), completion counts
+   (`Combine complete: …`); a failure is logged via `lf.exception` and
+   swallowed so the `Done —` summary always prints (burst-write precedent).
 8. Terminal log: `"Done — {n_ok} probes: {pcids} ok | {n_skipped} skipped ({pcids}) | {n_failed} failed ({pcids})"`
    Counting is by **distinct probe** (not by YAML attempts): a probe that fails
    on one YAML but succeeds on another is considered successful.
@@ -1368,7 +1386,7 @@ preserve Battery unchanged.
 ## Path resolution
 
 `paths.PathLayout` — declarative, lazily-evaluated path resolver (Layer 2).
-Uses `find_dir_raw` and `_infer_proc_dir` (Layer 1) for anchor detection.
+Uses `find_dir_raw` and `_fallback_anchor` (Layer 1) for anchor detection.
 Resolves output paths from structural anchors (`proc_dir`, `raw_dir`).
 
 ### NC SCHEMA

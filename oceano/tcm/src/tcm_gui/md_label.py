@@ -10,7 +10,7 @@ paths auto-link to file-name links (:func:`_path_spans`).
 
 from __future__ import annotations
 
-import logging
+from utils import log_init
 import os
 import re
 import tkinter as tk
@@ -38,7 +38,7 @@ from . import _allowed_paths, theme
 
 FontSpec: TypeAlias = tkfont.Font | str | tuple[str | int, ...] | None
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 # The parser's ``{#name}`` color grammar (see ``_md_parse.py``) — a tag shaped
 # like a color name is a color even when unmapped; anything else is a link URL.

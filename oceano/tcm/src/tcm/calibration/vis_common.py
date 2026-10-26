@@ -11,6 +11,7 @@ Matplotlib is imported **lazily inside functions** so that importing this
 module at the top of :mod:`run` does not trigger the slow Qt5Agg backend
 initialisation.
 """
+
 from __future__ import annotations
 
 from typing import Tuple
@@ -18,14 +19,19 @@ from typing import Tuple
 import numpy as np
 
 # ── Layout constants — single source of truth for calibration plots ─────
-CELL_W = 5.0     # single axes width  [inches]
-CELL_H = 4.5     # single axes height [inches]
-CBAR_W = 0.15    # colorbar width as fraction of axes width
+CELL_W = 5.0  # single axes width  [inches]
+CELL_H = 4.5  # single axes height [inches]
+CBAR_W = 0.15  # colorbar width as fraction of axes width
 CBAR_PAD = 0.02  # gap between axes edge and colorbar
 
 
 def _figsize(
-    ncols: int, nrows: int, *, extra_w: float = 1.5, extra_h: float = 1.0, cbar_cols: int = 0,
+    ncols: int,
+    nrows: int,
+    *,
+    extra_w: float = 1.5,
+    extra_h: float = 1.0,
+    cbar_cols: int = 0,
 ) -> Tuple[float, float]:
     """Compute figure size from grid dimensions.
 
@@ -71,7 +77,11 @@ def to_lonlat(vecs_3d: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def residual_colors(
-    raw3d: np.ndarray, calibrated: np.ndarray, *, reference_magnitude: float = 1.0, cmap: str = "RdBu_r",
+    raw3d: np.ndarray,
+    calibrated: np.ndarray,
+    *,
+    reference_magnitude: float = 1.0,
+    cmap: str = "RdBu_r",
 ):
     """Signed residual metrics for raw + calibrated panels with shared diverging norm.
 

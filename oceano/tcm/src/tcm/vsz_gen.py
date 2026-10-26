@@ -117,8 +117,12 @@ def plan_stubs(spans, n_points=None, targets=None, combined_pcids=None) -> dict[
     if "diagnostics" in wanted:  # sibling per raw anchor selecting ~drawer@i_diagnostics.vsz
         if "raw" not in wanted:  # standalone: same anchors, diagnostics suffix only
             plan[RAW_VSZ_DIRNAME] = sorted(
-                {f"{a}{DIAGNOSTICS_SUFFIX}.vsz" for pcid, (t_start, t_end) in spans.items() for a in
-                 {anchor_stamp(t_start), anchor_stamp(t_end)} for a in [f"{a}@{pcid}"]}
+                {
+                    f"{a}{DIAGNOSTICS_SUFFIX}.vsz"
+                    for pcid, (t_start, t_end) in spans.items()
+                    for a in {anchor_stamp(t_start), anchor_stamp(t_end)}
+                    for a in [f"{a}@{pcid}"]
+                }
             )
         else:
             plan[RAW_VSZ_DIRNAME] = sorted(
@@ -146,7 +150,11 @@ def generate(proc_dir, raw_dir, spans, n_points=None, targets=None, combined_pci
         return []
     planned = plan_stubs(spans, n_points, targets, combined_pcids)
     written = write_planned(Path(proc_dir), Path(raw_dir), planned)
-    lf.info("vsz stubs {} written for targets {}", len(written), sorted({t for t in (targets or []) if t in TARGETS}))
+    lf.info(
+        "vsz stubs {} written for targets {}",
+        len(written),
+        sorted({t for t in (targets or []) if t in TARGETS}),
+    )
     return written
 
 

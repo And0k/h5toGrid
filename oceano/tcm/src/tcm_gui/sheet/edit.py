@@ -4,15 +4,16 @@ Edit lifecycle hooks (begin/end/cancel) + coef date machinery.
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 from contextlib import suppress
 from typing import Any
 from tcm import _meta_pairs
-from tcm_gui._cell_spec import as_date, parse_float
+from tcm_gui._cell_spec import any2str, as_date, parse_float
 from .._i18n import STRINGS as _S
+from ..cli_cfg import NO_DEFAULT
 from .tint import _DATE_COL
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 _COMMON_DATE_FOR: dict[str, str] = {"Cg": "Ag", "Ch": "Ah"}  # 1d_flat bias shares date with its 2d scale
 
@@ -38,8 +39,8 @@ class SheetEditMixin:
         # Coordinate-less = index (row-text) / header edit → free text; skipped
         # iid mapping also shields replay events, whose row is internal-space.
         if c is None or event.row is None:
-            _l.debug(
-                "edit val=%r eventname=%s → accept (coordinate-less)",
+            _lf.debug(
+                "edit val={!r} eventname={} → accept (coordinate-less)",
                 val,
                 getattr(event, "eventname", "?"),
             )
@@ -52,8 +53,8 @@ class SheetEditMixin:
 
         if c == _DATE_COL - self.DATA_COL_BASE and m.get("has_date"):
             result = val if (parsed := as_date(val)) else None
-            _l.debug(
-                "edit r=%s c=%s iid=%s path=%s val=%r → %s (date)",
+            _lf.debug(
+                "edit r={} c={} iid={} path={} val={!r} → {} (date)",
                 event.row,
                 c,
                 iid,
@@ -64,8 +65,8 @@ class SheetEditMixin:
             return result
 
         if c >= m.get("max_col", self._nv):
-            _l.debug(
-                "edit r=%s c=%s iid=%s path=%s → REJECT (beyond max_col=%s)",
+            _lf.debug(
+                "edit r={} c={} iid={} path={} → REJECT (beyond max_col={})",
                 event.row,
                 c,
                 iid,
@@ -83,8 +84,8 @@ class SheetEditMixin:
                 if 0 <= c < len(idxs) and idxs[c] in _meta_pairs.NUMERIC_IDXS:
                     ok = parse_float(val) is not None
                     if not ok:
-                        _l.debug(
-                            "edit r=%s c=%s iid=%s path=%s val=%r → REJECT (not numeric)",
+                        _lf.debug(
+                            "edit r={} c={} iid={} path={} val={!r} → REJECT (not numeric)",
                             event.row,
                             c,
                             iid,
@@ -105,8 +106,8 @@ class SheetEditMixin:
         if parse_float(val) is not None:
             return val
 
-        _l.debug(
-            "edit r=%s c=%s iid=%s path=%s val=%r → REJECT (not numeric)",
+        _lf.debug(
+            "edit r={} c={} iid={} path={} val={!r} → REJECT (not numeric)",
             event.row,
             c,
             iid,
@@ -146,6 +147,13 @@ class SheetEditMixin:
         if _ph is not None and (int_row := self._internal_row(iid)) is not None:
             if _ph.has(int_row, event.column):
                 _ph.clear(self.sh, int_row, event.column)
+                # Empty metadata cell with a defined default (time_range →
+                # input.time_ranges[0/-1]) opens pre-filled: a bare edit commit
+                # then inserts the default instead of staying blank.
+                if m.get("is_metadata"):
+                    dv = self._default_for_cell(iid, m, event.column)
+                    if dv is not NO_DEFAULT and (s := any2str(dv).strip()):
+                        return s
                 return ""
         ri = self._internal_row(iid) if m.get("browse") else None
         if self._mgr is not None and ri is not None:
@@ -245,7 +253,7 @@ class SheetEditMixin:
         # _reload_metadata_from, which notifies after the rebuild).
         if m.get("is_metadata"):
             raw = self.sh.item(iid).get("values") if iid else None
-            _l.debug(
+            _lf.debug(
                 "_on_end_edit_cell: path=%s val=%s is_metadata=%s stem=%s",
                 m.get("path"),
                 raw,

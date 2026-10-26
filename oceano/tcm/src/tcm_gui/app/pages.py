@@ -5,7 +5,7 @@ Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run
 
 from __future__ import annotations
 import copy
-import logging
+from utils import log_init
 import re
 from contextlib import suppress
 import tkinter as tk
@@ -23,12 +23,13 @@ from .._i18n import (
     fmt_status,
 )  # Chrome with auto-detection of OS locale if LANG=auto
 from ..sheet import ConfigSheet
+from ..stage_tree import StageTree
 from ..const import (
     get_widget_meta,
     set_widget_meta,
 )
 
-lf = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class AppPagesMixin:
@@ -48,6 +49,27 @@ class AppPagesMixin:
         frame.tkraise()
         self._current = stem
         self._rail.set_selected(stem)
+        try:
+            from tcm import format as _fmt
+
+            pcid = _fmt.to_pcid_from_name(_fmt.stem_to_pcid(stem))
+        except Exception:
+            pcid = stem
+        if getattr(self, "_stage_tree", None) is not None and getattr(self, "_stage_tree_pcid", None) != pcid:
+            try:
+                self._stage_tree.destroy()
+            except Exception:
+                pass
+            self._stage_tree = None
+        self._stage_tree_pcid = pcid
+        # Eagerly create (but keep hidden) so it receives log records for this pcid.
+        if getattr(self, "_stage_tree", None) is None:
+            try:
+                self._stage_tree = StageTree(self.root, pcid=str(pcid), on_pick=self._on_tree_pick)
+                self._stage_tree.place_forget()
+                self._bind_stage_tree_hover(self._stage_tree)
+            except Exception:
+                self._stage_tree = None
         # Deferred: fill time_ranges/burst for this row only (scan created stubs without reading files)
         try:
             self._lazy_fill_for_stem(stem)
@@ -90,7 +112,7 @@ class AppPagesMixin:
         self._pages.pop(stem, None)
         self._yaml_paths.pop(stem, None)
         self._disabled_tabs.discard(stem)
-        lf.info("Tab removed (session-only, yaml kept on disk): %s", stem)
+        _lf.info("Tab removed (session-only, yaml kept on disk): {}", stem)
         if nxt := self._rail.remove_tab(stem):
             self._select_tab(nxt)
         else:
@@ -104,7 +126,7 @@ class AppPagesMixin:
         (self._disabled_tabs.add if muted else self._disabled_tabs.discard)(stem)
         self._rail.set_tab_disabled(stem, muted)
         self._update_run_btn_state()  # all-muted ≡ no runnable tabs → Run off
-        lf.info("Tab %s: %s", stem, "disabled — skipped on Run" if muted else "enabled")
+        _lf.info("Tab {}: {}", stem, "disabled — skipped on Run" if muted else "enabled")
 
     def _on_rail_hover(self, name: str | None) -> None:
         """Rail hover callback — show yaml path in status bar; cancel dwell."""
@@ -184,7 +206,7 @@ class AppPagesMixin:
                                             time_ranges = [dt.isoformat() for dt in df_edges.index]
                                     break
                 except Exception:
-                    lf.debug("Lazy edge read failed for {}", stem, exc_info=True)
+                    _lf.debug("Lazy edge read failed for {}", stem, exc_info=True)
             # Burst via meta_finder (same as bursts.collect but single)
             try:
                 from pathlib import PurePosixPath as _PP
@@ -205,9 +227,9 @@ class AppPagesMixin:
             except ImportError:
                 pass
             except Exception:
-                lf.debug("Lazy burst read failed for {}", stem, exc_info=True)
+                _lf.debug("Lazy burst read failed for {}", stem, exc_info=True)
         except Exception:
-            lf.debug("Lazy fill pre-check failed for {}", stem, exc_info=True)
+            _lf.debug("Lazy fill pre-check failed for {}", stem, exc_info=True)
         return time_ranges, bdt, bst
 
     def _apply_lazy_fill(
@@ -450,7 +472,7 @@ class AppPagesMixin:
             try:
                 cs.apply_metadata_setups(setups, dirty=src_dirty)
             except Exception:
-                lf.exception("metadata sync: failed to apply to tab %s", stem)
+                _lf.exception("metadata sync: failed to apply to tab {}", stem)
 
     def _set_coefs_and_reload(self, stem: str, coefs_path: str) -> None:
         """Called from ConfigSheet when ``input.coefs`` path cell changes."""
@@ -463,7 +485,7 @@ class AppPagesMixin:
         try:
             coefs = incl_calc.coefs.get_coefs(coefs_path.split(","), tbl)
         except Exception:
-            lf.exception("Failed to load coefficients from %s", coefs_path)
+            _lf.exception("Failed to load coefficients from {}", coefs_path)
             return
         # get_coefs returns numpy arrays; cfg models the run YAML (plain lists)
         cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
@@ -494,9 +516,9 @@ class AppPagesMixin:
                 return
             # Log parent trigger explicitly before field replacement — addresses "no logged B:\\Cruises\\BalticSea"
             if parent:
-                lf.info("Scan list for parent trigger=%s → %s anchors", parent, len(anchors))
-            lf.info(
-                "Found %s _raw anchors (list-fill, no processing): %s",
+                _lf.info("Scan list for parent trigger={} → {} anchors", parent, len(anchors))
+            _lf.info(
+                "Found {} _raw anchors (list-fill, no processing): {}",
                 len(anchors),
                 ", ".join(str(a) for a in anchors[:5]) + (" …" if len(anchors) > 5 else ""),
             )
@@ -505,7 +527,7 @@ class AppPagesMixin:
             # Auto-select first anchor for tab-fill (no meta_finder device dirs discovery)
             first_anchor = anchors[0]
             if parent:
-                lf.info("Parent %s → auto-select first anchor %s for tab-fill", parent, first_anchor)
+                _lf.info("Parent {} → auto-select first anchor {} for tab-fill", parent, first_anchor)
             # Feed the inherent path-cell dropdown; the number appears in _path_lbl
             try:
                 self._anchor_dropdown.set_paths([str(a) for a in anchors])
@@ -540,7 +562,7 @@ class AppPagesMixin:
             self._anchor_dropdown.refresh(sel)
         except Exception:
             pass
-        lf.info("Anchor selected: %s", sel)
+        _lf.info("Anchor selected: {}", sel)
         self._overall_lbl.config(text=f"Loading {Path(sel).parent.name}…")
         self._set_status(f"Loading {Path(sel).parent.name}…", raw=True)
         self.wk.scan(self._original_argv, sel)
@@ -664,6 +686,17 @@ class AppPagesMixin:
                     self._rail.set_dirty(stem, False, True)
         if self._tab_of:  # top tab gets rail indicator + the raised (visible) page
             self._select_tab(next(iter(self._tab_of)))
+        # Restore stage tree from the last run's journal (if present).
+        try:
+            from tcm import journal, paths
+
+            data_dir = paths.find_dir_raw_absolute(Path(self._path_field.get()))
+            rd = journal.Reader.open(data_dir)
+            self._reader = rd
+            if rd is not None and self._stage_tree is not None and self._stage_tree_pcid in rd.probes:
+                self._stage_tree.apply_snap(rd.probes[self._stage_tree_pcid], rd.ended)
+        except Exception:
+            pass
         self._cfg_state = ScanStage.DONE
         self._cfg_detail = ""
         self._initial_scan = False

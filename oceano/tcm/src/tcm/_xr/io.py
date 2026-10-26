@@ -115,6 +115,7 @@ def load_raw(
             cfg_in=cfg_in,
             chunk_time=chunk_time,
         ):
+            stage_ctx.set_sublevel("read")
             ds = ds_chunk if ds is None else xr.concat([ds, ds_chunk], dim="time")
             stage_ctx.advance()
         if ds is None:

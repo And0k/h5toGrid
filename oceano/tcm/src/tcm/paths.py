@@ -3,7 +3,8 @@
 **Anchor discovery** (stateless functions):
   :func:`find_dir_raw`      — low-level: walk path ancestors for ``_raw/``.
   :func:`find_dir_raw_absolute` — CLI bootstrap: find ``_raw/`` or infer fallback.
-  :func:`_infer_proc_dir`   — shared fallback: walk up to digit/inclinometer parent.
+  :func:`_fallback_anchor`  — the single no-``_raw`` fallback rule, shared by
+  ``find_dir_raw_absolute`` (adds the warning) and :class:`PathLayout` outputs.
 
 **Output path layout** (:class:`PathLayout`):
   Declarative, lazily-evaluated resolver for SCHEMA entities (``raw_db``, ``db``,
@@ -18,6 +19,9 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from omegaconf import DictConfig, OmegaConf
+
+from data_layout import constants as dlc
+from data_layout import dates as dld
 from utils import log_init
 
 from tcm import _constants
@@ -39,12 +43,16 @@ class PathLayout:
     Resolution hierarchy for each entity:
       1. **Absolute path** — user-provided absolute path used as-is.
       2. **Relative path** — resolved against ``proc_dir``.
-      3. **Auto-generation** — stem from ``_raw``-anchored directory + SCHEMA suffix.
+      3. **Auto-generation** — stem + SCHEMA suffix: ``raw_db`` inside the anchor,
+         all other outputs (``text_output``, proc DBs) in ``anchor.parent``.
 
     Anchor resolution (``_resolve_anchors``):
       - ``_raw/`` in path → ``raw_dir = _raw``, ``proc_dir = parent``.
       - ``.proc``/``.proc_noAvg`` suffix → ``proc_dir = parent``, ``raw_dir = parent/_raw``.
-      - Fallback → ``_infer_proc_dir`` walks up to digit/inclinometer ancestor.
+      - Fallback → :func:`_fallback_anchor` plays the ``_raw`` role: ``raw_dir = anchor``
+        (same rule as :func:`find_dir_raw_absolute`), ``proc_dir = anchor.parent`` —
+        so Info metadata, ``text_output`` and proc DBs are siblings of the data dir,
+        never inside it.
     """
 
     # Schema Definition: entity_name -> (base_anchor_attribute, suffix, use_stem)
@@ -98,7 +106,8 @@ class PathLayout:
         1. If *path_in* is relative, anchor it to the first absolute user path.
         2. ``find_dir_raw`` → ``_raw/`` found: ``raw_dir = _raw``, ``proc_dir = parent``.
         3. ``.proc``/``.proc_noAvg`` suffix: ``proc_dir = parent``, ``raw_dir = parent/_raw``.
-        4. Fallback: ``_infer_proc_dir`` walks up to digit/inclinometer ancestor.
+        4. Fallback: :func:`_fallback_anchor` plays the ``_raw`` role — shared with
+        :func:`find_dir_raw_absolute` so CLI bootstrap and output paths never diverge.
         """
         path_in = self._path_in
 
@@ -112,15 +121,20 @@ class PathLayout:
         path_in = path_in.resolve()
 
         # 2. Detect anchors via shared primitives (case-insensitive _raw matching)
-        if (raw := find_dir_raw(path_in)) is not None:
-            self.raw_dir = raw
-            self.proc_dir = raw.parent
-        elif path_in.suffixes and any(sfx in path_in.suffixes for sfx in [".proc", ".proc_noAvg"]):
+        if (
+            (hit := find_dir_raw(path_in)) is None
+            and path_in.suffixes
+            and any(sfx in path_in.suffixes for sfx in [".proc", ".proc_noAvg"])
+        ):
             self.proc_dir = path_in.parent
             self.raw_dir = self.proc_dir / _constants.RAW_DIR_NAME
         else:
-            self.proc_dir = _infer_proc_dir(path_in)
-            self.raw_dir = self.proc_dir / _constants.RAW_DIR_NAME
+            # Anchor (or fallback anchor playing the ``_raw`` role): raw data +
+            # ``cfg_proc`` + ``raw_db`` stay INSIDE; ``info_devices``, ``text_output``
+            # and proc DBs are SIBLINGS (``anchor.parent``) — one shared DB per
+            # deployment dir; devices live as groups inside, not as separate files.
+            self.raw_dir = hit if hit is not None else _fallback_anchor(path_in)
+            self.proc_dir = self.raw_dir.parent
 
     @cached_property
     def stem(self) -> str:
@@ -131,9 +145,9 @@ class PathLayout:
 
         raw_stem = (
             name
-            if name and name[0].isdigit()
+            if name and dld.is_dated_dir_name(name)
             else parent_name
-            if parent_name and (parent_name[0].isdigit() or name.startswith("inclinometer"))
+            if parent_name and (dld.is_dated_dir_name(parent_name) or name.startswith("inclinometer"))
             else name
         )
 
@@ -217,36 +231,39 @@ class PathLayout:
 
 
 def find_dir_raw(path_in: Path, raw_dir_name: str | None = None) -> Path | None:
-    """Return *path_in* or its nearest ancestor whose name equals :data:`RAW_DIR_NAME` (case-insensitive).
+    """Return *path_in* or its nearest ancestor whose name equals the raw marker.
 
-    :param path_in: The raw-dir itself or any descendant.
-    :param raw_dir_name: Override for the marker name (defaults to :data:`_constants.RAW_DIR_NAME`).
-    :return: The matched raw-dir path, or ``None`` if no match.
+    Delegates to :func:`data_layout.ancestors.find_raw_dir` for the default
+    marker; an explicit *raw_dir_name* keeps the historical override.
     """
-    marker = (raw_dir_name or _constants.RAW_DIR_NAME).lower()
-    if path_in.name.lower() == marker:
-        return path_in
-    return next((p for p in path_in.parents if p.name.lower() == marker), None)
+    if raw_dir_name and raw_dir_name.lower() != _constants.RAW_DIR_NAME.lower():
+        marker = raw_dir_name.lower()
+        if path_in.name.lower() == marker:
+            return path_in
+        return next((p for p in path_in.parents if p.name.lower() == marker), None)
+    from data_layout import ancestors as dla
+
+    return dla.find_raw_dir(path_in)
 
 
-def _infer_proc_dir(path_in: Path) -> Path:
-    """Infer the processing directory when no ``_raw/`` ancestor exists.
+def _fallback_anchor(path_in: Path) -> Path:
+    """Anchor when no ``_raw`` ancestor exists: deepest dir plays the ``_raw`` role.
 
-    Walks up from *path_in* looking for a directory whose name starts with a
-    digit (e.g. ``250101_experiment``) or ``"inclinometer"``.  Falls back to
-    ``path_in.parent`` when no such ancestor is found.
+    A trigger inside ``cfg_proc/`` anchors to ``cfg_proc``'s parent
+    (mirrors the ``_raw`` layout: configs live in anchor's ``cfg_proc/run``).
+    The single no-``_raw`` rule — :func:`find_dir_raw_absolute` adds the warning,
+    :class:`PathLayout` reuses the result silently so CLI bootstrap and output
+    layout can never diverge.
 
     :param path_in: Resolved absolute input path.
-    :return: Inferred ``proc_dir``.
+    :return: Fallback anchor dir (valid directory, never ``None``).
     """
-    return next(
-        (
-            parent
-            for parent in path_in.parents
-            if parent.name and (parent.name[0].isdigit() or parent.name.startswith("inclinometer"))
-        ),
-        path_in.parent,
+    anchor = path_in if path_in.is_dir() else path_in.parent
+    cfg_proc = next(
+        (p for p in (anchor, *anchor.parents) if p.name.lower() == _constants.CFG_PROC_DIR_NAME.lower()),
+        None,
     )
+    return cfg_proc.parent if cfg_proc else anchor
 
 
 def find_dir_raw_absolute(path_in: Path) -> Path:
@@ -258,14 +275,16 @@ def find_dir_raw_absolute(path_in: Path) -> Path:
 
     Resolution order:
       1. ``find_dir_raw`` → ``_raw/`` ancestor found → return it.
-      2. Not found → warn, return *path_in* if directory else its parent.
+      2. Not found → warn, delegate to :func:`_fallback_anchor`.
 
     Always returns a valid directory — never ``None``.
 
     .. note::
        This is the **CLI bootstrap** anchor (``os.chdir``, ``cfg_proc/`` search).
-       :class:`PathLayout` uses its own ``_infer_proc_dir`` fallback for output
-       paths — they may differ when ``_raw/`` is absent.
+       :class:`PathLayout` shares the same fallback so CLI bootstrap and output
+       paths can never diverge when ``_raw/`` is absent: raw files, ``cfg_proc``
+       and ``raw_db`` live INSIDE the anchor; ``info_devices``, ``text_output``
+       and proc DBs are SIBLINGS.
     """
     if (dir_raw := find_dir_raw(path_in)) is not None:
         return dir_raw
@@ -274,7 +293,7 @@ def find_dir_raw_absolute(path_in: Path) -> Path:
         path_in,
         _constants.RAW_DIR_NAME,
     )
-    return path_in if path_in.is_dir() else path_in.parent
+    return _fallback_anchor(path_in)
 
 
 # ---------------------------------------------------------------------------

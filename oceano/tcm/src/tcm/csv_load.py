@@ -64,7 +64,7 @@ def estimate_n_chunks(
     """Estimate ``pd.read_csv`` chunk count by sampling first *sample_bytes*.
 
     Counts ``b'\\n'`` in the sample, extrapolates total data lines, divides by
-    *blocksize*.  O(1 MB) I/O regardless of file size — intended to seed the
+    :param blocksize: .  O(1 MB) I/O regardless of file size — intended to seed the
     progress bar before the real iteration begins.
 
     Returns 1 when *blocksize* is falsy (no chunking) or 0 for empty files.
@@ -103,7 +103,7 @@ def _glob_to_regex(s: str) -> str:
 
 
 # Default regex when input.path is a directory — matches inclinometer files (see _pattern_to_regex)
-_DIR_DEFAULT_REGEX = r"i.*\.txt"
+_DIR_DEFAULT_REGEX = r"i.*[0-9]+\.txt"
 
 
 def _pattern_to_regex(name: str) -> str:
@@ -356,7 +356,10 @@ def csv_process(
         df_cnv = cfg_in["fun_proc_loaded"](df, cfg_in)
     except Exception:
         if first_last_row:
-            lf.debug("csv_process: fun_proc_loaded failed in first_last_row mode — return None edges", exc_info=True)
+            lf.debug(
+                "csv_process: fun_proc_loaded failed in first_last_row mode — return None edges",
+                exc_info=True,
+            )
             return None, t_prev
         raise
     try:
@@ -388,6 +391,17 @@ def csv_process(
             nbad_time / b_ok.size,
             _compress_times(bad_times, limit=10),
         )
+        if not first_last_row and not b_ok.any() and bad_times.size:
+            # time_ranges select nothing — refuse processing instead of proceeding to a
+            # misleading "no data / stale config, delete YAML" abort downstream.
+            # (first_last_row = config-generation edges — full-file stubs, no refusal.)
+            t_start = pd.Timestamp(bad_times.min())
+            raise ValueError(
+                f"No time selected: all {b_ok.size} points outside input.time_ranges"
+                f"={list(cfg_in.get('time_ranges') or [])} "
+                f"while file times start {t_start:%Y-%m-%d %H:%M:%S} (UTC). "
+                "Fix time_ranges in cfg_proc/run YAML or metadata."
+            )
 
     t_prev = df.loc[df.index[-n_overlap:], "Time"]
     # Removing rows with bad time
@@ -909,7 +923,7 @@ def search_csv_files(
 
     ``path_in.name`` is interpreted as glob or regex per :func:`_pattern_to_regex`.
     If *path_in* is a directory (no glob/regex in name), defaults to the
-    regex ``i.*\\.txt`` (case-insensitive) — matching any inclinometer file
+    regex ``i.*[0-9]+\\.txt`` (case-insensitive) — matching any inclinometer file
     with a ``.txt`` extension; corrected ``@``-prefixed files are always found
     independently (matched with or without ``@?`` prefix in pattern).
 
@@ -931,7 +945,7 @@ def search_csv_files(
 
     :param path_in: glob or regex pattern. ``path_in.name`` → pattern;
         ``path_in.parent`` → directory to scan.  If *path_in* is a
-        directory, uses default regex ``i.*\\.txt`` (case-insensitive).
+        directory, uses default regex ``i.*[0-9]+\\.txt`` (case-insensitive).
     :param trigger: original user-supplied path for logging/traceability
         (shown in shallow-miss and recursive error messages).
     :return: ``{(model, number): [paths]}`` — files grouped by probe identity.
@@ -1026,7 +1040,11 @@ def search_csv_files(
     # ── No shallow hits → recursive via meta_finder (filtered device dirs, no file read beyond _raw) ──
     # DEBUG (was INFO): probe + run both scan the same _raw — INFO twice per anchor is the reported repetition.
     # Final "Files for N probes" in search_csv_files_recursive stays at INFO as the milestone.
-    lf.debug("No files shallow — scanning subdirectories recursively via meta_finder in {} (trigger={})", parent, _trigger)
+    lf.debug(
+        "No files shallow — scanning subdirectories recursively via meta_finder in {} (trigger={})",
+        parent,
+        _trigger,
+    )
     lf.debug("Fallback pattern /{}/i, deep scan under {} (trigger={})", ptn.pattern, parent, _trigger)
     try:
         from .search import search_csv_files_recursive

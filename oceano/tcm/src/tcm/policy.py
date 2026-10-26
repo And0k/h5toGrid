@@ -6,6 +6,7 @@ runtime library availability into an immutable :class:`IOPolicy`.
 Consumers should depend on :class:`IOPolicy`, not on raw config values,
 module globals, or ``Optional[bool]`` tri-states.
 """
+
 from __future__ import annotations
 
 import logging
@@ -59,11 +60,7 @@ class IOPolicy:
     @property
     def data_exts(self) -> frozenset[str]:
         """Effective data extensions allowed by this policy."""
-        return (
-            _constants.EXT_CSV | _constants.EXT_HDF5 | _constants.EXT_NC
-            if self.h5
-            else _constants.EXT_CSV
-        )
+        return _constants.EXT_CSV | _constants.EXT_HDF5 | _constants.EXT_NC if self.h5 else _constants.EXT_CSV
 
     @property
     def data_exts_with_h5_gate(self) -> set[str]:
@@ -97,9 +94,9 @@ class IOPolicy:
 
         match self.request:
             case schema.UseH5.OFF:
-                return logging.INFO      # or WARNING if contract requires
+                return logging.INFO  # or WARNING if contract requires
             case schema.UseH5.PREFER:
-                return logging.DEBUG     # already warned at resolve
+                return logging.DEBUG  # already warned at resolve
             case _:
                 return None
 
@@ -119,10 +116,7 @@ class IOPolicy:
         policy = cls(request, available)
 
         if policy.warn_at_resolve:
-            lf.warning(
-                "program.use_h5=prefer but h5py/netCDF4 are unavailable — "
-                "falling back to TSV-only"
-            )
+            lf.warning("program.use_h5=prefer but h5py/netCDF4 are unavailable — falling back to TSV-only")
         return policy
 
     def allow_nc(self, operation: str, /) -> bool:
@@ -139,8 +133,7 @@ class IOPolicy:
             return
         if self.missing_dependency:
             raise ImportError(
-                f"{operation}: h5py/netCDF4 are unavailable; "
-                "install HDF5 dependencies or use TSV output"
+                f"{operation}: h5py/netCDF4 are unavailable; install HDF5 dependencies or use TSV output"
             )
         raise H5DisabledError(f"{operation}: NC/HDF5 output is disabled ({self.reason})")
 

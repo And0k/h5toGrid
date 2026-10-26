@@ -17,6 +17,7 @@ lf = log_init.LoggingStyleAdapter(__name__)
 # DataFrame ↔ Dataset conversion
 # --------------------------------------------------------------------------- #
 
+
 def dataframe_to_ds(df: pd.DataFrame, chunk_time: int | None = None) -> xr.Dataset:
     """Convert a time-indexed DataFrame to an (optionally chunked) xarray Dataset."""
     if df.index.name != "time":
@@ -25,8 +26,7 @@ def dataframe_to_ds(df: pd.DataFrame, chunk_time: int | None = None) -> xr.Datas
         n_dup = df.index.size - df.index.unique().size
         first_dup = df.index[df.index.duplicated()][0]
         raise ValueError(
-            f"dataframe_to_ds: {n_dup} duplicate time index value(s). "
-            f"First duplicate: {first_dup}"
+            f"dataframe_to_ds: {n_dup} duplicate time index value(s). First duplicate: {first_dup}"
         )
     ds = xr.Dataset.from_dataframe(df)
     if chunk_time is not None:
@@ -37,6 +37,7 @@ def dataframe_to_ds(df: pd.DataFrame, chunk_time: int | None = None) -> xr.Datas
 # --------------------------------------------------------------------------- #
 # CSV file resolution — shared by open_csv / open_csv_chunks
 # --------------------------------------------------------------------------- #
+
 
 def _resolve_csv_files_dict(
     path: str | Path | Sequence[str | Path],
@@ -56,7 +57,7 @@ def _resolve_csv_files_dict(
         return csv_files_dict_raw, text_type
 
     # Directory or glob/regex pattern → delegate to search_csv_files which handles all
-    if (path := Path(path)).is_dir() or any(c in path.name for c in '*?'):
+    if (path := Path(path)).is_dir() or any(c in path.name for c in "*?"):
         return csv_load.search_csv_files(path), text_type
     # Single file
     if (identity := format.probe_from_name(Path(path).stem.lower())) is None:
@@ -67,6 +68,7 @@ def _resolve_csv_files_dict(
 # --------------------------------------------------------------------------- #
 # CSV → Dataset (single-shot)
 # --------------------------------------------------------------------------- #
+
 
 def open_csv(
     path: str | Path | Sequence[str | Path],
@@ -104,7 +106,8 @@ def open_csv(
     # Collect all chunks into one DataFrame, then convert
     frames: list[pd.DataFrame] = []
     for df, (_i1_pid, _pid, _path_csv) in csv_load.load_from_csv_gen(
-        csv_files_dict=csv_files_dict, cfg_in=cfg_merged,
+        csv_files_dict=csv_files_dict,
+        cfg_in=cfg_merged,
     ):
         if df is not None and len(df):
             frames.append(df)
@@ -122,6 +125,7 @@ def open_csv(
 # --------------------------------------------------------------------------- #
 # CSV → Dataset (chunked generator)
 # --------------------------------------------------------------------------- #
+
 
 def open_csv_chunks(
     path: str | Path | Sequence[str | Path],
@@ -158,7 +162,8 @@ def open_csv_chunks(
     csv_files_dict, cfg_merged["text_type"] = _resolve_csv_files_dict(path, text_type)
 
     for df, meta in csv_load.load_from_csv_gen(
-        csv_files_dict=csv_files_dict, cfg_in=cfg_merged,
+        csv_files_dict=csv_files_dict,
+        cfg_in=cfg_merged,
     ):
         if df is None or not len(df):
             continue
@@ -171,6 +176,7 @@ def open_csv_chunks(
 # --------------------------------------------------------------------------- #
 # NC file → Dataset + coefs
 # --------------------------------------------------------------------------- #
+
 
 def open_nc(
     path: str | Path,
@@ -210,7 +216,10 @@ def open_nc(
 
     lf.debug(
         "Loaded NC: {} group={}, {:d} vars, {:d} time steps, coefs={}",
-        path, tbl or "(root)", len(ds.data_vars), ds.sizes.get("time", 0),
+        path,
+        tbl or "(root)",
+        len(ds.data_vars),
+        ds.sizes.get("time", 0),
         "yes" if coefs else "no",
     )
     return ds, coefs
@@ -219,6 +228,7 @@ def open_nc(
 # --------------------------------------------------------------------------- #
 # Merge probes
 # --------------------------------------------------------------------------- #
+
 
 def merge_probes(ds_dict: dict[str, xr.Dataset]) -> xr.Dataset:
     """Concatenate per-probe Datasets along a new ``probe`` dimension."""

@@ -139,6 +139,15 @@ outside, no reprocess), `"export"` (TSV only). Decision matrix:
   combined TSV is `{ts}bin{N}s@{pcid1},{pcid2}.tsv`.
 - Only **distinct** pcids combine; `dt_bin=0` is per-probe only; combined groups
   always overwrite.
+- Every combine outcome is logged at INFO: skip
+  (`Combine skipped — out.db_path not configured` / `… no positive out.dt_bins (noAvg is per-probe only)` /
+  `… avg file … not found`), start with the target file (`Combine N probes → …proc.nc`),
+  and completion with counts (`Combine complete: N bin group(s) merged, M combined TSV → …proc.nc`);
+  a combine failure is logged (`Combine failed`) but never hides the `Done —` summary.
+- In the GUI, the sheet rows `out.db_path` / `out.avg_db_path` / `out.dt_bins`
+  tint with the warning color while their values disable combined output (e.g.
+  a full-mode sheet showing a YAML auto-saved in simplified mode) and the
+  reason is logged: `Combine disabled — …`.
 
 ## See also
 

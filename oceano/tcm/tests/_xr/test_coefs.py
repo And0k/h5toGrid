@@ -450,6 +450,27 @@ class TestVelocityCoefPersistence:
         assert len(np.asarray(loaded["kVabs"]).ravel()) == 5
         assert float(np.asarray(loaded["kVabs_switch_to_linear"]).flat[0]) == pytest.approx(45.0)
 
+    def test_scalar_coefs_roundtrip_as_scalars(self, velocity_coefs, tmp_path):
+        """1-elem numeric datasets read back as Python scalars (not ``ndarray(1,)``).
+
+        Keeps the run-params text stable across write→read: ``79.4566`` vs
+        ``[79.4566]`` would be reported as a coefficient change.
+        """
+        from tcm.processing import _build_filter_params_text
+
+        nc_path = tmp_path / "test.raw.nc"
+        save_coefs_to_nc(nc_path, "incl_01", velocity_coefs)
+        loaded = load_coefs_from_nc(nc_path, "incl_01")
+        assert not isinstance(loaded["kVabs_switch_to_linear"], np.ndarray)
+        assert not isinstance(loaded["azimuth_shift_deg"], np.ndarray)
+        assert loaded["kVabs_switch_to_linear"] == pytest.approx(45.0)
+        assert loaded["azimuth_shift_deg"] == pytest.approx(180.0)
+        before = _build_filter_params_text({}, {}, coefs=velocity_coefs)
+        after = _build_filter_params_text({}, {}, coefs=loaded)
+        assert "coef.kVabs_switch_to_linear=45" in after
+        assert "[45" not in after
+        assert before == after
+
 
 class TestLoadCoefsNcIntegration:
     """load_coefs() dispatches to NC reader for .nc suffix."""

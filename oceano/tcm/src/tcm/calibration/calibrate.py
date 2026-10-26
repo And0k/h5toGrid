@@ -25,6 +25,7 @@ computing weights. Convergence of this kind of scheme is an empirical question, 
 .. [1] Qingde Li, J.G. Griffiths, "Least squares ellipsoid specific fitting", GMP 2004, pp.335-340.
 Source: https://teslabs.com/articles/magnetometer-calibration/
 """
+
 from __future__ import annotations
 
 import logging
@@ -36,6 +37,7 @@ from typing import Optional
 try:
     from scipy.linalg import sqrtm as _sqrtm  # general Schur-based; used when scipy available
 except ImportError:
+
     def _sqrtm(A: np.ndarray) -> np.ndarray:
         """Matrix square root for symmetric positive-definite *A* via eigendecomposition.
 
@@ -47,8 +49,8 @@ except ImportError:
         w, v = np.linalg.eigh(A_sym)
         return v @ np.diag(np.sqrt(w)) @ v.T
 
-log = logging.getLogger(__name__)
 
+log = logging.getLogger(__name__)
 
 
 # Semantic aliases mapping domain concepts to strict topologies
@@ -62,6 +64,7 @@ class SensorCalibration(tuple):
     """Ellipsoid calibration for one sensor.
     Usage example: :func:`calibrate` unpacks natively: ``bias, a2d = calibrate(...)``
     """
+
     __slots__ = ()
     _fields = ("bias", "a2d")
 
@@ -84,9 +87,6 @@ class SensorCalibration(tuple):
         return self[1]
 
 
-
-
-
 def to_unit_vector(raw: Raw, calibration: SensorCalibration) -> Unit:
     """Project raw samples onto the calibrated unit sphere.
     :param raw: (3, N) raw sensor samples.
@@ -101,20 +101,23 @@ def to_unit_vector(raw: Raw, calibration: SensorCalibration) -> Unit:
 
 
 # Li-Griffiths Eq. 15: inv(C) constraint matrix (k=4 quadric)
-_C_INV = np.array([                  # inv(C), Eq. 8 (k=4); C itself: [[-1,1,1,0,0,0],[1,-1,1,0,0,0],
-    [0, .5, .5, 0, 0, 0],             #                                 [1,1,-1,0,0,0],[0,0,0,-4,0,0],
-    [.5, 0, .5, 0, 0, 0],             #                                 [0,0,0,0,-4,0],[0,0,0,0,0,-4]]
-    [.5, .5, 0, 0, 0, 0],
-    [0, 0, 0, -.25, 0, 0],
-    [0, 0, 0, 0, -.25, 0],
-    [0, 0, 0, 0, 0, -.25],
-])
+_C_INV = np.array(
+    [  # inv(C), Eq. 8 (k=4); C itself: [[-1,1,1,0,0,0],[1,-1,1,0,0,0],
+        [0, 0.5, 0.5, 0, 0, 0],  #                                 [1,1,-1,0,0,0],[0,0,0,-4,0,0],
+        [0.5, 0, 0.5, 0, 0, 0],  #                                 [0,0,0,0,-4,0],[0,0,0,0,0,-4]]
+        [0.5, 0.5, 0, 0, 0, 0],
+        [0, 0, 0, -0.25, 0, 0],
+        [0, 0, 0, 0, -0.25, 0],
+        [0, 0, 0, 0, 0, -0.25],
+    ]
+)
 _M_INDEX = np.array([[0, 5, 4], [5, 1, 3], [4, 3, 2]])  # v_1 → symmetric M, Eq. 16
 
 
 # --------------------------------------------------------------------------- #
 # Core math (numpy-only — testable independently)
 # --------------------------------------------------------------------------- #
+
 
 def _extract_quadric_from_S(S: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
     """Core of `fit_quadric_form`, taking the (10, 10) moment matrix directly rather than building it
@@ -124,16 +127,18 @@ def _extract_quadric_from_S(S: np.ndarray) -> tuple[np.ndarray, np.ndarray, floa
     S_21, S_22 = S[6:, :6], S[6:, 6:]
 
     try:
-        E = _C_INV @ (S_11 - S_12 @ np.linalg.inv(S_22) @ S_21)          # Eq. 15
+        E = _C_INV @ (S_11 - S_12 @ np.linalg.inv(S_22) @ S_21)  # Eq. 15
     except np.linalg.LinAlgError:
-        log.exception("S_22 is singular: samples don't constrain all quadric parameters "
-                       "(rotations likely didn't cover enough distinct axes)")
+        log.exception(
+            "S_22 is singular: samples don't constrain all quadric parameters "
+            "(rotations likely didn't cover enough distinct axes)"
+        )
         raise
 
     E_w, E_v = np.linalg.eig(E)
     v_1 = E_v[:, np.argmax(E_w)]
-    v_1 *= -1 if v_1[0] < 0 else 1                                    # canonical sign (Eq. 15's v_1[0] > 0)
-    v_2 = -np.linalg.inv(S_22) @ S_21 @ v_1                               # Eq. 13
+    v_1 *= -1 if v_1[0] < 0 else 1  # canonical sign (Eq. 15's v_1[0] > 0)
+    v_2 = -np.linalg.inv(S_22) @ S_21 @ v_1  # Eq. 13
 
     M = v_1[_M_INDEX]
     n = v_2[:-1, np.newaxis]
@@ -141,8 +146,9 @@ def _extract_quadric_from_S(S: np.ndarray) -> tuple[np.ndarray, np.ndarray, floa
     return M, n, d
 
 
-def fit_quadric_form(s: np.ndarray,
-                      weights: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, float]:
+def fit_quadric_form(
+    s: np.ndarray, weights: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, float]:
     """
     Estimate quadric form parameters from a set of points.
 
@@ -155,8 +161,9 @@ def fit_quadric_form(s: np.ndarray,
     Source: https://teslabs.com/articles/magnetometer-calibration/
     """
     from tcm.calibration import moments  # lazy: moments→scipy, not needed by SensorCalibration/to_unit_vector
-    D = moments.monomial(s)                                   # (10, N); shared phi definition, moments.py
-    S = (D * weights if weights is not None else D) @ D.T            # Eq. 11; weighted => S = D @ W @ D.T
+
+    D = moments.monomial(s)  # (10, N); shared phi definition, moments.py
+    S = (D * weights if weights is not None else D) @ D.T  # Eq. 11; weighted => S = D @ W @ D.T
     return _extract_quadric_from_S(S)
 
 
@@ -178,8 +185,9 @@ def _estimate_directions(s: np.ndarray, Q: np.ndarray, n: np.ndarray) -> np.ndar
     return unit_ish / np.linalg.norm(unit_ish, axis=0)
 
 
-def weighted_fit_quadric(s: np.ndarray, n_iterations: int = 1,
-                          target_directions: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray, float]:
+def weighted_fit_quadric(
+    s: np.ndarray, n_iterations: int = 1, target_directions: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, float]:
     """
     `fit_quadric_form`, weighted to correct for the rotations' uneven angular coverage (see module
     docstring). Iteration 0 is the plain unweighted fit; each subsequent iteration re-estimates
@@ -195,6 +203,7 @@ def weighted_fit_quadric(s: np.ndarray, n_iterations: int = 1,
     :return: same as `fit_quadric_form`.
     """
     from tcm.calibration import moments  # lazy: moments→scipy, not needed by SensorCalibration/to_unit_vector
+
     target = None if target_directions is None else moments.restricted_moment_matrix(target_directions)
     Q, n, d = fit_quadric_form(s)
     for _ in range(n_iterations):
@@ -239,8 +248,13 @@ def calibrate(
     # some sqrtm() implementations return complex dtype for a near-singular Q; the physical answer is
     # the real part, since Q is symmetric positive (semi-)definite by construction
     a2d = np.real(field_magnitude / np.sqrt(n.T @ Q_inv @ n - d) * _sqrtm(Q))
-    log.debug("calibrate: n=%d weighted=%s |bias|=%.4g scale_range=[%.4g, %.4g]",
-              raw.shape[1], weighted, np.linalg.norm(bias), *np.sort(np.linalg.eigvalsh(a2d))[[0, -1]])
+    log.debug(
+        "calibrate: n=%d weighted=%s |bias|=%.4g scale_range=[%.4g, %.4g]",
+        raw.shape[1],
+        weighted,
+        np.linalg.norm(bias),
+        *np.sort(np.linalg.eigvalsh(a2d))[[0, -1]],
+    )
     return SensorCalibration(bias, a2d)
 
 
@@ -328,13 +342,12 @@ def coef2str(gain: np.ndarray, bias: Optional[np.ndarray] = None) -> tuple[str, 
     """
     A1e4 = np.round(np.float64(gain) * 1e4, 1)
     a_str = "float64([{}])*1e-4".format(
-        ",\n".join([
-            "[{}]".format(",".join(str(A1e4[i, j]) for j in range(gain.shape[1])))
-            for i in range(gain.shape[0])
-        ])
+        ",\n".join(
+            [
+                "[{}]".format(",".join(str(A1e4[i, j]) for j in range(gain.shape[1])))
+                for i in range(gain.shape[0])
+            ]
+        )
     )
-    b_str = (
-        'float64([[{}]])'.format(','.join(str(bi) for bi in bias.flat))
-        if bias is not None else "None"
-    )
+    b_str = "float64([[{}]])".format(",".join(str(bi) for bi in bias.flat)) if bias is not None else "None"
     return a_str, b_str

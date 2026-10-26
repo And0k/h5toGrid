@@ -78,11 +78,17 @@ def _max_incl_ds(coef: Mapping[str, Any]) -> dict:
 
 
 def _decode_scalar(v: Any) -> Any:
-    """Decode HDF5 fixed-width bytes to ``str``; pass numerics/arrays through."""
+    """Decode HDF5 dataset values — 1-elem numeric datasets collapse to Python scalars."""
     if isinstance(v, (bytes, np.bytes_)):
         return bytes(v).decode()
-    if isinstance(v, np.ndarray) and v.shape == () and v.dtype.kind in ("S", "U"):
-        return str(v.item() if isinstance(v.item(), str) else bytes(v.item()).decode())
+    if isinstance(v, np.ndarray):
+        if v.dtype.kind in ("S", "U"):
+            if v.size == 1:
+                item = v.item() if v.shape == () else v.flat[0]
+                return item if isinstance(item, str) else bytes(item).decode()
+            return [bytes(x).decode() if not isinstance(x, str) else x for x in v.flat]
+        if v.size == 1 and v.dtype.kind in ("i", "u", "f", "c", "b"):
+            return v.item()
     return str(v) if isinstance(v, np.str_) else v
 
 

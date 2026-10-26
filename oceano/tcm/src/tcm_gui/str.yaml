@@ -79,6 +79,11 @@ about.docs_local: "local"
 about.meta.description: "AB SIO RAS' inclinometers data processor GUI. Configure and run processing with live progress"
 about.meta.company: "Atlantic Branch of Shirshov Institute of Oceanology, Russian Academy of Sciences (AB SIO RAS)"
 
+# ── Close guard (WM_DELETE_WINDOW) ────────────────────────────────────────
+dialog.close.title: "Close TCM"
+dialog.close_busy.text: "Processing is running. Close anyway?"
+dialog.close_dirty.text: "Unsaved changes will be lost. Save configs and metadata before closing?"
+
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Browse data path"
 dialog.data_files: "Browse data files"
@@ -150,12 +155,15 @@ stage.loading: "Loading"
 scan_stage.default: "Processing configuration: generate/find by entering above directory\\file/glob/regex for data/configuration"
 scan_stage.default_full: "Processing configuration: update by entering the path above or edit manually (full editing mode enabled)"
 scan_stage.scan: "Search/generation of configurations…"
-scan_stage.done: "Data processing configurations"
+scan_stage.done: "Data processing configurations, deployment metadata"
 
 # ── Stage tree ────────────────────────────────────────────────────────────
 stage_tree.heading.stage: "Stage"
 stage_tree.heading.status: "Status"
 stage_tree.status: "Stage journal: {pcid}"
+stage_tree.tooltip: "Processing stages for this probe. Click a stage or sublevel to show its log segment."
+stage_tree.stage_hover: "Processing stage: {name}"
+stage_tree.sub_hover: "Sublevel within this stage: {name}"
 stage_tree.pending: "\u2014"
 stage_tree.done: "\u2714"
 stage_tree.running: "\u2026"

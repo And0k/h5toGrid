@@ -1,11 +1,4 @@
-from .coefs import (
-    coef_rotate,
-    coefs_format_for_h5,
-    get_coef_azimuth_shift,
-    get_coefs,
-    load_coefs,
-    mag_dec
-)
+from .coefs import coef_rotate, coefs_format_for_h5, get_coef_azimuth_shift, get_coefs, load_coefs, mag_dec
 from .calc import (
     dekart2polar_df_uv,
     i_bursts_starts,

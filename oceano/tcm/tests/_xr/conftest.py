@@ -18,6 +18,7 @@ from tcm import _constants, schema, policy
 import tcm.cli as _cli
 from tcm._xr import io as _xr_io
 import tcm.processing as _processing
+from tcm.incl_calc import coefs as _coefs
 
 
 # Auto-configure use_h5 for all tests (mirrors policy._io.set(policy.IOPolicy.resolve(cfg)))

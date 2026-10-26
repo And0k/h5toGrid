@@ -9,15 +9,25 @@ Expected project layout::
 
 TDD: these define expected behavior; code must satisfy them.
 """
+
 from __future__ import annotations
 
 from pathlib import Path
 
 import pytest
+from omegaconf import OmegaConf
 
 from tcm._constants import RAW_DIR_NAME
-from tcm.paths import find_dir_raw_absolute
-from tcm.paths import find_dir_raw
+from tcm.paths import find_dir_raw, find_dir_raw_absolute
+
+
+def _cfg_stub(path: Path, out: dict | None = None):
+    """Minimal OmegaConf stubs for :meth:`PathLayout.from_cfg` — ``(input, out)``.
+
+    ``out`` defaults to the schema default ``text_path="text_output"`` so the
+    layout matches the real pipeline (auto-``text`` w/o it is ``proc_dir``).
+    """
+    return OmegaConf.create({"path": str(path)}), OmegaConf.create(out or {"text_path": "text_output"})
 
 
 def _touch_inside(tmp_path: Path, rel: str) -> Path:
@@ -80,3 +90,59 @@ class TestFindDirRawAbsolute:
     def test_fallback_when_no_raw_ancestor(self, tmp_path):
         f = _touch_inside(tmp_path, "experiment/i_01.txt")
         assert find_dir_raw_absolute(f) == tmp_path / "experiment"
+
+    @pytest.mark.parametrize(
+        ("rel_path", "is_dir"),
+        [
+            pytest.param("incoming/cfg_proc/run/(050622_0000@i_p01).yaml", False, id="yaml-trigger-file"),
+            pytest.param("incoming/cfg_proc/run", True, id="run-dir"),
+            pytest.param("incoming/cfg_proc", True, id="cfg-proc-dir"),
+        ],
+    )
+    def test_fallback_inside_cfg_proc_anchors_above_it(self, tmp_path, rel_path, is_dir):
+        """Run trigger under ``cfg_proc/`` (yaml stem path) anchors to ``cfg_proc``'s parent.
+
+        Regression: without a ``_raw`` ancestor the fallback returned
+        ``cfg_proc/run`` itself for a yaml trigger — the anchor became the
+        config dir and run() found 0 configs (scan had written them one level
+        up). Anchor must sit above ``cfg_proc``, mirroring the ``_raw`` layout.
+        """
+        p = tmp_path / rel_path
+        if is_dir:
+            p.mkdir(parents=True)
+        else:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.touch()
+        assert find_dir_raw_absolute(p) == tmp_path / "incoming"
+
+
+class TestPathLayoutFallback:
+    """PathLayout shares the no-``_raw`` fallback anchor — outputs sibling, raw_db inside.
+
+    Regression: the layout used its own digit/inclinometer heuristic and set
+    ``proc_dir = anchor`` for a non-``_raw`` data dir — ``text_output`` (and proc
+    DBs) were generated INSIDE the anchor, alongside GUI metadata written to
+    ``anchor.parent`` — two writers, two conventions, duplicate ``info_devices.yaml``.
+    """
+
+    def test_fallback_anchor_outputs_sibling(self, tmp_path):
+        """Anchor = data dir itself; text_output + proc DB in anchor.parent."""
+        from tcm.paths import PathLayout
+
+        f = _touch_inside(tmp_path, "data/i_p01.TXT")
+        layout = PathLayout.from_cfg(*_cfg_stub(f))
+        assert layout.raw_dir == tmp_path / "data"  # anchor holds raw files
+        assert layout.proc_dir == tmp_path  # sibling: deployment dir
+        # Generated outputs: text_output + proc DBs SIBLING; raw_db INSIDE anchor.
+        assert layout.text == tmp_path / "text_output"
+        assert layout.db.parent == tmp_path  # proc DBs sibling of the anchor
+        assert layout.raw_db.parent == tmp_path / "data"  # raw DB inside the anchor
+
+    def test_raw_anchor_layout_unchanged(self, tmp_path):
+        """Standard ``_raw`` layout: raw_dir = _raw, proc_dir = its parent."""
+        from tcm.paths import PathLayout
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_p01.TXT")
+        layout = PathLayout.from_cfg(*_cfg_stub(f))
+        assert layout.raw_dir == tmp_path / RAW_DIR_NAME
+        assert layout.proc_dir == tmp_path

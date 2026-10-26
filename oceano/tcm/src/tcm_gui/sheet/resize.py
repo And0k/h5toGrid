@@ -4,14 +4,14 @@ Column resizing from selected cell boundaries, without a visible header (owns it
 """
 
 from __future__ import annotations
-import logging
+from utils import log_init
 from collections.abc import Callable
 from contextlib import suppress
 from tkinter import TclError
 from typing import Any, Final
 from tksheet import Sheet
 
-_l = logging.getLogger(__name__)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 _RESIZE_ZONE: Final[int] = 8  # px from cell boundary to activate resize cursor
 
