@@ -1,27 +1,28 @@
 """ SAIV SD208 """
 
-from os import chdir as os_chdir
-# from pathlib import Path
 import re
-import numpy as np
-# import pandas as pd
-import gsws
 from itertools import takewhile
+from os import chdir as os_chdir
+from time import sleep
+
+import gsw
+import numpy as np
+from hdf5_alt.h5tocsv import main_call as h5tocsv
+from hdf5_pandas import h5
+from hdf5_pandas.csv2h5 import main as csv2h5
+from hdf5_pandas.ctd_calc import main as ctd_calc
+from hdf5_pandas.gpx2h5 import main as gpx2h5
+from utils.grid2d_vsz import main as grid2d_vsz
+
+# from hdf5_pandas.csv_specific_proc import loaded_corr
+from utils.h5_to_gpx import main as h5_to_gpx
+
 # My functions:
 from utils.init import st
 from utils.paths import format_to_glob
-from utils import veuszPropagate
-from hdf5_pandas.csv2h5 import main as csv2h5
-from hdf5_pandas.gpx2h5 import main as gpx2h5
-from hdf5_pandas.ctd_calc import main as ctd_calc
-# from hdf5_pandas.csv_specific_proc import loaded_corr
-from utils.h5_to_gpx import main as h5_to_gpx
-from utils.grid2d_vsz import main as grid2d_vsz
-from hdf5_pandas import h5
-from hdf5_alt.h5tocsv import main_call as h5tocsv
-from time import sleep
-from ctd import wf_cfg  # path_cruise, path_db, min_coord, max_coord
+from veusz_helpers import veuszPropagate
 
+from ctd import wf_cfg  # path_cruise, path_db, min_coord, max_coord
 
 max_coord = 'Lat:60.55, Lon:30.3'  # includes Gulf Of Finland
 
@@ -41,39 +42,62 @@ def proc(common_ctd_params_list, o2_fun=None, o2ppm_fun=None, st_base=200):
     if st(st_base, f"Save {device} data to DB. Searching {st_prefix}*.csv files"):
         from hdf5_pandas.csv_specific_proc import loaded_sst
 
-        csv2h5([
-            # 'cfg/csv_CTD_SST.ini',
-            '--skiprows_integer', '4',
-            '--path', str(wf_cfg.path_cruise / devices[device].get('folder', device) / sub_dir_in / f'{st_prefix}*.txt'),
-            # '--dt_from_utc_hours', '2',
-            '--header', 'No,Meas,Sal,Cond,Temp,O2,O2ppm,Fluor,Turb,Dens,SVel,Pres,Date(text),Time(text)',
-            # 'No,Meas,Sal,Cond,Temp,Dens,SVel,Pres,Date(text),Time(text)',  # if some probes switched off
-            '--cols_not_save_list', 'No,Meas',  # ,SVel,Dens
-            '--delimiter_chars', r'\t',  # ''\s+',
-            '--table', f'{device}',
-            '--b_interact', '0'
-            # '--on_bad_lines', 'warn',
-            ] + common_ctd_params_list,
-            **{'in': {
-                'fun_proc_loaded': loaded_sst,
-                "csv_specific_param": {
-                    'Temp_fun': lambda x: np.polyval([
-                        7.3352e-07, -2.1235e-05, 1.0007, -0.014569   # 2026-04-08
-                        # 1.00086, -0.01736  # Апрельское уравнение: Corr_Temp = 1.00086 * T_sd208 - 0.01736
-                        ], x),
-                    'Cond_fun': lambda x: np.polyval([
-                        -3.63041285e-06,
-                        4.26987780e-04,
-                        9.78404373e-01,
-                        4.53552102e-01,
-                        ], x), # "21.08.2024"
-                    "Sal_fun": lambda Cond, Temp, Pres: gsw.SP_from_C(Cond, Temp, Pres),
-                            # # coef from ABP64 Winkler data before or in the GoF
-                            # "O2_fun": o2_fun,
-                            # "O2ppm_fun": o2ppm_fun
-                },
-            }
-        },
+        csv2h5(
+            [
+                # 'cfg/csv_CTD_SST.ini',
+                "--skiprows_integer",
+                "4",
+                "--path",
+                str(
+                    wf_cfg.path_cruise
+                    / devices[device].get("folder", device)
+                    / sub_dir_in
+                    / f"{st_prefix}*.txt"
+                ),
+                # '--dt_from_utc_hours', '2',
+                "--header",
+                "No,Meas,Sal,Cond,Temp,O2,O2ppm,Fluor,Turb,Dens,SVel,Pres,Date(text),Time(text)",
+                # 'No,Meas,Sal,Cond,Temp,Dens,SVel,Pres,Date(text),Time(text)',  # if some probes switched off
+                "--cols_not_save_list",
+                "No,Meas",  # ,SVel,Dens
+                "--delimiter_chars",
+                r"\t",  # ''\s+',
+                "--table",
+                f"{device}",
+                "--b_interact",
+                "0",
+                # '--on_bad_lines', 'warn',
+            ]
+            + common_ctd_params_list,
+            **{
+                "in": {
+                    "fun_proc_loaded": loaded_sst,
+                    "csv_specific_param": {
+                        "Temp_fun": lambda x: np.polyval(
+                            [
+                                7.3352e-07,
+                                -2.1235e-05,
+                                1.0007,
+                                -0.014569,  # 2026-04-08
+                                # 1.00086, -0.01736  # Апрельское уравнение: Corr_Temp = 1.00086 * T_sd208 - 0.01736
+                            ],
+                            x,
+                        ),
+                        "Cond_fun": lambda x: np.polyval(
+                            [
+                                -3.63041285e-06,
+                                4.26987780e-04,
+                                9.78404373e-01,
+                                4.53552102e-01,
+                            ],
+                            x,
+                        ),  # "21.08.2024"
+                        "Sal_fun": lambda Cond, Temp, Pres: gsw.SP_from_C(Cond, Temp, Pres),
+                        "O2_fun": lambda x: np.polyval([1.11209964, -11.74377224], x),  # 2026-10-06 [0,100]%
+                        "O2ppm_fun": o2ppm_fun,
+                    },
+                }
+            },
         )
 
     if st(st_base + 10, 'Extract CTD runs to "logRuns" table, filling it with CTD & nav params'):
@@ -267,7 +291,7 @@ def proc(common_ctd_params_list, o2_fun=None, o2ppm_fun=None, st_base=200):
             "".join([
                 '+out.cols={rec_num: "@i + 1", identific: "@i_log + 1", station: "@df_log.station.iat[@i_log]", ',
                 ", ".join([
-                    p if ":" in p else f"{p}: {p}" for p in "Pres;Temp;Cond;Sal;O2;O2ppm;Turb;Fluor;sigma0;soundV".split(";")
+                    p if ":" in p else f"{p}: {p}" for p in ["Pres", "Temp", "Cond", "Sal", "O2", "O2ppm", "Turb", "Fluor", "sigma0", "soundV"]
                 ]),  # Temp:Temp90;SigmaT;SoundVel
                 "}",
             ]),

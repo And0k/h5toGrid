@@ -1,0 +1,32 @@
+# Polynomial Coefficients Database for CTD Devices
+
+# Format: {Device: {Parameter: {Check Date: [Coefficients]}}}
+# Device: Name of the CTD device
+# Check Date: Date/time of calibration in ISO format
+# Parameter: Name of the parameter being corrected
+# Coefficients: Polynomial coefficients in descending order (highest degree first)
+
+Castaway:
+  "Temperature (Celsius)":
+    2024-04-11: [0.99981, -0.20490922]
+
+SAIV:
+  "Temperature (Celsius)":
+    2024-08-21: [1.00086, -0.01736]
+  "Conductivity (mS/cm)":
+    2024-08-21: [-3.63041285e-06, 4.26987780e-04, 9.78404373e-01, 4.53552102e-01]
+
+SST48:
+  "Temperature (Celsius)":
+    2023-03-30: [-1.268433823676e-06, 4.91808363884267e-05, 0.99938539313664, 0.0074516860934196]
+    2025-11-21: [-0.00010627, 1.003, -0.0099154]
+  "Conductivity (mS/cm)":
+    2022-10-18: [-7.5719530819065e-07, 3.80941696689889e-05, 1.0018619893672, -0.034845948296864]
+  "Oxygen (mg/l)":
+    2025-12-16: [1.0968, 0.51317]
+
+SST90:
+  "Temperature (Celsius)":
+    2020-08-13: [1.0015386865899, 0]
+  "Conductivity (mS/cm)":
+    2020-08-13: [-0.006662942646471409, 1.0279025260747452, -0.14074258737755926]

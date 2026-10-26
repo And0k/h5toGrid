@@ -4,7 +4,7 @@ description = "Process CTD data"
 name = "absioras-ctd"
 requires-python = ">= 3.11"
 version = "0.1.0"
-dependencies = []
+dependencies = ["absioras-data_layout"]
 
 [project.optional-dependencies]
 test = ["pytest"]

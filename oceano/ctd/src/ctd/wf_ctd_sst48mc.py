@@ -8,7 +8,7 @@ from itertools import takewhile
 # my funcs
 from utils.init import st
 from utils.paths import format_to_glob
-from utils import veuszPropagate
+from veusz_helpers import veuszPropagate
 from hdf5_pandas.csv2h5 import main as csv2h5
 from hdf5_pandas.gpx2h5 import main as gpx2h5
 from hdf5_pandas.ctd_calc import main as ctd_calc

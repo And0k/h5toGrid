@@ -12,11 +12,11 @@ from hdf5_pandas import h5
 from hdf5_pandas.csv2h5 import main as csv2h5
 from hdf5_pandas.ctd_calc import main as ctd_calc
 from hdf5_pandas.gpx2h5 import main as gpx2h5
-from utils import veuszPropagate
 from utils.grid2d_vsz import main as grid2d_vsz
 from utils.h5_to_gpx import main as h5_to_gpx
 from utils.init import st
 from utils.paths import format_to_glob
+from veusz_helpers import veuszPropagate
 
 from ctd import wf_cfg  # path_cruise, path_db, min_coord, max_coord
 
