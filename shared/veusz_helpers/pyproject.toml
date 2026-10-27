@@ -4,7 +4,7 @@ description = "Automatic selection of data files, data parts to load, and Veusz 
 name = "absioras-veusz_helpers"
 requires-python = ">= 3.11"
 version = "0.1.0"
-dependencies = []
+dependencies = ["absioras-data_layout"]
 
 [project.optional-dependencies]
 test = ["pytest"]

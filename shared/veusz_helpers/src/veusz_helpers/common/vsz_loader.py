@@ -12,17 +12,24 @@ import importlib.util
 import logging
 import re
 import sys
+from dataclasses import dataclass
+from types import SimpleNamespace
 from functools import partial
 from itertools import dropwhile
 from pathlib import Path
 from time import strptime
-from collections.abc import Callable, Iterable
-import vsz_func as vf
+
+import layout_env as env
+
 import metadata
-import vsz_names
-import vsz_ctx
-from vsz_ctx import Custom, NaT  # CustomDefinitions + datetime64 NaT live in vsz_ctx
 import numpy as np
+import vsz_ctx
+import vsz_func as vf
+import vsz_load.ctd
+import vsz_load.meteo
+import vsz_names
+from vsz_ctx import NaT
+from vsz_draw_init_tcm import vsz_draw_init_tcm
 
 try:
     import vsz_load  # Veusz flat (common/ on sys.path); builtins come via vsz_ctx.veusz_bridge
@@ -31,11 +38,10 @@ except ImportError:  # package mode (tcm/tests): parent __init__ may not have fl
 
 l = logging.getLogger(__name__)
 cruise_dir = None
-wind_mean_uv = None  # todo: collect all statistics into one var
+stats = {}  # todo: collect statistics similar to how we do in common.vsz_load.meteo.veusz_load_hdf5_cmems() into one var
 sfx_db = [".h5", ".nc"]
 
-
-cus = Custom()
+cus = vsz_ctx.Custom()
 
 
 def identity(x):
@@ -82,23 +88,48 @@ def exec_document(path: Path) -> None:
     exec(compile(path.read_text(encoding="utf-8"), path.name, "exec"))  # noqa: S102 — Veusz document layer
 
 
-def normalize_device_id(device_id: str) -> str:
-    """
-    Normalize a device ID by removing all underscores before numeric part and leading zeros from the numeric
-    part.
+def local_drawer_cfg_name(suffix: str) -> str:
+    """``sys.modules`` alias for a data-dir ``vsz_drawer_cfg{suffix}.py`` override.
 
-    Examples:
-    - i_03 -> i3
-    - i_b27 -> ib27
-    - i_p06 -> ip6
-    - ip06 -> ip6
-    - w01 -> w1
+    Suffixes contain ``@``/``,`` (not valid in module names), so the stem is sanitized and
+    prefixed — the alias can never collide with the shared ``vsz_drawer_cfg`` module.
     """
-    match = re.match(r"^(?P<letters>[a-z_]*)0*(?P<number>\d*)", device_id)
-    if match:
-        groups = match.groupdict()
-        groups["letters"] = groups["letters"].replace("_", "")
-        return "{letters}{number}".format_map(groups)
+    return "_vsz_local_" + re.sub(r"\W", "_", f"vsz_drawer_cfg{suffix}")
+
+
+def resolve_local_drawer_cfg(parent: Path, suffixes) -> tuple | None:
+    """First ``vsz_drawer_cfg{suffix}.py`` existing in *parent*, following suffix priority.
+
+    Filesystem check only (suffixes are not valid module names, so the import system is never
+    asked about them). Returns ``(suffix, path)`` or ``None`` when no data-dir override exists
+    and the shared fallback applies.
+    """
+    for suffix in suffixes:
+        candidate = parent / f"vsz_drawer_cfg{suffix}.py"
+        if candidate.is_file():
+            return suffix, candidate
+    return None
+
+
+def import_file_module_once(path: Path, name: str, seed: dict | None = None):
+    """Execute a ``.py`` file exactly once, cached in :data:`sys.modules` under *name*.
+
+    Later ``importlib.import_module(name)`` calls (e.g. from ``vsz_drawer``) reuse the cached
+    module instead of running the file again. *seed* pre-populates the module namespace
+    (loader inputs + bridged Veusz commands) before execution.
+    """
+    cached = sys.modules.get(name)
+    if cached is not None and getattr(cached, "__file__", None) == str(path):
+        return cached
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise ImportError(str(path))
+    module = importlib.util.module_from_spec(spec)
+    if seed:
+        module.__dict__.update(seed)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def zone_to_seconds_offset(zone: str):
@@ -114,12 +145,12 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
     :param probe: controls selection process
     """
     b_allow_many_sources = False
-    if probe["model"] == "GMX500":
+    if probe["model"].startswith("GMX"):
         data_file_ext = ".csv"
-        fun_load = partial(vsz_load.veusz_load_csv_gmx500, time_range=time_range, db=db)
+        fun_load = partial(vsz_load.meteo.veusz_load_csv_gmx500, time_range=time_range, db=db)
     elif probe["type"] in ("ECMWF", "CMEMS") and data_file_ext and data_file_ext != ".nc":
         data_file_ext = ".tsv"
-        fun_load = partial(vsz_load.veusz_load_csv_ecmwf, time_range=time_range, db=db)
+        fun_load = partial(vsz_load.meteo.veusz_load_csv_ecmwf, time_range=time_range, db=db)
     elif probe["model"] in ("ECMWF", "CMEMS"):
         data_file_ext = ".nc"
         fun_load = partial(  # or globals()["veusz_load_hdf5_{model}".format_map(probe).lower()]
@@ -128,6 +159,11 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
             db=db,
         )
         b_allow_many_sources = True
+    elif probe["type"] == "ADV":
+        if probe["model"] in ("Vector", "", "ADV"):  # remove '', 'ADV' fallbacks when have more models
+            data_file_ext = ".dat"
+            fun_load = partial(vsz_load.other.veusz_load_adv_vector, time_range=time_range, db=db)
+
     elif probe["model"] == "Nortek_AquadoppDW":  # and probe['type'] == 'ADV'
         raise NotImplementedError("ADV (Sontek) probe loader is not implemented yet")
     elif probe["type"] == "CTD":  # and probe['type'] == 'ADV'
@@ -139,7 +175,7 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
                 probe["id"] = "#1253"
 
         # hdf5 data group name must be equal to dir name of current file?
-        time_range_raw = vsz_load.veusz_load_hdf5_ctd_profile(
+        time_range_raw = vsz_load.ctd.veusz_load_hdf5_ctd_profile(
             db,
             time_range,
             device="{type}_{model}{id}".format_map(probe),
@@ -273,7 +309,7 @@ if __name__ in ("__main__", "builtins"):
 
         try:
             parent, basename = (lambda p: (p.parent, p.name))(Path(sys.argv[1]))
-        except IndexError as e:
+        except IndexError:
             raise IndexError("Path of vsz file as command line argument is required")
 
         ## This should be done in runner to search "drawer" locally or in PYTHONPATH environment var settings
@@ -300,10 +336,10 @@ if __name__ in ("__main__", "builtins"):
     AddCustom("import", "vf", "*")  # type: ignore
     AddCustom("import", "vf", "I")  # type: ignore
 
-    # Common info in Custom Definitions
+    # Common info in vsz_ctx.Custom Definitions
     ###################################
 
-    # 1. `DISPdevice_info` (will be added to Custom Definition from updated `device_info` later)
+    # 1. `DISPdevice_info` (will be added to vsz_ctx.Custom Definition from updated `device_info` later)
     # Displaying time zone:
     device_info = {"zone": "UTC"}  # "UTC+2"
 
@@ -324,7 +360,7 @@ if __name__ in ("__main__", "builtins"):
             )
 
     # Default parameters from folder name (get if possible)
-    time_range_0, dt_0, probes_0 = vsz_names.parse_dir_name(parent.name)
+    time_range_0, dt_0, probes_0 = vsz_names.parse_parent(parent)
 
     basename = remove_meteo_device(basename)  # Assigns wind device to global variable for further processing
     if len(basename) <= 5:  # ".vsz" or @.vsz: no more info in basename => need draw wind only
@@ -345,17 +381,18 @@ if __name__ in ("__main__", "builtins"):
                 time_range = [time_range[0], time_range[0] + dt]
             else:
                 time_range = [time_range[0], NaT]
+        for k, v in (devices := probes["devices"]).items():
+            if (t := v["type"]) == v["model"]:
+                try:
+                    if t != (v0 := probes_0["devices"][k]["model"]) and v0:
+                        v["model"] = v0
+                except KeyError:
+                    pass
     probes = {**probes_0, **probes}
 
-    # If `_raw` in parent path parts then start search from it, else if `vsz` or `txt` in parent then start
-    # search from its parent
-    device_dir = parent
-    try:
-        device_dir = Path(*parent.parts[: parent.parts.index("_raw")])
-    except ValueError:
-        while "txt" in device_dir.name or "vsz" in device_dir.name:
-            device_dir = device_dir.parent
-    files_meta_possible = ["info_devices.yaml", "info_devices.json"]
+    # Resolve the device directory from the stub parent, stripping _raw/vsz/txt/exported/clear wrappers.
+    device_dir = env.dla.resolve_device_dir(parent)
+    files_meta_possible = list(env.dlc.info_devices_search_names)
     try:
         file_meta = metadata.get_path_in_parents(device_dir, *files_meta_possible)
         device_dir = file_meta.parent
@@ -365,19 +402,7 @@ if __name__ in ("__main__", "builtins"):
         file_meta = None
 
     # dir where search this device and other devices/meteo dirs
-    cruise_dir = (
-        (device_dir.parent if device_dir.parent.name[0].isdigit() else device_dir.parent.parent)
-        if not device_dir.name[0].isdigit()
-        else (
-            device_dir.parent.parent
-            if device_dir.parent.parent.name[0].isdigit()
-            else device_dir.parent.parent.parent
-        )
-        if device_dir.parent.name.startswith(
-            ("inclinometer", "CTD", "meteo")  # and so on (add all used devices to exclude)
-        )
-        else device_dir
-    )
+    cruise_dir = env.dld.resolve_cruise_dir(device_dir)
 
     # Parent folder encodes folder where get data `data_dir` relative to current dir `parent` if has "vsz"
     # - by ".." before "vsz" in its name: means the number of parent levels relative to vsz folder
@@ -409,7 +434,7 @@ if __name__ in ("__main__", "builtins"):
             if probe
             else {
                 "model": device_dir.name,
-                "type": "" if device_dir.name[0].isdigit() else device_dir.parent.name,
+                "type": "" if env.dld.is_dated_dir_name(device_dir.name) else device_dir.parent.name,
                 "id": "",
             }
         )
@@ -434,7 +459,7 @@ if __name__ in ("__main__", "builtins"):
     except Exception:
         db_stem = (
             device_dir
-            if device_dir.name[0].isdigit()
+            if env.dld.is_dated_dir_name(device_dir.name)
             else (device_dir.parent if parent.name != "profiles_vsz" else cruise_dir)
         ).name.split("@")[0]
 
@@ -442,7 +467,7 @@ if __name__ in ("__main__", "builtins"):
     b_use_db_raw = "_raw" in parent.parent.parts
     if "txt" in parent.name or "txt" in parent.parent.name:
         b_use_db_raw = False
-
+        db_stem = ""
     time_range_raw = []  # time range from raw data
     if b_device_is_tcm := (
         any(p for p in device_dir.parts if p.startswith("inclinometer")) or probe["type"] == "i"
@@ -467,12 +492,12 @@ if __name__ in ("__main__", "builtins"):
                     decimation=probes.get("decimation"),
                 )
             )
-        elif "_raw" not in parent.parts:  # ?
+        elif "_raw" not in parent.parts:
             # Whether we need raw data sampling frequency? (i.e. set use_bins = {"": 0} to use .proc_noAvg.h5)
             if any(np.isfinite(time_range)) and len(time_range) >= 2 and time_range[-1] is not NaT:
                 dtime_range_s = np.diff(time_range).astype("m8[s]").astype(int).item()
                 use_bins = {"": 0} if dtime_range_s <= 3600 else None  # < 1H  # may be need < 10min
-            else:
+            else:  # Won't not use raw data if no `time_range` yet (always when range was not set by file/dir)
                 use_bins = None  # will be set to default in prepare_draw_tcm()
 
             # Search in best DB order for our case
@@ -526,37 +551,54 @@ if __name__ in ("__main__", "builtins"):
             db = None
             b_db_ok = False
 
-        if db.suffix == ".h5":
-            t_name = "t_ns"
-            t_orig_name = "index"
-            t_orig_units = "ns"
-            t_mul = " * 1e-9"
-            group_data = "/table/"
-        else:
-            t_name = "t_s"
-            t_orig_name = "time"
-            t_orig_units = "s"
-            t_mul = ""
-            group_data = "/"
+        @dataclass
+        class Cfg:
+            if b_db_ok:
+                if db.suffix == ".h5":
+                    t_name: str = "t_ns"
+                    t_orig_name: str = "index"
+                    t_orig_units: str = "ns"
+                    t_mul: str = " * 1e-9"
+                    group_data: str = "/table/"
+                else:
+                    t_name: str = "t_s"
+                    t_orig_name: str = "time"
+                    t_orig_units: str = "s"
+                    t_mul: str = ""
+                    group_data: str = "/"
+                db: Path = db
+            else:
+                db: bool = None
+            bins = use_bins
+            b_one_table: bool = False
+            fpix_is_identity: bool = True
+            fpix: object = None
+
+        cfg = Cfg()
+        cfg.fpix = identity
 
     else:
-        # DB stem should be equal to the name of parent folder and DB file will be under _raw dir or
-        # device_dir
-        for sfx_last in sfx_db:
-            db = (
-                # Special folder name to draw profiles in device dir taking data from common cruise DB
-                cruise_dir / f"{db_stem}{sfx_last}"
-                if parent.name == "profiles_vsz"
-                else device_dir / ("_raw" if b_use_db_raw else "") / f"{db_stem}{sfx_last}"
-            )
-            if b_db_ok := db.is_file():
-                print("Raw data DB found:", db)
-                existed_devs = {}  # dict with existed data in db (fields [device_id][grp])
-                break
+        if db_stem:
+            # DB stem should be equal to the name of parent folder and DB file will be under _raw dir or
+            # device_dir
+            for sfx_last in sfx_db:
+                db = (
+                    # Special folder name to draw profiles in device dir taking data from common cruise DB
+                    cruise_dir / f"{db_stem}{sfx_last}"
+                    if parent.name == "profiles_vsz"
+                    else device_dir / ("_raw" if b_use_db_raw else "") / f"{db_stem}{sfx_last}"
+                )
+                if b_db_ok := db.is_file():
+                    print("Raw data DB found:", db)
+                    existed_devs = {}  # dict with existed data in db (fields [device_id][grp])
+                    break
+            else:
+                if not device_wind:
+                    raise (FileNotFoundError(f"{db.stem}{'|'.join(sfx_db)} not found!"))
         else:
-            if not device_wind:
-                raise (FileNotFoundError(f"{db.stem}{'|'.join(sfx_db)} not found!"))
-        # else we will search DBs specially for device_wind
+            db = None
+            b_db_ok = False
+            # we still will search DBs specially for device_wind
 
         # if not b_use_db_raw:  # still need to load data
 
@@ -651,9 +693,9 @@ if __name__ in ("__main__", "builtins"):
                                 )
                             else:
                                 break  # we will search DBs specially for device_wind
-                time_range_raw, *stats = fun_load(data_file)
-                if stats:
-                    wind_mean_uv = stats[0]  # check me
+                time_range_raw, *wind_mean_uv = fun_load(data_file)
+                if wind_mean_uv:
+                    stats[probe["type"]]["mean_uv"] = wind_mean_uv[0]  # check me
 
     # Load device info `id: (p d s)` to `DISPdevice_info` from "info_devices.json":
     # p: point
@@ -665,8 +707,7 @@ if __name__ in ("__main__", "builtins"):
             end=": ",
         )
         meta_arrays = metadata.load_file_meta(file_meta)
-        _ = metadata.extract_devices_info(meta_arrays, probes["devices"])
-        if _:
+        if _ := metadata.extract_devices_info(meta_arrays, probes["devices"]):
             device_info.update(_)
             cus.DISPdevice_info = device_info
             print(device_info)
@@ -726,58 +767,44 @@ if __name__ in ("__main__", "builtins"):
     # %% Prepare TCM drawer or load other device specific drawer
     models = set()  # to define drawers `~drawer@{model}.vsz`
     if b_device_is_tcm and b_db_ok and not b_use_db_raw:
-        b_one_table = db.stem.endswith(".proc")  # still may load other db with separate table for each device
-        if b_one_table and db.suffix != ".h5":
-            AddCustom("import", "types", "SimpleNamespace")
-            cus.iprobe = 'SimpleNamespace(**{f"_{k}": i for i, k in enumerate(DATA("probe"))})'
-            fpix = lambda pid: f"[iprobe.{pid}]"
-        else:
-            fpix = identity
-
         # Load processed TCM data to draw with default drawer `vsz_drawer.py`
 
-        exec_module_into_globals("vsz_draw_init_tcm", globals())
-
+        # exec_module_into_globals("vsz_draw_init_tcm", globals())
         # vsz_draw_init_tcm does its own `import vsz_load` (module cached — no injection needed)
-
-        (
-            ids_i,
-            ids_ip,
-            ids_p,
-            ids_w,
-            ids_order,
-            disp_time_range,
-            use_bins,
-            use_bins_w,
-            bin0name,
-            bin_burst_name,
-        ) = vsz_draw_init_tcm(
+        ids = vsz_draw_init_tcm(
             probes,
-            meta_arrays,
-            db,
             time_range,
+            cfg,  # cfg.bins = {'': 2, 'bin_': 600, 'bin2_': 3600, 'bin3_': 7200}  # sorted
             cus,
-            use_bins=use_bins,  # {'': 600, 'bin_': 3600, 'bin2_': 7200}  # 7200  # sorted
             # b_old_format_in_h5 = True
         )
+        # # Back-compat globals for cruise-local document-layer files (exec'd into these globals)
+        # ids_i, ids_ip, ids_p, ids_w, ids_order = ids.i, ids.ip, ids.p, ids.w, ids.order
+        # use_bins = cfg.bins
+        # bin0name = cfg.bin0name
+        # disp_time_range = cfg.disp_time_range
+        # wind_mean_uv = stats.get("wind", {}).get("mean_uv") if isinstance(stats, dict) else None
+        # b_one_table = cfg.b_one_table
+        # fpix = cfg.fpix
+        # fpix_is_identity = cfg.fpix_is_identity
 
         # Load data that contains wind or useful for wave gauges P_a data
-        if device_wind or ids_w or ids_p:
+        if device_wind or ids.w or ids.p:
             try:
-                t = (ids_w + ids_p)[0][1:]
+                t = (ids.w + ids.p)[0][1:]
             except IndexError:
                 # meta_devices, pid_info?
                 coords_probe = None
                 t = "[not specified probe]"
             else:
                 coords_probe = device_info[t].get("c")  # Lat, Lon
-            device_wind, time_range_raw_wind, wind_mean_uv = vsz_load.veusz_load_meteo(
+            device_wind, time_range_raw_wind, stats["wind"] = vsz_load.veusz_load_meteo(
                 time_range,
                 coords_probe,
                 zone_to_seconds_offset(device_info["zone"]),
                 dev_wind=device_wind,
                 dir_parent=cruise_dir / "meteo",
-                msg_for=ids_w + ids_p,
+                msg_for=ids.w + ids.p,
             )
     else:
         # Gather used probe models. They are corresponds to specific raw drawer file names we will call.
@@ -799,9 +826,9 @@ if __name__ in ("__main__", "builtins"):
             if probes["is_type_mod"]:
                 models[0] = "-".join([probe["type"], models[0]])
 
-            # Custom Definitions of time ranges
+            # vsz_ctx.Custom Definitions of time ranges
             if device_wind and len(models) == 1:
-                device_wind, time_range_raw, wind_mean_uv = vsz_load.veusz_load_meteo(
+                device_wind, time_range_raw, stats["wind"] = vsz_load.veusz_load_meteo(
                     time_range,
                     None,
                     zone_to_seconds_offset(device_info["zone"]),
@@ -827,6 +854,25 @@ if __name__ in ("__main__", "builtins"):
                     range_name,
                     f"[{np.datetime_as_string(t).tolist()}]" if isinstance(t, np.ndarray) else [],
                 )
+
+    # # Ensure a cfg container exists for drawer modules in non-TCM branches
+    # if "cfg" not in globals():
+    #     + = globals().get("db")
+    #     _is_h5 = getattr(_db, "suffix", "") == ".h5"
+    #     cfg = SimpleNamespace(
+    #         bins={},
+    #         bins_w={},
+    #         b_one_table=False,
+    #         fpix=identity,
+    #         fpix_is_identity=True,
+    #         t_name="t_ns" if _is_h5 else "t_s",
+    #         t_orig_name="index" if _is_h5 else "time",
+    #         t_orig_units="ns" if _is_h5 else "s",
+    #         t_mul=" * 1e-9" if _is_h5 else "",
+    #         group_data="/table/" if _is_h5 else "/",
+    #         db=_db,
+    #         bin_burst_name="",
+    #     )
 
     # Draw loaded data
     if True:  # __name__ == "__main__":
@@ -855,26 +901,86 @@ if __name__ in ("__main__", "builtins"):
                             break
 
         else:
-            # run default py-drawer (where same Custom Definitions as for models above are specified)
+            # run default py-drawer (where same vsz_ctx.Custom Definitions as for models above are specified)
+
+            # # Ensure containers exist for the default (non-TCM) path.
+            # ids = globals().get("ids", SimpleNamespace(i=[], ip=[], p=[], w=[], order={}))
+            # ids.i = getattr(ids, "i", [])
+            # ids.ip = getattr(ids, "ip", [])
+            # ids.p = getattr(ids, "p", [])
+            # ids.w = getattr(ids, "w", [])
+            # ids.order = getattr(ids, "order", [])
+            # stats = globals().get("stats", {})
+            # device_wind = globals().get("device_wind", None)
+            # probes = globals().get("probes", {"devices": {}})
+            # time_range = globals().get("time_range", [])
+
+            # Expose the inputs drawer modules need through vsz_ctx (normal imports read them at import time).
+            import vsz_ctx as _ctx
+
+            for _k, _v in (
+                ("cfg", cfg),
+                ("ids", ids),
+                ("cus", cus),
+                ("stats", stats),
+                ("device_wind", device_wind),
+                ("probes", probes),
+                ("time_range", time_range),
+            ):
+                setattr(_ctx, _k, _v)
+            _ctx.drawer_cfg_module = None
 
             # Execute drawer (currently defined only for inclinometers)
-            # globals_ = globals()
             parts = Path(sys.argv[1]).stem.rsplit("@")
             suffix_search_first = [
                 f"{'@' if len(parts) > 1 else ''}{parts[-1]}",
                 "",
             ]
-            print(f"Trying run vsz_drawer_cfg{{sfx}} in {sys.path} where sfx={suffix_search_first}", end=" ")
-            for suffix in suffix_search_first:
-                try:
-                    exec_module_into_globals(f"vsz_drawer_cfg{suffix}", globals())
-                    # globals_ = run_module(f"vsz_drawer_cfg{suffix}", globals_, run_name=__name__)
+            print(
+                f"Checking vsz_drawer_cfg{{sfx}} with sfx={suffix_search_first} inside {sys.path}...", end=" "
+            )
+            import importlib
 
-                    # for k in globals_.keys():
-                    #    print(k)
-                    break
+            # Data-dir overrides (e.g. vsz_drawer_cfg.py next to the stub) win by suffix priority
+            # and run exactly once: the drawer below re-imports the registered alias from the
+            # sys.modules cache instead of executing the file again.
+            resolved = resolve_local_drawer_cfg(parent, suffix_search_first)
+            if resolved is not None:
+                suffix, cfg_path = resolved
+                _ctx.drawer_cfg_module = local_drawer_cfg_name(suffix)
+                sys.modules.pop(_ctx.drawer_cfg_module, None)  # fresh run per load, once per load
+                print(f"Loading vsz_drawer_cfg{suffix} from {cfg_path}...", end=" ")
+                try:
+                    import_file_module_once(
+                        cfg_path,
+                        _ctx.drawer_cfg_module,
+                        {
+                            "cfg": cfg,
+                            "ids": ids,
+                            "cus": cus,
+                            "stats": stats,
+                            "device_wind": device_wind,
+                            "probes": probes,
+                            "time_range": time_range,
+                            **getattr(_ctx, "VEUSZ_ENV", {}),
+                        },
+                    )
                 except ImportError:
+                    print(f"vsz_drawer_cfg{suffix} - failed to load", end="... ")
+                    _ctx.drawer_cfg_module = None
+            else:
+                for suffix in suffix_search_first:
                     print(f"vsz_drawer_cfg{suffix} - not found", end="... ")
-                    pass
-            exec_module_into_globals("vsz_drawer", globals())
-            # run_module("vsz_drawer", globals_, run_name=__name__)
+
+            if _ctx.drawer_cfg_module is None:
+                importlib.import_module("vsz_drawer_cfg")
+                _ctx.drawer_cfg_module = "vsz_drawer_cfg"
+
+            # The drawer defines pages at import and draws in run_pages() (its __main__ guard is
+            # False for a normally imported module). It must execute afresh on every load — a
+            # cached import would draw nothing on repeat runs in one session. The cfg alias above
+            # stays cached within this load — exactly once.
+            sys.modules.pop("vsz_drawer", None)
+            import vsz_drawer  # normal import; adopts the resolved cfg module from sys.modules cache
+
+            vsz_drawer.run_pages()

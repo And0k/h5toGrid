@@ -3,6 +3,7 @@ from typing import Any, Dict, Sequence, Set, Tuple
 import re
 
 
+import layout_env as env
 import vsz_func as vf
 
 
@@ -97,16 +98,17 @@ def _meta_array_to_dict(
     Trailing ``comment`` (11th ``info_devices`` element) and any further extras are accepted
     and ignored — deployment notes must not break time-range (``r``) extraction.
     Documented NaN-equivalents (``?, -, "", ~``) in numeric fields map to None.
+    String fields holding None sanitizes to ""
     """
     (b, bd, lat, lon) = (_nan_to_none(v) for v in (b, bd, lat, lon))
     return dict(
         zip(
             "pbdscrtT",
             [
-                p.format_map(vf.I) if p is not None else None,
+                p.format_map(vf.I) if p else "",
                 b,
                 None if None in (b, bd) else round(b - bd, 1),
-                s,
+                s or "",
             ]
             + ([(lat, lon)] if lat else [None])
             + [(time_st, time_en)]
@@ -115,24 +117,19 @@ def _meta_array_to_dict(
     )
 
 
+def device_height_above_bottom(info) -> "float | None":
+    """``bd`` (height above bottom) from an extracted device-info dict.
+
+    Inverse of the ``d = round(b - bd, 1)`` device depth stored by
+    :func:`_meta_array_to_dict`; ``None`` when bottom or depth is unknown.
+    """
+    b, d = info.get("b"), info.get("d")
+    return None if b is None or d is None else b - d
+
+
 def get_path_in_parents(dir: Path, *file_names, target_is_dir=False) -> Path:
-    """
-    Determine the device directory where the `file_name` file is located searching in parent dirs
-    :param dir: starting child directory path
-    :param file_names: list of file names to search and return 1st found file
-    :return: path of existing file
-    raises FileNotFoundError if not found
-    """
-    while True:
-        for file_name in file_names:
-            file = dir / file_name
-            if file.is_dir() if target_is_dir else file.is_file():
-                return file
-        dir_parent = dir.parent
-        if dir != dir_parent:
-            dir = dir_parent
-        else:  # root dir
-            raise FileNotFoundError(str(file_names))
+    """Delegate to :func:`data_layout.ancestors.get_path_in_parents`."""
+    return env.dla.get_path_in_parents(dir, *file_names, target_is_dir=target_is_dir)
 
 
 def extract_devices_info(meta: dict, devices: Sequence[str]) -> dict:

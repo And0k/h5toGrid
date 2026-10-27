@@ -3,14 +3,16 @@
 Note: Annotations not used as not supported in Veusz 3.2 (see package docstring).
 """
 
-import numpy as np
 import builtins
 import operator
+import logging
 from subprocess import check_output
-from itertools import zip_longest
-from logging import warning
+
+import numpy as np
+
 from .misc import sl
 
+log = logging.getLogger(__name__)
 
 def row_jumps_if_small_dx(x, dx_min):
     """
@@ -27,36 +29,13 @@ def row_jumps_if_small_dx(x, dx_min):
                 break
     return x_row
 
-
-def sum_of_scaled_gaussians(x, peaks=[60, 120], sigmas=[30, 30], scales=[1, 1, 1]):
-    """
-    Sum of scaled gaussians and base shifts useful to create weights array of x
-    :param x: input array
-    :param peaks: Центры пиков
-    :param sigma: std of norm distibutin: область без резкого спада widths = sigma*2
-    :param scales: for elements which has no pair in peaks the addition term will be constant equal to that
-    scale
-    Note: for generating weights for hue (range=360) peaks x=[60, 120](цветов, которые лучше различаются)
-    with sigma=30 output will be ≈0 in > than half of range if call with all arguments of same length and
-    equal scales.
-    :
-    """
-    y = 0
-    for mu, sigma, scale in zip_longest(peaks, sigmas, scales):
-        term = scale if mu is None else scale * np.exp(-0.5 * ((x - mu) / sigma) ** 2)
-        y += term
-    # Нормализация
-    y /= y.sum()
-    return y
-
-
 def dim_bug_cor(dim):
     """former BugDimCorr"""
     if len(dim) > 1:
         d_edges = np.array(dim)[[0, -1]]
         return d_edges - operator.sub(*d_edges) * np.array([0.25, -0.25])
     else:
-        warning("len(dim) < 1")
+        log.warning("len(dim) < 1")
         return dim + [-1e-08, 1e-08]
 
 
@@ -131,15 +110,15 @@ def i_use(t, time_iter, t_shift_s=0, t_units="ns"):
     if len(out):
         n_out = -operator.sub(*out)
         if n_out <= 1:
-            warning(
+            log.warning(
                 "Souse time range: [{}] is completely out of user selected time range ({})!".format(
                     ", ".join(
-                        (
+
                             f'"{ti}"'
                             for ti in np.array(t[[0, -1]] + np.int64(dtime_shift), f"M8[{t_units}]").astype(
                                 "M8[s]"
                             )
-                        )
+
                     ),
                     time_iter,
                 )
@@ -448,7 +427,7 @@ def i_closest(a, values):
 def rose_table(v_abs, v_dir, rose_bins, nsectors=32):
     sector = 360.0 / nsectors
     angles = np.arange(-sector / 2, 360.0 + sector, sector, dtype=float)
-    t = np.histogram2d(x=v_abs, y=v_dir % 360, bins=[rose_bins, angles], normed=False)[0]
+    t = np.histogram2d(x=v_abs, y=v_dir % 360, bins=[rose_bins, angles], density=False)[0]
     t2 = np.column_stack((np.nansum(t[:, [0, -1]], axis=1), t[:, 1:-1]))
     np.info(t)
     return np.flipud(np.cumsum(np.flipud(t2 * 100 / np.nansum(t2)), axis=0))
@@ -614,7 +593,7 @@ def zaborrunsselect(use_ranges, use_runs_in_used_range, runs_st, runs_lengths, d
     - j_table: device table index.
 
     # Example run:
-    import builtins; from logging import info, warning
+    import builtins; import logging
     USEranges__ = [['2023-05-09T17:54:23', '2023-05-11T23:38:43']]
     USEruns_in_used_range = [[0, 5], -1]
     TimeShiftedFromUTC_s = 0
@@ -658,7 +637,7 @@ def zaborrunsselect(use_ranges, use_runs_in_used_range, runs_st, runs_lengths, d
     # list(range(*[((i + n_st_j.shape[1]) if i < 0 else i) for i in se])) for se in use_runs_in_used_range])
 
     n_st_j_use = n_st_j[:, j_sort[i_runs]]
-    # warning('zabor runs indexes selected: %s', repr(arange(n_st_j.shape[1])[j_sort[i_runs]]))
+    # log.warning('zabor runs indexes selected: %s', repr(arange(n_st_j.shape[1])[j_sort[i_runs]]))
     j_use = n_st_j_use[-1, :]
 
     # Data runs indexes
@@ -675,7 +654,7 @@ def zaborrunsselect(use_ranges, use_runs_in_used_range, runs_st, runs_lengths, d
     idatasel_en = np.cumsum(n_st_j_use[0, :])
     idatasel_st = np.append(0, idatasel_en[:-1])
     out = np.column_stack([idatasel_st, idatasel_en, idata_st, idata_en, j_use])
-    # warning('zabor_runs_edges() result has shape %s: %s', repr(out.shape), repr(out))
+    # log.warning('zabor_runs_edges() result has shape %s: %s', repr(out.shape), repr(out))
     return out
 
 

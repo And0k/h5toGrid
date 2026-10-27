@@ -2,12 +2,13 @@
 
 Stub name encodes time range, devices, decimation
 (:func:`get_info_from_filename`); parent ``vsz*`` folder name supplies defaults
-(:func:`parse_dir_name`). Consumed by :mod:`vsz_loader` and mirrored by
+(:func:`parse_parent`). Consumed by :mod:`vsz_loader` and mirrored by
 ``tcm/vsz_gen.py`` stub generation.
 
 Name units: years 'Y', months 'M', weeks 'W', days 'D'; hours 'h', minutes 'm', seconds 's'.
 """
 
+import layout_env as env
 import re
 from calendar import monthrange
 from datetime import datetime
@@ -70,33 +71,52 @@ def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str,
             for time_fields, opt in [(("yy", "mm", "dd"), opt_date), (("HH", "MM", "SS"), "?")]
         )
 
-    def _device(i: int, last: int = MAX_DEV) -> str:
+    def _device(i: int, allow_type_only: bool = False, last: bool = False) -> str:
         """
         Regex to get `model` and `number`
         Must ends with number except for last device where allowed any [A-Za-z_-] chars
         optionally ending with numbers (for `number`)
         """
         # some allowed types&models are switches under "Load text file(s) in Veusz" below
-        model = rf"(?P<model{i}>[A-Za-z][A-Za-z_-]*)" if i == last else rf"(?P<model{i}>[DBPdbp]?)"
-        number = rf"(?P<number{i}>{_NUM}){'?' if i == last else ''}"
-        return rf"(?P<type{i}>{_TYPE})?_?{model}{number}"
+        return (
+            (  # Intended use: Single identifier; ≥1 of type|model required (number alone is rejected)
+                rf"(?P<type{i}>{_TYPE})?_?(?P<model{i}>[A-Za-z][A-Za-z_-]*)?"
+                rf"(?(type{i})|(?(model{i})|(?!)))"  # type ✓ → ok; else model ✓ → ok; else ✗
+                rf"(?P<number{i}>{_NUM})?"
+            )
+            if allow_type_only
+            # Intended use: One of multiple identifiers
+            else (
+                rf"(?=[A-Za-z0-9])"
+                rf"(?P<type{i}>{_TYPE})?_?"
+                rf"(?P<model{i}>[DBPdbp])?"
+                rf"(?P<number{i}>{_NUM}){'?' if last else ''}"
+            )
+        )
+
         # add if need: Regex field `is_type_mod` for last (used only if one) device just denotes that user
         # wants the type and model be used together
 
-    def _devices(last: int = MAX_DEV) -> str:
-        return "".join(rf"(?:{',' if i else ''}{_device(i, last)})?" for i in range(last + 1))
+    def _devices(last: int) -> str:
+        return "".join(
+            rf"(?:{',' if i else ''}{_device(i, last=i == last)}){'?' if i else ''}" for i in range(last + 1)
+        )
 
-    re_exp: Final[str] = (
-        r"(?:"
-        rf"(?:{_time(date_mandatory=True)}|(?P<dt_to_last>\d+(?:h|s))_to_last)?"
-        rf"(?:(?:\.\.|-){_time(suffix='e')})?"
-        rf"(?:[_,]? ?(?:dt=)?{re_dt})?"
-        r"(?:[,_]?d(?P<decimation>\d+))?"
-        r")?"
-        r"(?:[Ss]t_?(?P<st0>[A-Za-z\d_]+[^-,_]))?"
-        rf"(?:@{_devices()})?"
-        r"(?:[Ss]t_?(?P<st>[A-Za-z\d_]+[^-,_]))?"
-        r"(?:[-,_] ?(?P<descr>[^@\d][^@]*))?\.vsz"
+    re_exp: Final[str] = "?".join(
+        [
+            f"(?:{expr})"
+            for expr in [
+                rf"{_time(date_mandatory=True)}|(?P<dt_to_last>\d+(?:h|s))_to_last",
+                rf"(?:\.\.|-){_time(suffix='e')}",
+                rf"[_,]? ?(?:dt=)?{re_dt}",
+                r"[,_]?d(?P<decimation>\d+)",
+                r"[Ss]t_?(?P<st0>[A-Za-z\d_]+[^-,_])",  # station can be before devices
+                rf"@(?:{_devices(MAX_DEV - 1)}|{_device(MAX_DEV, allow_type_only=True)})",
+                r"[Ss]t_?(?P<st>[A-Za-z\d_]+[^-,_])",  # or station can be after devices
+                r"[-,_] ?(?P<descr>[^@\d][^@]*)",
+                r"\.vsz",
+            ]
+        ]
     )
 
     if (re_parts := re.match(re_exp, basename)) is not None:
@@ -163,10 +183,10 @@ def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str,
     model = None
     device_type = None
     for i in range(MAX_DEV + 1):
-        number = re_parts.pop(f"number{i}")
-        if not number:
+        if not (number := re_parts.pop(f"number{i}")):
             device_type_cur = re_parts.pop(f"type{i}")
-            model = re_parts.pop(f"model{i}")
+            if (model := re_parts.pop(f"model{i}")) is None:
+                model = ""
             continue
         if "-" in number:
             st, en = number.split("-")
@@ -188,12 +208,15 @@ def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str,
             except KeyError:
                 pass
             else:
+                if model is None:
+                    model = ""
                 if model == "i" and not device_type:
                     device_type_cur = device_type = model
                     model = ""
 
             pid = f"{model or device_type}{number:{'02d' if device_type in custom_device_types else 'd'}}"
             devices[pid] = {"type": device_type, "model": model, "number": number}
+
     out_info = {
         "devices": devices
         or {
@@ -214,22 +237,37 @@ def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str,
     return time_range, out_info
 
 
-def parse_dir_name(dir_name: str) -> tuple[list, np.timedelta64, dict]:
+def parse_parent(parent: Path) -> tuple[list, np.timedelta64, dict]:
     """
     Defaults from a ``vsz*`` parent folder name: (time_range, dt, probes).
 
     Folder name may carry ``vsz(dir=...)`` navigation, ``range=...`` duration or date parts —
     normalized (``fake_in_stem``) to the same syntax :func:`get_info_from_filename` accepts.
     Folder without date keeps empty ``time_range`` (only ``dt`` duration matters).
+
+    Algorithm:
+      - ``fake_in_stem`` strips the ``vsz``/``vsz(...)`` wrapper and rewrites ``range``→``dt``.
+      - ``control`` normalises a comma separated device part (``fake_in_stem[:ich].replace(",", "_")``)
+        when the folder already carries ``@device`` info; otherwise it is the whole stem.
+      - A date prefix is taken from the first of up to three ancestor names whose first six
+        characters are digits; otherwise the current date is used (so a duration-only folder still
+        yields a finite window).
+      - A device suffix is taken from the remainder of that dated ancestor (or from an
+        alpha-starting ancestor) and appended as ``@{suffix}`` only when ``control`` has no
+        ``@device`` part, allowing type/model discovery from path layout:
+        ``{date}@{device}/_raw/vsz(...)``, ``{date}/{device}/_raw/vsz(...)``,
+        ``{device}/{date}/_raw/vsz(...)``.
+      - Unparseable folder info (e.g. ``vsz(range=full)``) raises :class:`NameError` inside
+        :func:`get_info_from_filename` and is ignored (empty range, zero duration, no probes).
     """
-    if not re.search(r"[=@\(]", dir_name):  # no additional info in folder
+    if not re.search(r"[=@\(]", parent.name):  # no additional info in folder
         return [], np.timedelta64(0), {}
     print("Extracting from folder name", end=" ")
 
     # Make folder match regex (?P<yy>\d\d)(?P<mm>\d\d)(?P<dd>\d\d)[_T](?P<HH>\d\d)(?P<MM>\d\d)
     # for func. that works with such file names
     fake_in_stem = (
-        dir_name.lstrip(".")
+        parent.name.lstrip(".")
         .removeprefix("vsz(")
         .removeprefix("vsz")
         .replace("txt", "", 1)
@@ -239,30 +277,73 @@ def parse_dir_name(dir_name: str) -> tuple[list, np.timedelta64, dict]:
     )
     ich_start_device = fake_in_stem.find("@")
     b_dir_have_device = ich_start_device != -1
-    b_dir_have_date = fake_in_stem[:6].isdigit()
+    b_dir_have_date = env.dld.parse_dated_dir_name(fake_in_stem, require_day=True) is not None
+
+    control = (
+        fake_in_stem[:ich_start_device].replace(",", "_").removesuffix("_") + fake_in_stem[ich_start_device:]
+        if b_dir_have_device
+        else fake_in_stem
+    )
+
+    # Up to three ancestor names may carry a date prefix and/or a device suffix.
+    ancestors = [parent.name, parent.parent.name]
     try:
-        time_range_0, probes_0 = get_info_from_filename(
-            "{}{}{}.vsz".format(  # Add date to folder name if not present to match regex fields next to date
-                "" if b_dir_have_date else np.datetime64("now").item().strftime("%y%m%d"),
-                (
-                    fake_in_stem[:ich_start_device].replace(",", "_").removesuffix("_")
-                    + fake_in_stem[ich_start_device:]
-                )
-                if b_dir_have_device
-                else fake_in_stem,
-                "",  # if b_dir_have_device else "@i0",
-            )
-        )
+        ancestors.append(parent.parent.parent.name)
+    except (AttributeError, IndexError, ValueError):
+        pass
+
+    dated_name = next(
+        (
+            name
+            for name in ancestors
+            if env.dld.parse_dated_dir_name(name, require_day=True) is not None
+            and "vsz" not in name.lower()
+        ),
+        None,
+    )
+    if b_dir_have_date:
+        date_prefix = ""
+    elif dated_name is not None:
+        date_prefix = dated_name[:6]
+    else:
+        date_prefix = np.datetime64("now").item().strftime("%y%m%d")
+
+    device_suffix = ""
+    if dated_name is not None:
+        remainder = dated_name[6:].lstrip("_@")
+        if remainder and remainder[0].isalpha():
+            device_suffix = remainder.split()[0].split(",")[0]
+    if not device_suffix:
+        for name in ancestors:
+            if name is dated_name or "vsz" in name.lower() or name == "_raw":
+                continue
+            token = name.split()[0].split(",")[0] if name else ""
+            if token and token[0].isalpha():
+                device_suffix = token
+                break
+
+    composed_parts = [date_prefix, control]
+    if not b_dir_have_device and device_suffix:
+        composed_parts.append(f"@{device_suffix}")
+    composed_parts.append(".vsz")
+
+    dt_0 = np.timedelta64(0)
+    try:
+        time_range_0, probes_0 = get_info_from_filename("".join(composed_parts))
     except NameError:  # e.g. 'vsz(range=full)': unparseable dir info is only a default => ignore it
         print(" (no parseable dir info — folder defaults ignored)")
         return [], np.timedelta64(0), {}
-    if not b_dir_have_device:
-        del probes_0["devices"]
-    if all(np.isfinite(time_range_0)):
+    if not (b_dir_have_device or (b_dir_have_device := bool(probes_0))):
+        try:
+            del probes_0["devices"]
+        except KeyError:
+            pass
+    if len(time_range_0) >= 2 and all(np.isfinite(time_range_0)):
         dt_0 = np.diff(time_range_0)[0]
         print(f" (duration: {dt_0.item()})")
-        if not b_dir_have_date:
+        if not (b_dir_have_date or (b_dir_have_date := bool(time_range_0[0]))):
             time_range_0 = []
     else:
         print()
+
     return time_range_0, dt_0, probes_0

@@ -88,7 +88,7 @@ The .vsz filename structure `{yymmdd_HHMM}@{device_ids}.vsz` enables automated d
 - veusz_load_hdf5_cmems - loads CMEMS oceanographic data from NetCDF files
 - veusz_load_csv_gmx500 - loads GMX 500 data from CSV files
 - veusz_load_csv_ecmwf - loads ECMWF data from CSV files
-- prepare_draw_tcm - prepares processed TCM data for visualization
+- vsz_draw_init_tcm (`prepare_draw_tcm`) - prepares processed TCM data for visualization; drawer-facing `DISPdevices_info` stores the already-extracted `cus.DISPdevice_info` dicts natively (`p, b, d, s, c, r, t, T`) via `build_disp_devices_info` (no raw-meta re-extraction, no array round-trip); `metadata.device_height_above_bottom` recovers `bd` where drawers need it
 - metadata.load_file_meta - loads device arrays from `info_devices.yaml`/`.json` (flat lists or nested station dicts collapsed to one list per device)
 - metadata.extract_devices_info - maps requested probe ids to labelled dicts via `_meta_array_to_dict`
 - metadata._meta_array_to_dict - converts a flat device array (up to 11 elements: `p, b, bd, s, lat, lon, time_st, time_en, burst_dt, bursts_t, comment`) to `p,b,d,s,c,r,t,T`; trailing comment and further extras are ignored, `?, -, "", ~` map to None
@@ -96,23 +96,23 @@ The .vsz filename structure `{yymmdd_HHMM}@{device_ids}.vsz` enables automated d
 - vsz_loader.get_fun_load_end_ext - determines the appropriate loading function based on device type and file extension
 - vsz_loader.exec_document - executes a Veusz-native ``~drawer@*.vsz`` document in loader globals
 - vsz_names.get_info_from_filename - parses stub name into time range, devices, decimation
-- vsz_names.parse_dir_name - parses defaults from the `vsz*` parent folder name
+- vsz_names.parse_parent - parses defaults from the `vsz*` parent folder name
 - vsz_names.add_months - adds months to a numpy datetime64 object
 - vsz_names.re_dt - name-syntax duration expression (shared with `tcm/vsz_gen` stub generation)
 - vsz_load.search_time_range_indexes - finds time range indexes for data slicing
 - vsz_func.filt.bool2ranges - converts boolean array to ranges ignoring short intervals between (single source; `vsz_load` copy removed)
 - vsz_loader.zone_to_seconds_offset - converts time zone string to seconds offset
-- vsz_draw_init_tcm.bins_from_proc_nc - `{prefix: bin_s}` from `{type}_bin{N}s` groups found in the processed file (default `use_bins` follows the file)
+- vsz_draw_init_tcm.bins_from_proc_nc - `{prefix: bin_s}` from `{type}_bin{N}s` groups found in the processed file (default `cfg.bins` follows the file)
 - vsz_ctx.veusz_bridge - captures Veusz builtins once (`vsz_ctx.Custom` writes Custom Definitions through it)
 
 ## `vsz_loader` Dependent Modules
 
-- vsz_drawer - visualization module for creating plots and graphs in Veusz (document layer — see contract §4)
-- vsz_drawer_cfg - configuration module for drawer parameters and settings (document layer)
+- vsz_drawer - visualization module for creating plots and graphs in Veusz (document layer — see contract §4; settings guide: contract §7)
+- vsz_drawer_cfg - configuration module for drawer parameters and settings (document layer — see contract §7: run order, `cfg.bins` pipeline, width scale, vector bins, tunables)
 - vsz_func - support **package** (`misc`, `dt`, `colors`, `num`, `filt`, `save`, `sea`); Veusz expressions keep `vf.*` names
 - vsz_load - loader **package** (`core`, `tcm`, `meteo`, `other`; was `vsz_add_data.py`)
 - vsz_ctx - the only injection point: `veusz_bridge()` + `Custom` + shared `NaT`
-- vsz_names - stub/folder name syntax (`get_info_from_filename`, `parse_dir_name`)
+- vsz_names - stub/folder name syntax (`get_info_from_filename`, `parse_parent`)
 
 ## Data Format Support
 
@@ -124,9 +124,9 @@ The system supports various data formats and loading mechanisms:
 
 ## Potential Issues and Areas for Improvement
 
-1. **Missing Error Handling**: Some functions may fail unexpectedly when data is missing or in unexpected formats. Better error handling and fallback mechanisms are needed. `vsz_names.parse_dir_name` already ignores unparseable folder defaults instead of crashing.
+1. **Missing Error Handling**: Some functions may fail unexpectedly when data is missing or in unexpected formats. Better error handling and fallback mechanisms are needed. `vsz_names.parse_parent` already ignores unparseable folder defaults instead of crashing.
 
-2. **Hardcoded Values**: `use_bins` default now follows the `{type}_bin{N}s` groups found in the processed file (`vsz_draw_init_tcm.bins_from_proc_nc`); drawer stylesheet repetitions remain a candidate for data-driven `Set` loops.
+2. **Hardcoded Values**: `cfg.bins` default now follows the `{type}_bin{N}s` groups found in the processed file (`vsz_draw_init_tcm.bins_from_proc_nc`); drawer stylesheet repetitions remain a candidate for data-driven `Set` loops.
 
 3. **Type Handling**: The system handles different device types (i, w, tr, ECMWF, CMEMS) with complex string manipulations that could be simplified with proper data structures.
 

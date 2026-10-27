@@ -9,9 +9,23 @@ import vsz_func as vf
 import numpy as np
 from dataclasses import replace
 
+import vsz_ctx as ctx
+
+globals().update(getattr(ctx, "VEUSZ_ENV", {}))
+try:
+    from vsz_ctx import cfg, ids, cus, stats, device_wind, probes, time_range
+except Exception:  # attributes are injected by vsz_loader before import
+    cfg = ids = cus = stats = device_wind = probes = time_range = None
+
 # Custom Definitions, global vars: colors, ... are defined in vsz_drawer_cfg (executed from loader)
 # Here we execute code for additional functions for drawing 2D and 3D plots (must be after vsz_drawer_cfg):
-exec_module_into_globals("vsz_drawer_2d", globals())
+import importlib
+
+_cfg_name = getattr(ctx, "drawer_cfg_module", None) or "vsz_drawer_cfg"
+_cfg_mod = importlib.import_module(_cfg_name)
+globals().update({k: getattr(_cfg_mod, k) for k in dir(_cfg_mod) if not k.startswith("__")})
+
+import vsz_drawer_2d
 
 
 def format_TickLabels(dt=None, next_fmt=0, zoom=0, st_fmt=None, compact=False):
@@ -79,9 +93,7 @@ def format_TickLabels(dt=None, next_fmt=0, zoom=0, st_fmt=None, compact=False):
         st_fmt = st_fmt0
 
     if zoom:
-        en_fmt = max(
-            min(en_fmt + zoom, 5), 1
-        )  # if zoom then en_fmt may deviate from mentioned table
+        en_fmt = max(min(en_fmt + zoom, 5), 1)  # if zoom then en_fmt may deviate from mentioned table
         # Not stop on months or on hours
         if ("m" in formats[en_fmt]) or "H" in formats[en_fmt]:
             en_fmt += 1
@@ -96,9 +108,7 @@ def format_TickLabels(dt=None, next_fmt=0, zoom=0, st_fmt=None, compact=False):
         if compact:
             if en_fmt >= 3:  # superscript time
                 formats[3] = "^{%VDH:"  # start
-                formats[en_fmt] = (
-                    f"{formats[en_fmt].replace(':', '')}}}"  # stop superscript
-                )
+                formats[en_fmt] = f"{formats[en_fmt].replace(':', '')}}}"  # stop superscript
             if st_fmt == 1:  # subscript months
                 formats[1], formats[2] = "%VDd", "_%VDb_"
     else:
@@ -147,7 +157,7 @@ def insert_with_curly_braces(pattern, words, n_curly_braces=1):
 
 def common_point_for_all(pids, n_curly_braces=1):
     """
-    Point name from `cus.DISPdevices_info` with depth+units,
+    Point name from `cus.DISPdevices_info` info dicts with depth+units,
     if it is common for all devices else empty string.
     Returns "" or string with words "point"/"sea depth" and "m" in `n_curly_braces` curly braces (ready
     to further formatting number of times  equal to `n_curly_braces`, for translation of these words)
@@ -158,12 +168,13 @@ def common_point_for_all(pids, n_curly_braces=1):
     - 1st point_text, stripped on first "_" if any points with "_" else as is.
 
     global used: `cus.DISPdevices_info` (equal to `DISPdevices_info` Custom Definition in Veusz): its
-    point and depth values for each of devices_graphs
+    extracted info dicts (``p`` point, ``b`` bottom, ...) for each of devices_graphs
     """
     # Find info at 1st good index (skip not existed in `devices_info` Wind id)
     for i_st, g in enumerate(pids):
         try:
-            out_p, out_b = cus.DISPdevices_info[pids[i_st][1:]][:2]  # point, depth
+            info = cus.DISPdevices_info[g[1:]]  # point, depth
+            out_p, out_b = info["p"], info["b"]
             break
         except KeyError:
             continue
@@ -171,10 +182,11 @@ def common_point_for_all(pids, n_curly_braces=1):
         return ""
     # Compare with info at next index
     i_st += 1
-    out_ = out_p.split("_", maxsplit=1)[0]
+    out_ = out_p.split("_", maxsplit=1)[0] if out_p else ""
     for g in pids[i_st:]:
         try:
-            next_p, next_b = cus.DISPdevices_info[g[1:]][:2]
+            next_info = cus.DISPdevices_info[g[1:]]  # point, depth
+            next_p, next_b = next_info["p"], next_info["b"]
             # print("common_point_for_all cycle:", next_p, next_b)
             # break
         except KeyError:
@@ -182,8 +194,7 @@ def common_point_for_all(pids, n_curly_braces=1):
         if out_b != next_b:
             return ""
         elif out_p != next_p:
-            next_ = next_p.split("_", maxsplit=1)[0]
-            if out_ != next_:
+            if out_ != (next_ := next_p.split("_", maxsplit=1)[0]):
                 return ""
             out = out_
     if out_b is None:
@@ -200,7 +211,7 @@ def common_point_for_all(pids, n_curly_braces=1):
             n_curly_braces=n_curly_braces,
         )
         # todo: make updatable using point and depth included in `DISPdevice_info` from `DISPdevices_info`
-        #  as `p` and `b`
+        #  as `p` and `d`
 
 
 def add_label_Title(
@@ -235,11 +246,7 @@ def add_label_Title(
     To("Title")
     label_texts_to_join = [f""" %{{{{vf.c1({s}.format_map(I))}}}}%""" for s in sentences]
     if WidthGrade > WidthGrades["VeryNarrow"]:
-        sep = (
-            r"\\"
-            if (WidthGrade == WidthGrades["Narrow"] and split_before_date)
-            else "\u2009"
-        )
+        sep = r"\\" if (WidthGrade == WidthGrades["Narrow"] and split_before_date) else "\u2009"
 
         # # '\u2009' is not supported date format symbol, so we split date: {2:%m-%d}\u2009{2:%H:%M}'
         # # also removing special formatting symbols: {}^_
@@ -283,8 +290,7 @@ def add_label_Title(
             ]
     sep = r"\\" if (WidthGrade != WidthGrades["VeryWide"]) else " "
     str_title = "".join(
-        label_texts_to_join
-        + ([rf""".{sep}%{{{{vf.c1({text_add}.format_map(I))}}}}%"""] if text_add else [])
+        label_texts_to_join + ([rf""".{sep}%{{{{vf.c1({text_add}.format_map(I))}}}}%"""] if text_add else [])
     )
     Set("label", str_title)
     label_Title_format(
@@ -317,10 +323,7 @@ def label_Title_format(
     )
     Set(
         "yPos",
-        [
-            (y_cm or (0.03 * cfg_plot.grid_bottomMargin))
-            / (cfg_plot.grid_bottomMargin + graphs_height_sum)
-        ],
+        [(y_cm or (0.03 * cfg_plot.grid_bottomMargin)) / (cfg_plot.grid_bottomMargin + graphs_height_sum)],
     )
     Set("alignHorz", "centre")
     Set("margin", "1pt")
@@ -329,9 +332,7 @@ def label_Title_format(
     Set("Background/transparency", 90)
 
 
-x_units_nl = (
-    WidthGrade == WidthGrades["Narrow"]
-)  # reducing date label width using fDisp_date_u(b_nl=True)
+x_units_nl = WidthGrade == WidthGrades["Narrow"]  # reducing date label width using fDisp_date_u(b_nl=True)
 force = False  # True
 
 
@@ -369,12 +370,8 @@ def label_xUnits_add(
     Set("label", "".join(["%{{"] + str_units_parts + ["}}%"]))
     # Set("hide", False)
     Set("Background/transparency", 100)
-    Set(
-        "xPos", 1 - 0.02 / (cfg_plot.graph_width + cfg_plot.grid_horMargins_sum)
-    )  # 0.259
-    Set(
-        "yPos", y_cm / (graphs_height_sum + cfg_plot.grid_bottomMargin)
-    )  # 0.01, 0.067, 0.11
+    Set("xPos", 1 - 0.02 / (cfg_plot.graph_width + cfg_plot.grid_horMargins_sum))  # 0.259
+    Set("yPos", y_cm / (graphs_height_sum + cfg_plot.grid_bottomMargin))  # 0.01, 0.067, 0.11
     Set("alignHorz", "right")
     Set("alignVert", "bottom")  # top
     To("..")
@@ -436,7 +433,7 @@ def scale_rows(
     - Velocity graphs are scaled by both scale_height values and scale_i_graphs factor
     - Other specified graphs use scale_height values directly (relative to graph_h_default)
     - Other unspecified graphs use common scaling to maintain proper layout proportions
-    - Graph IDs not present in `ids_order` are filtered out with warning
+    - Graph IDs not present in `ids.order` are filtered out with warning
     - When scale_height is empty, scale_height_common defaults to graph_h_default
 
     Globals
@@ -447,7 +444,7 @@ def scale_rows(
         Maximum absolute velocity value for scaling calculations
     v_to_graph_h : float
         Velocity to height scaling factor
-    ids_order : list
+    ids.order : list
         Ordered list of all graph identifiers that must be displayed
     """
 
@@ -456,12 +453,10 @@ def scale_rows(
         scale_i_graphs = axis_max["Vabs"] / v_to_graph_h
 
     # Calculate total height that is not dependent on scale_height modifications
-    graphs_height_sum = graph_h_default * (
-        (n_graphs - n_graphs_w) * scale_i_graphs + n_graphs_w
-    )
+    graphs_height_sum = graph_h_default * ((n_graphs - n_graphs_w) * scale_i_graphs + n_graphs_w)
 
-    # Filter out graph IDs that are not defined in ids_order
-    not_defined = set(scale_height.keys()).difference(ids_order)
+    # Filter out graph IDs that are not defined in ids.order
+    not_defined = set(scale_height.keys()).difference(ids.order)
     if not_defined:
         warning(f"Not defined graphs for scaling: {not_defined}!!! -> Ignoring")
         scale_height = {k: v for k, v in scale_height.items() if k not in not_defined}
@@ -486,9 +481,7 @@ def scale_rows(
     else:
         # When no pressure/wavegauge graphs, count specified non-pressure/wavegauge graphs
         # to maintain same proportion between non-pressure/wavegauge graphs as on combined graph
-        n_graphs_fixed = -len(
-            [1 for pid in scale_height if pid.startswith(("_p", "_w", "_W"))]
-        )
+        n_graphs_fixed = -len([1 for pid in scale_height if pid.startswith(("_p", "_w", "_W"))])
 
     # Calculate the sum of specified heights from scale_height
     sum_height_i = sum(scale_height.values())
@@ -509,11 +502,7 @@ def scale_rows(
     # Remove pressure/wavegauge graphs from scale_height when n_graphs_w is 0
     # (these were only kept for proportion calculation)
     if not n_graphs_w:
-        scale_height = {
-            g: coef
-            for g, coef in scale_height.items()
-            if not g.startswith(("_p", "_w", "_W"))
-        }
+        scale_height = {g: coef for g, coef in scale_height.items() if not g.startswith(("_p", "_w", "_W"))}
 
     print(
         f"Scaling heights: {scale_height}, other: {scale_height_common:g}",
@@ -530,16 +519,12 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
     pg_vectors(['_i03','_i10','_i33','_i09','_i28'])
     """
     # extract inclinometers
-    graphs = [
-        pid for pid in ids_order if pid.startswith("_i")
-    ]  # or same condition: if pid in ids_i
+    graphs = [pid for pid in ids.order if pid.startswith("_i")]  # or same condition: if pid in ids.i
     n_graphs = len(graphs) + bool(device_wind)
     if not n_graphs:
         return
 
-    scale_height = {
-        pid: scale for pid, scale in scale_height.items() if pid.startswith("_i")
-    }
+    scale_height = {pid: scale for pid, scale in scale_height.items() if pid.startswith("_i")}
     pg_name = "_vectors"
     print(f"Page {pg_name}", end=": ")
     graphs_height_sum, scale_height, scale_height_common = scale_rows(
@@ -548,9 +533,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
         n_graphs=n_graphs,
         n_graphs_w=bool(device_wind),
     )  # will scale Wind height same as P  #  0.6 *
-    cus.Disp_vectors_scale_height = {
-        g: scale_height.get(g, scale_height_common) for g in graphs
-    }
+    cus.Disp_vectors_scale_height = {g: scale_height.get(g, scale_height_common) for g in graphs}
 
     grid_leftMargin = 1.2
 
@@ -572,9 +555,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
 
     t = common_point_for_all(graphs)
     _, __ = ('vf.pl(f"', '")') if len(graphs) > 1 else ('f"', '"')
-    sentences = ([f'"{t}. "'] if t else []) + [
-        _ + "{{current velocity}} {{by {info_incl['device']}}}" + __
-    ]
+    sentences = ([f'"{t}. "'] if t else []) + [_ + "{{current velocity}} {{by {info_incl['device']}}}" + __]
     split_before_date = (
         not device_wind and WidthGrade < WidthGrades["Wide"]
     )  # can't split if have extra wind row
@@ -583,9 +564,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
         split_before_date=split_before_date,
         text2='''f"{{{info_wind['nature']}}} {{by}} {{{info_wind['device']}}}"'''
         if device_wind
-        else (
-            "" if any(r"\\" in s for s in sentences) or split_before_date else r"'\\'"
-        ),
+        else ("" if any(r"\\" in s for s in sentences) or split_before_date else r"'\\'"),
         # lift text if no \\ at all
         cfg_plot=cfg_plot,
         graphs_height_sum=graphs_height_sum,
@@ -597,9 +576,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
     To("grid1")
     Set("rows", 3)
     Set("leftMargin", f"{grid_leftMargin:g}cm")
-    Set(
-        "rightMargin", f"{cfg_plot.grid_horMargins_sum - grid_leftMargin:g}cm"
-    )  # old: "0.5pt"
+    Set("rightMargin", f"{cfg_plot.grid_horMargins_sum - grid_leftMargin:g}cm")  # old: "0.5pt"
     Set("topMargin", "0.5pt")
     Set("bottomMargin", "1.7cm")
     Set("internalMargin", "0pt")
@@ -676,9 +653,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
         is_wind = dev == "wind"
         prefix = "WIND" if is_wind else "DISP"
         disp_split_leg = True
-        if (
-            disp_split_leg and device_wind
-        ):  # need label "Current" only if have Wind also
+        if disp_split_leg and device_wind:  # need label "Current" only if have Wind also
             # Separated {dev} vector legend title
             Add("label", name=f"Leg_{dev}_title", autoadd=False)
             To(f"Leg_{dev}_title")
@@ -799,13 +774,19 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
     for ii, pid in enumerate(vf.xy_or_y(["_Wind"], graphs, use_x_if=device_wind)):
         is_wind = pid == "_Wind"
         # cum_k_scale += k_scale
-        cum_k_scale_vsz = f"DISP_vecY0_distribute*{n}" if (n:=vf.xy_sel(
-            "1",
-            f"sum(list(Disp_vectors_scale_height.values())[:{ii}])",
-            use_x_if=device_wind,
-            use_y_if=ii > 0,
-            f_xy="({} + {})".format
-        )) else "0"
+        cum_k_scale_vsz = (
+            f"DISP_vecY0_distribute*{n}"
+            if (
+                n := vf.xy_sel(
+                    "1",
+                    f"sum(list(Disp_vectors_scale_height.values())[:{ii}])",
+                    use_x_if=device_wind,
+                    use_y_if=ii > 0,
+                    f_xy="({} + {})".format,
+                )
+            )
+            else "0"
+        )
         # print("cum_k_scale =", cum_k_scale)
         if not is_wind:
             Add("label", name=f"l_device{pid}", autoadd=False)
@@ -829,7 +810,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
             To("..")
 
         if False:
-            t0sfx = "" if use_bins[bin0name] else pid
+            t0sfx = "" if cfg.bins[cfg.bin0name] else pid
             Add("line", name=f"vectors_2s{pid}", autoadd=False)
             To(f"vectors_2s{pid}")
             Set("arrowright", "arrownarrow")
@@ -838,7 +819,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
             Set("hide", True)
             Set(
                 "xPos",
-                f"vf.dt64s2vsz({t_name}{t0sfx}{'' if b_one_table else pid}[sl_(iu{pid})]{t_mul}) "
+                f"vf.dt64s2vsz({cfg.t_name}{t0sfx}{'' if cfg.b_one_table else pid}[sl_(iu{pid})]{cfg.t_mul}) "
                 "+ USE_timeShift_s",
             )
             Set(
@@ -858,14 +839,15 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
             To("..")
 
         # Vector display parameters for mean_lite, mean and background (top to bottom z-order)
-        bin_main = list(use_bins)[-1]  # 'bin2_'
+        # (bin_main_vec, bin_lite) are picked in vsz_drawer_cfg from cfg.bins by graph width scale
+        bin_main = bin_main_vec
 
         # b_lite_in_fg = is_wind or (len(bin_lite) == len(bin_main) and bin_lite >= bin_main)
         bin_bg_wind = ""
         shift = round(
             min(
                 disp_dtime_range_s / (cfg_plot.graph_width * 100),
-                (wind_bin_average_s if is_wind else use_bins[bin_main]) / 2,
+                (wind_bin_average_s if is_wind else cfg.bins[bin_main]) / 2,
             )
         )
         disp_vec_all = {  # :
@@ -877,9 +859,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
             ),
             "arrow": ("none", "arrownarrow", "none"),
             "shift": ([f" + {shift}"] * 2 + [""]),
-            "color": ("cyan", "blue", "yellow")
-            if is_wind
-            else ("red", "black", "#ff7850"),
+            "color": ("cyan", "blue", "yellow") if is_wind else ("red", "black", "#ff7850"),
             "transp": (30, 0, 0),
             "width": ("0.3pt", "0.7pt", "0.3pt"),
         }
@@ -889,7 +869,7 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
             disp_vec = namedtuple("disp_vec", disp_vec_all.keys())(
                 *[v[z_order] for v in disp_vec_all.values()]
             )
-            pid_for_time = "" if use_bins[disp_vec.bin] > 0 and b_one_table else pid
+            pid_for_time = "" if cfg.bins.get(disp_vec.bin, 0) > 0 and cfg.b_one_table else pid
             Add("line", name=f"vectors{pid}{disp_vec.suffix}", autoadd=False)
             To(f"vectors{pid}{disp_vec.suffix}")
             print(
@@ -928,11 +908,11 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
             else:
                 Set(
                     "xPos",
-                    f"vf.dt64s2vsz({t_name}{pid_for_time}[sl_(*iu{pid})]{t_mul}) + "
+                    f"vf.dt64s2vsz({cfg.t_name}{pid_for_time}[sl_(*iu{pid})]{cfg.t_mul}) + "
                     f"USE_timeShift_s{disp_vec.shift}",
                 )
-                Set("length", f"absolute(u{fpix(pid)} + v{fpix(pid)})*DISPscale_page_vectors")
-                Set("angle", f"degrees(arctan2(u{fpix(pid)}, v{fpix(pid)})) - 90")
+                Set("length", f"absolute(u{cfg.fpix(pid)} + v{cfg.fpix(pid)})*DISPscale_page_vectors")
+                Set("angle", f"degrees(arctan2(u{cfg.fpix(pid)}, v{cfg.fpix(pid)})) - 90")
             Set("yAxis", "y[0,1]")
             Set("Line/color", disp_vec.color)
             Set("Line/width", disp_vec.width)
@@ -1072,8 +1052,7 @@ def get_y_lims_default(ax_max, param, b_wind):
                     * (
                         axis_max.get(
                             "VabsWind",
-                            axis_max.get("Vabs", v_to_graph_h)
-                            / cus.Wind_to_current_coef,
+                            axis_max.get("Vabs", v_to_graph_h) / cus.Wind_to_current_coef,
                         )
                         if b_wind
                         else axis_max.get("Vabs", v_to_graph_h)
@@ -1129,16 +1108,12 @@ def pg_1d(
     b_wide_labels = False  # | True
     # | WidthGrade > WidthGrades["VeryNarrow"] and param != 'Vdir'  # len(graphs) > 5
 
-    leg_cols_setting = {
-        "columns": 3
-    }  # good to align bin interval keys on multiparameter grahphs
+    leg_cols_setting = {"columns": 3}  # good to align bin interval keys on multiparameter grahphs
     if b_wide_labels:
         replacing_wide_labels = ".replace(r'\\\\', '. ')"
     elif WidthGrade <= WidthGrades["Narrow"]:
         leg_cols_setting = {}
-    replacing_wide_labels = (
-        ".replace(':\u2009', r'\\\\').replace(',', r',\\\\')" if param == "Vdir" else ""
-    )
+    replacing_wide_labels = ".replace(':\u2009', r'\\\\').replace(',', r',\\\\')" if param == "Vdir" else ""
 
     # Set device info labels to left of y axis (because we have short label text?)
     label_left_to_ax = bool(common_point_for_all(graphs))
@@ -1174,17 +1149,13 @@ def pg_1d(
     grid_bottom = 0.8 if zoom else cfg_plot.grid_bottomMargin  # cm
     graphs_height_sum, scale_height, scale_height_common = scale_rows(
         scale_height if (param[0] in "uvV" and param != "Vdir") else {},
-        scale_i_graphs=axis_max["Vabs"] / v_to_graph_h
-        if (param[0] in "uvV" and param != "Vdir")
-        else 1,
+        scale_i_graphs=axis_max["Vabs"] / v_to_graph_h if (param[0] in "uvV" and param != "Vdir") else 1,
         n_graphs=len(graphs),
         n_graphs_w=n_graphs_w,
     )
     if scale_height:
         scale_heights = [
-            scale_height.get(
-                g, 1 if g.startswith(("_p", "_w", "_W")) else scale_height_common
-            )
+            scale_height.get(g, 1 if g.startswith(("_p", "_w", "_W")) else scale_height_common)
             for g in graphs
         ]
     else:
@@ -1194,7 +1165,7 @@ def pg_1d(
     if WidthGrade == WidthGrades["VeryNarrow"] and not zoom:
         i_show_legend = {}
     elif i_show_legend is None:
-        # Settings to put legend on 1st found graph in each of ids_i, cus.USE_bursts, ids_w graphs.
+        # Settings to put legend on 1st found graph in each of ids.i, cus.USE_bursts, ids.w graphs.
 
         # If graph is small then put lower by multiplying on coefficient:
         # to top need add legend header + rows heights  # [1, 0.92, 0.85, 0.79]
@@ -1203,11 +1174,9 @@ def pg_1d(
         i_show_legend = dict(
             pid_sel
             for ids_check, vertManual in zip(  # legend bottom edge for normal incl, burst-mode and wavegages
-                (ids_i, cus.USE_bursts, ids_w),
+                (ids.i, cus.USE_bursts, ids.w),
                 (
-                    0.2 / scale_heights[0]
-                    if ids_i
-                    else 0,  # for legend of 1st used i-graph
+                    0.2 / scale_heights[0] if ids.i else 0,  # for legend of 1st used i-graph
                     0.5,
                     -0.02,
                 ),  # (-1.8, 0.5, 0.75): value < 1 will begin move legend below current graph
@@ -1242,9 +1211,7 @@ def pg_1d(
         cur_graph_width = cfg_plot.graph_width
         Set("width", f"{cur_graph_width + cfg_plot.grid_horMargins_sum:g}cm")
 
-        str_units_y_cm = (
-            1.8 if WidthGrade == WidthGrades["Narrow"] and not x_units_nl else 0.3995
-        )  # 0.4509
+        str_units_y_cm = 1.8 if WidthGrade == WidthGrades["Narrow"] and not x_units_nl else 0.3995  # 0.4509
         str_units_added = label_xUnits_add(
             f"/{pg_name}/grid1/{x_name}",
             graphs_height_sum,
@@ -1268,7 +1235,7 @@ def pg_1d(
                     "{{by {info_incl['device']}}}",
                     (
                         ''' {LANG({'default': 'with pressure sensor', 'ru': 'c датчиком давления'})} "'''
-                        if ids_p
+                        if ids.p
                         else ""
                     ),
                     __,
@@ -1286,7 +1253,7 @@ def pg_1d(
                     "text2": '''f"{info_pres['measure']} {{by_}} {info_pres['device']}"''',
                     "param2_trange": "time_span_w",
                 }
-                if param == "Vabs" and len(ids_w) > len(ids_p)
+                if param == "Vabs" and len(ids.w) > len(ids.p)
                 else {}
             ),
             text_add=(
@@ -1294,9 +1261,7 @@ def pg_1d(
                 if "_Wind" in graphs
                 else ""
             ),
-            y_cm=None
-            if any(r"\\" in s for s in sentences) or split_before_date
-            else str_units_y_cm,
+            y_cm=None if any(r"\\" in s for s in sentences) or split_before_date else str_units_y_cm,
             # lift text to the Units level if no \\ at all,
         )
         if info_wind_show != "''":
@@ -1305,7 +1270,7 @@ def pg_1d(
             Set("label", r"\bold{%{{info_wind['show']}}%}")
             Set("hide", False)
             Set("xPos", [0.075])  # 0.756
-            Set("yPos", [0.55])  # 0.99
+            Set("yPos", [0.99])  # 0.55
             Set("positioning", "relative")
             Set("xAxis", "xL")
             Set("yAxis", "yL")
@@ -1344,9 +1309,7 @@ def pg_1d(
             "yPos",
             f'1 - float64(SETTING(f"/{pg_name}/grid1/{graph_name}/blank_between/height")) / 2',
         )
-        Set(
-            "width", [round(0.011 * cfg_plot.graph_width_standard / cur_graph_width, 5)]
-        )  # 0.00057
+        Set("width", [round(0.011 * cfg_plot.graph_width_standard / cur_graph_width, 5)])  # 0.00057
         Set("height", [round(0.02 * (scale_height_common or 1) / scaling, 5)])
         Set("positioning", "relative")
         # "axes"
@@ -1367,9 +1330,7 @@ def pg_1d(
         bad_width = range / ticks
         decimals = np.ceil(np.log10(bad_width) - 1)
         div = 10**decimals
-        return round(
-            ceil(bad_width / div) * div, int(-decimals)
-        )  # prevent round-off errors
+        return round(ceil(bad_width / div) * div, int(-decimals))  # prevent round-off errors
 
     def tick_width(range, target_steps):
         temp_step = range / target_steps
@@ -1387,9 +1348,7 @@ def pg_1d(
             mag_msd = int(mag_msd + 0.5)
         return mag_msd * mag_pow
 
-    def add_axis_y(
-        scale_y: float, ax_max=None, param: str = param, axis_name=None, axis_label=None
-    ):
+    def add_axis_y(scale_y: float, ax_max=None, param: str = param, axis_name=None, axis_label=None):
         """
         Adjust axis limits, set axis label
 
@@ -1424,9 +1383,7 @@ def pg_1d(
                     "label",
                     ",\\\\".join(
                         [
-                            "P-❬P❭"
-                            if zoom or n_graphs_w > 1
-                            else "P-❬P❭\\\\\\color{magenta}{P_{a}-❬P_{a}❭}",
+                            "P-❬P❭" if zoom or n_graphs_w > 1 else "P-❬P❭\\\\\\color{magenta}{P_{a}-❬P_{a}❭}",
                             "%{{info_pres['units']}}%",
                         ]
                     ),
@@ -1436,9 +1393,7 @@ def pg_1d(
                 units = (
                     (
                         ",{}%{{{{{}['units']}}}}% ".format(
-                            "\u2009"
-                            if len(param) < 5
-                            else r"\\",  # new line for long param.
+                            "\u2009" if len(param) < 5 else r"\\",  # new line for long param.
                             "info_wind" if b_wind else "info_incl",
                         )
                     )
@@ -1478,18 +1433,14 @@ def pg_1d(
 
                 # Min (from which with major_step we can cross 0)
                 _ = major_step * (ax_min * (scale_y or 1) // major_step)
-                ticks = np.around(
-                    np.arange(_, ax_max * (scale_y or 1) + major_step, major_step), 3
-                )
+                ticks = np.around(np.arange(_, ax_max * (scale_y or 1) + major_step, major_step), 3)
                 Set("MajorTicks/manualTicks", ticks.tolist())
 
                 n_ticks *= 2  # initial number of minor ticks
                 while True:
                     minor_step = tick_width(ax_max, n_ticks)
                     rem = major_step % minor_step
-                    if (
-                        rem < 1e-6 or abs(rem - minor_step) < 1e-6
-                    ):  # second because of round-off errors
+                    if rem < 1e-6 or abs(rem - minor_step) < 1e-6:  # second because of round-off errors
                         break
                     n_ticks = n_ticks + 1
                 # Min (from which with minor_step we can cross 0)
@@ -1524,46 +1475,39 @@ def pg_1d(
     params = param.split(";")
     clr_param_bins = {  # for use with Current/Wind as `clr_param_bins[bin if pid != "_Wind" else pid]`
         "": (("yellow", "cyan") if b_dense and not zoom else ("red", "#0088ff"))
-        if "bin2_" in use_bins
+        if "bin2_" in cfg.bins
         else ("red", "blue"),  # |("black", "red"),
         "bin2_": (
             ("#990000", "black" if len(params) == 1 else "#000099")
-            if "" in use_bins
+            if "" in cfg.bins
             else ("#ffaa00", "#00aaff")  # ?
         ),
         "_Wind": ("black", "blue"),
     }
-    clr_param_light_darker_dots = (
-        ["red"] if len(params) == 1 else ["#ff7777", "#77ff77"]
-    )
+    clr_param_light_darker_dots = ["red"] if len(params) == 1 else ["#ff7777", "#77ff77"]
     # Cycle adding graphs
     #####################
     dt1d = 3600 * 24 * 30  # 1D
     # param_w = param ?
     keys_shown = set()
     for ii, (pid, scaling) in enumerate(zip(graphs, scale_heights)):
-
         # binB - packet start interval
         binB = "binB"
         # binAB - intermediate average interval
         if pid.startswith(("_p", "_w", "_P")):
             # Pressure probe => display ``P`` instead of water velocity parameters
             binAB = (
-                "bin_"
-                if zoom or pid.lower().startswith("_p")
-                else f"{list(use_bins_w)[-1]}"
+                "bin_" if zoom or pid.lower().startswith("_p") else f"{list(cfg.bins_w)[-1]}"
             )  # no binB defined for wave gauges so use max bin
             binAB_color = "black"
-            binB = bin_burst_name[:-1]  # bin2
+            binB = cfg.bin_burst_name[:-1]  # bin2
             if pid.startswith("_w"):
                 w_opt = "_w"
                 pid_for_time = pid
             else:
                 w_opt = ""
-                pid_for_time = ids_ip[ids_p.index(pid)] if pid != "_P" else ""
-            params_cur = (
-                ["P" if p == "Vabs" else p for p in params] if n_graphs_w else params
-            )
+                pid_for_time = ids.ip[ids.p.index(pid)] if pid != "_P" else ""
+            params_cur = ["P" if p == "Vabs" else p for p in params] if n_graphs_w else params
             #  param_w  # ?  changed at bottom to 'P' if param was 'Vabs'
             graph_name = params_cur[0]
         else:
@@ -1590,7 +1534,7 @@ def pg_1d(
         )
         print(graph_name, end=",")
 
-        t0sfx = w_opt if b_one_table and use_bins[bin0name] else pid_for_time
+        t0sfx = w_opt if cfg.b_one_table and cfg.bins[cfg.bin0name] else pid_for_time
 
         Add("graph", name=graph_name, autoadd=False)
         To(graph_name)
@@ -1603,9 +1547,7 @@ def pg_1d(
                     for p, clr in zip(
                         params_cur,
                         clr_param_bins[
-                            ("bin2_" if "bin2_" in use_bins else "")
-                            if pid != "_Wind"
-                            else "_Wind"
+                            ("bin2_" if "bin2_" in cfg.bins else "") if pid != "_Wind" else "_Wind"
                         ],
                     )
                 ]
@@ -1664,15 +1606,22 @@ def pg_1d(
 
         if pid in i_show_legend:
             leg_len_single = 4  # cm
-            for leg_len_added, (sfx_max, title, exclude) in enumerate([
-                ("", "%{{vf.c1(I['averaging bin'])}}%", f"Vabsbin_max{pid}"),
-                (
-                    "max",
-                    "%{{vf.c1(vf.str_dt(DATA('dt'), LANG({'default': 'en', 'ru': 'ru'})) + "
-                    '" {data} {max} {per} {bin}".format_map(I))}}%',
-                    f"Vabsbin2{pid}, <❬|V|❭D>bin2, Vabsbin{pid}, Vabs{pid}",
-                ),
-            ]):
+            for leg_len_added, (sfx_max, title, exclude) in enumerate(
+                [("", "%{{vf.c1(I['averaging bin'])}}%", f"Vabsbin_max{pid}")]  # 1. Bin averaging legend
+                + (
+                    [
+                        (
+                            "max",
+                            '%{{vf.c1(f"{{data max}} {{across all}} '
+                            "{vf.str_dt(DATA('dt'), LANG({'default': 'en', 'ru': 'ru'}))} "
+                            '{{bin ам}} {{over}}".format_map(I))}}%',
+                            f"Vabsbin2{pid}, <❬|V|❭D>bin2, Vabsbin{pid}, Vabs{pid}",
+                        )
+                    ]
+                    if param == "Vabs"
+                    else []
+                )
+            ):
                 # leg_max
                 Add(
                     "key",
@@ -1680,7 +1629,7 @@ def pg_1d(
                     autoadd=False,
                 )
                 To(_)
-                if len(use_bins) == 1:
+                if len(cfg.bins) == 1:
                     Set("hide", True)
                 if "title" not in keys_shown:
                     Set("title", title)
@@ -1719,11 +1668,7 @@ def pg_1d(
             Set("MajorTicks/hide", True)
             Set("MinorTicks/hide", True)
             To("..")
-        if (
-            zoom
-            and pid in cus.USE_bursts
-            and "bursts_stretched_comment" not in keys_shown
-        ):
+        if zoom and pid in cus.USE_bursts and "bursts_stretched_comment" not in keys_shown:
             keys_shown.add("bursts_stretched_comment")
             Add("label", name="l_comment", autoadd=False)
             To("l_comment")
@@ -1750,7 +1695,7 @@ def pg_1d(
             :param bin: bin with "_" suffix or ""
             :param axis_name: yAxis Veusz parameter name. If None (default) then sets to ``f'y{param}'``
             """
-            param_expr_dict = get_param_expr_dict(bin=bin, suffix=fpix(pid))
+            param_expr_dict = get_param_expr_dict(bin=bin, suffix=cfg.fpix(pid))
             # Clip binned parameters and express in defined terms (if needed)
             if bin and param[1:4] in ("abs", "dir"):  # already clipped
                 y_data = (
@@ -1760,7 +1705,7 @@ def pg_1d(
                 )
             else:
                 if param in ("P", "Temp"):
-                    y_data = f"{bin}{param}{fpix(pid)}"
+                    y_data = f"{bin}{param}{cfg.fpix(pid)}"
                 else:
                     y_data = param_expr_dict[
                         param
@@ -1778,13 +1723,13 @@ def pg_1d(
                         f"{bin}t0st{pid_for_time}"
                         if bin
                         else (
-                            f"vf.dt64s2vsz({t_name}{t0sfx}[sl_(*iu{pid_for_time})]{only_finite}{t_mul}) + "
+                            f"vf.dt64s2vsz({cfg.t_name}{t0sfx}[sl_(*iu{pid_for_time})]{only_finite}{cfg.t_mul}) + "
                             "USE_timeShift_s"
                         )
                     )
                     + ")"  # argument
                 )
-                if (not bin or (use_bins.get(bin, 0) < use_bins[bin_burst_name]))
+                if (not bin or (cfg.bins.get(bin, 0) < cfg.bins[cfg.bin_burst_name]))
                 and pid != "_Wind"  # Simpler expression for condition above for Wind:
                 else f"{bin}{'t0st' if bin else 'time'}{pid_for_time}{only_finite}{half_bin_add}"
             )
@@ -1816,7 +1761,7 @@ def pg_1d(
                         #             t0sfx,
                         #             "')[1:3])*1E-9"
                         #         ]) + [", 'M8[s]').item))[1:]}}%"]
-                        # ) if use_bins.get(bin, None) != 0 else
+                        # ) if cfg.bins.get(bin, None) != 0 else
                         [
                             "%{{vf.str_dt(DATA('",
                             bin[:-1] or "dt",
@@ -1825,7 +1770,6 @@ def pg_1d(
                         ]
                     ),
                 )
-
 
         if params_cur[0] == "P":
             Add("label", name="l_mean_P", autoadd=False)
@@ -1855,13 +1799,11 @@ def pg_1d(
             To("..")
         else:
             # Parameter averaged by bin2
-            if "bin2_" in use_bins:
+            if "bin2_" in cfg.bins:
                 if not zoom:
                     for p, p_clr in zip(
                         params_cur,
-                        clr_param_bins["bin2_" if pid != "_Wind" else pid][
-                            -len(params_cur) :
-                        ],
+                        clr_param_bins["bin2_" if pid != "_Wind" else pid][-len(params_cur) :],
                     ):
                         add_xy(p, "bin2_", axis_name=y_axis_name)
                         # Add('xy', name=f'<{disp_param[param]}>bin2', autoadd=False)
@@ -1895,12 +1837,13 @@ def pg_1d(
                         Set("PlotLine/style", "dotted-fine")
                     To("..")
 
-        bin0name_cur = list(use_bins_w)[0] if pid.startswith("_w") else bin0name  # if main_param == 'P'
-
+        cfg.bin0name_cur = (
+            list(cfg.bins_w)[0] if pid.startswith("_w") else cfg.bin0name
+        )  # if main_param == 'P'
 
         # Parameter averaged by binAB
         for i, (p, p_clr) in enumerate(zip(params_cur, (binAB_color, "#ff44ff"))):
-            if binAB in use_bins and binAB != bin0name_cur:
+            if binAB in cfg.bins and binAB != cfg.bin0name_cur:
                 add_xy(p, binAB, axis_name=y_axis_name)
                 Set("PlotLine/color", p_clr)
                 Set("MarkerLine/hide", False)
@@ -1940,18 +1883,16 @@ def pg_1d(
                 To("..")
 
         # Parameter averaged by dt
-        if bin0name_cur == "":  # minimum bin is needed
+        if cfg.bin0name_cur is not None:  # draw the finest available bin ("": only for ≤5 s data)
             for p, p_clr, p_clr_dot in zip(
                 params_cur,
-                clr_param_bins[bin0name_cur if pid != "_Wind" else pid]
+                clr_param_bins.get(cfg.bin0name_cur if pid != "_Wind" else pid, clr_param_bins[""])
                 if len(params) > 1
                 else ["yellow"],
                 clr_param_light_darker_dots,
             ):
-                add_xy(p, bin0name_cur, axis_name=y_axis_name)
-                Set(
-                    "marker", "none" if len(params) > 1 else "linehorz"
-                )  # marker can make all lines black
+                add_xy(p, cfg.bin0name_cur, axis_name=y_axis_name)
+                Set("marker", "none" if len(params) > 1 else "linehorz")  # marker can make all lines black
                 Set("markerSize", "0.01pt" if zoom else "0.1pt")
                 Set("MarkerLine/color", "red")  # "color", "darkred", "#ffaa00"
                 # Add transparency if dencity of points higher than 1/pixel:
@@ -1967,9 +1908,7 @@ def pg_1d(
                     transparency = int(value) if value > 0 else 0
                     Set("PlotLine/color", "red" if p_clr == "yellow" else p_clr)
                     Set("PlotLine/width", "0.25pt")
-                    Set(
-                        "PlotLine/transparency", transparency
-                    )  # int(0.8 * transparency)
+                    Set("PlotLine/transparency", transparency)  # int(0.8 * transparency)
                     Set("MarkerLine/width", "0.25pt")
                     Set("MarkerLine/transparency", int(0.5 * transparency))
                 else:
@@ -1980,9 +1919,9 @@ def pg_1d(
                         / (disp_dtime_range_s + 20000)
                         * min(cfg_plot.graph_width_standard / cur_graph_width, 1)
                     )  # 0.1 px line of transparency 99% is invisible so make its max transparency 30%
-                    transparency = (int(value) if value > 0 else 0)
+                    transparency = int(value) if value > 0 else 0
 
-                    # - int(1/(5/30 if pid in cus.USE_bursts else 15/60 if pid in ids_w else 1))
+                    # - int(1/(5/30 if pid in cus.USE_bursts else 15/60 if pid in ids.w else 1))
                     # theoretic: 5/30, 15/60 # practic: 50/90
                     Set("PlotLine/color", p_clr)  # and pid not in cus.USE_bursts
                     Set("PlotLine/width", f"{0.1 if b_dense else 0.5}pt")  # 0.05
@@ -2002,7 +1941,6 @@ def pg_1d(
                 Set("MarkerLine/hide", False)
                 To("..")
 
-
         # Peak envilope line(s)
         if binAB:
             for lim in ("min", "max") if param in "uv" else ("max",) if param == "Vabs" else ():
@@ -2021,8 +1959,8 @@ def pg_1d(
                 Set(
                     "yData",
                     (
-                        f"maximum.reduceat(absolute(u[iprobe.{pid}, sl_(iu{pid})] + "
-                        f"1j*v[iprobe.{pid}, sl_(iu{pid})]), int32(bin_t0i{pid})[:-1])"
+                        f"maximum.reduceat(nan_to_num(absolute(u[iprobe.{pid}, sl_(iu{pid})] + "
+                        f"1j*v[iprobe.{pid}, sl_(iu{pid})])), int32(bin_t0i{pid})[:-1])"
                         if param == "Vabs"
                         else f"bin_{param}_{lim}{pid}"
                     ),
@@ -2039,7 +1977,6 @@ def pg_1d(
                 Set("MarkerLine/hide", False)
                 To("..")
 
-
         if param == "Vdir":
             Add("xy", name="autorange", autoadd=False)
             To("autorange")
@@ -2052,14 +1989,14 @@ def pg_1d(
             Set("MarkerFill/hide", True)
             To("..")
 
-        if zoom and pid in (cus.USE_bursts | set(ids_w)):
+        if zoom and pid in (cus.USE_bursts | set(ids.w)):
             Add("bar", name="packet_start", autoadd=False)
             To("packet_start")
             Set("lengths", (f"disp_ones_burst_st{pid}",))
             Set("posn", f"{binB}_t0st{pid}")
             Set("mode", "stacked")
 
-            if ids_w and pid == ids_w[-1]:  # or 'packet start' not in keys_shown
+            if ids.w and pid == ids.w[-1]:  # or 'packet start' not in keys_shown
                 # if pid in i_show_legend:
                 # keys_shown.add('packet start')
                 Set("keys", ("packet start",))
@@ -2072,7 +2009,7 @@ def pg_1d(
             # hide if interval ~< 0.1cm:
             Set(
                 "hide",
-                cur_graph_width / (dtime_range_s / use_bins.get("binB_", 1e15)) < 0.1,
+                cur_graph_width / (dtime_range_s / cfg.bins.get("binB_", 1e15)) < 0.1,
             )
             To("..")
 
@@ -2163,9 +2100,7 @@ def pg_1d(
             Set("match", "x")
             Set("Label/position", "at-maximum")
             Set("GridLines/hide", True)
-            Set(
-                "otherPosition", -0.028 / scaling
-            )  # -len(graphs)/1005 <-> -0.05, 17 <-> -0.2
+            Set("otherPosition", -0.028 / scaling)  # -len(graphs)/1005 <-> -0.05, 17 <-> -0.2
             if str_units_added:
                 # Transparent word of length equal to xUnits 1st string to remove tick labels under
                 Set(
@@ -2279,9 +2214,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
     n_graphs = len(graphs)
     if not n_graphs:
         return
-    scale_wind_more_str = (
-        "*Wind_to_current_coef" if device_wind and n_graphs > 1 else ""
-    )
+    scale_wind_more_str = "*Wind_to_current_coef" if device_wind and n_graphs > 1 else ""
 
     # (
     #     ("#00aaff " if device_wind else "") +
@@ -2289,13 +2222,11 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
     #     "#ff7070 #ffc000 #bf9a40 #0faa90 green darkblue #990099 magenta #8b0002 #604020 #000000"
 
     # ).split()[:n_graphs]  # to preferably use last part as it darker
-    # bin_dt = next(iter(use_bins.values()))
+    # bin_dt = next(iter(cfg.bins.values()))
 
     # Set Veusz exressions for `graphs` and add correspoinding `pid`s to `have_data_for_pg_progress` if absent
 
-    for pid, clr in zip(
-        graphs, colors_local
-    ):  # colors (f"disp_{bin}t_txt{pid}") for dateLabels
+    for pid, clr in zip(graphs, colors_local):  # colors (f"disp_{bin}t_txt{pid}") for dateLabels
         bin = "bin2_" if pid == "_Wind" else "bin_"
         if pid in have_data_for_pg_progress:
             continue
@@ -2305,7 +2236,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
                     f"{bin}{u}_cum{pid}",
                     (
                         "append(0, cumsum(f(lambda x: vf.rep2mean(x, isfinite(x)), "
-                        f"{bin}{u}{fpix(pid)}[sl_({bin}iu_cmn{pid})])*{bin[:-1]})"
+                        f"{bin}{u}{cfg.fpix(pid)}[sl_({bin}iu_cmn{pid})])*{bin[:-1]})"
                         f"{scale_wind_more_str if pid == '_Wind' else ''})"
                     ),
                     linked=True,
@@ -2356,9 +2287,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
         DatasetPlugin(
             "NumbersToText",
             {
-                "ds_in": f"disp_{bin}t{pid}"
-                if b_dt_big
-                else f"disp_{bin}dt_same_units{pid}",
+                "ds_in": f"disp_{bin}t{pid}" if b_dt_big else f"disp_{bin}dt_same_units{pid}",
                 "ds_out": f"disp_{bin}t_txt{pid}",
                 "format": rf"\color{{{clr}}}{{{_}}}",
                 # 'format': '%VDd_%VDb'
@@ -2368,8 +2297,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
         have_data_for_pg_progress.add(pid)
 
     lim_str = {
-        x: {lim: f"{lim}(DATA('{bin}{u}_cum{pid}'))" for lim in ("min", "max")}
-        for x, u in ("xu", "yv")
+        x: {lim: f"{lim}(DATA('{bin}{u}_cum{pid}'))" for lim in ("min", "max")} for x, u in ("xu", "yv")
     }  # sets lims for last one pid
 
     graph_height = 15.7
@@ -2379,17 +2307,13 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
     map_bottomMargin = 0.8
     if clr_by == "probe":
         clr_by = None
-    pg_name = f"_Vprogress{f'_clr{title(clr_by)}' if clr_by else ''}"  # first "_" means it is assembling picture
+    pg_name = (
+        f"_Vprogress{f'_clr{title(clr_by)}' if clr_by else ''}"  # first "_" means it is assembling picture
+    )
     clr_param = (
         "\\Psi" if clr_by == "dir" else "|V|" if clr_by == "abs" else ""
     )  # disp_param.get(f'V{clr_by}', '')
-    clr_unit = (
-        "°"
-        if clr_by == "dir"
-        else "\\\\\\italic{%{{info_incl['units']}}%}"
-        if clr_by == "abs"
-        else ""
-    )
+    clr_unit = "°" if clr_by == "dir" else "\\\\\\italic{%{{info_incl['units']}}%}" if clr_by == "abs" else ""
     print(f"Page {pg_name}", end=": ")
 
     Add("page", name=pg_name, autoadd=False)
@@ -2420,9 +2344,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
         split_before_date=not device_wind and WidthGrade < WidthGrades["Wide"],
         # can't split if have extra wind row
         split_params=WidthGrade < WidthGrades["VeryWide"],
-        text2='''f"{{{info_wind['nature']}}} {{by}} {{{info_wind['device']}}}"'''
-        if device_wind
-        else "",
+        text2='''f"{{{info_wind['nature']}}} {{by}} {{{info_wind['device']}}}"''' if device_wind else "",
         grid_leftMargin=grid_leftMargin,
         str_vsz_time_range='DATA("time_span_i_common")',
         cfg_plot=cfg_plot,
@@ -2521,7 +2443,8 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
                 )
             ),
         )
-        Set("xPos", [0.800 + 0.09])
+        l_devices_x_pos = 0.036  # | 0.800
+        Set("xPos", [l_devices_x_pos + 0.09])
         Set("yPos", [0.950 + 0.015])
         Set("positioning", "relative")
         Set("xAxis", "xL")
@@ -2542,7 +2465,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
             f"fr'{{{{^\\rightarrow_W}}}}' if pid == '_Wind' else fr'{{{{^\\rightarrow_V}}}}'"
             + f")) for pid in {graphs}])}}}}%",
         )
-        Set("xPos", [0.800])
+        Set("xPos", [l_devices_x_pos])
         Set("yPos", [0.950])
         Set("positioning", "relative")
         Set("xAxis", "xL")
@@ -2604,8 +2527,8 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
     To("..")
 
     for pid, clr in zip(graphs, colors_local):
-        param_expr_dict = get_param_expr_dict(bin=bin, suffix=fpix(pid))
-        t0sfx = "" if use_bins[bin0name] else pid
+        param_expr_dict = get_param_expr_dict(bin=bin, suffix=cfg.fpix(pid))
+        t0sfx = "" if cfg.bins[cfg.bin0name] else pid
         if pid == "_Wind":
             bin = "bin2_"
             const_suffix = pid
@@ -2687,20 +2610,16 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
             for x, u in ("xu", "yv"):
                 Set(
                     f"{x}Data",
-                    f"append(nanmean({u}{fpix(pid)}[sl_([iu{pid}[0,0], searchsorted("
-                    f"{t_name}{t0sfx}{'' if b_one_table else pid}, ({bin}t0st{pid}[0] - USE_timeShift_s))])]"
-                    f") * {bin[:-1]}{f'/(1{t_mul})' if t_mul else ''}, {bin}{u}_cum{pid})",
+                    f"append(nanmean({u}{cfg.fpix(pid)}[sl_([iu{pid}[0,0], searchsorted("
+                    f"{cfg.t_name}{t0sfx}{'' if cfg.b_one_table else pid}, ({bin}t0st{pid}[0] - USE_timeShift_s))])]"
+                    f") * {bin[:-1]}{f'/(1{cfg.t_mul})' if cfg.t_mul else ''}, {bin}{u}_cum{pid})",
                 )
             Set("hide", n_graphs > 1)
             Set("xAxis", "x_km")
             Set("yAxis", "y_km")
             Set(
                 "scalePoints",
-                (
-                    f"(({bin}Vabs{pid}"
-                    if pid != "_Wind"
-                    else f"(({param_expr_dict['Vabs']}"
-                )
+                (f"(({bin}Vabs{pid}" if pid != "_Wind" else f"(({param_expr_dict['Vabs']}")
                 + ") + Progress_scale0) * Progress_scale"
                 + (scale_wind_more_str if pid == "_Wind" else ""),
             )
@@ -2708,9 +2627,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
                 "Color/points",
                 "{}{}{}".format(
                     bin,
-                    (lambda p: p if pid != "_Wind" else param_expr_dict[p])(
-                        f"V{clr_by}"
-                    ),
+                    (lambda p: p if pid != "_Wind" else param_expr_dict[p])(f"V{clr_by}"),
                     pid,
                 ),
             )
@@ -2727,9 +2644,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
             Set("PlotLine/width", "0.5pt")
             Set("PlotLine/hide", clr_by != "dir")
             Set("MarkerFill/hide", False)
-            Set(
-                "MarkerFill/colorMap", "colormapDir" if clr_by == "dir" else "spectrum2"
-            )
+            Set("MarkerFill/colorMap", "colormapDir" if clr_by == "dir" else "spectrum2")
             Set("MarkerFill/colorMapInvert", True)
             Set("Label/posnVert", "bottom")
             To("..")
@@ -2739,7 +2654,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
             Set(
                 f"{x}Data",
                 "append(0, cumsum(f(lambda x: vf.rep2mean(x, isfinite(x)), "
-                f"{u}{fpix(pid)}[sl_(iu{pid})])))*{bin.removesuffix('_')}",
+                f"{u}{cfg.fpix(pid)}[sl_(iu{pid})])))*{bin.removesuffix('_')}",
             )
         Set("hide", True)
         Set("xAxis", "x_km")
@@ -2759,9 +2674,7 @@ def pg_progress(graphs, clr_by="probe", aspect=1, b_dt_big=True, cfg_plot=None):
         )
         Set(
             "angle",
-            f"{bin}Vdir{pid}-90"
-            if pid != "_Wind"
-            else f"{param_expr_dict['Vdir']} - 90",
+            f"{bin}Vdir{pid}-90" if pid != "_Wind" else f"{param_expr_dict['Vdir']} - 90",
         )
         for x, u in ("xu", "yv"):
             Set(f"{x}Pos", f"{bin}{u}_cum{pid}[int32(disp_{bin}i{pid})]")
@@ -3026,41 +2939,46 @@ SETTING('/_Vprogress/grid_diagram/map0/y_km/datascale')
 
 
 # Run pages ######################################################################################################
-if __name__ in ("__main__", "builtins"):
+def run_pages():
+    """Execute the pg_* drawing calls (module top-level setup must have run first).
+
+    Importing this module only defines pages and adopts the resolved cfg globals; the loader
+    calls this entry point explicitly because the ``__main__``/``builtins`` guard below is
+    False for a normally imported module.
+    """
+    print(f"Drawing pages for {ids.order}...", end=" ")
     # if False:
     if b_draw_progressive_vector:
-        # pg_progress_3d(ids_order, b_zabor=True)
-        # pg_progress_3d(ids_order, b_zabor=False)
+        # pg_progress_3d(ids.order, b_zabor=True)
+        # pg_progress_3d(ids.order, b_zabor=False)
         for clr_by in [""]:  # , 'abs', 'dir']:
             pg_progress(
-                ids_order,
+                ids.order,
                 clr_by=clr_by,
                 aspect=progress_aspect,
                 b_dt_big=b_dt_big,
                 cfg_plot=cfg_plot,
             )
 
-    if ids_i or device_wind:
-        pg_vectors(ids_order, scale_height=graphs_scale_height, cfg_plot=cfg_plot)
+    if ids.i or device_wind:
+        pg_vectors(ids.order, scale_height=graphs_scale_height, cfg_plot=cfg_plot)
 
-    for param in (
-        ["Vabs"] + (["u;v", "Vdir"] if ids_i or device_wind else []) + ["t"]
-    ):  # u-shore v-shore
-        pg_1d(
-            ids_order, param=param, scale_height=graphs_scale_height, cfg_plot=cfg_plot
-        )
+    for param in ["Vabs"] + (["u;v", "Vdir"] if ids.i or device_wind else []) + ["t"]:  # u-shore v-shore
+        pg_1d(ids.order, param=param, scale_height=graphs_scale_height, cfg_plot=cfg_plot)
 
-    if False: # |ids_i : fix bugs in `bin_u_2d`, ... to use
+    if False:  # |ids.i : fix bugs in `bin_u_2d`, ... to use
         for param in "Vabs,dir u,v,t".split():  # u,v-shore
-            pg_2d(param, ids_i_2d=ids_w + ids_i, cfg_plot=cfg_plot)
+            pg_2d(param, ids_i_2d=ids.w + ids.i, cfg_plot=cfg_plot)
 
-    for param in ["Vabs"] + (
-        ["u", "v"] if ids_i or device_wind else []
-    ):  # ' u-shore v-shore'
+    for param in ["Vabs"] + (["u", "v"] if ids.i or device_wind else []):  # ' u-shore v-shore'
         pg_1d(
-            ids_order,
+            ids.order,
             param=param,
             scale_height=graphs_scale_height,
             zoom=True,
             cfg_plot=cfg_plot,
         )
+
+
+if __name__ in ("__main__", "builtins"):
+    run_pages()

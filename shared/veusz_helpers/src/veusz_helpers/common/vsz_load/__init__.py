@@ -7,5 +7,6 @@ single source: ``vsz_func.filt.bool2ranges``.
 
 from .core import *
 from .tcm import *
+from .ctd import *
 from .meteo import *
 from .other import *

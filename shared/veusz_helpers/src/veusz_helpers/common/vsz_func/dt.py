@@ -1,6 +1,6 @@
-"""Date/time formatting and datetime64<->Veusz time conversions.
+"""Date/time formatting and datetime64 <-> Veusz time conversions.
 
-Note: Annotations not used as not supported in Veusz 3.2 (see package docstring).
+Note: Annotations not used as not supported in Veusz 3.2 (see package docstring): delete if need to support it
 """
 
 import numpy as np
@@ -118,7 +118,7 @@ def str_date_unit_with_suffix(t_range, str_zone, **kwargs):
     )
 
 
-def decompose_duration(dt_s: float | int) -> tuple[int, int, int, int, int, int, int]:
+def decompose_duration(dt_s: float) -> tuple[int, int, int, int, int, int, int]:
     """
     Decompose scalar seconds into chronological tuple:
     (years, months, days, hours, minutes, seconds, microseconds).
@@ -131,46 +131,45 @@ def decompose_duration(dt_s: float | int) -> tuple[int, int, int, int, int, int,
     _Y = 365.2425  # Mean year in days
     _M = _Y / 12  # Mean month in days
 
-    total_us = int(round(dt_s * 1_000_000))
-
-    s, us = divmod(total_us, 1_000_000)
+    # Integer µs → exact sub-second part, no float residue downstream
+    s, us = divmod(round(dt_s * 1_000_000), 1_000_000)
     m, s = divmod(s, 60)
     h, m = divmod(m, 60)
     d, h = divmod(h, 24)
 
+    # Calendar units from mean constants
     y, d = divmod(d, _Y)
     mo, d = divmod(d, _M)
 
-    return [int(y), int(mo), int(d), h, m, s, us]
+    return int(y), int(mo), int(d), h, m, s, us
 
 
-def str_dt(dt_s: int | float | NDArray, lang=lang):
+def str_dt(dt_s: float | NDArray, lang: str = lang) -> str:
     """
-    Time interval to readable string
+    Time interval → readable string, e.g. `1years 2days 3h`.
+
+    Whole units ≻ sub-second remainder: if nothing ≥ 1 s exists, µs → s shown as `.3g` (3 significant digits).
+
     :param dt_s: time, s
+    :param lang: "ru" → Russian labels, otherwise English
     """
-    a = decompose_duration(dt_s.item() if hasattr(dt_s, "item") else dt_s)
-    # np.array(np.int64(dt_s * 1000000), "M8[us]").item()
-    # a = np.int16(s.timetuple()[:6]) - [1970, 1, 1, 0, 0, 0]
-    # if ~np.any(a):
-    #     a = [0, 0, 0, 0, 0, 0, np.round(s.microsecond * 1e-06, 3)]
-    if any(round_to_s := a[:6]):
-        a = round_to_s
-    else:
-        a[6] *= 1e-06  # to s
-    out = " ".join(
-        [
-            f"{d}{w}"
-            for d, w in zip(
-                a,
-                ["лет", "месяцев", "дней", "ч", "мин", "с", "с"]
-                if lang == "ru"
-                else ["years", "months", "days", "h", "min", "s", "s"],
-            )
-            if d
-        ]
+
+    # Unit labels, seconds last
+    units = (
+        ("лет", "месяцев", "дней", "ч", "мин", "с")
+        if lang == "ru"
+        else ("years", "months", "days", "h", "min", "s")
     )
-    return out.strip()
+
+    *whole, us = decompose_duration(dt_s.item() if hasattr(dt_s, "item") else dt_s)
+
+    # Sub-second fallback is always non-empty, even for 0 → "0s"; µs is an exact int, so `.3g` leaves no float
+    # residue
+    return (
+        " ".join(f"{v}{u}" for v, u in zip(whole, units) if v)
+        if any(whole)
+        else f"{us * 1e-06:.3g}{units[-1]}"
+    )
 
 
 def day_sfx(d):

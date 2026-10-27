@@ -170,4 +170,4 @@ class TestNoBareBuiltinsInPyModules:
         from veusz_helpers.common import metadata
 
         assert not hasattr(metadata, "get_info_from_filename")
-        assert {"get_info_from_filename", "parse_dir_name", "add_months", "re_dt"} <= set(dir(vsz_names))
+        assert {"get_info_from_filename", "parse_parent", "add_months", "re_dt"} <= set(dir(vsz_names))

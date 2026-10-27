@@ -17,11 +17,12 @@ Contract:
 
 import numpy as np
 
-NaT = np.datetime64("NaT")
+NaT = np.datetime64("NaT", "ns")
 
 #: Veusz builtins that py code calls. Captured from the execution environment globals.
 BUILTINS = (
     "AddCustom",
+    "ImportFile",
     "ImportFileCSV",
     "ImportFileHDF5",
     "ImportString",
@@ -33,6 +34,7 @@ BUILTINS = (
 )
 
 _B = {}  # captured builtins, keyed by name
+_VEUSZ_ENV = {}  # captured Veusz command namespace for normally imported document-layer modules
 
 
 def veusz_bridge(env: dict, warn_missing=True) -> None:
@@ -42,8 +44,11 @@ def veusz_bridge(env: dict, warn_missing=True) -> None:
     :param warn_missing: warn (instead of raise) for builtins absent from *env* —
         lets older Veusz versions load as far as they can.
     """
-    global _B
+    global _B, _VEUSZ_ENV
     _B = {k: env[k] for k in BUILTINS if k in env}
+    # Capture the Veusz command namespace (capitalized callables) so that normally
+    # imported document-layer modules can rebind them at module top without exec.
+    _VEUSZ_ENV = {k: v for k, v in env.items() if isinstance(k, str) and k[:1].isupper() and callable(v)}
     if (missing := [k for k in BUILTINS if k not in _B]) and warn_missing:
         import logging
 
@@ -52,6 +57,8 @@ def veusz_bridge(env: dict, warn_missing=True) -> None:
 
 def __getattr__(name):
     """Lazy passthrough to bridged builtins (``ctx.SetDataExpression``) — resolves after :func:`veusz_bridge`."""
+    if name == "VEUSZ_ENV":
+        return _VEUSZ_ENV
     try:
         return _B[name]
     except KeyError:

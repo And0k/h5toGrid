@@ -753,9 +753,10 @@ def ge_names(cfg, f_mod_name=lambda x: x):
     :yields: f_mod_name(cfg['in']['paths'] elements)
     """
     for name in cfg['in']['paths']:
-
-        try:  # Exclude names with only '0', '-'  '_' symbols
-            next(re.finditer('[^0_-]', name.stem))
+        if (stem:=name.stem).startswith("~"):
+            continue
+        try:  # Exclude names with only '0', '~', '-', '_' symbols
+            next(re.finditer("[^0~_-]", stem))
         except StopIteration:
             continue
         yield f_mod_name(name)

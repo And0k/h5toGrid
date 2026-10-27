@@ -1,14 +1,26 @@
-
 # Required functions to be imported (source module not specified):
 # import vf  # used as configuration object with lang attribute
 # get_param_expr_dict, is_antisymmetric, label_Title_format, label_xUnits_add
+
+
+import sys
+import vsz_ctx as ctx
+
+globals().update(getattr(ctx, "VEUSZ_ENV", {}))
+try:
+    from vsz_ctx import cfg, ids, cus, stats, device_wind, probes
+except Exception:
+    cfg = ids = cus = stats = device_wind = probes = None
+
+# Sync shared globals from the importing drawer module when called.
+_original_pg_2d = None
 
 
 def pg_2d(params, ids_i_2d, cfg_plot):
     """
     Create a 2D page with multiple parameter graphs.
     :param params: str of parameters separated by ",": 'Vabs,dir', 'u,v', must be in global ``disp_param``
-    :param ids_i_2d: list of IDs for 2D plotting (default: combined ids_w and ids_i)
+    :param ids_i_2d: list of IDs for 2D plotting (default: combined ids.w and ids.i)
     :param cfg_plot: plotting configuration dataclass with the following required fields:
         - grid_horMargins_sum: float - sum of horizontal margins
         - graph_width: float - width of each graph
@@ -25,12 +37,15 @@ def pg_2d(params, ids_i_2d, cfg_plot):
         - info_incl: dictionary with included information
         - cus: custom object with DISPdevices_info attribute
     """
+    _shared_mod = next((m for name, m in sys.modules.items() if name.split(".")[-1] == "vsz_drawer"), None)
+    if _shared_mod is not None:
+        globals().update({k: v for k, v in vars(_shared_mod).items() if not k.startswith("__")})
     if not ids_i_2d:
         return
     expr_param = {
         **get_param_expr_dict(bin=bin_use_2d, suffix="_2d", wrap_dir="180"),
         "t_i": f"[{', '.join((f'{bin_use_2d}Temp{pid}' for pid in ids_i_2d if pid[1] in ('i', 'p')))}]",
-        "t_w": f"[{', '.join((f'{bin_use_2d}Temp{pid}' for pid in ids_i_2d if pid[1]=='w'))}]",
+        "t_w": f"[{', '.join((f'{bin_use_2d}Temp{pid}' for pid in ids_i_2d if pid[1] == 'w'))}]",
     }
     pg_name = f"_2D_{params}"
     len_params = params.count(",") + 1
@@ -44,9 +59,7 @@ def pg_2d(params, ids_i_2d, cfg_plot):
     To(f"_2D_{params}")
     params = params.replace("u,v-shore", "u-shore,v-shore")
     Set("width", f"{cfg_plot.graph_width + grid_leftMargin + grid_rightMargin:g}cm")  # '29.5cm'
-    Set(
-        "height", f"{graphs_height_sum}cm"
-    )  # proportional to graphs number and levels in them
+    Set("height", f"{graphs_height_sum}cm")  # proportional to graphs number and levels in them
     Add("grid", name="grid1", autoadd=False)
     To("grid1")
     Set("rows", 3)
@@ -173,7 +186,7 @@ def pg_2d(params, ids_i_2d, cfg_plot):
                 To(param)
             Set(
                 "data",
-                f"zeros_like(Dim_DataP_{t}[0,0]) + {expr_param[f'{param}_{t}' if param=='t' else param]}{'*0.11111111111111' if param == 'Vdir' else ''}",
+                f"zeros_like(Dim_DataP_{t}[0,0]) + {expr_param[f'{param}_{t}' if param == 't' else param]}{'*0.11111111111111' if param == 'Vdir' else ''}",
             )
             param_max = 0.3
             lim_max = axis_max.get(param, param_max) if param != "Vdir" else 360
@@ -181,9 +194,7 @@ def pg_2d(params, ids_i_2d, cfg_plot):
             Set("max", lim_max)
             Set(
                 "colorMap",
-                {"Vabs": "colormapAbs", "Vdir": "colormapDir", "t": "heat"}.get(
-                    param, "blue-darkred"
-                ),
+                {"Vabs": "colormapAbs", "Vdir": "colormapDir", "t": "heat"}.get(param, "blue-darkred"),
             )
             if param == "t":
                 Set("colorInvert", True)
@@ -235,15 +246,15 @@ def pg_2d(params, ids_i_2d, cfg_plot):
         Set(
             "label",
             "%{{vf.c1(vf.pl(I[info_incl['device']]))}}% %{{vf.pl('{at} {depth}'.format_map(I))}}%, %{{I['m']}}% "
-            + ",\u2009".join([
-                (r"\\" if WidthGrade == WidthGrades["Narrow"] else "\u2009")
-                + k[1:].replace("_", "+")  # display names of combined devices joined by '+'
-                + (lambda p, b, bd, *kw: "" if b is None else f": {(b - bd):.0f}")(
-                    *cus.DISPdevices_info[k[1:]]
-                )
-                for k in ids_i_2d
-                if k[1:].startswith("i")
-            ]),
+            + ",\u2009".join(
+                [
+                    (r"\\" if WidthGrade == WidthGrades["Narrow"] else "\u2009")
+                    + k[1:].replace("_", "+")  # display names of combined devices joined by '+'
+                    + (lambda v: "" if v["d"] is None else f": {v['d']:.0f}")(cus.DISPdevices_info[k[1:]])
+                    for k in ids_i_2d
+                    if k[1:].startswith("i")
+                ]
+            ),
         )
         label_Title_format(cfg_plot, graphs_height_sum=10)
         # , grid_leftMargin=grid_leftMargin, grid_horMargins_sum=grid_horMargins_sum
@@ -255,12 +266,10 @@ def pg_2d(params, ids_i_2d, cfg_plot):
         y_cm=(0.06 if WidthGrade == WidthGrades["VeryNarrow"] else 0.7),
         nl=(WidthGrade == WidthGrades["Narrow"]),
         force=x_units_by_label,
-        cfg_plot=cfg_plot
+        cfg_plot=cfg_plot,
     )
     # y_cm = 1 can be used because here is space in right margin
     To("..")
-
-
 
 
 def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
@@ -295,13 +304,14 @@ def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
     :param cum_u: str or array - cumulative u values (calculated if not provided)
     :param cum_v: str or array - cumulative v values (calculated if not provided)
     """
+    _shared_mod = next((m for name, m in sys.modules.items() if name.split(".")[-1] == "vsz_drawer"), None)
+    if _shared_mod is not None:
+        globals().update({k: v for k, v in vars(_shared_mod).items() if not k.startswith("__")})
     ## pg_progress_3d
     if b_zabor:
         pg_name = "Vprogress3D_zabor"
         str_xy_scale = ""
-        dist_units = (
-            "м" if vf.lang == "ru" else "m"
-        )  # Veusz can not use "%{{I['m']}}%" in 3D graphs
+        dist_units = "м" if vf.lang == "ru" else "m"  # Veusz can not use "%{{I['m']}}%" in 3D graphs
         cum_u = "zb2d_u_cum"
         cum_v = "zb2d_v_cum"
     else:
@@ -321,7 +331,7 @@ def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
     graph_height = 10
     grid_leftMargin = 1.3
     cfg_plot = replace(cfg_plot, graph_width=graph_height * aspect)
-    grid_horMargins_sum = cfg_plot.get('grid_horMargins_sum', 0)
+    grid_horMargins_sum = cfg_plot.get("grid_horMargins_sum", 0)
     grid_rigtMargin = grid_horMargins_sum - grid_leftMargin
     map_bottomMargin = 0.8
 
@@ -498,9 +508,7 @@ def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
         )
         Set(
             "zData",
-            "[0, 0, nan, 0, 0, nan, z_i[-1], 0]"
-            if device_wind
-            else "z_i[[0, 0, -1, 0, 0, -1, 0, -1]]",
+            "[0, 0, nan, 0, 0, nan, z_i[-1], 0]" if device_wind else "z_i[[0, 0, -1, 0, 0, -1, 0, -1]]",
         )
     Set("xAxis", "lon")
     Set("yAxis", "lat")
@@ -608,13 +616,13 @@ def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
     Set("yData", f"tile([0, 0, nan, {repeat_str(str_pos)}], z_i.size)")
     Set(
         "zData",
-        f'z_i[ravel([[i, i, -1, {repeat_str("i, i, -1")}] for i in range(z_i.size)])]',
+        f"z_i[ravel([[i, i, -1, {repeat_str('i, i, -1')}] for i in range(z_i.size)])]",
     )
     Set("xAxis", "lon")
     Set("yAxis", "lat")
     Set(
         "Color/points",
-        f'repeat(z_i/max(z_i), {"3*(1 + zb_i_st.size)" if b_zabor else 6})',
+        f"repeat(z_i/max(z_i), {'3*(1 + zb_i_st.size)' if b_zabor else 6})",
     )
     Set("Color/min", -0.3)
     Set("PlotLine/color", "black")
@@ -631,9 +639,7 @@ def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
     Set("marker", "none")
     Set("markerSize", 3.0)
     if b_zabor:
-        for u, xyData, str_xy_shift in zip(
-            "uv", ("xData", "yData"), (" + zb_shift_2d", "")
-        ):
+        for u, xyData, str_xy_shift in zip("uv", ("xData", "yData"), (" + zb_shift_2d", "")):
             Set(
                 xyData,
                 (
@@ -693,7 +699,7 @@ def pg_progress_3d(graphs, aspect=2, b_zabor=False, cfg_plot=None):
         To(f"z=z{pid}")
         Set("color", "red")
         Set("mode", "z=fn(x,y)")
-        Set("fnz", f"DISPdevice_info['{pid[(1 if pid[2].isdigit() else 2):]}']['d']")
+        Set("fnz", f"DISPdevice_info['{pid[(1 if pid[2].isdigit() else 2) :]}']['d']")
         Set("hide", False)
         Set("xAxis", "lon")
         Set("yAxis", "lat")

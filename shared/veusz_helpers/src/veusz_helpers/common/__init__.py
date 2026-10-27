@@ -23,6 +23,7 @@ import sys
 #: No optional heavy deps — import + flat-alias eagerly. Order = dependency order.
 LIGHT_MODULES = (
     "vsz_ctx",
+    "layout_env",  # shared/data_layout access before name/metadata consumers
     "vsz_names",
     "vsz_func",  # before metadata: metadata flat-imports `vsz_func as vf`
     "metadata",

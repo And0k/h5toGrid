@@ -3,6 +3,7 @@
 Note: bare Veusz builtins are rewritten to ``ctx.*`` (:mod:`vsz_ctx` bridge).
 """
 
+from collections.abc import Callable
 import logging
 
 l = logging.getLogger(__name__)
@@ -18,14 +19,30 @@ from typing import Tuple
 from .core import NaT, search_time_range_indexes
 
 
+def get_velocity_stat_from_nc(h, cols, i_range, scalers):
+    """Statistics. Used to display message instead of draw separate graphs if we have only 1 or 2 vectors
+    :return wind_stat: dict with keys "mean_uv", "max_abs"
+    """
+    wind_uv = [  # cdouble(real=0, imag=0) not works
+            np.polyval(
+                scalers[col],
+                h[col][slice(*i_range)],  # , :, :]
+            )
+            for col in ["eastward_wind", "northward_wind"]
+        ]
+    return {
+        "mean_uv": complex(*np.mean(wind_uv, axis=1)),
+        "max_abs": np.linalg.norm(wind_uv, axis=0).max().item()
+    }
+
+
 def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=False, **kwargs):
     """
     :param file: like "../CMEMS/cmems_obs-wind_glo_phy_nrt_l4_0.125deg_PT1H_multi-vars_20.31E_54.94N_2023-08-20-2023-09-20.nc"
     :param time_range: any 2-element sequence convertible to datetime64 array in displaying zone. For example ['2020-08-19T21:59:22', '2020-08-20T06:05:04']
     :param time_shift_s: shift in seconds You'll add to loaded time to display data, here used to set input range correctly
-    :return loaded time range in displaying zone, wind_mean_uv
+    :return loaded time range in displaying zone, wind_stat_dict
     """
-
     # required_name_part = "_(P1D-m|PT1H)[-_]multi-vars"
     # m = re.match(
     #     fr"(?P<file_name_prefix>[^P]+){required_name_part}(?P<file_name_suffix>.*\.nc)", file.name
@@ -71,6 +88,7 @@ def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=Fals
     suffix = "_Wind"
     scalers = {}
     with h5py.File(file, "r") as h:
+        shape = None
         for col_in, col in cols_namemap[grp].items():
             # Get the add_offset and scale_factor values
             try:
@@ -78,6 +96,9 @@ def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=Fals
                 scalers[col] = [attributes[k].item() for k in ["scale_factor", "add_offset"]]
             except KeyError:
                 continue
+
+            if shape is None and col_in != index_name:
+                shape = h[col_in].shape
         t_shift_to_unix = 599616000 - 1230768000
         index = h[index_name]
         if any(np.isfinite(time_range)):
@@ -88,22 +109,17 @@ def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=Fals
             i_range = np.searchsorted(index, time_range_raw).tolist()
         else:
             time_range_raw = index[[0, -1]]
-            i_range = [0, len(index)]
+            i_range = [0, None]
             time_range = np.int64(time_range_raw - t_shift_to_unix + time_shift_s)
 
-        if np.diff(i_range) <= 2:
-            # For only 1 or 2 vectors we will not draw in separate graphs, but display message
-            wind_mean_uv = complex(
-                *[  # cdouble(real=0, imag=0) not works
-                    np.polyval(
-                        scalers[cols_namemap[grp][col]],
-                        np.mean(h[col][slice(*i_range), :, :]),
-                    )
-                    for col in ["eastward_wind", "northward_wind"]
-                ]
-            )
-        else:
-            wind_mean_uv = None
+        wind_stats = get_velocity_stat_from_nc(
+            h,
+            cols=(cols := ["eastward_wind", "northward_wind"]),
+            i_range=i_range,
+            scalers={c: scalers[cols_namemap[grp][c]] for c in cols},
+        )
+
+    # Veusz document environment functions
 
     ctx.ImportFileHDF5(
         file,
@@ -111,7 +127,9 @@ def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=Fals
         linked=True,
         namemap={"/".join([grp, col_in]): col for col_in, col in cols_namemap[grp].items()},
         slices={
-            f"/{col}": (((i_range + [None]), 0, 0) if col != "time" else (i_range + [None],))
+            f"/{col}": (
+                ((i_range + [None]),) + (0,) * (len(shape) - 1) if col != "time" else (i_range + [None],)
+            )
             for col in cols_namemap[grp]
         },
         suffix="_Wind",  # "_CM"
@@ -141,7 +159,7 @@ def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=Fals
                 linked=True,
             )
 
-    return (time_range, wind_mean_uv)
+    return time_range, wind_stats
 
 
 def veusz_load_hdf5_ecmwf(file, time_range, time_shift_s: int = 0, load_map=False, **kwargs):
@@ -151,7 +169,7 @@ def veusz_load_hdf5_ecmwf(file, time_range, time_shift_s: int = 0, load_map=Fals
     (.*) part should be constant for each of required files
     :param time_range: any 2-element sequence convertible to datetime64 array in displaying zone. For example ['2020-08-19T21:59:22', '2020-08-20T06:05:04']
     :param time_shift_s: shift in seconds You'll add to loaded time to display data, here used to set input range correctly (usually you must set it equal to `cus.Wind_timeShift_s`)
-    :return loaded time range in displaying zone, wind_mean_uv
+    :return loaded time range in displaying zone, wind_stat
     """
     if file.is_dir():
         file = next(file.glob("*-oper_stepType-instant.nc"))
@@ -270,19 +288,17 @@ def veusz_load_hdf5_ecmwf(file, time_range, time_shift_s: int = 0, load_map=Fals
 
         # For number of vector records <= 2 we will not draw in separate graphs, but display message?
         # if np.diff(i_range) <= 2:
+
         try:
-            wind_mean_uv = complex(
-                *[  # cdouble(real=0, imag=0) not works
-                    np.polyval(
-                        scalers.get(cols_namemap[grp][col], [1, 0]),
-                        np.mean(h[col][slice(*i_range), :, :]),
-                    )
-                    for col in ["u10", "v10"]  # ["eastward_wind", "northward_wind"]
-                ]
+            wind_stats = get_velocity_stat_from_nc(
+                h,
+                cols=(cols := ["u10", "v10"]),
+                i_range=i_range,
+                scalers={c: scalers.get(cols_namemap[grp][c], [1, 0]) for c in cols},
             )
-            print("wind_mean_uv =", wind_mean_uv)
+            print("wind_mean_uv =", wind_stats["mean_uv"])
         except KeyError:
-            wind_mean_uv = None
+            wind_stats = {}
             print('"wind_mean_uv" not calculated as not found "u10" or "v10" in', file.name)
 
     print(f"loading params from {len(files)} files: ", end="")
@@ -345,7 +361,7 @@ def veusz_load_hdf5_ecmwf(file, time_range, time_shift_s: int = 0, load_map=Fals
                     linked=True,
                 )
         print("NetCDF scaler attributes applied:", scalers)
-    return (time_range, wind_mean_uv)
+    return time_range, wind_stats
 
 
 def veusz_load_csv_ecmwf(
@@ -427,7 +443,7 @@ def veusz_load_meteo(
     :param folder_name: if not None loads data directly from `dir_parent / folder_name` else searches first
     folder (among ECMWF, CMEMS) with data in `dir_parent`
     :param coordinates: try to find nearest DB file
-    :return: dev_wind, time_range_raw_wind, wind_mean_uv
+    :return: dev_wind, time_range_raw_wind, wind_stats dict
     """
     file_wind = None
     coord_patterns = [
@@ -437,14 +453,14 @@ def veusz_load_meteo(
         r"(?P<lat>\d+.?\d*)N[,_](?P<lon>\d+.?\d*)E",
     ]
 
-    choices = {}  # folder, (dev_wind, fun_load)
+    choices = {}  # {folder: (dev_wind, fun_load)}
     if (dev_wind and "CMEMS" not in dev_wind) and folder_name != "CMEMS":
         choices["ECMWF"] = ("'ECMWF ERA5'", veusz_load_hdf5_ecmwf)
     if (dev_wind and not dev_wind.startswith("ECMWF")) and folder_name != "ECMWF":
         choices["CMEMS"] = ("ESCAPE('CMEMS WIND_GLO_PHY_L4_NRT_012_004')", veusz_load_hdf5_cmems)
 
     time_range_raw_wind = [NaT, NaT]
-    wind_mean_uv = None
+    wind_stats = {}
     for suffix in [".nc", ".tsv"]:
         for folder, (dev_wind, fun_load) in choices.items():
             _ = dir_parent / (folder_name if folder_name else folder)
@@ -470,46 +486,46 @@ def veusz_load_meteo(
                         coords_to_path[(float(coord_wind["lat"]), float(coord_wind["lon"]))] = file
                     except AttributeError:
                         continue
-
             if files:  # Wind file have been found
-                if coords_to_path and coords:
-                    # Check the distance to probe
-                    coords_wind = list(coords_to_path.keys())
-                    (dx, dy, dist_m, bearing) = vf.dx_dy_dist_bearing(
-                        *coords[::-1],
-                        *np.fliplr(coords_wind).T,
-                    ).T
-                    if len(coords_to_path) > 1:
-                        print("Selecting file with coordinates nearest to coordinates of 1st probe")
-                        i_coord = np.argmin(dist_m)
-                        file_wind = coords_to_path[coords_wind[i_coord]]
+                if len(files) > 1:  # Select file nearest to probe
+                    if coords_to_path and coords:
+                        # Check the distance to probe
+                        coords_wind = list(coords_to_path.keys())
+                        (dx, dy, dist_m, bearing) = vf.dx_dy_dist_bearing(
+                            *coords[::-1],
+                            *np.fliplr(coords_wind).T,
+                        ).T
+                        if len(coords_to_path) > 1:
+                            print("Selecting file with coordinates nearest to coordinates of 1st probe")
+                            i_coord = np.argmin(dist_m)
+                            file_wind = coords_to_path[coords_wind[i_coord]]
+                        else:
+                            file_wind = next(iter(coords_to_path.values()))
+                            i_coord = 0
+                        print(
+                            f"Found nearest {dev_wind} data point with distance to 1st probe point: "
+                            f"{(dist_m[i_coord] if isinstance(dist_m, np.ndarray) else dist_m) / 1e3:g}km"
+                        )
                     else:
-                        file_wind = next(iter(coords_to_path.values()))
-                        i_coord = 0
-                    print(
-                        f"Found nearest {dev_wind} data point with distance to 1st probe point: "
-                        f"{(dist_m[i_coord] if isinstance(dist_m, np.ndarray) else dist_m) / 1e3:g}km"
-                    )
-                else:
-                    file_wind = (
-                        next(f for f in files if "wind" in f.name) or files[0]
-                    )  # prefer "wind" in name
-                    if not coords_to_path:
-                        print(
-                            f"No coords found for {dev_wind} data. Selecting 1st file. Consider "
-                            f"to include coordinates into file name ({coord_patterns[0]}) to enable "
-                            "assess data distance"
-                        )
-                    if not coords:
-                        print(
-                            f"No coords found for {msg_for} data. Selecting 1st file."
-                            "Consider to include coordinates into device_info.json to enable assess "
-                            "data distance"
-                        )
-
+                        # prefer "wind" in name
+                        file_wind = next(f for f in files if "wind" in f.name) or files[0]
+                        if not coords_to_path:
+                            print(
+                                f"No coords found for {dev_wind} data. Selecting 1st file. Consider "
+                                f"to include coordinates into file name ({coord_patterns[0]}) to enable "
+                                "assess data distance"
+                            )
+                        if not coords:
+                            print(
+                                f"No coords found for {msg_for} data. Selecting 1st file."
+                                "Consider to include coordinates into device_info.json to enable assess "
+                                "data distance"
+                            )
+                else:  # no coordinates match currently - todo: calc. and print distance wind to probes
+                    file_wind = files[0]
                 print(f"Loading wind from {file_wind}...")
                 if suffix == ".nc":
-                    time_range_raw_wind, wind_mean_uv = fun_load(
+                    time_range_raw_wind, wind_stats = fun_load(
                         file_wind,
                         time_range,
                         time_shift_s=time_shift_s,
@@ -588,4 +604,102 @@ def veusz_load_meteo(
             linked=True,
         )
 
-    return dev_wind, time_range_raw_wind, wind_mean_uv
+    return dev_wind, time_range_raw_wind, wind_stats
+
+
+def veusz_load_csv_gmx500(
+    file,
+    time_range,
+    time_shift_s=0,
+    fun_get_time_ranges: Callable[[tuple[np.ndarray]], np.ndarray] | None = None,
+    db=None,
+    **kwargs,
+):
+    """
+    Loads GMX 500 data from text *.csv file (example below, speed units: m/s, dir: degrees, blow from):
+    ,Vdir-,Vabs,Vdir,Pa,Humidity,Temp,Dewpoint,time,               ,Voltage,,,Y,m,d,H,M,S,
+    Q,161,000.04,027,1017.3,021,+022.6,-000.2,2023-11-21T10:00:21.8,+08.1,0000,33,2000,3,29,16,41,59
+    Q,161,000.06,027,1017.3,021,+022.6,-000.3,2023-11-21T10:00:22.8,+08.1,0000,33,2000,3,29,16,42,0
+    :param file: data file
+    :param time_range: Not implemented: any 2-element sequence convertible to datetime64 array in displaying zone. For example ['2020-08-19T21:59:22', '2020-08-20T06:05:04']
+    :param time_shift_s: Not implemented: shift in seconds You'll add to loaded time to display data, here used to set input range correctly
+    :param db: Not implemented, path to hdf5 data with 'navigation' and CTD data tables
+    :return: (time_range_raw, time, a1d, icol):
+    - time_range_raw: loaded time range in displaying zone
+    """
+    if any(np.isfinite(time_range)) or fun_get_time_ranges:
+        # Need limiting of data loading to Veusz
+        if fun_get_time_ranges:
+            raise NotImplementedError("Limiting of data loading to Veusz")  # todo
+            # b_ok = fun_get_time_ranges(
+            #     *a1d[:, [icol[col] for col in fun_get_time_ranges.__code__.co_varnames]].T
+            # )
+            # edges = vf.bool2ranges(b_ok, min_range, min_range_del)
+            # try:
+            #     time_ranges = time[edges]
+            # except IndexError:
+            #     time_ranges = np.append(time[edges[edges < time.size]], time[-1] + np.timedelta64(1, "s"))
+
+            # print(
+            #     "Time ranges of data found:",
+            #     ", ".join([f"{st} - {en}" for st, en in zip(time_ranges[::2], time_ranges[1::2])]),
+            # )
+            # time_range_raw = time_ranges[[0, -1]]
+        else:
+            time_ranges = []
+    else:
+        time_ranges = []
+    # Get data to Veusz allowing to save vsz without copying data
+    ctx.ImportFileCSV(
+        file,
+        blanksaredata=True,
+        dateformat="YYYY-MM-DD|T|hh:mm:ss",
+        encoding="ascii",
+        headermode="none",
+        linked=True,
+        dsprefix="_",
+        renames={
+            "_col10__": "_Voltage__",
+            "_col13__": "_Y__",
+            "_col14__": "_m__",
+            "_col15__": "_d__",
+            "_col16__": "_H__",
+            "_col17__": "_M__",
+            "_col18__": "_S__",
+            "_col2__": "_Vdir__-",
+            "_col3__": "_Vabs__",
+            "_col4__": "_Vdir__",
+            "_col5__": "_Pa__",
+            "_col6__": "_Humidity__",
+            "_col7__": "_Temp__",
+            "_col8__": "_Dew_point__",
+            "_col9__": "_time__",
+        },
+        skipwhitespace=True,
+        dssuffix="__",
+        textdelimiter="\x03",
+    )
+
+    # ctx.ImportFileCSV(
+    #     file,
+    #     blanksaredata=True,
+    #     dateformat="YYYY-MM-DD|T|hh:mm:ss",
+    #     encoding="ascii",
+    #     headermode="none",
+    #     linked=True,
+    #     dsprefix="_",
+    #     dssuffix="__",
+    # )
+
+
+    # # Load navigation
+    # veusz_load_hdf5_nav(db, time_range_raw, time_shift_s=time_shift_s, **kwargs)
+
+    # # Load SBE CTD to correct ADV bad pressure (partly missed because of bad calibration)
+    # existed_devs, time_range, i_ranges = veusz_load_hdf5(
+    # db, ['CTD_SBE_911plus@Rozeta'], cols_namemap={'table': {'index', 'Pres', 'AltM'}},
+    # grp_d_rename_funs={'table': lambda col, device_id: f'_{col}_ctd'},
+    # time_range=time_range_raw, **kwargs
+    # )
+
+    return (time_ranges,)

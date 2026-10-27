@@ -3,23 +3,24 @@
 Note: Annotations not used as not supported in Veusz 3.2 (see package docstring).
 """
 
-import numpy as np
 import builtins
-from logging import warning
-from logging import exception
-from typing import Any
-from typing import Callable
-
 import winreg
+from collections.abc import Callable
+from logging import exception, warning
+from typing import Any
 
-with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "SOFTWARE\\veusz.org\\veusz") as _:
-    lang = "ru" if winreg.QueryValueEx(_, "ui_english")[0] == "False" else "en"
+import numpy as np
 
+try:  # use Veusz language settings for this module text output functions
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "SOFTWARE\\veusz.org\\veusz") as _:
+        lang = "ru" if winreg.QueryValueEx(_, "ui_english")[0] == "False" else "en"
+except FileNotFoundError:  # Veusz may not be installed, so no key exists
+    lang = "en"
 
 def f_safe(fun_get_var: Callable[[str], Any], *args, err_out=None, debug=False, **kwargs):
     try:
         return fun_get_var(*args, **kwargs)
-    except Exception as e:
+    except Exception:
         if debug:
             try:
                 arg_in = ", ".join(args)
@@ -80,8 +81,11 @@ en2ru = {
     "a.": "а.",
     "b.": "б.",
     "c.": "в.",
+    "above": "выше",
+    "above bottom": "от дна",
     "accelerometer": "акселерометр",
     "accuracy": "погрешность",
+    "across all": "по всем",
     "after": "после",
     "all": "все",
     "along": "вдоль",
@@ -129,12 +133,15 @@ en2ru = {
     "current": "течение",
     "current rose": "роза течений",
     "current velocity": "скорость течения",
+    "current velocity vector time series": "временной ряд векторов скорости течения",
     "current direction": "направление течения",
     "dBar": "дБар",
     "data": "данные",
+    "data max": "макс. значение",
     "depth": "глубина",
     "device": "прибор",
     "dev": "пр",
+    "dew point": "точка росы",
     "direction": "направление",
     "displacement": "смещение",
     "dissolved": "растворенный",
@@ -143,9 +150,12 @@ en2ru = {
     "every": "каждые",
     "error": "ошибка",
     "for": "для",
+    "from": "с",
+    "from ship weather station": "с судовой метеостанции",
     "g": "г",
     "h": "ч",
     "heaving": "волнение",
+    "humidity": "влажность",
     "in": "в",
     "inclination": "наклон",
     "inclinometer": "инклинометрический измеритель",
@@ -215,6 +225,7 @@ en2ru = {
     "on point": "на точку",
     "orig": "исх",
     "original": "исходно",
+    "over": "за",
     "oxygen": "кислород",
     "packet": "пакет",
     "packet start": "начало пакета",
@@ -251,6 +262,7 @@ en2ru = {
     "smoothed": "сглажено",
     "std": "CKO",
     "shift": "сдвиг",
+    "ship weather station": "судовая метеостанция",
     "shore": "берег",
     "shoreward": "со стороны берега",
     "source": "исходный",
@@ -323,7 +335,7 @@ class DictKeyIfNoVal(dict):
             return key if b_translate else ""
         elif char0 == "_":
             return (
-                " ".join((self.__getitem__(k) for k in reversed(key[1:].split()))) if b_translate else key[1:]
+                " ".join(self.__getitem__(k) for k in reversed(key[1:].split())) if b_translate else key[1:]
             )
         elif char0.isupper():
             out = self.get(key)
@@ -445,9 +457,9 @@ def pl(text, lang=lang, add_s=True, split=False):
     is_ru = lang and lang != "en"
     if add_s:
         if is_ru:
-            text_out = " ".join((plru(t) for t in text.split(split))) if split else plru(text)
+            text_out = " ".join(plru(t) for t in text.split(split)) if split else plru(text)
         else:
-            text_out = " ".join((f"{t}s" for t in text.split(split))) if split else f"{text}s"
+            text_out = " ".join(f"{t}s" for t in text.split(split)) if split else f"{text}s"
     else:
         text_out = text.format(s="s")
         if is_ru:
@@ -463,9 +475,9 @@ def pl(text, lang=lang, add_s=True, split=False):
 
 
 _RU = "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯабвгдеёжзийклмнопрстуфхцчшщъыьэюя"
-
-
 _EN = "ABVGDEËŽZIJKLMNOPRSTUFHCČŠŜʺYʹÈÛÂabvgdeëžzijklmnoprstufhcčšŝʺyʹèûâ"
+_RU2EN = str.maketrans(_RU, _EN)
+_EN2RU = str.maketrans(_EN, _RU)
 
 
 def translit_ru_en(s: str) -> str:  # need?

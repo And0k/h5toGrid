@@ -7,35 +7,32 @@ import logging
 
 l = logging.getLogger(__name__)
 
-import vsz_ctx as ctx
-import numpy as np
-import h5py
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from pathlib import Path
-import metadata
 from typing import Any
-from typing import Callable
-from typing import Iterable
-from typing import Mapping
-from typing import Optional
-from typing import Sequence
-from typing import Tuple
-from typing import Union
+
+import h5py
+import layout_env as env
+import metadata
+import numpy as np
+import vsz_ctx as ctx
+
 from .core import DumbMapping, _cf_to_dt_ns, _config_text_header_dtype, load_tcm_config, pcid_from_parts
 
 
 def veusz_load_hdf5(
     file,
     device_ids: Sequence[str],
-    grp_d: Optional[Mapping[str, str]] = None,
-    cols_namemap: Optional[Mapping[str, Union[Mapping[str, str], Iterable[str]]]] = None,
+    grp_d: Mapping[str, str] | None = None,
+    cols_namemap: Mapping[str, Mapping[str, str] | Iterable[str]] | None = None,
     grp_d_rename_funs: Mapping[str, Callable[[str, str], str]] = None,
     time_range=tuple(),
     time_shift_s: int = 0,
     b_load_to_veusz=True,
-    decimation: Optional[int] = None,
-    prefix: Optional[str] = "",
-    suffix: Optional[str] = "",
-) -> Tuple[Mapping[str, Any], Tuple[np.timedelta64, np.timedelta64], Mapping[str, list | np.ndarray]]:
+    decimation: int | None = None,
+    prefix: str | None = "",
+    suffix: str | None = "",
+) -> tuple[Mapping[str, Any], tuple[np.timedelta64, np.timedelta64], Mapping[str, list | np.ndarray]]:
     """
     Finds integer index slice from specified time range and loads hdf5 data to Veusz.
     Intended to be executed in caller's vsz workspace
@@ -161,17 +158,13 @@ def veusz_load_hdf5(
                         _ = min(i_ranges[device_id][-1], len(t_ns) - 1)
                         if _ <= i_ranges[device_id][0]:
                             raise IndexError(
-                                "Required time range {} is after the data range {}".format(
-                                    time_range, _cf_to_dt_ns(t_ns[[0, -1]])
-                                )
+                                f"Required time range {time_range} is after the data range {_cf_to_dt_ns(t_ns[[0, -1]])}"
                             )
                         try:
                             time_range_raw = t_ns[[i_ranges[device_id][0], _]]
                         except IndexError:
                             raise IndexError(
-                                "Required time range: {}, data range: {}".format(
-                                    time_range, _cf_to_dt_ns(t_ns[[0, -1]])
-                                )
+                                f"Required time range: {time_range}, data range: {_cf_to_dt_ns(t_ns[[0, -1]])}"
                             )
                 else:
                     time_range_raw = t_ns[[0, -1]]
@@ -242,7 +235,7 @@ def veusz_load_hdf5(
 
 
 def veusz_load_hdf5_tcm_raw(
-    file, devices, time_range, time_shift_s: int = 0, dev_dir=None, decimation: Optional[int] = None
+    file, devices, time_range, time_shift_s: int = 0, dev_dir=None, decimation: int | None = None
 ):
     """
     :param devices: dict with fields equal to pids. Each value is a dict of parts of probe name, here used
@@ -324,10 +317,11 @@ def veusz_load_hdf5_tcm_raw(
                 "H/azimuth_shift_deg": "azimuth_shift_deg",
                 "Rz": "Rz",
                 "Vabs0": "coefs_Vabs",
+                "kVabs_switch_to_linear": "coefs_Vabs_switch_to_linear",
                 "i": "pid_",
             },
             "table": {
-                **{k: f"{k}_counts" for k in "Ax Ay Az Mx My Mz".split()},
+                **{k: f"{k}_counts" for k in ["Ax", "Ay", "Az", "Mx", "My", "Mz"]},
                 **table_cols_to_slice_namemap_common,
             },
         }
@@ -397,7 +391,7 @@ def veusz_load_hdf5_tcm_raw(
         cols_namemap,
         grp_d_rename_funs,
         f_table_cols_fmt,
-    )  #
+    )
 
 
 def veusz_load_csv_tcm_raw(
@@ -405,8 +399,8 @@ def veusz_load_csv_tcm_raw(
     db,
     time_range,
     time_shift_s=0,
-    probe_info: Optional[dict] = None,
-    fun_get_time_ranges: Optional[Callable[[Tuple[np.ndarray]], np.ndarray]] = None,
+    probe_info: dict | None = None,
+    fun_get_time_ranges: Callable[[tuple[np.ndarray]], np.ndarray] | None = None,
     # ImportFileCSV kwargs:
     rowsignore=3,  # same as default `skiprows` in tcm.csv_load
     encoding="ascii",
@@ -550,8 +544,8 @@ def veusz_load_csv_tcm_raw(
         )
     else:
         # Load coefficients from hydra yaml configuration
-        dir_raw = metadata.get_path_in_parents(file, "_raw", target_is_dir=True)
-        dir_cfgs = dir_raw / "cfg_proc" / "defaults"
+        dir_raw = metadata.get_path_in_parents(file, env.dlc.raw_dir, target_is_dir=True)
+        dir_cfgs = dir_raw / env.dlc.cfg_proc_dir / "defaults"
         cfgs_existed, cfgs = metadata.select_cfgs(
             dir_cfgs=dir_cfgs, incl_type_nums={pcid_from_parts(**probe_info, b_raw=False).lower()}
         )
