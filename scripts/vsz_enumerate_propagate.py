@@ -8,7 +8,7 @@ from itertools import takewhile
 # drive_d = 'D:' if sys.platform == 'win32' else '/mnt/D'  # to run on my Linux/Windows systems both
 # scripts_path = Path(drive_d + '/Work/_Python3/And0K/h5toGrid/scripts')
 # sys.path.append(str(Path(scripts_path).parent.resolve()))
-from utils import veuszPropagate
+from veusz_helpers import veuszPropagate
 from hdf5_pandas import h5
 
 path_cruise = Path(
@@ -36,8 +36,8 @@ if False:  # Copy pattern
         if filename_st is None:
             filename_st = filename
     # cfg_in['min_time'] not works on filenames, so we convert it to 'start_file_index'
-    
-f_row2name = lambda r: '{:%y%m%d_%H%M%S}.vsz'.format(r['Index'])    
+
+f_row2name = lambda r: '{:%y%m%d_%H%M%S}.vsz'.format(r['Index'])
 if 'min_time' in cfg_in:
     del cfg_in['min_time']  # del to count fro 0:
     start_file_index = len(list(takewhile(lambda x: x < filename_st, h5.log_names_gen(cfg_in, f_row2name))))

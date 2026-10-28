@@ -3,14 +3,14 @@ Specific file processing functions for TCM Metadata Processor.
 """
 
 import logging
-from typing import List, Dict, Any, Tuple, Optional, Union
-from pathlib import Path, PurePosixPath
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from pathlib import Path, PurePosixPath
+from typing import Any
 
-from . import config
 from meta_finder.parse_data_file_name import parse_device_id_groups, parse_filename_for_metadata
-from . import utils_sys
+
+from . import config, utils_sys
 from .parse_data_file_name import normalize_device_id
 
 logger = logging.getLogger(__name__)
@@ -56,15 +56,15 @@ def serial_to_datetime(serial: float) -> str:
 
 # Cache for _find_dated_files_with_same_pattern_generic to avoid reprocessing same file groups
 # Key: (parent_dir_path, device_id, extension) -> Result: [path_min, path_max]
-_find_dated_files_cache: Dict[Tuple[str, str, str], List[Any]] = {}
+_find_dated_files_cache: dict[tuple[str, str, str], list[Any]] = {}
 
 # Cache for read_file_lines_universal results to avoid re-reading same file groups
 # Key: (parent_dir_path, matched file group, max_lines, skip_nan_rows, encoding, sep, skip_header)
 # The matched group (first/last of a split-by-time series) — not the device id — is the
 # cache unit: files of one device differing in comment suffix are separate recordings
-_read_file_lines_cache: Dict[
-    Tuple[str, Tuple[str, ...], Optional[int], bool, Optional[str], Optional[str], Optional[int]],
-    Tuple[List[str], Optional[str], Optional[str]],
+_read_file_lines_cache: dict[
+    tuple[str, tuple[str, ...], int | None, bool, str | None, str | None, int | None],
+    tuple[list[str], str | None, str | None],
 ] = {}
 
 
@@ -132,8 +132,8 @@ def _find_dated_files_with_same_pattern_generic(
     # Extract timestamp prefix (digits before first non-digit separator) for ordering
     ts_re = re.compile(r"^(\d{4,6}(?:\.\.\d{2,6})?(?:_\d+(?:-\d+(?:_\d+)?)?)?)")
 
-    ts_min: Optional[str] = None
-    ts_max: Optional[str] = None
+    ts_min: str | None = None
+    ts_max: str | None = None
     path_min = path_max = None
 
     for path in paths:
@@ -165,7 +165,7 @@ def _find_dated_files_with_same_pattern_generic(
     return [path_min] + result
 
 
-def _find_matching_files_in_directory(parent_dir: Path, base_name: str) -> List[Path]:
+def _find_matching_files_in_directory(parent_dir: Path, base_name: str) -> list[Path]:
     """
     Find files with the same pattern in a directory. Returns at most 2 files:
     the ones with smallest and largest timestamps that match the pattern.
@@ -188,7 +188,7 @@ def _find_matching_files_in_directory(parent_dir: Path, base_name: str) -> List[
         return []
 
 
-def _find_matching_files_in_archive(dir_archive: Path, rel_path: PurePosixPath) -> List[PurePosixPath]:
+def _find_matching_files_in_archive(dir_archive: Path, rel_path: PurePosixPath) -> list[PurePosixPath]:
     """
     Find all files with the same pattern in an archive.
 
@@ -216,8 +216,8 @@ def _find_matching_files_in_archive(dir_archive: Path, rel_path: PurePosixPath) 
 
 
 def _get_last_lines_efficiently(
-    file_handle, num_lines: int = 1, skip_nan_rows: bool = True, sep: Optional[str] = None
-) -> List[str]:
+    file_handle, num_lines: int = 1, skip_nan_rows: bool = True, sep: str | None = None
+) -> list[str]:
     """
     Read the last N lines of a file efficiently without loading the entire file into memory.
     Optionally skips trailing rows that contain only NaN data.
@@ -288,7 +288,7 @@ def _get_last_lines_efficiently(
                     break
         return list(reversed(result))
 
-    except (OSError, IOError) as e:
+    except OSError as e:
         logger.error(f"Error reading last lines from file: {e}")
         # Fallback to reading all lines if seeking fails (for very small files)
         try:
@@ -315,8 +315,8 @@ def _get_last_lines_efficiently(
 
 
 def _get_last_line_efficiently(
-    file_handle, skip_nan_rows: bool = True, is_raw: bool = False, sep: Optional[str] = None
-) -> Optional[str]:
+    file_handle, skip_nan_rows: bool = True, is_raw: bool = False, sep: str | None = None
+) -> str | None:
     """
     Read the last data line of a file efficiently without loading the entire file into memory.
     Drops blanks/NaN-only rows, then backward-searches the bottom window for the last valid
@@ -364,12 +364,12 @@ def _is_raw_format(dir_archive: Path, rel_path: PurePosixPath) -> bool:
     return "_raw" in str(dir_archive).lower() or "_raw" in str(rel_path).lower()
 
 
-def _open_text(path: Path, encoding: Optional[str] = None):
+def _open_text(path: Path, encoding: str | None = None):
     """Open text for time-column reads (BOM-safe UTF-8 default, hint override, never raises on decode)."""
     return open(path, "r", encoding=encoding or "utf-8-sig", errors="ignore")
 
 
-def _detect_sep(lines: List[str], hint: Optional[str] = None) -> str:
+def _detect_sep(lines: list[str], hint: str | None = None) -> str:
     """Return *hint* or autodetect the field separator from the last non-empty line."""
     if hint:
         return hint
@@ -379,7 +379,7 @@ def _detect_sep(lines: List[str], hint: Optional[str] = None) -> str:
     return "\t"
 
 
-def _run_edge(window: List[str], is_raw: bool, sep: str) -> Optional[str]:
+def _run_edge(window: list[str], is_raw: bool, sep: str) -> str | None:
     """Topmost line of the edge-anchored contiguous timestamp-valid run (None when absent).
 
     Scans *window* from last toward first with :func:`parse_datetime_from_row` and stops
@@ -395,12 +395,12 @@ def _run_edge(window: List[str], is_raw: bool, sep: str) -> Optional[str]:
 
 
 def _validated_tail_line(
-    tail_lines: List[str],
+    tail_lines: list[str],
     dir_archive: Path,
     rel: PurePosixPath,
     skip_nan_rows: bool,
-    sep: Optional[str] = None,
-) -> Optional[str]:
+    sep: str | None = None,
+) -> str | None:
     """Last data line of *tail_lines*: drop blanks/NaN-only rows, then backward valid-timestamp search."""
     if not tail_lines:
         return None
@@ -421,12 +421,12 @@ def _validated_tail_line(
 
 
 def _read_first_last_lines(
-    matching_files: List[Path],
-    max_lines: Optional[int] = None,
+    matching_files: list[Path],
+    max_lines: int | None = None,
     skip_nan_rows: bool = True,
-    encoding: Optional[str] = None,
-    sep: Optional[str] = None,
-) -> Tuple[List[str], Optional[str]]:
+    encoding: str | None = None,
+    sep: str | None = None,
+) -> tuple[list[str], str | None]:
     """
     Read lines from split files in a directory, optionally skipping trailing NaN rows.
 
@@ -494,12 +494,12 @@ def _read_first_last_lines(
 
 def _read_first_last_lines_from_archived_files(
     dir_archive: Path,
-    matching_files: List[PurePosixPath],
-    max_lines: Optional[int] = None,
+    matching_files: list[PurePosixPath],
+    max_lines: int | None = None,
     skip_nan_rows: bool = True,
-    encoding: Optional[str] = None,
-    sep: Optional[str] = None,
-) -> Tuple[List[str], Optional[str]]:
+    encoding: str | None = None,
+    sep: str | None = None,
+) -> tuple[list[str], str | None]:
     """
     Read head/tail lines of split files in an archive without full extraction.
 
@@ -518,7 +518,7 @@ def _read_first_last_lines_from_archived_files(
     Returns:
         Tuple of (list of lines from first file, last line from last file)
     """
-    lines: List[str] = []
+    lines: list[str] = []
     last_line = None
 
     if matching_files:
@@ -526,7 +526,6 @@ def _read_first_last_lines_from_archived_files(
         # Streaming libarchive: single pass yields head + validated tail window, no extraction
         if utils_sys.HAS_LIBARCHIVE:
             try:
-                import libarchive as la
 
                 (head, tail, _) = utils_sys._read_from_libarchive(
                     dir_archive, str(first), n_head=max_lines, skip_header=0
@@ -576,14 +575,14 @@ def _read_first_last_lines_from_archived_files(
 def read_file_lines_universal(
     dir_archive: Path,
     rel_path: PurePosixPath,
-    max_lines: Optional[int] = None,
+    max_lines: int | None = None,
     skip_nan_rows: bool = True,
-    max_burst_time_detection: Optional[int] = None,
-    seconds_per_line: Optional[int | float] = None,
-    encoding: Optional[str] = None,
-    sep: Optional[str] = None,
-    skip_header: Optional[int] = None,
-) -> Tuple[List[str], Optional[str], Optional[str]]:
+    max_burst_time_detection: int | None = None,
+    seconds_per_line: float | None = None,
+    encoding: str | None = None,
+    sep: str | None = None,
+    skip_header: int | None = None,
+) -> tuple[list[str], str | None, str | None]:
     """
     Read lines from a file, handling both regular files and archives.
     - reads the last line regardless of max_lines.
@@ -608,7 +607,7 @@ def read_file_lines_universal(
     """
     lines = []
     last_line = None
-    last_error: Optional[str] = None
+    last_error: str | None = None
 
     # Calculate max_lines from max_burst_time_detection if provided
     if max_burst_time_detection is not None:
@@ -746,8 +745,8 @@ def _row_has_only_nan_data(line: str, sep: str) -> bool:
 
 
 def _extract_burst_info_from_lines(
-    lines: List[str], averaging_interval: int, is_raw: bool = False
-) -> Tuple[int | str, int | str]:
+    lines: list[str], averaging_interval: int, is_raw: bool = False
+) -> tuple[int | str, int | str]:
     """
     Extracts burst information (bursts_t and burst_dt) from lines by analyzing gaps in the time data.
 
@@ -807,8 +806,7 @@ def _extract_burst_info_from_lines(
         time_diff = (curr_time[1] - prev_time[1]).total_seconds()
 
         # Track minimum time difference
-        if time_diff < min_time_diff:
-            min_time_diff = time_diff
+        min_time_diff = min(min_time_diff, time_diff)
 
         if time_diff > gap_threshold:
             gaps.append(
@@ -861,10 +859,8 @@ def _extract_burst_info_from_lines(
             burst_dt_seconds = (time_before_gap_j - time_after_gap_i).total_seconds()
 
             # Track maximum intervals
-            if bursts_t_seconds > max_bursts_t_seconds:
-                max_bursts_t_seconds = bursts_t_seconds
-            if burst_dt_seconds > max_burst_dt_seconds:
-                max_burst_dt_seconds = burst_dt_seconds
+            max_bursts_t_seconds = max(max_bursts_t_seconds, bursts_t_seconds)
+            max_burst_dt_seconds = max(max_burst_dt_seconds, burst_dt_seconds)
 
         # If burst_dt is 0 or negative, it means there's no valid data between gaps
         # This can happen when gaps are adjacent or overlapping
@@ -890,10 +886,10 @@ def to_utc_naive(dt):
         return dt
     else:
         # Has timezone, convert to UTC then make naive
-        return dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt.astimezone(UTC).replace(tzinfo=None)
 
 
-def _get_time_search_params(is_raw: bool) -> Tuple[int, int]:
+def _get_time_search_params(is_raw: bool) -> tuple[int, int]:
     """
     Get the starting index and max attempts for time search.
 
@@ -913,13 +909,13 @@ def _get_time_search_params(is_raw: bool) -> Tuple[int, int]:
 
 
 def _find_valid_time_line(
-    lines: List[str],
+    lines: list[str],
     start_idx: int,
     direction: str = "forward",
     max_attempts: int = 10,
     is_raw: bool = False,
     sep: str = "\t",
-) -> Optional[Tuple[int, datetime]]:
+) -> tuple[int, datetime] | None:
     """
     Find a line with a valid timestamp, searching forward or backward from start index.
 
@@ -951,7 +947,7 @@ def _find_valid_time_line(
     return None
 
 
-def parse_inclinometer_time_format(time_row: List[str]) -> Optional[datetime]:
+def parse_inclinometer_time_format(time_row: list[str]) -> datetime | None:
     """
     Parse time from the inclinometer format: Year,Month,Day,Hour,Minute,Second
 
@@ -968,7 +964,7 @@ def parse_inclinometer_time_format(time_row: List[str]) -> Optional[datetime]:
     return None
 
 
-def parse_datetime_from_row(line: str, is_raw: bool = False, sep="\t") -> Optional[datetime]:
+def parse_datetime_from_row(line: str, is_raw: bool = False, sep="\t") -> datetime | None:
     """
     Parse datetime from a data row, handling both standard and raw inclinometer formats,
     plus Serial MATLAB/Excel DateTime format as fallback.
@@ -1027,6 +1023,22 @@ def parse_datetime_from_row(line: str, is_raw: bool = False, sep="\t") -> Option
                         pass  # Fall through to next attempt
 
             # Try Serial MATLAB/Excel DateTime format as fallback
+            # ...but first rescue raw inclinometer time columns (Year,Month,Day,H,M,S[,…]):
+            # a file may use them while the path-based ``_is_raw_format`` misses (no
+            # ``_raw`` anywhere on the path — arbitrary scan dirs).  This must run
+            # BEFORE the serial fallback: a bare first column would otherwise
+            # convert as an Excel serial number (year ``2000`` → 1905-06-22!).
+            # Plausibility gates keep ordinary numeric rows out: ≥6 fields, integer
+            # year 1850-2200, calendar-valid date (enforced by datetime()).
+            if (
+                (parts := re.split(r"[,\t ]", line.strip()))
+                and len(parts) >= 6
+                and parts[0].isdigit()
+                and 1850 <= int(parts[0]) <= 2200
+                and (raw_dt := parse_inclinometer_time_format(parts))
+            ):
+                return raw_dt
+
             try:
                 serial_value = float(timestamp_str)
                 iso_datetime_str = serial_to_datetime(serial_value)
@@ -1043,10 +1055,10 @@ def _full_span_time_minmax(
     dir_archive: Path,
     rel_path: PurePosixPath,
     *,
-    sep: Optional[str] = None,
-    encoding: Optional[str] = None,
-    skip_header: Optional[int] = None,
-) -> Optional[Tuple[datetime, datetime, int, int]]:
+    sep: str | None = None,
+    encoding: str | None = None,
+    skip_header: int | None = None,
+) -> tuple[datetime, datetime, int, int] | None:
     """``(min, max, min_lineno, max_lineno)`` over timestamp-parseable rows.
 
     Inversion-triggered fallback for :func:`extract_time_info_from_text_file`:
@@ -1090,12 +1102,12 @@ def _full_span_time_minmax(
 def extract_time_info_from_text_file(
     dir_archive: Path,
     rel_path: PurePosixPath,
-    averaging_interval: Optional[int] = None,
+    averaging_interval: int | None = None,
     *,
-    encoding: Optional[str] = None,
-    sep: Optional[str] = None,
-    skip_header: Optional[int] = None,
-) -> Optional[Tuple[str, str, int | str, int | str]]:
+    encoding: str | None = None,
+    sep: str | None = None,
+    skip_header: int | None = None,
+) -> tuple[str, str, int | str, int | str] | None:
     """
     Extracts the time range from a text file, excluding trailing NaN data rows.
 
@@ -1223,7 +1235,7 @@ def extract_time_info_from_text_file(
     return None
 
 
-def _extract_device_ids_from_groups_in_data(devices_str: str) -> List[str]:
+def _extract_device_ids_from_groups_in_data(devices_str: str) -> list[str]:
     """
     Extract device IDs specified in column name suffix or in hdf5 group.
 
@@ -1256,7 +1268,7 @@ def _extract_device_ids_from_groups_in_data(devices_str: str) -> List[str]:
         return []
 
 
-def _extract_device_ids_from_column_name(column_name: str) -> List[str]:
+def _extract_device_ids_from_column_name(column_name: str) -> list[str]:
     """
     Extract device IDs from a column name.
     Only processes column names that match ptn_devices_groups_part.
@@ -1279,9 +1291,9 @@ def _extract_device_ids_from_column_name(column_name: str) -> List[str]:
 def extract_time_ranges_from_combined_file(
     dir_archive: Path,
     rel_path: PurePosixPath,
-    dev_ids: List[str],
-    averaging_interval: Optional[int | float] = None,
-) -> Tuple[Dict[str, Optional[Tuple[str, str, int | str, int | str]]], Dict[str, Any]]:
+    dev_ids: list[str],
+    averaging_interval: float | None = None,
+) -> tuple[dict[str, tuple[str, str, int | str, int | str] | None], dict[str, Any]]:
     """
     Extracts device-specific time ranges from a combined data file that contains data for multiple devices.
 
@@ -1764,10 +1776,10 @@ def _extract_device_time_ranges_from_combined_content(dir_archive, rel_path, lin
 
 
 def process_text_output_directory(
-    device_results: Dict[str, Any],
-    combined_comments: Dict[str, Any],
-    text_files_dict: Dict[PurePosixPath, List[PurePosixPath]],
-    dev_ids_list: List[str],
+    device_results: dict[str, Any],
+    combined_comments: dict[str, Any],
+    text_files_dict: dict[PurePosixPath, list[PurePosixPath]],
+    dev_ids_list: list[str],
 ):
     """
     Process a single text output directory or archive.

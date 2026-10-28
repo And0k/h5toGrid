@@ -89,9 +89,18 @@ Comprehensive analysis of the meta_finder codebase, mapping each module to its f
 - Handles time-split files (multiple files for same device)
 - Analyzes burst patterns in timestamps
 
+**Key contract:** `parse_datetime_from_row` is format self-detecting: raw
+inclinometer time columns (Year,Month,Day,H[,M,S]) are rescued **before** the
+Excel/MATLAB serial fallback even without a `_raw` ancestor on the path
+(arbitrary scan dirs) — plausibility-gated (≥6 fields, integer year 1850-2200,
+calendar-valid) so ordinary numeric rows stay serial/garbage. Without the
+rescue the bare first column (year ``2000``) converted as an Excel serial →
+``1905-06-22`` and the probe loaded nothing (see: `test_extract_time_info_unified.py::test_raw_columns_outside_raw_dir`).
+
 **Test Coverage:**
 - `test_extract_time_info.py` — Tests time extraction from text files
 - `test_extract_time_ranges_combined.py` — Tests combined file time extraction
+- `test_extract_time_info_unified.py` — Unified edge reader: windows, formats, no-`_raw` dirs
 
 ### 8. `hdf5_processor.py`
 

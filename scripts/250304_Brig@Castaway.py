@@ -11,7 +11,7 @@ import pandas as pd
 from itertools import takewhile
 # my funcs
 from utils.init import st
-from utils import veuszPropagate
+from veusz_helpers import veuszPropagate
 from hdf5_pandas.gpx2h5 import main as gpx2h5
 from hdf5_pandas.ctd_calc import main as ctd_calc
 # from hdf5_pandas.csv_specific_proc import loaded_corr

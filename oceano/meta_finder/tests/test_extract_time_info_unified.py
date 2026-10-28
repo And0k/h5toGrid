@@ -124,6 +124,46 @@ def test_raw_six_column_edges(tmp_path):
     )
 
 
+def test_raw_columns_outside_raw_dir(tmp_path):
+    """Raw Year..Second columns parse correctly with NO `_raw` anywhere on the path.
+
+    Regression: a device file in an arbitrary scan dir (no `_raw` ancestor) fell
+    into the standard-format branch; rows ``2000,1,1,0,14,12,…`` failed ISO
+    parsing and the bare first column (year ``2000``) converted as an Excel
+    serial → ``1905-06-22`` — a time_range selecting nothing → 100% filtered
+    out → "No data loaded" despite valid data.
+    """
+    description = "raw columns + firmware header in arbitrary dir"
+    name = _write(
+        tmp_path / "@i_p1.TXT",
+        [
+            "Inkl P01 Firmware 2560_V1.0b",
+            "Y,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,Tempr,TemprPress,Bat",
+            "2000,01,01,00,14,12,100,200,300",
+            "2000,01,01,00,14,13,101,201,301",
+        ],
+    )
+    from meta_finder.data_proc_funcs import parse_datetime_from_row
+
+    assert parse_datetime_from_row("2000,01,01,00,14,12,100,200,300") == dt.datetime(2000, 1, 1, 0, 14, 12), (
+        "row must parse as the raw time columns, not as a serial first field"
+    )
+    actual = extract_time_info_from_text_file(tmp_path, PurePosixPath(name))
+    assert actual is not None, f"{description}: expected time info, got None"
+    assert (actual[0], actual[1]) == ("2000-01-01 00:14:12", "2000-01-01 00:14:13"), (
+        f"{description}: got {(actual[0], actual[1])!r}"
+    )
+
+
+def test_raw_columns_out_of_plausible_year_stay_unparsed():
+    """Non-date numeric rows (year outside 1850-2200 / non-int fields) must not misparse as raw time columns."""
+    from meta_finder.data_proc_funcs import parse_datetime_from_row
+
+    assert parse_datetime_from_row("1,2,3,4,5,6,7,8") is None, "small year is not a plausible time"
+    assert parse_datetime_from_row("2024,13,40,25,70,70,1") is None, "calendar-invalid columns must fail"
+    assert parse_datetime_from_row("2024,3,1,0,0,0") == dt.datetime(2024, 3, 1), "exactly 6 fields parse"
+
+
 def test_cp1251_header_decodes(tmp_path):
     """CP1251-encoded non-ASCII header must not break time extraction."""
     description = "cp1251 Russian header with ASCII timestamps"

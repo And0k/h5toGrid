@@ -9,7 +9,7 @@ scripts_path = Path(drive_d + '/Work/_Python3/And0K/h5toGrid/scripts')
 sys.path.append(str(Path(scripts_path).parent.resolve()))
 # my funcs
 from utils.init import st
-from utils import veuszPropagate
+from veusz_helpers import veuszPropagate
 from hdf5_pandas.csv2h5 import main as csv2h5
 from hdf5_pandas.gpx2h5 import main as gpx2h5
 from hdf5_pandas.ctd_calc import main as ctd_calc

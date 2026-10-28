@@ -191,17 +191,25 @@ def test_validate_arguments(
     comment: str,
 ) -> None:
     """Test argument validation."""
-    # Create necessary files/directories
-    if "input" in args_dict:
+    # Resolve "existing" placeholder paths under tmp_path to avoid creating
+    # artifacts in the project root / current working directory.
+    if "input" in args_dict and isinstance(args_dict["input"], Path):
         input_path = args_dict["input"]
         if "existing" in str(input_path):
+            resolved = tmp_path / input_path.name
+            args_dict["input"] = resolved
+            input_path = resolved
             if args_dict.get("directory"):
                 input_path.mkdir(parents=True, exist_ok=True)
             else:
                 input_path.write_text("test")
 
-    if "search_dir" in args_dict and "existing" in str(args_dict["search_dir"]):
-        args_dict["search_dir"].mkdir(parents=True, exist_ok=True)
+    if "search_dir" in args_dict and isinstance(args_dict["search_dir"], Path):
+        search_dir = args_dict["search_dir"]
+        if "existing" in str(search_dir):
+            resolved_sd = tmp_path / search_dir.name
+            args_dict["search_dir"] = resolved_sd
+            resolved_sd.mkdir(parents=True, exist_ok=True)
 
     # Create args namespace
     from argparse import Namespace
@@ -433,9 +441,9 @@ def test_main_keyboard_interrupt(
     # Set up logging before calling main
     from utils.logging_config import setup_logging
 
-    setup_logging(log_level=logging.INFO)
+    setup_logging(log_level=logging.INFO, log_file_dir=None)
 
-    with patch("meta_finder.path_checker_main.process_single_file", side_effect=KeyboardInterrupt):
+    with patch("post_processing.path_checker_main.process_single_file", side_effect=KeyboardInterrupt):
         with caplog.at_level(logging.INFO):
             with patch("sys.argv", ["path_checker_main.py", str(sample_tsv)]):
                 exit_code = main()
@@ -453,13 +461,13 @@ def test_main_unexpected_error(
     # Set up logging before calling main
     from utils.logging_config import setup_logging
 
-    setup_logging(log_level=logging.ERROR)
+    setup_logging(log_level=logging.ERROR, log_file_dir=None)
 
     # Create a test file to avoid FileNotFoundError
     test_file = tmp_path / "test.tsv"
     test_file.write_text("path1\npath2\n")
 
-    with patch("meta_finder.path_checker_main.process_single_file", side_effect=RuntimeError("Test error")):
+    with patch("post_processing.path_checker_main.process_single_file", side_effect=RuntimeError("Test error")):
         with caplog.at_level(logging.ERROR):
             with patch("sys.argv", ["path_checker_main.py", str(test_file)]):
                 exit_code = main()

@@ -12,7 +12,7 @@ import statsmodels.api as sm  # .stats.api as sms
 # Custom functions
 from scripts import stat_wind
 import plot
-import vsz_func as vf
+from veusz_helpers.common import vsz_func as vf
 
 def time_cols_to_dt64(_yyyy__, _mm__, _dd__, _HH__, _MM__, _SS__, time_add_s=0):
     date0 = np.datetime64(datetime(year=_yyyy__[0], month=_mm__[0], day=_dd__[0]), "s")

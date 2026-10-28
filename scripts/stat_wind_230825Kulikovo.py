@@ -22,7 +22,7 @@ except ImportError as e:
 import statsmodels.api as sm
 
 
-import vsz_func as vf
+from veusz_helpers.common import vsz_func as vf
 # import sys
 # from importlib import import_module
 import stat_wind

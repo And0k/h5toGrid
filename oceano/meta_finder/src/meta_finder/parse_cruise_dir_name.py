@@ -1,7 +1,9 @@
 import logging
 import re
-from typing import MutableMapping, Dict, Tuple, Optional
+from collections.abc import MutableMapping
 from pathlib import PurePath
+
+from data_layout import dates as dld
 
 from . import config
 
@@ -21,26 +23,16 @@ def _strip_date_prefix(name: str) -> str:
     return match.group(1) if match else name
 
 
-def parse_dated_dir(dir_name) -> Dict[str, str]:
-    """Parse dated directory name and return it as a dictionary with date keys (YY, MM, DD) and rest.
+def parse_dated_dir(dir_name) -> dict[str, str]:
+    """Parse dated directory name and return it as a dictionary with date keys.
 
-    Recognized formats (tried in order):
-    - YYMMDD (6 digits) — full date
-    - YYMM (4 digits) — year and month only, DD defaults to empty string
-    - YYYY-MM[-DD] — ISO date with optional day
+    Delegates to :mod:`data_layout.dates`; keeps the historical ``ValueError``
+    contract for non-dated names.
     """
-    for date_ptn in [
-        r"(?P<YY>\d{2})(?P<MM>\d{2})(?P<DD>\d{2})(?P<rest>.*)",
-        r"(?P<YY>\d{2})(?P<MM>\d{2})(?P<rest>.*)",  # YYMM only (4 digits)
-        r"\d{2}(?P<YY>\d{2})-(?P<MM>\d{2})(-(?P<DD>\d{2}))?(?P<rest>.*)",  # ISO date with optional `-DD`
-    ]:
-        if match := re.match(date_ptn, dir_name):
-            break
-    else:
+    parsed = dld.parse_dated_dir_name(str(dir_name))
+    if parsed is None:
         raise ValueError("Cruise directory must start with date YYMMDD, YYMM, or YYYY-MM")
-    result = match.groupdict()
-    result.setdefault("DD", "")
-    return result
+    return {"YY": parsed.yy, "MM": parsed.mm, "DD": parsed.dd, "rest": parsed.rest}
 
 
 def _iter_path_parts_with_dates(path):
@@ -58,7 +50,7 @@ def _iter_path_parts_with_dates(path):
         yield part, date_parts
 
 
-def strip_devices_sfx_and_get_type0(name: str) -> Tuple[str, str | None]:
+def strip_devices_sfx_and_get_type0(name: str) -> tuple[str, str | None]:
     """
     Strip device keywords/IDs suffix from `name`.
 
@@ -137,7 +129,7 @@ def _get_number_of_date_parts(name: str, len_right_part: int) -> int:
         return max(i for i, cum_len in enumerate(_DATE_COMPONENT_CUM_LENS) if cum_len <= date_len)
 
 
-def _infer_min_day(device_dir: PurePath, processed_meta: dict) -> Optional[str]:
+def _infer_min_day(device_dir: PurePath, processed_meta: dict) -> str | None:
     """Infer the earliest day (DD) from extracted device time metadata for a device directory.
 
     Scans all device entries' ``time_st`` fields and returns the minimum day string.
@@ -160,7 +152,7 @@ def add_dataset_name(
     cruise_dir: PurePath,
     used_datasets_paths: MutableMapping[str, PurePath] = None,
     processed_meta: dict = None,
-) -> Tuple[str, str]:
+) -> tuple[str, str]:
     """
     Extract dataset name: `{[YYMM][DD]}{[_]cruise}[/{device dir comment suffix}|@{device_type}]`
     - [YYMM][DD]: date from `device_dir` or if not found then cruise dir date. The number of date parts
@@ -307,8 +299,7 @@ def add_dataset_name(
             if rebuilt and rebuilt not in used_datasets_paths:
                 del used_datasets_paths[parent_old_name]
                 used_datasets_paths[rebuilt] = parent_path
-                if parent_old_name in same_right:
-                    del same_right[parent_old_name]
+                same_right.pop(parent_old_name, None)
                 same_right[rebuilt] = parent_path
                 logger.info(
                     f"Displaced parent {parent_old_name!r} -> {rebuilt!r} (reduced to {try_n} date parts)"
@@ -385,8 +376,7 @@ def add_dataset_name(
                 logger.warning(f"Rename collision for {path}: using {renamed!r} (date suffix)")
             used_datasets_paths.pop(name, None)
             used_datasets_paths[renamed] = path
-            if name in same_right:
-                del same_right[name]
+            same_right.pop(name, None)
             same_right[renamed] = path
         # After renaming, try displacing any occupant that still blocks the candidate.
         # This handles the case where a parent was renamed to the same name the child needs.

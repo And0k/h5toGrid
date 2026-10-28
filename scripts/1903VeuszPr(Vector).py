@@ -26,7 +26,7 @@ import pandas as pd
 drive_d = Path('D:/' if sys.platform == 'win32' else '/mnt/D')  # allows to run on both my Linux and Windows systems:
 scripts_path = drive_d.joinpath('Work/_Python3/And0K/h5toGrid/scripts')
 sys.path.append(str(Path(scripts_path).parent.resolve()))  # os.getcwd()
-from utils import veuszPropagate
+from veusz_helpers import veuszPropagate
 from utils.time import intervals_from_period
 
 path_cruise = drive_d.joinpath(

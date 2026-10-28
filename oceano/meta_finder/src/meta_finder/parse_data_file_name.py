@@ -4,49 +4,34 @@ Filename parsing functions for TCM Metadata Processor.
 
 import logging
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any
+
+from data_layout import device_ids as dli
 
 from meta_finder import config
-
 
 logger = logging.getLogger(__name__)
 
 
 def normalize_device_id(
     device_id: str,
-    prefix: Optional[str] = None,
+    prefix: str | None = None,
     validate: bool = False,
-) -> Optional[str]:
-    """Normalize {letters}{num} device ID:
-    - letters: lowercase, strip _, incl/inkl -> i
-    - num: strip leading zeros (keep single 0)
-    :param prefix:
-    - None:  derive from matched letters, fallback "i"
-    - "":    return number only
-    - str:   overwrite letters with prefix
-    :param validate: if True, return None if neither type nor model present
-    :return: normalized ID, or None if no match or validation fails
+) -> str | None:
+    """Normalize {letters}{num} device ID.
+
+    Delegates to :mod:`data_layout.device_ids`; keeps meta_finder's
+    user-configurable pattern.
     """
-    if not (
-        device_id
-        and (d := device_id.lower().strip())
-        and (m := re.match(f"^{config.ptn_device_id_named_parts}$", d, re.IGNORECASE))
-    ):
-        return None
-
-    if prefix_found := "".join(v for k in ("type", "model") if ((v := v[0]) if (v := m[k]) else "")):
-        if prefix is None:
-            prefix = prefix_found
-    elif validate:  # validation: neither type nor model present
-        return None
-    elif prefix is None:
-        prefix = "i"
-
-    num = m["number"] or (m["zeros"] and "0") or ""
-    return f"{prefix}{num}"
+    return dli.normalize_device_id(
+        device_id,
+        pattern=config.ptn_device_id_named_parts,
+        prefix=prefix,
+        validate=validate,
+    )
 
 
-def expand_device_range(range_str: str, prefix: str = "") -> List[str]:
+def expand_device_range(range_str: str, prefix: str = "") -> list[str]:
     """Expand range with optional prefix. Splits on `..` or `-` and normalizes each part."""
     if not (s := range_str.strip()):
         return []
@@ -90,7 +75,7 @@ re_device_group = re.compile(
 )
 
 
-def parse_device_group(group: str) -> List[str]:
+def parse_device_group(group: str) -> list[str]:
     """
     Parse a device group string into a list of normalized device IDs.
 
@@ -180,7 +165,7 @@ def parse_device_id_groups(devices_str, validate=True):
     return devices
 
 
-def parse_filename_for_metadata(filename: str) -> Dict[str, Any]:
+def parse_filename_for_metadata(filename: str) -> dict[str, Any]:
     """
     Parse filename to extract metadata including device IDs and averaging interval.
 

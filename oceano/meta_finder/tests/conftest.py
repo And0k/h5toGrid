@@ -2,6 +2,9 @@ import pytest
 from pathlib import Path
 import shutil
 
+# Register the shared session-scoped test data fixture defined in this package.
+from .common_test_data_setup import common_test_data_setup  # noqa: F401
+
 
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_test_output_dir_session():

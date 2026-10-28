@@ -4,23 +4,26 @@ Configuration settings for TCM Metadata Processor.
 
 import argparse
 import json
-from dataclasses import asdict, dataclass, field, fields, MISSING
 import logging
 import re
-from pathlib import Path
-from typing import Optional, List, Tuple, Union, get_origin, get_args
 import sys
+from dataclasses import MISSING, asdict, dataclass, field, fields
+from pathlib import Path
+from typing import Union, get_args, get_origin
+
+from data_layout import constants as dlc
+from data_layout import device_ids as dli
 
 # Global constants for metadata file names
-DEVICES_FILE_NAME = "info_devices.json"
-DEVICES_FILE_NAME_YAML = "info_devices.yaml"
-DEVICES_FILE_NAME_UPD = f"{DEVICES_FILE_NAME.split('.', 1)[0]}@meta_finder.yaml"
+DEVICES_FILE_NAME = dlc.info_devices_json
+DEVICES_FILE_NAME_YAML = dlc.info_devices_yaml
+DEVICES_FILE_NAME_UPD = dlc.info_devices_meta
 
 
 @dataclass
 class Config:
     # Command line options
-    top_search_dirs: Tuple[Path, ...] = field(
+    top_search_dirs: tuple[Path, ...] = field(
         default_factory=lambda: tuple(
             Path(p)
             for p in [
@@ -34,7 +37,7 @@ class Config:
         ),
         metadata={"help": "Search directories for cruises"},
     )
-    input_dirs: Optional[List[Path]] = field(
+    input_dirs: list[Path] | None = field(
         default=None, metadata={"help": "Specific cruise/device to process (overrides top_search_dirs)"}
     )
     create_info_files: bool = field(
@@ -53,10 +56,10 @@ class Config:
     extract_hdf5_coef_dates: bool = field(
         default=False, metadata={"help": "Extract dates of coefficients in HDF5 files"}
     )
-    output_format: List[str] = field(
+    output_format: list[str] = field(
         default_factory=lambda: ["tsv"], metadata={"help": "Output formats to generate"}
     )
-    output_dir: Optional[Path] = field(
+    output_dir: Path | None = field(
         default=None, metadata={"help": "Output directory for generated files"}
     )
     overwrite_bad_devs_in_info_files: bool = field(
@@ -83,7 +86,7 @@ class Config:
         },
     )
     # Global logging level setting
-    logging_level: Union[int, str] = field(
+    logging_level: int | str = field(
         default=logging.INFO,
         metadata={
             "help": "Global logging level setting (DEBUG, INFO, WARNING, ERROR, CRITICAL or their numeric values)"
@@ -99,9 +102,9 @@ class Config:
         default=2000,
         metadata={"help": "Cache configuration for file reading to minimize redundant file access"},
     )
-    temp_dir: Optional[Path] = field(default=None, metadata={"help": "Temporary directory settings"})
+    temp_dir: Path | None = field(default=None, metadata={"help": "Temporary directory settings"})
     # Exclusion patterns - directories and HDF5 files matching these patterns will be skipped
-    ptn_dir_exclude: List[str] = field(
+    ptn_dir_exclude: list[str] = field(
         default_factory=lambda: [r".*-(?:\.|$)", "^bad$", "^test[^.]*$"],
         metadata={
             "help": "List of regex patterns for excluding directories and HDF5 files from processing. "
@@ -147,7 +150,7 @@ class Config:
     # Note: Longer prefixes (incl, wg) are tried first to avoid partial matches.
     # matches abbreviations directly (becomes "i")
     ptn_device_type: str = field(
-        default="i(?:ncl|nkl|)?|wg?",  # device id known types. optional: by default normalizes to "i"
+        default=dli.device_type_pattern,  # device id known types. optional: by default normalizes to "i"
         metadata={
             "help": "Regex pattern for matching device type only (without model or number). "
             "Matches patterns like i, w, incl, wg. "
@@ -156,7 +159,7 @@ class Config:
     )
     # Device model pattern for matching optional model suffix
     ptn_device_model: str = field(
-        default=r"P(?:res)|[Dbpw]",
+        default=dli.device_model_pattern,
         metadata={
             "help": "Regex pattern for matching optional device model suffix. "
             "Matches b (bottom) or p (pressure) or empty string. "
@@ -165,7 +168,7 @@ class Config:
     )
     # Device number pattern for matching device number
     ptn_device_num: str = field(
-        default=r"\d{1,5}",  #  5 digits max: 6 digits digits can be taken as date
+        default=dli.device_num_pattern,  #  5 digits max: 6 digits digits can be taken as date
         metadata={
             "help": "Regex pattern for matching device number. "
             "Matches one or more digits. "
@@ -272,7 +275,7 @@ class Config:
 
         # Pattern for matching dated prefixes in file names.
         # Supports date ranges like 130510..0708 where ".." separates start and end dates.
-        self.glob_dated_dir = "[0-9][0-9][0-9][0-9][0-9][0-9]*"
+        self.glob_dated_dir = dlc.dated_dir_glob
         self.ptn_dated_prefix = r"\d{4,6}(?:\.\.\d{2,6})?"
         self.ptn_time_range = "_[0-9]+(?:-[0-9]+(?:_[0-9]+)?)?"  # `_{time start}-{date end}_{time end}`
         # or r"(?:_\d{2,5})?(?:-\d{2,5})?(?:_\d{4})?"
@@ -299,9 +302,7 @@ class Config:
         # The broader alternative accepts non-standard device names (e.g., ADCP, CTD) mixed
         # with known types, requiring at least one item to match ptn_device_type_model or
         # ptn_devices_groups_part_strict to avoid false positives on arbitrary word lists.
-        self.ptn_broader_dev_list = r"(?:[A-Za-z]\w*[,;])*(?:{tm}|{gr})(?:[,;][A-Za-z]\w*)*".format(
-            tm=self.ptn_device_type_model, gr=self.ptn_devices_groups_part_strict
-        )
+        self.ptn_broader_dev_list = rf"(?:[A-Za-z]\w*[,;])*(?:{self.ptn_device_type_model}|{self.ptn_devices_groups_part_strict})(?:[,;][A-Za-z]\w*)*"
         # Extend keyword pattern to allow comma-separated keyword lists
         # (e.g., "inclinometer,wavegage,any_other") where at least one item must
         # be a known keyword, but unknown items are allowed before/after.
@@ -373,7 +374,7 @@ class Config:
             # Determine the item type from the field annotation
             item_type = str  # Default to string
             origin = get_origin(field.type)
-            if origin in (list, List, tuple, Tuple):
+            if origin in (list, list, tuple, tuple):
                 args = get_args(field.type)
                 if args:
                     item_type = args[0]
@@ -382,7 +383,7 @@ class Config:
             if cls._is_optional_type(field.type):
                 inner_type = cls._get_optional_type(field.type)
                 inner_origin = get_origin(inner_type)
-                if inner_origin in (list, List, tuple, Tuple):
+                if inner_origin in (list, list, tuple, tuple):
                     inner_args = get_args(inner_type)
                     if inner_args:
                         item_type = inner_args[0]
@@ -426,7 +427,7 @@ class Config:
 
         # Type handlers mapping
         type_handlers = {
-            **{t: _handle_sequence for t in (tuple, Tuple, list, List)},
+            **{t: _handle_sequence for t in (tuple, tuple, list, list)},
             bool: _handle_bool,
             Path: _handle_path,
         }
@@ -448,7 +449,7 @@ class Config:
                 inner_origin = get_origin(inner_type)
 
                 # Route to sequence handler if inner type is list/tuple
-                if inner_origin in (list, List, tuple, Tuple):
+                if inner_origin in (list, list, tuple, tuple):
                     _handle_sequence(parser, field_name, fld)
                 else:
                     # Handle other optional types (Optional[Path], Optional[str], etc.)
@@ -608,7 +609,7 @@ class Config:
 
         # Handle sequence types (list, tuple)
         origin = get_origin(field_obj.type)
-        if origin in (list, List, tuple, Tuple):
+        if origin in (list, list, tuple, tuple):
             # Split by whitespace or commas
             items = [item.strip() for item in value.replace(",", " ").split() if item.strip()]
             if not items:
@@ -622,7 +623,7 @@ class Config:
             items = [convert(item, item_type) for item in items]
 
             # Return as list or tuple based on origin
-            return tuple(items) if origin in (tuple, Tuple) else items
+            return tuple(items) if origin in (tuple, tuple) else items
 
         # Handle optional types - unwrap and parse with the inner type
         # Use field_type parameter instead of field_obj.type to avoid recursion

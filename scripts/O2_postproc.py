@@ -1,19 +1,21 @@
 #!/usr/bin/env python
-# coding: utf-8
 
 import logging
-import pandas as pd, numpy as np
-from typing import Any, Callable, Dict, Iterator, Iterable, Mapping, MutableMapping, Optional, List, Sequence, Tuple, Union
-# import vaex
-# import matplotlib as mpl
+from collections import namedtuple
+from collections.abc import Callable, Iterable, Sequence
+from datetime import datetime
+
+from pathlib import Path
+from typing import Any
+
 import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
 from matplotlib.figure import Figure
 from scipy.ndimage.filters import gaussian_filter1d
-# import gsw
-from pathlib import Path
-from collections import namedtuple
-from utils.log_init import LoggingStyleAdapter
+
 from hdf5_pandas import h5
+from utils.log_init import LoggingStyleAdapter
 
 lf = LoggingStyleAdapter(logging.getLogger(__name__))
 
@@ -23,7 +25,7 @@ path_db = Path(r'd:\WorkData\BalticSea\210701_ASV\210701_ASV.h5')
 
 # Coefficients of dynamic correction formulas are based on expected Time constants: tau, tau0_lpf
 
-def coefs_gain(tau: float) -> Tuple[float, float]:
+def coefs_gain(tau: float) -> tuple[float, float]:
     """ Coefficients (gain of differentiator)
     """
     phi = np.exp(-ts / tau)
@@ -52,7 +54,7 @@ def f_cor_exp_lpf(out_p: float, in_p: float, in_i: float, pci: float, phi: float
     return f_cor_lpf(out_p, in_p, f_cor_exp(out_p, in_p, in_i, pci, phi), a, b)
 
 
-def run_f_cor(in_arr: Sequence, fun, *args) -> List[float]:
+def run_f_cor(in_arr: Sequence, fun, *args) -> list[float]:
     """
     Runs sequentially fun(out_p, in_p, in_i, *args)
     args: other fun arguments
@@ -68,7 +70,7 @@ def run_f_cor(in_arr: Sequence, fun, *args) -> List[float]:
 def run_f_cor_speed(in_arr: Sequence,
                     fun: Callable[[float, float, float, Iterable], float],
                     fun_tau: Callable[[float], Iterable], speed: float
-                    ) -> List[float]:
+                    ) -> list[float]:
     """
     Runs sequentially fun(out_p, in_p, in_i, *args)
     fun_tau: fun_tau(speed) calculates fun arguments *args depending on speed
@@ -81,7 +83,7 @@ def run_f_cor_speed(in_arr: Sequence,
     return out_list
 
 
-def get_time_params(r: np.recarray, run: namedtuple) -> Tuple[int, int, float]:
+def get_time_params(r: np.recarray, run: namedtuple) -> tuple[int, int, float]:
     """
 
     :param r:
@@ -115,17 +117,17 @@ def plot_time_series(r: np.recarray, imax: int, iend: int, speed=None):
     fig, ax = plt.subplots(figsize=(20, 5))
     # plt.tight_layout()
     if speed:
-        ax.plot(r.Time[:iend], 100 * speed[:iend], **{'color': 'k', 'alpha': 0.5, 'ls': '--', 'label': 'speed'})
-    ax.plot(r.Time[:imax], r.Pres[:imax], **{'color': 'k', 'label': 'Pres'})
-    ax.plot(r.Time[:imax], r.O2[:imax], **{'color': 'k', 'label': 'O2'})
-    ax.plot(r.Time[imax:iend], r.Pres[imax:iend], **{'color': 'k', 'label': 'Pres_up'})
-    ax.plot(r.Time[imax:iend], r.O2[imax:iend], **{'color': 'k', 'label': 'O2_up'})
+        ax.plot(r.Time[:iend], 100 * speed[:iend], color='k', alpha=0.5, ls='--', label='speed')
+    ax.plot(r.Time[:imax], r.Pres[:imax], color='k', label='Pres')
+    ax.plot(r.Time[:imax], r.O2[:imax], color='k', label='O2')
+    ax.plot(r.Time[imax:iend], r.Pres[imax:iend], color='k', label='Pres_up')
+    ax.plot(r.Time[imax:iend], r.O2[imax:iend], color='k', label='O2_up')
 
 
 def filter_and_show_profile(r: np.recarray, imax: int, iend: int, ts: float, tau0_lpf: float=3,
-                            taus: Optional[Sequence[float]]=None, t_delay: float=5,
+                            taus: Sequence[float] | None=None, t_delay: float=5,
                             f_cor_lpf: Callable[[Any], float]=f_cor_lpf,
-                            f_cor_exp: Callable[[Any], float]=f_cor_exp) -> Tuple[List[np.ndarray], Figure]:
+                            f_cor_exp: Callable[[Any], float]=f_cor_exp) -> tuple[list[np.ndarray], Figure]:
     """
 
     :param r: data numpy.recordarray
@@ -161,14 +163,14 @@ def filter_and_show_profile(r: np.recarray, imax: int, iend: int, ts: float, tau
     ax.yaxis.set_inverted(True)
 
     lines = []
-    lines.append(ax.plot(o2_v[0][:imax], r.Pres[:imax], **{'color': 'k', 'label': f'down_tau={taus[0]}'}))
-    lines.append(ax.plot(o2_v[0][imax:iend], r.Pres[imax:iend], **{'color': 'c', 'alpha': 0.5, 'label': 'up'}))
+    lines.append(ax.plot(o2_v[0][:imax], r.Pres[:imax], color='k', label=f'down_tau={taus[0]}'))
+    lines.append(ax.plot(o2_v[0][imax:iend], r.Pres[imax:iend], color='c', alpha=0.5, label='up'))
 
-    lines.append(ax.plot(o2_v[1][:imax], r.Pres[:imax], **{'color': 'g', 'ls': '--', 'label': f'down_tau={taus[1]}'}))
-    lines.append(ax.plot(o2_v[1][imax:iend], r.Pres[imax:iend], **{'color': 'b', 'alpha': 0.5, 'ls': '--', 'label': 'up'}))
+    lines.append(ax.plot(o2_v[1][:imax], r.Pres[:imax], color='g', ls='--', label=f'down_tau={taus[1]}'))
+    lines.append(ax.plot(o2_v[1][imax:iend], r.Pres[imax:iend], color='b', alpha=0.5, ls='--', label='up'))
     # plot inputed data too:
-    lines.append(ax.plot(r.O2[:imax], r.Pres[:imax], **{'color': 'r', 'ls': '--', 'label': 'down_source'}))
-    lines.append(ax.plot(r.O2[imax:iend], r.Pres[imax:iend], **{'color': 'm', 'alpha': 0.5, 'ls': '--', 'label': 'up'}))
+    lines.append(ax.plot(r.O2[:imax], r.Pres[:imax], color='r', ls='--', label='down_source'))
+    lines.append(ax.plot(r.O2[imax:iend], r.Pres[imax:iend], color='m', alpha=0.5, ls='--', label='up'))
     plt.xlim(-10, 160)
     ax.legend(prop={'size': 10}, loc='lower right')
     plt.show()
@@ -181,7 +183,7 @@ def save_fig(fig: Figure, r: np.recarray, taus: Sequence[float], t_delay: float)
     print(f'figure {figname} saved')
 
 
-def h5replace_cols(db_path: Union[Path, str], tbl: str, df_new: Union[pd.DataFrame, pd.Series]):
+def h5replace_cols(db_path: Path | str, tbl: str, df_new: pd.DataFrame | pd.Series):
     with pd.HDFStore(db_path) as store:
         df = store.select(tbl)
         len_after = len(df_new)
@@ -230,14 +232,14 @@ with pd.HDFStore(path_db, mode='r') as store:
             i_variant = 0
             o2_ser_l.append(pd.Series(o2_v[i_variant], index=df.index))
 
-        except Exception as e:
+        except Exception:
             lf.exception('Error when query:  {}. ', qstr)
             continue
 
 
 o2_ser = pd.concat(o2_ser_l)
 h5replace_cols(path_db, tbl, o2_ser)
-print(f"{datetime.now():%Y-%m-%d %H:%M:%S} Ok>")
+print(f"{datetime.now():%Y-%m-%d %H:%M:%S} Ok>")  # noqa: DTZ005
 
 
 # with pd.HDFStore(path_db) as store:

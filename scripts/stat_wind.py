@@ -22,7 +22,7 @@ except ImportError as e:
 import statsmodels.api as sm
 
 
-import vsz_func as vf
+from veusz_helpers.common import vsz_func as vf
 
 # # from runpy import run_path
 # # vf = type("Namespace", (object,), run_path(

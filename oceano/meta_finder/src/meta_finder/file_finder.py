@@ -2,26 +2,30 @@
 File finding functions for TCM Metadata Processor.
 """
 
-from pathlib import Path, PurePosixPath
-from typing import List, Dict, Callable, Any, Mapping, Tuple, Union, Optional
 import logging
 import re
-from itertools import chain
 from collections import defaultdict
+from collections.abc import Mapping
+from itertools import chain
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from data_layout import constants as dlc
+from data_layout import dates as dld
 
 from meta_finder import config
 from meta_finder.parse_data_file_name import (
-    parse_filename_for_metadata,
-    normalize_device_id,
     extract_device_ids_from_prefixed_name,
+    normalize_device_id,
+    parse_filename_for_metadata,
 )
-from meta_finder.parse_cruise_dir_name import parse_dated_dir
+
 from . import utils_sys
 
 logger = logging.getLogger(__name__)
 
 
-def find_cruise_directories(top_search_dirs: List[Union[Path, str]]) -> List[Path]:
+def find_cruise_directories(top_search_dirs: list[Path | str]) -> list[Path]:
     """Find all valid cruise directories matching the pattern YYMMDD_{cruise_name}.
     Only search 1 level deep
     Args:
@@ -36,8 +40,8 @@ def find_cruise_directories(top_search_dirs: List[Union[Path, str]]) -> List[Pat
 
     for root_dir_input in top_search_dirs:
         root_dir = Path(root_dir_input)
-        for dir_path in root_dir.glob(config.glob_dated_dir):
-            if not dir_path.is_dir():
+        for dir_path in root_dir.iterdir():
+            if not dir_path.is_dir() or not dld.is_dated_dir_name(dir_path.name):
                 continue
             # Check if directory matches any exclusion pattern
             if any(re.search(pattern, dir_path.name) for pattern in config.ptn_dir_exclude):
@@ -49,15 +53,20 @@ def find_cruise_directories(top_search_dirs: List[Union[Path, str]]) -> List[Pat
     if excluded_count > 0:
         logger.info(f"Excluded {excluded_count} directories based on exclusion patterns")
     logger.info(f"Found {len(cruise_dirs)} cruise directories")
-    # Sort by date extracted from directory name (YYMMDD pattern)
-    return sorted(cruise_dirs, key=lambda x: x.name[:6])
+    # Sort by parsed date prefix (YYMMDD, or YYMM for month-only names)
+    return sorted(
+        cruise_dirs,
+        key=lambda path: dld.parse_dated_dir_name(path.name).yymmdd
+        if dld.parse_dated_dir_name(path.name) is not None
+        else path.name,
+    )
 
 
 def is_valid_device_dir(device_dir):
     """Check whether device directory has _raw or text_output subdirectory or archive."""
-    if (device_dir / "_raw").is_dir() or (device_dir / "text_output").is_dir():
+    if (device_dir / dlc.raw_dir).is_dir() or (device_dir / dlc.text_output_dir).is_dir():
         return True
-    stem_matches = {"_raw", "text_output"}
+    stem_matches = {dlc.raw_dir, dlc.text_output_dir}
     for f in device_dir.iterdir():
         if f.stem in stem_matches and f.suffix.lower() in config.extensions_archive:
             return True
@@ -65,8 +74,8 @@ def is_valid_device_dir(device_dir):
 
 
 def find_device_dirs(
-    cruise_dir: Optional[Path] = None, device_dirs_top: Optional[List[Path]] = None
-) -> List[Path]:
+    cruise_dir: Path | None = None, device_dirs_top: list[Path] | None = None
+) -> list[Path]:
     """Find device directories in cruise dir or device_dirs_top or/also use them itself as device directories. The condition for directory to be considered is a existence of "_raw" subdir
 
     Args:
@@ -103,7 +112,7 @@ def find_device_dirs(
             # Check if directory matches any exclusion pattern
             if not path.is_dir() or any(re.search(pattern, path.name) for pattern in config.ptn_dir_exclude):
                 continue
-            is_dated = re.match(config.glob_dated_dir, path.name, re.IGNORECASE)
+            is_dated = dld.is_dated_dir_name(path.name)
             if (m := device_dir_search_re.search(path.name)) is not None and m["device"]:
                 device_dirs_top.append(path)
                 # A dated directory (e.g. "130822@ADCP,t-chain,i") can match the device
@@ -114,7 +123,7 @@ def find_device_dirs(
                     _collect_subdevice_dirs(path)
             elif is_dated:
                 _collect_subdevice_dirs(path)
-            elif path.name not in ["text_output", "_raw"] and not path.stem.startswith("vsz"):
+            elif path.name not in [dlc.text_output_dir, dlc.raw_dir] and not path.stem.startswith("vsz"):
                 logger.debug(f"Skipping non-device directory: {path}")
 
         # If the cruise directory name contains device identifiers, add the cruise directory itself
@@ -137,9 +146,10 @@ def find_device_dirs(
 
         # Also include device directories that have dated subdirectories
         dated_device_dirs = []
-        for path in device_dir.glob(config.glob_dated_dir):
-            if path.is_dir() and is_valid_device_dir(path):
-                dated_device_dirs.append(path)
+        for path in device_dir.iterdir():
+            if not path.is_dir() or not dld.is_dated_dir_name(path.name) or not is_valid_device_dir(path):
+                continue
+            dated_device_dirs.append(path)
         if dated_device_dirs:
             device_dirs.extend(sorted(dated_device_dirs, key=lambda x: x.name[:6]))
 
@@ -150,7 +160,7 @@ def find_device_dirs(
 
 def find_raw_directory_files(
     device_dir: Path,
-) -> Dict[str, Dict[PurePosixPath, List[PurePosixPath]]]:
+) -> dict[str, dict[PurePosixPath, list[PurePosixPath]]]:
     """Find files in _raw directory and its subdirectories
 
     Args:
@@ -163,7 +173,7 @@ def find_raw_directory_files(
     """
 
     # Look for _raw directory
-    raw_dir = device_dir / "_raw"
+    raw_dir = device_dir / dlc.raw_dir
     if not raw_dir.exists():
         logger.debug(f"No _raw directory found in {device_dir}")
         return {}
@@ -210,14 +220,14 @@ def find_raw_directory_files(
 
     # Convert defaultdict to regular dict for return
     if result := {dev_id: dict(paths_dict) for dev_id, paths_dict in devices.items()}:
-        device_list = ", ".join(sorted(k for k in result.keys() if k != "*"))
+        device_list = ", ".join(sorted(k for k in result if k != "*"))
         logger.info(
             f"Found %s in {device_dir.name}/_raw directory",
             " + ".join(
-                (
+
                     ([f"{len(result)} device(s): {device_list}"] if device_list else [])
-                    + ([f"{len(result['*'])} general file(s)"] if "*" in result.keys() else [])
-                )
+                    + ([f"{len(result['*'])} general file(s)"] if "*" in result else [])
+
             ),
         )
         for dev_id, paths in result.items():
@@ -263,7 +273,7 @@ def find_raw_files_recursive(
     def _matches(name: str, ext: str = "") -> bool:
         if ptn is None:
             return True
-        stripped = name[1:] if name.startswith("@") else name
+        stripped = name.removeprefix("@")
         # Use search (not match) so the pattern can match the probe identifier
         # anywhere in the filename — prefixed names like ``130510_i_01.txt`` (date
         # stamp before the probe id) are common in deep subfolders.
@@ -353,8 +363,8 @@ def extract_device_id_from_raw_file_name(file_name):
 
 
 def _resolve_device_ids_from_file_content(
-    dir_path: Path, rel_path: PurePosixPath, generic_devices: List[str]
-) -> List[str]:
+    dir_path: Path, rel_path: PurePosixPath, generic_devices: list[str]
+) -> list[str]:
     """Resolve actual device IDs from a file that contains generic device types by reading the file content.
 
     Args:
@@ -369,8 +379,8 @@ def _resolve_device_ids_from_file_content(
 
     # Import necessary functions here to avoid circular imports
     from .data_proc_funcs import (
-        read_file_lines_universal,
         _extract_device_ids_from_column_name,
+        read_file_lines_universal,
     )
     from .parse_data_file_name import normalize_device_id
 
@@ -492,7 +502,7 @@ def _resolve_specific_devices(
 
 def extract_devices_from_text_output(
     device_dir: Path,
-) -> Dict[str, List[Tuple[Path, PurePosixPath]]]:
+) -> dict[str, list[tuple[Path, PurePosixPath]]]:
     """Extract device IDs from text_output file names, keeping only the earliest and latest
     file per device per dated-part pattern.
 
@@ -513,9 +523,9 @@ def extract_devices_from_text_output(
     """
     logger.debug(f"Extracting devices from text_output files in: {device_dir}")
     # Per-device min/max trackers — base_dir is stored inside each entry
-    trackers: Dict[str, _PatternMinMaxTracker] = {}
+    trackers: dict[str, _PatternMinMaxTracker] = {}
 
-    text_output_dirs = list(device_dir.glob("text_output*"))
+    text_output_dirs = list(device_dir.glob(f"{dlc.text_output_dir}*"))
     logger.debug(f"Found {len(text_output_dirs)} text_output directories/archives: {text_output_dirs}")
 
     for text_output_dir in text_output_dirs:
@@ -566,7 +576,7 @@ def extract_devices_from_text_output(
                     _process_file(archive_path, item["rel_path"])
 
     # Collect results from trackers — each entry carries its own base_dir
-    dev_files: Dict[str, List[Tuple[Path, PurePosixPath]]] = {}
+    dev_files: dict[str, list[tuple[Path, PurePosixPath]]] = {}
     for dev, tracker in trackers.items():
         entries = tracker.result()
         if entries:
@@ -582,7 +592,7 @@ def extract_devices_from_text_output(
     return dev_files
 
 
-def parse_path_for_metadata(rel_path: PurePosixPath) -> Dict[str, Any]:
+def parse_path_for_metadata(rel_path: PurePosixPath) -> dict[str, Any]:
     """Parse file path for metadata, resolving device patterns from path parts.
 
     Extracts metadata from filename and replaces generic device patterns (like "*")
@@ -655,7 +665,7 @@ def validate_dev_ids(pre_extracted_devices, dev_files, rel_path, filename_meta, 
             dev_files[device].append((Path(dir_path), rel_path))
 
 
-def _extract_device_id_from_directory_name(dir_name: str) -> List[str]:
+def _extract_device_id_from_directory_name(dir_name: str) -> list[str]:
     """
     Extract all device IDs from directory/archive name
 
@@ -704,7 +714,7 @@ def _extract_device_id_from_directory_name(dir_name: str) -> List[str]:
     # return []
 
 
-def _find_specific_device_in_path_parts(rel_path: PurePosixPath) -> Optional[str]:
+def _find_specific_device_in_path_parts(rel_path: PurePosixPath) -> str | None:
     """Scan rel_path parts in reverse order to find first specific device_id pattern.
 
     When parse_filename_for_metadata returns general device pattern ["*"], this function
@@ -761,7 +771,7 @@ def _find_specific_device_in_path_parts(rel_path: PurePosixPath) -> Optional[str
     return None
 
 
-def _extract_device_id_from_subdirectory_name(dir_path: Path, rel_path: PurePosixPath) -> List[str]:
+def _extract_device_id_from_subdirectory_name(dir_path: Path, rel_path: PurePosixPath) -> list[str]:
     """
     Extract device ID from subdirectory name as a fallback when filename doesn't contain device information.
 
@@ -806,7 +816,7 @@ def _extract_device_id_from_subdirectory_name(dir_path: Path, rel_path: PurePosi
 
 def discover_datafiles_for_all_dev_in_dev_dir(
     device_dir: Path,
-) -> Dict[str, List[Tuple[Path, PurePosixPath]]]:
+) -> dict[str, list[tuple[Path, PurePosixPath]]]:
     """Discover all devices from text_output files or _raw directory or HDF5 files.
 
     Args:
@@ -922,7 +932,7 @@ def discover_datafiles_for_all_dev_in_dev_dir(
     if dev_files:
         device_info = ", ".join([f"{device}: {len(files)}" for device, files in dev_files.items()])
         logger.info(f"  Total data files for devices (of all types sufficient for next proc.): {device_info}")
-        device_info = ",\n".join([f"{device}: {str(files)}" for device, files in dev_files.items()])
+        device_info = ",\n".join([f"{device}: {files!s}" for device, files in dev_files.items()])
         logger.debug(f"  {device_info}")
     else:
         # Warn if no data was found in this device directory
@@ -935,9 +945,9 @@ def discover_datafiles_for_all_dev_in_dev_dir(
 
 
 def discover_device_dirs(
-    top_search_dirs: List[Path],
-    input_dirs: List[Path] = None,
-) -> Mapping[Path, List[Path]]:
+    top_search_dirs: list[Path],
+    input_dirs: list[Path] = None,
+) -> Mapping[Path, list[Path]]:
     """Scan cruise directories for inclinometer/wavegauge subdirectories.
 
     Automatically detects if input_dirs are device directories (not cruise directories).
@@ -987,13 +997,9 @@ def discover_device_dirs(
                     f"(_raw or text_output subdirectories found)"
                 )
                 # Search cruise directory among parents, or the directory itself if at root
-                cruise_parent = "9999-01-01"  # use some fake if valid cruise dir will not be found
-                for cruise_parent in [input_path] + list(input_path.parents):
-                    try:
-                        _ = parse_dated_dir(cruise_parent.name)
-                        break
-                    except ValueError:
-                        continue
+                cruise_parent = dld.find_dated_ancestor(input_path, include_self=True)
+                if cruise_parent is None:
+                    cruise_parent = "9999-01-01"  # use some fake if valid cruise dir will not be found
                 if cruise_parent not in cruise_devices:
                     cruise_devices[cruise_parent] = []
                 cruise_devices[cruise_parent].extend(device_dirs)
@@ -1042,7 +1048,7 @@ def _gpx_filename_contains_device_identifiers(file_name_stem: str) -> bool:
     return False
 
 
-def find_navigation_files(search_path: Path) -> List[Path]:
+def find_navigation_files(search_path: Path) -> list[Path]:
     """Finds all .gpx navigation files within a given search path.
 
     Filters out GPX files that have separators in their filename stem but don't
@@ -1053,7 +1059,7 @@ def find_navigation_files(search_path: Path) -> List[Path]:
     files = []
     for dir_path in chain(search_path.glob("*navigation*"), search_path.glob("*map*")):
         if dir_path.is_dir():
-            for file_path in dir_path.glob(f"*.gpx"):
+            for file_path in dir_path.glob("*.gpx"):
                 # Check if file should be included based on device identifier check
                 if _gpx_filename_contains_device_identifiers(file_path.stem):
                     files.append(file_path)

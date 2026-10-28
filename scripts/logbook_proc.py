@@ -45,7 +45,8 @@ l = setup_logging(__name__, console_format_args={"name": False, "funcName": Fals
 # Paths
 
 path_logbook = Path(
-    r"D:\Cruises\BalticSea\260421_ABP65\navigation\260421-0505_logbook-fmt.tsv"
+    r"B:\Cruises\BalticSea\261006_ANS62\navigation\logbook-fmt.txt"
+    # r"D:\Cruises\BalticSea\260421_ABP65\navigation\260421-0505_logbook-fmt.tsv"
     # r"D:\Cruises\BalticSea\251201_ABP64\navigation\251201-20_logbook-fmt.tsv"
 )
 
@@ -116,7 +117,9 @@ st_parts[1] = st_parts[1].str.rjust(n_digits, fillchar='0')
 st_float = (st_parts[0] + "." + st_parts[1]).astype(float)  # or df['First'].str.cat(df['Last'], sep=' ', na_values='')
 if not st_float.is_monotonic_increasing:
     i_dec = np.flatnonzero(st_float.diff() < 0)
-    l.warning(f"Found decreasing station numbering at indexes {i_dec} - St: {df_lb['St'].values[i_dec]}")  # may be this is ok
+    l.warning(
+        f"Found decreasing station numbering at indexes {i_dec} ({df_lb.index[i_dec]}) - St: {df_lb['St'].values[i_dec]}"
+    )  # may be this is ok
     df_lb = df_lb.sort_index()
 else:
     l.info("Checked - ok: all St are in increasing order")
@@ -129,22 +132,22 @@ else:
 glob_name_update = "[0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9]*"
 paths_to_rename = [
     path_cruise / f
+    for sub_dir in ["RAW", "_raw", "Exported"]
+    for ext in ["csv", "txt", "SRD", "vsz"]
+    for sonde in ["SST48", "SAIV", "MWS12"]
     for f in [
-        r"CTD\SST48\Exported\*.csv",
-        r"CTD\SST48\RAW\*.SRD",
-        r"CTD\SAIV\Exported\*.txt",
-        r"CTD\MWS12\Exported\*.txt"
+        rf"CTD\{sonde}\{sub_dir}\*.{ext}",
     ]
 ]
 
 for p in paths_to_rename:
-    files = list(p.parent.glob(f"{glob_name_update}{p.suffix}"))
+    if not (files := list(p.parent.glob(f"{glob_name_update}{p.suffix}"))):
+        continue
     l.info(f"Renaming {p} {len(files)} found files...")
     stems = []
     stem_suffixes = []
     for f in files:
-        m = re.match(r"(?P<date>\d{6}_\d{4})(?P<st>?:st[\d-_]+[\d])?(?P<sfx>.*)", f.stem)
-        if m:
+        if (m := re.match(r"(?P<date>\d{6}_\d{4})(?P<st>[Ss]t[\d_-]+[\d])?(?P<sfx>.*)", f.stem)):
             stems.append(m.group("date"))
             stem_suffixes.append(m.group("sfx"))
         else:
@@ -204,7 +207,7 @@ for p in paths_to_rename:
         print(
             i1,
             path_in.stem,
-            f"-> {stem_out}{path_in.suffix}",
+            f"-> {f_out}" if ((f_out := f"{stem_out}{path_in.suffix}") != path_in.stem) else "keep same",
         )
 # %%
 

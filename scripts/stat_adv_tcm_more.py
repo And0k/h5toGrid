@@ -25,7 +25,7 @@ from mpl_toolkits.axes_grid1.axes_size import Fixed, Scaled
 # Custom functions
 from scripts import stat_wind
 import plot
-import vsz_func as vf
+from veusz_helpers.common import vsz_func as vf
 from scripts.stat_adv_tcm import fit_angular_regression, fit_regression
 
 # Matplotlib settings
