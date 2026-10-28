@@ -674,7 +674,18 @@ def process_loading_yaml(process_fun: Callable, base_cfg, dir_cfgs, cfgs, n_cfgs
             cfg_dc = OmegaConf.merge(base_cfg, cfg_dc)
             OmegaConf.update(cfg_dc, "_yaml_path", yaml_path, force_add=True)
             yaml_core = stem.rsplit("@", 1)[-1]
-            input_core = Path(cfg_dc.input.path).stem.rsplit("@", 1)[-1]
+            input_path = Path(cfg_dc.input.path)
+            # Binary files hold many probes: the per-table probe name is the
+            # identity, not the multi-probe file stem (e.g. ``…@i64,67,90.h5``).
+            tables = list(cfg_dc.input.get("tables") or [])
+            if (
+                input_path.suffix.lower() in (_constants.EXT_HDF5 | _constants.EXT_NC)
+                and len(tables) == 1
+                and tables[0] != "incl*"
+            ):
+                input_core = tables[0]
+            else:
+                input_core = input_path.stem.rsplit("@", 1)[-1]
             if format.pcid_key(yaml_core) != format.pcid_key(input_core):
                 skipped_cfgs.append((stem, yaml_core, input_core))
                 continue

@@ -7,7 +7,7 @@ import re
 import pytest
 
 from tcm._constants import RAW_DIR_NAME
-from tcm.config_yaml import find_stale_cfgs, get_existed_cfgs, save_config_to_yaml
+from tcm.config_yaml import _ry, find_stale_cfgs, get_existed_cfgs, save_config_to_yaml
 
 
 class TestSaveRunYaml:
@@ -165,6 +165,211 @@ class TestSaveRunYaml:
 
         yaml_files = list((raw_dir / "cfg_proc" / "run").glob("*.yaml"))
         assert [f.name for f in yaml_files] == ["@i_p05-маг.yaml"]
+
+    def test_existing_same_identity_suppresses_generation(self, tmp_path, mocker):
+        """Any valid same-identity config wins, regardless of its source path.
+
+        A second source of the same probe is a copy; the user must add a comment
+        to the data filename to keep multiple sources of one probe.
+        """
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        old_file = raw_dir / "old_I064.TXT"
+        old_file.write_text("dummy\n")
+        new_file = raw_dir / "@i_064.TXT"
+        new_file.write_text("dummy\n")
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        existing_text = f"# @package _global_\ninput:\n  path: {old_file.as_posix()}\n"
+        (run_dir / "@i64.yaml").write_text(existing_text, encoding="utf-8")
+
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg1 = {
+            "input": {"path": str(new_file), "coefs": {}, "corr_time_mode": True},
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i64", None))]),
+        )
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        assert [f.name for f in run_dir.glob("*.yaml")] == ["@i64.yaml"], "no second config for same identity"
+        assert (run_dir / "@i64.yaml").read_text(encoding="utf-8") == existing_text, (
+            "existing config must be left untouched"
+        )
+
+    def test_best_source_wins_and_duplicate_source_skipped(self, tmp_path, mocker):
+        """One config per identity; binary source ranks above text, duplicates warn."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        txt_file = raw_dir / "@i_064.TXT"
+        txt_file.write_text("dummy\n")
+        h5_file = raw_dir / "251205.raw@i64,67,90.h5"
+        h5_file.write_text("dummy\n")
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg_txt = {
+            "input": {"path": str(txt_file), "coefs": {}, "corr_time_mode": True},
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        cfg_h5 = {
+            "input": {"path": str(h5_file), "tables": ["incl_064"], "coefs": {}, "corr_time_mode": True},
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg_txt, (False, "i64", None)), (cfg_h5, (False, "i64", None))]),
+        )
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        run_dir = raw_dir / "cfg_proc" / "run"
+        yamls = list(run_dir.glob("*.yaml"))
+        assert [f.name for f in yamls] == ["@i64.yaml"], f"one config per identity expected, got {yamls!r}"
+        stored = (_ry(write=False).load(yamls[0]) or {})["input"]
+        from pathlib import Path
+
+        assert Path(stored["path"]) == h5_file, f"H5 source must win over text, got {stored['path']!r}"
+        assert stored["tables"] == ["incl_064"], (
+            f"per-table probe must be pinned, got {stored.get('tables')!r}"
+        )
+
+    def test_multiprobe_h5_source_generated(self, tmp_path, mocker):
+        """A multi-probe H5 file yields one config per table probe (date@probe.yaml)."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        h5_file = raw_dir / "251205.raw@i64,67,90.h5"
+        h5_file.write_text("dummy\n")
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg1 = {
+            "input": {"path": str(h5_file), "tables": ["incl_064"], "coefs": {}, "corr_time_mode": True},
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i64", None))]),
+        )
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        run_dir = raw_dir / "cfg_proc" / "run"
+        yamls = list(run_dir.glob("*.yaml"))
+        assert [f.name for f in yamls] == ["@i64.yaml"], f"expected one per-probe config, got {yamls!r}"
+        stored = (_ry(write=False).load(yamls[0]) or {})["input"]
+        assert stored["tables"] == ["incl_064"], f"table must be pinned, got {stored.get('tables')!r}"
+
+    def test_diagnostics_source_skipped(self, tmp_path, mocker):
+        """Files under ``diagnostics/`` are outputs, not config targets."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        diag = raw_dir / "251205_0426_st" / "diagnostics"
+        diag.mkdir(parents=True)
+        src_file = diag / "@i_064.TXT"
+        src_file.write_text("dummy\n")
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg1 = {
+            "input": {"path": str(src_file), "coefs": {}, "corr_time_mode": True},
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i64", None))]),
+        )
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        run_dir = raw_dir / "cfg_proc" / "run"
+        assert not list(run_dir.glob("*.yaml")), "diagnostics output must not get a config"
+
+    def test_stale_same_identity_regenerates_in_place(self, tmp_path, mocker):
+        """A stale same-identity config does not suppress; its name is reused."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        new_file = raw_dir / "@i_064.TXT"
+        new_file.write_text("dummy\n")
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        stale = run_dir / "251204_1817@i64.yaml"
+        stale.write_text("input:\n  path: D:/nonexistent/old_I064.TXT\n", encoding="utf-8")
+
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg1 = {
+            "input": {
+                "path": str(new_file),
+                "coefs": {},
+                "time_ranges": ["2025-12-04T18:17:26", "2026-05-02T16:51:41"],
+                "corr_time_mode": True,
+            },
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i64", None))]),
+        )
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        configs = [f for f in run_dir.glob("*.yaml") if " " not in f.stem]
+        assert [f.name for f in configs] == ["251204_1817@i64.yaml"], "stale name reused"
+        stored = (_ry(write=False).load(stale) or {})["input"]
+        from pathlib import Path
+
+        assert Path(stored["path"]) == new_file, f"stale config must be repointed, got {stored['path']!r}"
+
+    def test_generated_yaml_keys_sorted(self, tmp_path, mocker):
+        """Generated YAML field order is stable and alphabetical."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        src_file = raw_dir / "@i_01.txt"
+        src_file.write_text("dummy\n")
+        cfg = {
+            "input": {"path": src_file, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg1 = {
+            "out": {"dt_bins": [0]},
+            "input": {"path": str(src_file), "coefs": {}, "corr_time_mode": True},
+            "filter": {"max": {"M": 3.0}},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i01", None))]),
+        )
+
+        save_config_to_yaml(cfg, [src_file])
+
+        text = next((raw_dir / "cfg_proc" / "run").glob("*.yaml")).read_text(encoding="utf-8")
+        body = [line for line in text.splitlines() if line and not line.startswith("#")]
+        tops = [line for line in body if not line.startswith(" ")]
+        assert tops == sorted(tops), f"top-level keys must be sorted, got {tops!r}"
 
     def test_stale_configs_kept(self, tmp_path, mocker):
         """Stale configs of any identity are never deleted; regeneration

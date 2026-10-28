@@ -39,12 +39,14 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Final, get_args, get_origin
 
+from tcm.config_yaml import RESET
 from tcm_gui._cell_spec import _unwrap, as_bool, iso_secs, parse_float, resolve_dataclass_field
 from tcm_gui.cli_cfg import NO_DEFAULT, default_for_path
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 _LEAF_RE: Final = re.compile(r"\[\d+\]")
+_MISSING: Final = object()
 _SKIP_TOP: Final = frozenset({"defaults", "hydra", "metadata"})
 _COEFS_PREFIX: Final = "input.coefs"
 _INPUT_PATH: Final = "input.path"
@@ -136,7 +138,11 @@ def _scalar_equal(kind: str, a: Any, b: Any) -> bool:
             return float(a) == float(b)
     if kind == "bool":
         return bool(a) == bool(b)
-    return str(a) == str(b)
+    if (sa := str(a)) == (sb := str(b)):
+        return True
+    with suppress(TypeError, ValueError):  # text-kind numeric leaf (e.g. dict value): "1" == 1.0
+        return float(a) == float(b)
+    return False
 
 
 def _values_equal(kind: str, conv: list, dflt: Any) -> bool:
@@ -144,6 +150,39 @@ def _values_equal(kind: str, conv: list, dflt: Any) -> bool:
     if not isinstance(dflt, (list, tuple)):
         return len(conv) == 1 and _scalar_equal(kind, conv[0], dflt)
     return len(conv) == len(dflt) and all(_scalar_equal(kind, a, b) for a, b in zip(conv, dflt))
+
+
+def _lookup_dotted(root: Any, path: str) -> Any:
+    """Read *path* (dotted + ``[i]`` indices) from *root*; ``_MISSING`` if absent."""
+    node = root
+    for part in path.split("."):
+        m = re.fullmatch(r"([^\[]+)(.*)", part)
+        if not m or not isinstance(node, Mapping):
+            return _MISSING
+        name, rest = m.groups()
+        node = node.get(name, _MISSING)
+        for idx_s in re.findall(r"\[(\d+)\]", rest):
+            idx = int(idx_s)
+            if not isinstance(node, (list, tuple)) or idx >= len(node):
+                return _MISSING
+            node = node[idx]
+        if node is _MISSING:
+            return _MISSING
+    return node
+
+
+def _as_list(value: Any) -> list:
+    """Normalize a loaded scalar/list to the comparison list shape."""
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _loaded_is_default(loaded: Any, kind: str, dflt: Any) -> bool:
+    """True when a loaded value is absent, ``None`` or equals the schema default."""
+    if loaded is _MISSING or loaded is None:
+        return True
+    if dflt is NO_DEFAULT:
+        return False
+    return _values_equal(kind, _as_list(loaded), dflt)
 
 
 def assign_dotted(root: dict, path: str, value: Any) -> None:
@@ -210,8 +249,14 @@ def build_patch(
     config_root: Any = None,
     return_enum: type[Enum] | None = None,
     sections: tuple[str, ...] | None = None,
+    loaded_cfg: Mapping[str, Any] | None = None,
 ) -> dict:
-    """Generic "write all non-default" patch over sheet rows.
+    """Generic patch over sheet rows — changed-only when *loaded_cfg* is given.
+
+    Without *loaded_cfg* this keeps the legacy "write all non-default" behavior.
+    With it, rows equal to the loaded value are omitted, cleared/reset rows emit
+    :data:`~tcm.config_yaml.RESET`, and a changed value that happens to equal the
+    schema default is still written when the key was absent before.
 
     :param meta_items: ``{iid: meta}`` with ``path`` (+``max_col`` for width).
     :param cell_str: ``(iid, col) → trimmed str`` (ghost-aware).
@@ -219,6 +264,7 @@ def build_patch(
     :param config_root: Hydra structured-config dataclass for typing.
     :param return_enum: ``program.return_`` StrEnum override (unused — enums verbatim).
     :param sections: top-level sections to cover (None = all non-skipped).
+    :param loaded_cfg: config as loaded into the sheet (``ConfigSheet._cfg``).
     """
     patch: dict[str, Any] = {}
     for iid, m in meta_items.items():
@@ -231,13 +277,25 @@ def build_patch(
         leaf = path.rsplit(".", 1)[-1]
         if not is_leaf(config_root, base, leaf, m):
             continue
-        if not (vals := row_values(cell_str, iid, int(m.get("max_col") or nv))):
-            continue
         kind, _enum_tp = _leaf_kind(config_root, base)
         if kind in ("dict", "none"):
             continue
         if kind == "list":
             kind = _elem_kind(config_root, base)
+        dflt = default_for_path(base)
+        cmp_kind = kind if kind in ("int", "float", "bool") else "text"
+        loaded = _lookup_dotted(loaded_cfg, path) if loaded_cfg is not None else _MISSING
+        vals = row_values(cell_str, iid, int(m.get("max_col") or nv))
+        if not vals:
+            # Cleared row. Path fields with a non-empty generated default become
+            # an explicit disable (None) — not a delete (RESET) and not "default".
+            if base.endswith("_path") and (dflt := default_for_path(base)) not in (NO_DEFAULT, None, ""):
+                assign_dotted(patch, path, None)
+                continue
+            # Cleared row: delete a previously non-default value, else nothing.
+            if loaded_cfg is not None and not _loaded_is_default(loaded, cmp_kind, dflt):
+                assign_dotted(patch, path, RESET)
+            continue
         if m.get("check") == "sorted":
             # Date rows: validate format + write canonical ISO-T (see iso_secs) —
             # verbatim cell strings carry the space-separated display form, and a
@@ -254,11 +312,20 @@ def build_patch(
             )
         if any(v is None for v in vals_conv):
             continue
-        dflt = default_for_path(base)
-        cmp_kind = kind if kind in ("int", "float", "bool") else "text"
+        out = vals_conv if isinstance(dflt, (list, tuple)) or len(vals_conv) > 1 else vals_conv[0]
+        if loaded_cfg is not None:
+            if loaded is not _MISSING and _values_equal(cmp_kind, vals_conv, loaded):
+                continue  # unchanged vs loaded
+            if dflt is not NO_DEFAULT and _values_equal(cmp_kind, vals_conv, dflt):
+                if loaded is not _MISSING and not _loaded_is_default(loaded, cmp_kind, dflt):
+                    assign_dotted(patch, path, RESET)
+                else:
+                    # Changed from absent/None to an explicit default value.
+                    assign_dotted(patch, path, out)
+                continue
+            assign_dotted(patch, path, out)
+            continue
         if dflt is not NO_DEFAULT and _values_equal(cmp_kind, vals_conv, dflt):
             continue  # at default — run YAMLs carry overrides only
-        assign_dotted(
-            patch, path, vals_conv if isinstance(dflt, (list, tuple)) or len(vals_conv) > 1 else vals_conv[0]
-        )
+        assign_dotted(patch, path, out)
     return patch

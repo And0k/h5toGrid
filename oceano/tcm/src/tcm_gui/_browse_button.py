@@ -80,6 +80,14 @@ def _is_shift_pressed() -> bool:
         return False
 
 
+def _is_ctrl_pressed() -> bool:
+    """Return True when either Ctrl key is currently held."""
+    try:
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x11) & 0x8000)
+    except (AttributeError, OSError):
+        return False
+
+
 def _pointer_inside(w) -> bool:
     """True iff the OS pointer is currently within *w*'s bounds."""
     try:
@@ -133,6 +141,7 @@ class BrowseOverlay:
         status_hint_files: str | Callable[[], str] = "",
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,
+        on_ctrl: Callable[[bool], None] | None = None,
     ) -> None:
         self._host = host
         self._write, self._read = write, read
@@ -146,6 +155,7 @@ class BrowseOverlay:
         self._status_hint_files = status_hint_files
         self._on_shift = on_shift
         self._on_click = on_click
+        self._on_ctrl = on_ctrl
         self._button: ttk.Button | None = None
         self._icon_job: str | None = None
         self._show_job: str | None = None
@@ -153,6 +163,7 @@ class BrowseOverlay:
         self._pending_place: dict[str, Any] = {}
         self._hovered = False  # pointer inside button (set by <Enter>/<Leave>)
         self._last_is_file = False  # Shift-mode change detection in _update_icon
+        self._last_ctrl = False  # Ctrl-state change detection in _update_icon
 
     @property
     def visible(self) -> bool:
@@ -192,6 +203,7 @@ class BrowseOverlay:
         btn, self._button = self._button, None
         self._hovered = False
         self._last_is_file = False
+        self._last_ctrl = False
         if self._on_status is not None:
             self._on_status("")  # clear status so _browse_hovering resets
         if btn is not None:
@@ -296,6 +308,18 @@ class BrowseOverlay:
                 hint = self._resolve_hint()
                 self._on_status(hint)
         self._last_is_file = is_file
+        # Ctrl-state poll — mirrors the Shift block above: consumers (top
+        # search field) re-compose their hover status with the full-mode hint.
+        ctrl = _is_ctrl_pressed()
+        if ctrl != self._last_ctrl:
+            self._last_ctrl = ctrl
+            # Dedicated Ctrl callback — same decoupling contract as _on_shift.
+            if self._on_ctrl is not None:
+                self._on_ctrl(ctrl)
+            # Re-publish hover status only when _hovered (pointer on button);
+            # the App handler appends the Ctrl hint itself when held.
+            if self._hovered and self._on_status:
+                self._on_status(self._resolve_hint())
         self._icon_job = self._host.after(_POLL_MS, self._update_icon)
 
     # ── dialog ────────────────────────────────────────────────────

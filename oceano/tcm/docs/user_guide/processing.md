@@ -147,7 +147,9 @@ outside, no reprocess), `"export"` (TSV only). Decision matrix:
 - In the GUI, the sheet rows `out.db_path` / `out.avg_db_path` / `out.dt_bins`
   tint with the warning color while their values disable combined output (e.g.
   a full-mode sheet showing a YAML auto-saved in simplified mode) and the
-  reason is logged: `Combine disabled — …`.
+  reason is logged: `Combine disabled — …`. A merely absent path is not a
+  disable: full mode pre-fills it with the generated default (`*.proc.nc` /
+  `*.proc_Avg.nc`); only an explicit `null` (user-deleted) keeps the warning.
 
 ## See also
 

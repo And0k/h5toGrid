@@ -247,7 +247,7 @@ class TestDateChecks:
         assert cells == {(row, 0), (row, 1)}, f"expected both cells red, got: {cells}"
 
     def test_sorted_pair_restored(self, tmp_path):
-        """Ascending dates → no red; both cells restored to normal fg."""
+        """Ascending dates → no red; cells matching the held window restore to default fg."""
         cs, mock_sh = _make_sheet(
             str(tmp_path), str(tmp_path), time_ranges=["2024-01-01T00:00:00", "2024-01-02T00:00:00"]
         )
@@ -258,9 +258,9 @@ class TestDateChecks:
         restored = [
             c
             for c in mock_sh.highlight_cells.call_args_list
-            if c.kwargs.get("row") == row and c.kwargs.get("fg") == cs._fg_default
+            if c.kwargs.get("row") == row and c.kwargs.get("fg") == theme.CELL_DEFAULT_VAL_FG
         ]
-        assert len(restored) == 2, f"expected 2 restored cells, got: {restored}"
+        assert len(restored) == 2, f"expected 2 default-fg cells, got: {restored}"
 
     def test_single_and_empty_never_flagged(self, tmp_path):
         """One date (or none) — nothing to compare → no red either way."""

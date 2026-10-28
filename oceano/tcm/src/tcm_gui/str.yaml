@@ -49,6 +49,7 @@ prog_stage.status: "Current stage progress within the active configuration"
 tab.status: "Configuration {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Hold `Shift` to select files instead of directory"
 browse_btn.status_files: "Browse files"
+full_mode.ctrl_hint: "{#warning}Ctrl — confirming engages full editing mode (one-way){/}"
 empty_area.synced: >-
   Edit the table (changes will be saved on Run).
   {#sheet_default}■ default{/} · {#sheet_placeholder}■ placeholder{/} · {#sheet_changed}■ changed{/} · {#sheet_invalid}■ invalid{/} · {#sheet_warning}■ warning{/}

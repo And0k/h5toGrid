@@ -46,6 +46,7 @@ prog_stage.status: "Прогресс текущего этапа в активн
 tab.status: "Конфигурация {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Выбор **каталога**; удерживайте `Shift` для выбора **файлов**"
 browse_btn.status_files: "Выбор файлов"
+full_mode.ctrl_hint: "{#warning}Ctrl — при подтверждении включится полный режим редактирования (без возврата){/}"
 empty_area.synced: >-
   Редактируйте таблицу (изменения сохранятся перед запуском).
   {#sheet_default}■ по умолчанию{/} · {#sheet_placeholder}■ подсказка{/} · {#sheet_changed}■ изменено{/} · {#sheet_invalid}■ ошибка{/} · {#sheet_warning}■ предупреждение{/}

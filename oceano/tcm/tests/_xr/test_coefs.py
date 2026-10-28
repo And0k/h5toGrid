@@ -596,7 +596,7 @@ class TestUpdateCoefsInRunYaml:
         yaml_path = tmp_path / "run" / "@i_01.yaml"
         assert not yaml_path.exists()
 
-        Rz = np.eye(3)
+        Rz = np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])
         update_coefs_in_run_yaml(yaml_path, {"Rz": Rz})
 
         assert yaml_path.exists()
@@ -704,7 +704,7 @@ class TestUpdateCoefsInRunYaml:
 
         update_coefs_in_run_yaml(
             yaml_path,
-            {"Rz": np.eye(3)},
+            {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])},
             dates={"Rz": True},
             date="2024-06-13T12:00:05",
         )
@@ -750,25 +750,32 @@ class TestUpdateCoefsInRunYaml:
         original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
         yaml_path.write_text(original, encoding="utf-8")
 
-        update_coefs_in_run_yaml(yaml_path, {"Rz": np.eye(3)})
+        update_coefs_in_run_yaml(
+            yaml_path, {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])}
+        )
 
         backups = list(tmp_path.glob("@i_01 - backup*.yaml"))
         assert len(backups) == 1, f"Expected 1 backup, found {len(backups)}: {backups}"
         assert backups[0].read_text(encoding="utf-8") == original, "Backup content != original"
 
-    def test_no_second_backup_on_subsequent_updates(self, tmp_path):
-        """Second update does NOT create another backup (backup already exists)."""
+    def test_distinct_states_get_distinct_backups_and_noop_adds_none(self, tmp_path):
+        """Each distinct pre-write state gets one backup; a no-op write adds none."""
         yaml_path = tmp_path / "@i_01.yaml"
-        yaml_path.write_text(
-            "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n",
-            encoding="utf-8",
+        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        yaml_path.write_text(original, encoding="utf-8")
+        Rz = np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])
+
+        update_coefs_in_run_yaml(yaml_path, {"Rz": Rz})
+        after_first = yaml_path.read_text(encoding="utf-8")
+        update_coefs_in_run_yaml(yaml_path, {"Rz": Rz})  # no-op
+        update_coefs_in_run_yaml(yaml_path, {"azimuth_shift_deg": 90.0})
+
+        backups = sorted(tmp_path.glob("@i_01 - backup*.yaml"))
+        assert len(backups) == 2, f"Expected 2 backups for 2 distinct states, found {len(backups)}"
+        assert backups[0].read_text(encoding="utf-8") == original, "First backup != initial state"
+        assert backups[1].read_text(encoding="utf-8") == after_first, (
+            "Second backup != state before 2nd write"
         )
-
-        update_coefs_in_run_yaml(yaml_path, {"Rz": np.eye(3)})
-        update_coefs_in_run_yaml(yaml_path, {"azimuth_shift_deg": 180.0})
-
-        backups = list(tmp_path.glob("@i_01 - backup*.yaml"))
-        assert len(backups) == 1, f"Expected exactly 1 backup after 2 updates, found {len(backups)}"
 
 
 # --------------------------------------------------------------------------- #

@@ -114,10 +114,13 @@ current `input.time_ranges[[0, -1]]` — copy-paste there grays instantly, live)
 
 **Time window hover**: hovering `input.time_ranges` shows the live relation to `info_devices` — _matches_ (equal), _broader than_ (warning tint), _differs_ (narrowed/shifted) — recomputed on every hover/edit, not a stale scan-time message.
 
-**Shift-click** at startup (or hold Shift while clicking Browse) to load the
-full config tree (all sections: `input`, `out`, `filter`, `program` — missing
-values are filled with defaults). Edits to any section are saved to the run
-YAMLs on Run, same as coefficients.
+Hold **Ctrl** at startup (or while confirming the search path / clicking Browse)
+to load the full config tree (all sections: `input`, `out`, `filter`,
+`program` — missing values are filled with defaults; the switch is one-way,
+back to simplified mode is not provided). While simplified and `Ctrl` is
+held, the search-field / Browse hover status gains a warning-colored hint
+that confirming engages full mode. Edits to any section are saved to
+the run YAMLs on Run, same as coefficients.
 
 **Instant apply** (data-independent triggers only): `input.calib.g0xyz`,
 `input.calib.coordinates` and `input.calib.azimuth_add` each carry a ☑ cell
@@ -133,7 +136,7 @@ tree label and disables Run until completed or cleared — same precedent as an
 invalid `input.path`. See [Configuration §Updating coefficients
 via zeroing](configuration.md#updating-coefficients-via-zeroing).
 
-Without Shift (simplified mode) the `out` binning is fixed to full resolution —
+Without Ctrl (simplified mode) the `out` binning is fixed to full resolution —
 `dt_bins = [0]`, `dt_bins_min_save_text = 0` — unless the launch command line
 overrides them (e.g. `out.dt_bins=[0,600]`; see the [CLI guide](cli.md)).
 

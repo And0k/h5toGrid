@@ -158,7 +158,12 @@ class SheetApplyMixin:
             self.sh.set_cell_data(r, 0, "", redraw=False)
 
     def write_instant_rz(self, Rz: Any) -> None:
-        """Write 3×3 *Rz* into coefs rows, stamp date, clear g0xyz."""
+        """Write 3×3 *Rz* into coefs rows, stamp date, clear g0xyz.
+
+        Cells keep the rounded ``.6g`` display; the full-precision matrix is
+        stored in ``_coef_overrides`` so YAML persistence never round-trips the
+        display text.
+        """
         import numpy as _np
 
         pid = next(
@@ -168,11 +173,13 @@ class SheetApplyMixin:
         if pid is None:
             raise KeyError("Rz coef row absent — cannot apply g0xyz")
         arr = _np.asarray(Rz, dtype=float).reshape(3, 3)
+        display = [[f"{arr[i, j]:.6g}" for j in range(3)] for i in range(3)]
+        self._coef_overrides["Rz"] = {"value": arr.tolist(), "display": display}
         for i, ch in enumerate((self._meta[pid].get("children") or [])[:3]):
             if (r := self._internal_row(ch)) is None:
                 continue
             for j in range(3):
-                self.sh.set_cell_data(r, j, f"{arr[i, j]:.6g}", redraw=False)
+                self.sh.set_cell_data(r, j, display[i][j], redraw=False)
         self._update_coef_date(pid)
         self.clear_instant_trigger("g0xyz")
         self._sync_apply_boxes()
@@ -189,8 +196,11 @@ class SheetApplyMixin:
             )
         if iid is None:
             raise KeyError("azimuth_shift_deg coef row absent")
+        full = float(value)
+        display = f"{full:.6g}"
+        self._coef_overrides["azimuth_shift_deg"] = {"value": full, "display": display}
         if (r := self._internal_row(iid)) is not None:
-            self.sh.set_cell_data(r, 0, f"{float(value):.6g}", redraw=False)
+            self.sh.set_cell_data(r, 0, display, redraw=False)
         self.clear_instant_trigger(kind)
         self._sync_apply_boxes()
         with suppress(Exception):

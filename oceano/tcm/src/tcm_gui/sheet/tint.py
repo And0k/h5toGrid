@@ -4,7 +4,8 @@ Mixin for :class:`tcm_gui.sheet.ConfigSheet` — everything that decides
 whether a cell/node is *at default* and paints it accordingly:
 
 * **Cell gray** (:meth:`SheetTintMixin._apply_default_fg`) — value equals the
-  config dataclass factory default (:func:`tcm_gui.cli_cfg.default_for_path`).
+  held default (:meth:`SheetTintMixin._default_for_cell`): config dataclass
+  factory default, or the scan/metadata window for ``input.time_ranges``.
 * **Node label blue** (:meth:`SheetTintMixin._node_at_default`) — every cell in
   the subtree matches its default.
 * **Node label red** (:meth:`SheetTintMixin._node_has_error`) — an incomplete
@@ -19,8 +20,9 @@ whether a cell/node is *at default* and paints it accordingly:
 Default semantics (single source — :meth:`SheetTintMixin._default_for_cell`):
 
 * config leaf → dataclass default; ``None``/empty-list default ⇒ ``""`` per
-  cell (empty means default, e.g. ``input.time_ranges``,
-  ``input.calib.time_ranges_*``);
+  cell (empty means default, e.g. ``input.calib.time_ranges_*``);
+* ``input.time_ranges`` → held window: metadata ``time_range`` when set, else
+  the scan/loaded ``time_ranges`` kept in ``_default_time_ranges``;
 * ``is_metadata`` rows → ghost-empty (``""``) except ``time_range`` which
   defaults to the live ``input.time_ranges[0, -1]``;
 * ``is_metadata_root`` / containers → :data:`NO_DEFAULT` (state = children).
@@ -39,7 +41,7 @@ from tcm import _meta_pairs
 
 from .._cell_spec import any2str, iso_secs, parse_float
 from .._i18n import STRINGS as _S, fmt_status
-from ..cli_cfg import NO_DEFAULT, default_for_path
+from ..cli_cfg import NO_DEFAULT, default_for_path, default_out_avg_db_path, default_out_db_path
 from .patch import _base
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -137,6 +139,32 @@ class SheetTintMixin:
         # on load of a sheet with a metadata time_range row).
         tr = self._sheet_time_ranges()
         return tr[0 if col_idx == 0 else -1] if tr else ""
+
+    def _default_input_time_ranges(self) -> list[str]:
+        """Held ``input.time_ranges`` default: metadata window, else scan-found window.
+
+        Metadata ``time_range`` wins when set (real values, not placeholders);
+        otherwise the scan/loaded window held in ``_default_time_ranges`` (seeded
+        at :meth:`load` and refreshed by lazy fill).  The held list — not the
+        live sheet cells — backs the default, so deleting the row and pressing
+        Enter restores the found window instead of staying blank.
+        """
+        md_tr: list[str] = []
+        if isinstance(md := getattr(self, "_metadata", None), (list, tuple)) and len(md) >= 8:
+            with suppress(Exception):
+                vals = [str(md[6]).strip(), str(md[7]).strip()]
+                if all(vals) and not any(_meta_pairs.is_placeholder(v) for v in vals):
+                    md_tr = vals
+        scan_tr = [
+            str(v).strip() for v in (getattr(self, "_default_time_ranges", None) or []) if str(v).strip()
+        ]
+        if not scan_tr:
+            tr = (getattr(self, "_cfg", {}).get("input", {}) or {}).get("time_ranges") or []
+            scan_tr = [str(v).strip() for v in tr if str(v).strip()]
+        out = list(scan_tr)
+        if md_tr:
+            out = [*md_tr, *out[2:]] if len(out) >= 2 else [*md_tr, *out]
+        return out
 
     def _time_ranges_relation(self) -> tuple[str, list[str]]:
         """``(status, meta_tr)`` — live relation of the sheet window to info_devices.
@@ -268,6 +296,9 @@ class SheetTintMixin:
         ``is_metadata`` rows default to ghost-empty; ``time_range`` defaults to
         the live ``input.time_ranges[0, -1]`` (copy-paste from that row grays
         instantly, re-evaluated on every edit via ``_apply_edit_value``).
+        ``input.time_ranges`` defaults to the held window — metadata
+        ``time_range`` when set, else the scan/loaded ``time_ranges`` kept in
+        ``_default_time_ranges`` — so an emptied cell refills on Enter.
         ``None``/empty-list defaults ⇒ every cell defaults to ``""`` — so an
         emptied ``time_ranges_*`` row reads as at-default, not as modified.
         ``is_metadata_root`` → the computed ``device_dir/info_devices.yaml`` default
@@ -285,6 +316,9 @@ class SheetTintMixin:
             # input.path has no schema default (None) — restore the loaded run-YAML value.
             stored = (self._cfg.get("input", {}) or {}).get("path")
             return stored if stored else ""
+        if m.get("label") == "time_ranges" and not m.get("is_metadata"):
+            tr = self._default_input_time_ranges()
+            return tr[col_idx] if 0 <= col_idx < len(tr) else ""
         if m.get("is_metadata"):
             if m.get("label") == "time_range" and 0 <= col_idx <= 1:
                 return self._metadata_time_range_default(col_idx)
@@ -292,6 +326,12 @@ class SheetTintMixin:
         path = str(m.get("path") or "")
         if not path:
             return NO_DEFAULT
+        if path == "out.db_path":
+            dv = default_out_db_path(getattr(self, "_cfg", {}) or {})
+            return dv if dv else NO_DEFAULT
+        if path == "out.avg_db_path":
+            dv = default_out_avg_db_path(getattr(self, "_cfg", {}) or {})
+            return dv if dv else NO_DEFAULT
         default = default_for_path(path)
         if default is NO_DEFAULT or isinstance(default, dict):
             return NO_DEFAULT
@@ -391,11 +431,11 @@ class SheetTintMixin:
 
         ph = getattr(self, "_ph", None)
         dv = self._default_for_cell(iid, m, col)
+        is_path_field = str(m.get("path") or "").endswith("_path")
         # Empty cell + non-empty default → assign the default (Enter on empty fills default).
-        # Must run even when a ghost placeholder is present (the hover-floater path
-        # restores a ghost on empty commit) — untrack the ghost so the written
-        # default reads as real data, not "".
-        if not value.strip() and dv is not NO_DEFAULT and any2str(dv).strip():
+        # Path fields are exempt: an empty commit means "disabled" (None), not
+        # "restore default" — auto-filling would make disabling impossible.
+        if not is_path_field and not value.strip() and dv is not NO_DEFAULT and any2str(dv).strip():
             if ph is not None and ph.has(ri, col):
                 ph.untrack(self.sh, ri, col)
             with suppress(Exception):

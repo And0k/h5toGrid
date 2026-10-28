@@ -4,7 +4,7 @@ from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
 
 from omegaconf import OmegaConf
 
-from tcm import schema, to_omegaconf
+from tcm import paths, schema, to_omegaconf
 
 
 def default_cfg() -> dict:
@@ -137,7 +137,44 @@ COEF_SHAPES: dict[str, tuple[int, ...]] = infer_coef_shapes()
 # and the CLI keep the schema defaults (``schema.ConfigOut_InclProc``).
 SIMPLE_OUT_DEFAULTS: dict[str, Any] = {"dt_bins": [0], "dt_bins_min_save_text": 0}
 
+
 NO_DEFAULT = object()
+
+
+def default_out_db_path(cfg: Any) -> str:
+    """Auto-resolved ``out.db_path`` (``*.proc.nc``) for *cfg*, or ``""``.
+
+    Mirrors :class:`tcm.paths.PathLayout` auto-generation so an absent
+    ``out.db_path`` renders as its generated default (gray, not "disabled").
+    """
+    try:
+        cfg_in = cfg.get("input") if isinstance(cfg, dict) else OmegaConf.select(cfg, "input")
+        cfg_out = cfg.get("out") if isinstance(cfg, dict) else OmegaConf.select(cfg, "out")
+        cfg_out = dict(cfg_out or {})
+        cfg_out.pop("db_path", None)
+        if not isinstance(cfg_in, dict):
+            cfg_in = OmegaConf.to_container(cfg_in, resolve=True) if cfg_in is not None else {}
+        pl = paths.PathLayout.from_cfg(cfg_in, cfg_out)
+        p = pl.resolve("db")
+        return str(p) if p else ""
+    except Exception:
+        return ""
+
+
+def default_out_avg_db_path(cfg: Any) -> str:
+    """Auto-resolved ``out.avg_db_path`` (``*.proc_Avg.nc``) for *cfg*, or ``""``."""
+    try:
+        cfg_in = cfg.get("input") if isinstance(cfg, dict) else OmegaConf.select(cfg, "input")
+        cfg_out = cfg.get("out") if isinstance(cfg, dict) else OmegaConf.select(cfg, "out")
+        cfg_out = dict(cfg_out or {})
+        cfg_out.pop("avg_db_path", None)
+        if not isinstance(cfg_in, dict):
+            cfg_in = OmegaConf.to_container(cfg_in, resolve=True) if cfg_in is not None else {}
+        pl = paths.PathLayout.from_cfg(cfg_in, cfg_out)
+        p = pl.resolve("avg_db")
+        return str(p) if p else ""
+    except Exception:
+        return ""
 
 
 def default_for_path(path: str) -> Any:

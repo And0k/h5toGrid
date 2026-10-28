@@ -183,6 +183,39 @@ class AppEngineMixin:
             foreground=tcm_gui.theme.CELL_DEFAULT_VAL_FG if disabled else tcm_gui.theme.FG_DEFAULT
         )
 
+    def _switch_to_full_mode(self) -> None:
+        """Force simplified → full mode (no return path by design)."""
+        self._full_mode = True
+        try:
+            self.rt.full_mode = True
+        except Exception:
+            pass
+        try:
+            self._set_cfg_ui_disabled(False)
+        except Exception:
+            pass
+
+    # Back-compat alias — unconditional force variant of the mode switch.
+    _enable_full_mode = _switch_to_full_mode
+
+    def _maybe_switch_to_full_mode(self) -> bool:
+        """Switch to full mode when Ctrl is held; True iff switched now."""
+        if getattr(self, "_full_mode", False):
+            return False
+        try:
+            from .. import _browse_button as _bb
+
+            held = bool(_bb._is_ctrl_pressed())
+        except Exception:
+            held = False
+        if not held:
+            return False
+        self._switch_to_full_mode()
+        return True
+
+    # Back-compat alias — conditional Ctrl-held variant.
+    _switch_to_full_mode_if_ctrl = _maybe_switch_to_full_mode
+
     def _poll_progress(self) -> None:
         # Snapshot both states once — avoids redundant lock acquisitions.
         cur, tot, desc = self.rt.progress_stage.snapshot()

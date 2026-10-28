@@ -149,12 +149,35 @@ class SheetEditMixin:
                 _ph.clear(self.sh, int_row, event.column)
                 # Empty metadata cell with a defined default (time_range →
                 # input.time_ranges[0/-1]) opens pre-filled: a bare edit commit
-                # then inserts the default instead of staying blank.
-                if m.get("is_metadata"):
+                # then inserts the default instead of staying blank.  The same
+                # holds for an emptied input.time_ranges cell (held scan-found
+                # or metadata window) — a double-click restores the default.
+                # Path fields with a non-empty generated default (out.db_path,
+                # out.avg_db_path, …) pre-fill the same way so a cleared cell
+                # can be restored by double-click.
+                is_path_field = str(m.get("path") or "").endswith("_path")
+                if (
+                    m.get("is_metadata")
+                    or (m.get("label") == "time_ranges" and not m.get("is_metadata"))
+                    or (
+                        is_path_field
+                        and (dv := self._default_for_cell(iid, m, event.column)) is not NO_DEFAULT
+                        and any2str(dv).strip()
+                    )
+                ):
                     dv = self._default_for_cell(iid, m, event.column)
                     if dv is not NO_DEFAULT and (s := any2str(dv).strip()):
                         return s
                 return ""
+        # Emptied input.time_ranges cell without a tracked ghost (e.g. cleared
+        # programmatically, then double-clicked) — still open on the default.
+        if m.get("label") == "time_ranges" and not m.get("is_metadata"):
+            if (int_row0 := self._internal_row(iid)) is not None and not str(
+                self.sh.get_cell_data(int_row0, event.column) or ""
+            ).strip():
+                dv = self._default_for_cell(iid, m, event.column)
+                if dv is not NO_DEFAULT and (s := any2str(dv).strip()):
+                    return s
         ri = self._internal_row(iid) if m.get("browse") else None
         if self._mgr is not None and ri is not None:
             self._mgr.attach(ri, 0, iid=iid)

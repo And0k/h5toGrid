@@ -146,3 +146,42 @@ class TestPathLayoutFallback:
         layout = PathLayout.from_cfg(*_cfg_stub(f))
         assert layout.raw_dir == tmp_path / RAW_DIR_NAME
         assert layout.proc_dir == tmp_path
+
+
+class TestFromCfgPlainDict:
+    """``from_cfg`` accepts plain-dict cfgs — the GUI passes converted dicts.
+
+    Regression: ``from_cfg`` read ``cfg_in.path`` (OmegaConf attribute), so a
+    plain dict raised ``AttributeError`` and ``default_out_db_path`` fell back
+    to ``""`` — full-mode pages never pre-filled ``out.db_path`` and wrongly
+    reported ``Combine disabled`` for configs that were merely incomplete.
+    """
+
+    def test_plain_dict_resolves_db_and_avg(self, tmp_path):
+        """Dict cfgs resolve generated ``*.proc.nc`` / ``*.proc_Avg.nc`` paths."""
+        from tcm.paths import PathLayout
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
+        layout = PathLayout.from_cfg({"path": str(f)}, {"text_path": "text_output"})
+        assert layout.db is not None and str(layout.db).endswith(".proc.nc"), (
+            f"dict cfg must resolve db, got {layout.db!r}"
+        )
+        assert layout.resolve("avg_db") is not None and str(layout.resolve("avg_db")).endswith(
+            ".proc_Avg.nc"
+        ), f"dict cfg must resolve avg_db, got {layout.resolve('avg_db')!r}"
+        assert layout.db.parent == tmp_path, f"db must sit in proc_dir, got {layout.db!r}"
+
+    def test_plain_dict_matches_omegaconf(self, tmp_path):
+        """Dict and OmegaConf inputs resolve identically for the same files."""
+        from tcm.paths import PathLayout
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
+        via_dict = PathLayout.from_cfg({"path": str(f)}, {"text_path": "text_output"})
+        via_omegaconf = PathLayout.from_cfg(*_cfg_stub(f))
+        assert via_dict.db == via_omegaconf.db, (
+            f"dict/omegaconf db mismatch: {via_dict.db!r} != {via_omegaconf.db!r}"
+        )
+        assert via_dict.resolve("avg_db") == via_omegaconf.resolve("avg_db"), (
+            "dict/omegaconf avg_db mismatch: "
+            f"{via_dict.resolve('avg_db')!r} != {via_omegaconf.resolve('avg_db')!r}"
+        )

@@ -6,7 +6,7 @@ Chrome/status engine: chrome help registration + hover, status label with deboun
 from __future__ import annotations
 from utils import log_init
 import tkinter as tk
-from .._browse_button import _is_shift_pressed
+from .._browse_button import _is_ctrl_pressed, _is_shift_pressed
 from .._help import doc_path, help_for_path, help_general_for_path
 from .._i18n import (
     STRINGS as _S,
@@ -167,17 +167,41 @@ class AppStatusMixin:
             elif not self._initial_scan:
                 self._set_status(_S["status.ready"], raw=True)
 
+    def _with_ctrl_hint(self, status: str) -> str:
+        """Append the one-way full-mode hint when Ctrl would trigger it now.
+
+        Shown only in simplified mode while Ctrl is physically held — after
+        the switch (or in full mode from the start) Ctrl does nothing, so the
+        hint is dropped.  The hint carries ``{#warning}`` markup, rendered in
+        the warning color by the status label's Markdown color map.
+        """
+        if getattr(self, "_full_mode", False):
+            return status
+        try:
+            held = bool(_is_ctrl_pressed())
+        except Exception:
+            held = False
+        if not held:
+            return status
+        hint = _S.get("full_mode.ctrl_hint", "")
+        return f"{status} {hint}".strip() if hint else status
+
+    def _top_hover_status(self, is_file: bool | None = None) -> str:
+        """Compose the top search-field hover status: Shift file/dir base + Ctrl hint."""
+        if is_file is None:
+            is_file = _is_shift_pressed() and bool(self._path_field._shift_status)
+        base = self._path_field._shift_status if is_file else self._path_field._path_status
+        return self._with_ctrl_hint(base)
+
     def _on_path_hover_in(self) -> None:
         """Mouse enters PathField — show doc-driven status; Shift swaps to browse mode hint."""
         self._path_hovering = True
         # Show Shift-aware text on entry; the BrowseOverlay's 80 ms polling
         # re-publishes via _resolve_hint() for ongoing Shift toggles.
-        status = self._path_field._path_status
-        if _is_shift_pressed() and self._path_field._shift_status:
-            status = self._path_field._shift_status
+        status = self._top_hover_status()
         self._cancel_dwell()
         f1 = e.anchor if (e := help_for_path("path_field")) else None
-        self._set_status(status, f1)
+        self._set_status(status)
         self._status_lbl_f1_anchor = f1
         # Dwell: doc-driven Detailed for the current pathField regime (dirs/files),
         # fallback to generic STR tooltip.
@@ -206,9 +230,9 @@ class AppStatusMixin:
         """
         self._browse_hovering = bool(text)
         if text:
-            self._set_status(text)
+            self._set_status(self._with_ctrl_hint(text))
         elif self._path_hovering:
-            self._set_status(self._path_field._path_status)
+            self._set_status(self._top_hover_status())
 
     def _hide_progress_widgets(self) -> None:
         """Collapse the stage progress row on user interaction (edit/browse start).
@@ -220,6 +244,10 @@ class AppStatusMixin:
         explicit placement).  Called when the user starts editing tksheet
         cells, the path field, or clicks browse.
         """
+        try:
+            self._maybe_switch_to_full_mode()
+        except Exception:
+            pass
         self._status_hovering = True
         self._stage_hovering = True
         self._hide_stage_progress()
@@ -326,8 +354,18 @@ class AppStatusMixin:
         """
         if not self._path_hovering:
             return
-        status = self._path_field._shift_status if is_file else self._path_field._path_status
-        self._set_status(status)
+        self._set_status(self._top_hover_status(is_file))
+
+    def _on_top_ctrl(self, _held: bool) -> None:
+        """Top PathField Ctrl state changed — re-compose status with the full-mode hint.
+
+        Fires from the BrowseOverlay Ctrl poll on transitions.  Only updates
+        when ``_path_hovering`` is True (pointer on the field itself — the
+        button case re-publishes through :meth:`_on_browse_status` directly).
+        """
+        if not self._path_hovering:
+            return
+        self._set_status(self._top_hover_status())
 
     def _surface_error(self, exc: BaseException, log_prefix: str, *, tip_path: str | None = None) -> None:
         """Common error surface: log line, separator, floater text, detail tip.

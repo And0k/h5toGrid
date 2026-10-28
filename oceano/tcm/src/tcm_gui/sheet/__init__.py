@@ -36,6 +36,7 @@ from tcm_gui import _path_field
 from tcm_gui._cell_spec import any2str, as_date, parse_float, schema_type
 from tcm_gui.sheet.patch import build_patch  # generic patch core (single impl)
 from tcm_gui.cli_cfg import COEF_SHAPES, COEFS_TYPE, infer_coef_shapes
+from tcm.config_yaml import RESET, is_default_coef
 from tcm.schema import ConfigInCalib_InclProc
 from .._browse_button import BrowseButtonManager, BrowseOverlay
 from .._placeholder import CellPlaceholder
@@ -115,6 +116,7 @@ class ConfigSheet(
         self._rev: int = 0  # bumped on each value-changing cell write
         self._snap_rev: int = -1  # revision captured by _take_snapshot
         self._install_write_tracking()
+        self._default_time_ranges: list[str] = []  # scanned/loaded input.time_ranges kept for default restore
 
         self._meta: dict[Any, dict] = {}
         self._ph = CellPlaceholder()  # dim ISO-format hint for empty date cells
@@ -128,6 +130,7 @@ class ConfigSheet(
         # labels, group undo) — see tcm_gui.sheet.popup.install_menu_patch.
         self._init_metadata_node()
         install_menu_patch(self)
+        self._install_bulk_refresh()
 
         # Hydra structured-config root type for cell classification
         self._config_root: type | None = None
@@ -137,6 +140,9 @@ class ConfigSheet(
         self._snap: tuple = ()
         # Instant-apply boxes for data-independent calib — {kind: {iid, col, pending}}
         self._apply_boxes: dict[str, dict] = {}
+        # Full-precision values behind rounded instant-apply cell text:
+        # {coef_key: {"value": …, "display": …}}; never persist the .6g text.
+        self._coef_overrides: dict[str, dict[str, Any]] = {}
         # Fired when an apply checkbox is clicked — App computes + writes back
         self.on_instant_apply: Callable[[str], None] | None = None
         # Normal (non-default) text color — "clear" side of gray/blue toggles
@@ -250,10 +256,14 @@ class ConfigSheet(
         self._loading = True
         try:
             self._cfg, self._full = cfg, full
+            tr = (cfg.get("input", {}) or {}).get("time_ranges") or []
+            self._default_time_ranges = [str(v).strip() for v in tr if str(v).strip()]
             self._config_root = config_root if config_root is not None else schema_type(cfg)
             self._return_enum = return_enum
             self._metadata = metadata  # raw 11-array for metadata node (None → fallback)
             self._sync_status = sync_status  # {status, meta_tr, existing_tr} for time_ranges
+            self._out_db_path_disabled = bool(cfg.get("_out_db_path_disabled"))
+            self._out_avg_db_path_disabled = bool(cfg.get("_out_avg_db_path_disabled"))
             page_stem = cfg.get("_page_stem") or cfg.get("input", {}).get("_page_stem") or ""
             if page_stem:
                 self._page_stem = str(page_stem)
@@ -262,6 +272,7 @@ class ConfigSheet(
 
             self._meta.clear()
             self._apply_boxes = {}
+            self._coef_overrides = {}
             self._user_rows = set()  # fresh tree — no user-added rows survive reload
             self._user_col_base = None  # column base re-derives on first append
             self._hide_hover_field()  # rows are about to die
@@ -307,34 +318,81 @@ class ConfigSheet(
         self._stretch_last_col()
 
     def get_edited_coefs(self) -> dict[str, Any]:
-        """Read leaf values → coefs dict for YAML write-back."""
+        """Read coef rows → changed-only patch for YAML write-back.
+
+        Cells are compared as *display text* against the value loaded into the
+        sheet, so untouched full-precision coefs keep their exact YAML text and
+        only user-edited rows are written.  A loaded non-default coef cleared or
+        returned to its schema default emits :data:`~tcm.config_yaml.RESET`.
+        Instant-applied values use the full-precision override behind their
+        rounded cell display.
+        """
+        loaded_coefs = (self._cfg.get("input") or {}).get("coefs") or {}
+        unset = object()
+
+        def _same(a: Any, b: Any) -> bool:
+            a = a.tolist() if hasattr(a, "tolist") else a
+            b = b.tolist() if hasattr(b, "tolist") else b
+            return a == b
+
+        def _decision(key: str, cells: Any, loaded_disp: Any, current: Any, empty: bool, loaded: Any) -> Any:
+            override = self._coef_overrides.get(key)
+            ov = override["value"] if override is not None and cells == override["display"] else None
+            if loaded is None or (isinstance(loaded, (list, tuple)) and not loaded):
+                if empty:
+                    return unset
+                value = ov if ov is not None else current
+                return unset if is_default_coef(key, value) else value
+            if ov is not None:
+                if _same(ov, loaded):
+                    return unset
+                if is_default_coef(key, ov):
+                    return unset if is_default_coef(key, loaded) else RESET
+                return ov
+            if cells == loaded_disp:
+                return unset
+            if empty:
+                return unset if is_default_coef(key, loaded) else RESET
+            if is_default_coef(key, current):
+                return unset if is_default_coef(key, loaded) else RESET
+            return current
+
         out: dict[str, Any] = {}
-
         for iid, m in self._meta.items():
+            key = m.get("key")
             t = m.get("type")
-
+            if not key or t not in ("2d", "1d", "1d_flat", "scalar"):
+                continue
+            loaded = loaded_coefs.get(key)
             if t == "2d":
                 nr, nc = m["shape"]
-                out[m["key"]] = [
-                    [parse_float((self.sh.item(c).get("values") or ())[j]) or 0.0 for j in range(nc)]
-                    for c in m["children"][:nr]
-                ]
-
+                cells = [[self._cell_str(c, j) for j in range(nc)] for c in m["children"][:nr]]
+                empty = all(not v for row in cells for v in row)
+                current = [[parse_float(v) or 0.0 for v in row] for row in cells]
+                loaded_disp = [[any2str(x) for x in row] for row in loaded] if loaded else None
             elif t == "1d":  # kVabs: parent+child
                 vals = self.sh.item(m["child"]).get("values") or ()
-                out[m["key"]] = [parse_float(vals[j]) or 0.0 for j in range(min(m["len"], len(vals)))]
-
+                cells = [self._cell_str(m["child"], j) for j in range(min(m["len"], len(vals)))]
+                empty = not any(cells)
+                current = [parse_float(v) or 0.0 for v in cells]
+                loaded_disp = [any2str(x) for x in loaded] if loaded else None
             elif t == "1d_flat":  # Cg, Ch, …: одна строка
-                vals = self.sh.item(iid).get("values") or ()
-                out[m["key"]] = [parse_float(vals[j]) or 0.0 for j in range(min(m["len"], len(vals)))]
-
-            elif t == "scalar":
-                if v := (self.sh.item(iid).get("values") or ("",))[0]:
-                    try:
-                        out[m["key"]] = float(v)
-                    except (TypeError, ValueError):
-                        out[m["key"]] = v  # string scalars (e.g. calc_version) pass through
-
+                n = min(m["len"], len(self.sh.item(iid).get("values") or ()))
+                cells = [self._cell_str(iid, j) for j in range(n)]
+                empty = not any(cells)
+                current = [parse_float(v) or 0.0 for v in cells]
+                loaded_disp = [any2str(x) for x in loaded] if loaded else None
+            else:  # scalar
+                cells = self._cell_str(iid, 0)
+                empty = not cells
+                try:
+                    current = float(cells)
+                except (TypeError, ValueError):
+                    current = cells  # string scalars (e.g. calc_version) pass through
+                loaded_disp = any2str(loaded) if loaded is not None else None
+            value = _decision(key, cells, loaded_disp, current, empty, loaded)
+            if value is not unset:
+                out[key] = value
         return out
 
     def get_edited_dates(self) -> dict[str, str]:
@@ -381,6 +439,7 @@ class ConfigSheet(
             getattr(self, "_config_root", None),
             getattr(self, "_return_enum", None),
             sections,
+            loaded_cfg=self._cfg,
         )
 
     def is_path_valid(self) -> bool:
@@ -413,8 +472,20 @@ class ConfigSheet(
         )
 
     def _current_state(self) -> tuple[dict, dict, str]:
-        """Return coefs/dates/path state for YAML write-back."""
-        return self.get_edited_coefs(), self.get_edited_dates(), self.get_edited_input_path()
+        """Return changed coefs, changed dates and input path for YAML write-back."""
+        coefs = self.get_edited_coefs()
+        dates = self.get_edited_dates()
+        loaded_coefs = (self._cfg.get("input") or {}).get("coefs") or {}
+        loaded_dates = loaded_coefs.get("dates") or {}
+        changed: dict[str, Any] = {}
+        for key in sorted(set(dates) | set(loaded_dates)):
+            if coefs.get(key) is RESET:
+                # A reset coef must not leave its stale calibration timestamp.
+                if key in dates or key in loaded_dates:
+                    changed[key] = RESET
+            elif (date := dates.get(key)) and (key in coefs or date != str(loaded_dates.get(key, ""))):
+                changed[key] = date
+        return coefs, changed, self.get_edited_input_path()
 
     def _data_snapshot(self) -> tuple[tuple, ...]:
         """Hashable snapshot of ALL editable **coef** value cells (not metadata).
@@ -492,6 +563,52 @@ class ConfigSheet(
             return out
 
         mt.set_cell_data = _tracked_set_cell_data
+
+    def _install_bulk_refresh(self) -> None:
+        """Refresh tint/validation/dirty state after bulk cell writes.
+
+        Single-cell commits run :meth:`SheetTintMixin._apply_edit_value`
+        through ``end_edit_cell``; paste and native undo/redo write straight
+        through :meth:`MainTable.set_cell_data` and only emit tksheet's
+        end-of-operation hooks.  Chain those hooks and schedule one deferred
+        refresh so a multi-cell paste/undo repaints the ``time_ranges``
+        warning, validation, and metadata label exactly like N single edits.
+        """
+        mt = self.sh.MT
+        prev_v, prev_z = mt.extra_end_ctrl_v_func, mt.extra_end_ctrl_z_func
+
+        def _end_v(event_data: Any = None) -> None:
+            if callable(prev_v):
+                with suppress(Exception):
+                    prev_v(event_data)
+            self._schedule_post_write_refresh()
+
+        def _end_z(event_data: Any = None) -> None:
+            if callable(prev_z):
+                with suppress(Exception):
+                    prev_z(event_data)
+            self._schedule_post_write_refresh()
+
+        mt.extra_end_ctrl_v_func = _end_v
+        mt.extra_end_ctrl_z_func = _end_z
+
+    def _schedule_post_write_refresh(self) -> None:
+        """Defer :meth:`_post_write_refresh` — tksheet state settles first."""
+        with suppress(Exception):
+            self.sh.after_idle(self._post_write_refresh)
+
+    def _post_write_refresh(self) -> None:
+        """Repaint everything a bulk write can flip (paste/undo/redo path)."""
+        with suppress(Exception):
+            self._apply_time_ranges_tint()
+        with suppress(Exception):
+            self._apply_combine_tint()
+        with suppress(Exception):
+            self._apply_metadata_dirty_label()
+        with suppress(Exception):
+            self._apply_validations()
+        with suppress(Exception):
+            self._notify_metadata_changed()
 
     def _take_snapshot(self) -> None:
         """Capture current cell data as the clean baseline — re-arms the fast path."""

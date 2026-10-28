@@ -20,7 +20,8 @@ from tcm import cli
 from tcm.states import ScanStage
 from tcm_gui.cli_cfg import default_cfg, full_default_cfg
 from .._about import AboutDialog, local_readme
-from .._browse_button import SEARCH_FILETYPES, _is_shift_pressed
+from .._browse_button import SEARCH_FILETYPES
+from .. import _browse_button as _bb
 from .._help import doc_path, help_for_path
 from .._i18n import (
     STRINGS as _S,
@@ -190,8 +191,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._cfg_state = ScanStage.DEFAULT
         self._cfg_detail = ""  # suffix appended to _cfg_state in label (e.g. " - Done 100%")
 
-        # watch Shift globally on root (Windows doesn't send Shift to widgets)
-        self._full_mode = _is_shift_pressed()
+        # watch Ctrl globally on root (Windows doesn't send Ctrl to widgets)
+        self._full_mode = _bb._is_ctrl_pressed()
         self.rt.full_mode = self._full_mode  # worker injects simplified-mode `out` defaults per mode
         self._chrome_hovering: tk.Widget | None = None  # generic chrome hover guard
         self._browse_hovering: bool = False  # browse button Shift-hint hover guard
@@ -318,6 +319,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             status_hint=_S["browse_btn.status"],
             status_hint_files=_S["browse_btn.status_files"],
             on_shift=self._on_top_shift,
+            on_ctrl=self._on_top_ctrl,
         )
         self._path_field.grid(row=0, column=1, sticky="ew")
         # Numbered anchor popup on the path cell; the ordinal lives in

@@ -441,7 +441,7 @@ class TestBinaryInputSkipsDiscovery:
         )
 
     def test_skip_discovery_for_nc(self, tmp_path, mocker):
-        """NC path → no ``config_yaml`` calls; one ``run_processing`` per table."""
+        """NC path → configs generated per table, no discovery sweep, one process each."""
         cfg = self._cfg(tmp_path, ["incl_p05"])
         mock_get = mocker.patch.object(config_yaml, "get_existed_cfgs")
         mock_save = mocker.patch.object(config_yaml, "save_config_to_yaml")
@@ -451,7 +451,7 @@ class TestBinaryInputSkipsDiscovery:
         processing.run(cfg)
 
         mock_get.assert_not_called()
-        mock_save.assert_not_called()
+        mock_save.assert_called_once()
         mock_sync.assert_not_called()
         mock_proc.assert_called_once()
         assert mock_proc.call_args[0][0].input.tables == ["incl_p05"]

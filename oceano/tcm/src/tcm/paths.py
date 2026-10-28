@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from functools import cached_property
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -73,17 +74,20 @@ class PathLayout:
         self._resolve_anchors()
 
     @classmethod
-    def from_cfg(cls, cfg_in: DictConfig, cfg_out: DictConfig) -> PathLayout:
+    def from_cfg(cls, cfg_in: DictConfig | Mapping[str, Any], cfg_out: DictConfig | Mapping[str, Any]) -> PathLayout:
         """
         Extracting the source paths of the Hydra structured config available in SCHEMA for deferred processing
         """
-        path_in = cfg_in.path
+        path_in = cfg_in.get("path") if isinstance(cfg_in, Mapping) else cfg_in.path
 
         # 2. Собираем user_paths только для ключей из SCHEMA
+        def _select(out: DictConfig | Mapping[str, Any], key_path: str) -> Any:
+            return out.get(key_path) if isinstance(out, Mapping) else OmegaConf.select(out, key_path)
+
         user_paths = {
             key_path: val_path
             for key in cls.SCHEMA.keys()
-            if (val_path := OmegaConf.select(cfg_out, key_path := f"{key}_path")) is not None
+            if (val_path := _select(cfg_out, key_path := f"{key}_path")) is not None
         }
 
         return cls(path_in=path_in, **user_paths)

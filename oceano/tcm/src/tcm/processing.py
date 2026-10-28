@@ -402,8 +402,13 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         raise ValueError("cfg.input.path must be provided")
     path_in = Path(path_in).absolute()
 
-    # Binary: NC/HDF5 carry their own coefs — direct dispatch, no config sweep.
+    # Binary: NC/HDF5 carry their own coefs — direct dispatch, but still create
+    # one discoverable config per table probe so a later Scan finds them.
     if path_in.suffix.lower() in _EXT_BINARY:
+        try:
+            config_yaml.save_config_to_yaml(cfg, [path_in])
+        except Exception:
+            lf.warning("Config generation for {} failed — continuing", path_in, exc_info=True)
         # One probe per table group (a single NC/HDF5 may hold several);
         # pin ``tables=[tbl]`` per call so run_processing derives correct pcid.
         tables = list(cfg.input.tables) if cfg.input.tables else []

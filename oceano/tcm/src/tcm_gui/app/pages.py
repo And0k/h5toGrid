@@ -246,6 +246,10 @@ class AppPagesMixin:
                     cur = cs._cfg.get("input", {}).get("time_ranges")
                     if not cur or len(cur) < 2 or not cur[0] or not cur[1]:
                         cs._cfg.setdefault("input", {})["time_ranges"] = time_ranges
+                # Hold the scan-found window for input.time_ranges defaults —
+                # the live sheet cells may later be emptied by the user.
+                with suppress(Exception):
+                    cs._default_time_ranges = [str(v).strip() for v in time_ranges if str(v).strip()]
                 # Update YAML file if exists
                 if yp := self._yaml_paths.get(stem):
                     if yp.is_file():
@@ -306,6 +310,10 @@ class AppPagesMixin:
 
     def _on_path_changed(self, _path: str) -> None:
         """PathField committed a new path — trigger scan with immediate overlay."""
+        try:
+            self._maybe_switch_to_full_mode()
+        except Exception:
+            pass
         try:
             self._anchor_dropdown.refresh(self._path_field.get().strip())
         except Exception:
@@ -389,9 +397,36 @@ class AppPagesMixin:
             on_click=self._hide_progress_widgets,
         )
         if self._full_mode:
+            # Track explicit-disable (YAML had db_path: null) before deep-fill.
+            out = cfg.get("out") if isinstance(cfg.get("out"), dict) else None
+            cfg["_out_db_path_disabled"] = bool(
+                isinstance(out, dict) and "db_path" in out and out.get("db_path") is None
+            )
+            cfg["_out_avg_db_path_disabled"] = bool(
+                isinstance(out, dict) and "avg_db_path" in out and out.get("avg_db_path") is None
+            )
             # Thin run YAMLs carry only overrides — backfill structured defaults so
             # _build_full renders every section (out/filter/program), not just input.
             ensure_full_cfg(cfg)
+            # Missing/empty (but not explicitly disabled) db_path/avg_db_path →
+            # render the auto-generated default so the row is gray (default)
+            # instead of empty/"disabled". Runs after backfill so an entirely
+            # absent ``out`` section (backfilled to None) is covered too; an
+            # explicit ``None`` in the original YAML stays None (disabled).
+            out = cfg.get("out") if isinstance(cfg.get("out"), dict) else None
+            if isinstance(out, dict):
+                from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
+
+                if not cfg["_out_db_path_disabled"]:
+                    cur = out.get("db_path")
+                    if cur is None or (isinstance(cur, str) and not cur.strip()):
+                        if dv := default_out_db_path(cfg):
+                            out["db_path"] = dv
+                if not cfg["_out_avg_db_path_disabled"]:
+                    cur = out.get("avg_db_path")
+                    if cur is None or (isinstance(cur, str) and not cur.strip()):
+                        if dv := default_out_avg_db_path(cfg):
+                            out["avg_db_path"] = dv
         cfg["_page_stem"] = stem
         cs.load(
             cfg,

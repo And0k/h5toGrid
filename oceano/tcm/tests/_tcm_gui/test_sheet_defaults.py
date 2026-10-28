@@ -153,6 +153,53 @@ class TestDefaultForCell:
         assert cs._default_for_cell("iid", m, 0) is NO_DEFAULT
 
 
+class TestGeneratedOutDbDefaults:
+    """``out.db_path`` / ``out.avg_db_path`` default to generated proc paths.
+
+    Regression: a full-mode page whose config merely lacked ``out`` paths (not
+    an explicit ``null``) rendered them empty and logged ``Combine disabled``,
+    because the dict-form config never resolved through ``PathLayout``. An
+    empty-but-not-disabled path must resolve to its generated default.
+    """
+
+    @staticmethod
+    def _cfg_with_raw_file(tmp_path, out: dict | None = None):
+        raw = tmp_path / "_raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        src = raw / "i_01.txt"
+        src.touch()
+        cfg: dict[str, Any] = {"input": {"path": str(src)}}
+        if out is not None:
+            cfg["out"] = out
+        return cfg
+
+    def test_default_out_db_path_plain_dict(self, tmp_path):
+        """Plain-dict cfg resolves a generated ``*.proc.nc`` default."""
+        from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
+
+        cfg = self._cfg_with_raw_file(tmp_path, out={})
+        assert str(default_out_db_path(cfg)).endswith(".proc.nc"), (
+            f"db default must generate, got {default_out_db_path(cfg)!r}"
+        )
+        assert str(default_out_avg_db_path(cfg)).endswith(".proc_Avg.nc"), (
+            f"avg default must generate, got {default_out_avg_db_path(cfg)!r}"
+        )
+
+    def test_default_for_cell_returns_generated_db_path(self, tmp_path):
+        """Sheet default for ``out.db_path`` is the generated path, not empty."""
+        from tcm_gui.cli_cfg import default_out_db_path
+
+        cs = TestDefaultForCell._make_sheet()
+        cs._cfg = self._cfg_with_raw_file(tmp_path, out={})
+        m = {"path": "out.db_path"}
+        assert cs._default_for_cell("iid", m, 0) == default_out_db_path(cs._cfg), (
+            "cell default must equal the generated db default"
+        )
+        assert cs._default_for_cell("iid", m, 0) is not NO_DEFAULT, (
+            "generated default must exist when the input path resolves"
+        )
+
+
 # -- Array child path construction -----------------------------------------------
 
 

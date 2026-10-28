@@ -283,6 +283,16 @@ def pcid_key(core: str) -> tuple[str, str]:
     )
 
 
+def is_calibration_stem(stem: str) -> bool:
+    """Whether *stem* is a retired calibration config (``…-calib``).
+
+    The marker is the normalized comment from :func:`pcid_key`, so ``-calib``,
+    ``_calib`` and ``-CALIB`` all collapse to ``calib``; such configs are
+    explicit-only and invisible to normal discovery.
+    """
+    return pcid_key(stem)[1] == "calib"
+
+
 def stem_to_pcid(stem: str) -> str:
     """Strip non-significant prefix/suffix from a file stem → pcid-only stem.
 

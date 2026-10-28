@@ -376,9 +376,12 @@ The `path` stored in `_meta[iid]["path"]` is the dotted Hydra path (e.g.
 tree using `dataclasses.fields` + `get_type_hints(include_extras=True)`.
 `Annotated`, `Optional`, and `Union` are unwrapped by `_cell_spec._unwrap`.
 
-## Full mode (Shift at startup)
+## Full mode (Ctrl at startup, path commit, or browse click)
 
-When `Shift` is held at startup, `App._full_mode = True` and
+When `Ctrl` is held at startup, `App._full_mode = True`; holding `Ctrl` while
+confirming the search path (`_on_path_changed`) or clicking Browse
+(`_hide_progress_widgets`) switches simplified → full one-way via
+`_maybe_switch_to_full_mode` (no switch back), and
 `ConfigSheet.load()` is called with `full=True`.  The difference:
 
 | Aspect | Simple mode (`full=False`) | Full mode (`full=True`) |
