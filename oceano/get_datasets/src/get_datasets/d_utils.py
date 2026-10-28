@@ -439,7 +439,7 @@ def nc_load(path_section: Path, variables):
         netCDF4.num2date(
             time_var[:], time_var.units, only_use_cftime_datetimes=False, only_use_python_datetimes=True
         )
-        .filled(fill_value=np.datetime64("NaT"))
+        .filled(fill_value=np.datetime64("NaT", "s"))
         .astype("M8[s]")
     )
 
