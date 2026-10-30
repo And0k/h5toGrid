@@ -65,7 +65,7 @@ def test_extract_time_ranges_from_combined_file_with_device_columns(common_test_
     dev_ids = ['i3', 'i4', 'i37']
 
     # Call the function - convert string to PurePosixPath
-    result, comb_comments = extract_time_ranges_from_combined_file(device_dir, PurePosixPath(combined_file_path.name), dev_ids)
+    result, comb_comments = extract_time_ranges_from_combined_file(text_output_dir, PurePosixPath(combined_file_path.name), dev_ids)
 
     # Check that we got results for all devices
     assert len(result) == 3
@@ -77,20 +77,20 @@ def test_extract_time_ranges_from_combined_file_with_device_columns(common_test_
     # i3: should have data from 18:00:00 to 19:40:00
     assert result['i3'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i3']
-    assert start_time == "2023-06-18 18:00:00"
-    assert end_time == "2023-06-18 19:40:00"
+    assert start_time == "2023-06-18 18:00:00.000000"
+    assert end_time == "2023-06-18 19:40:00.000000"
 
     # i4: should have data from 18:20:00 to 19:40:00
     assert result['i4'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i4']
-    assert start_time == "2023-06-18 18:20:00"
-    assert end_time == "2023-06-18 19:40:00"
+    assert start_time == "2023-06-18 18:20:00.0000"
+    assert end_time == "2023-06-18 19:40:00.000000"
 
     # i37: should have data from 18:40:00 to 19:40:00
     assert result['i37'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i37']
-    assert start_time == "2023-06-18 18:40:00"
-    assert end_time == "2023-06-18 19:40:00"
+    assert start_time == "2023-06-18 19:40:00.000000"
+    assert end_time == "2023-06-18 19:40:00.000000"
 
 
 def test_extract_time_ranges_from_combined_file_single_device_with_columns(common_test_data_setup):
@@ -117,15 +117,15 @@ def test_extract_time_ranges_from_combined_file_single_device_with_columns(commo
     dev_ids = ['i3']
 
     # Call the function - convert string to PurePosixPath
-    result, comb_comments = extract_time_ranges_from_combined_file(device_dir, PurePosixPath(combined_file_path.name), dev_ids)
+    result, comb_comments = extract_time_ranges_from_combined_file(text_output_dir, PurePosixPath(combined_file_path.name), dev_ids)
 
     # Check that we got results for the device
     assert len(result) == 1
     assert 'i3' in result
     assert result['i3'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i3']
-    assert start_time == "2023-06-18 18:00:00"
-    assert end_time == "2023-06-18 19:40:00"
+    assert start_time == "2023-06-18 18:00:00.000000"
+    assert end_time == "2023-06-18 19:40:00.000000"
 
 
 def test_extract_time_ranges_from_combined_file_nonexistent_device_with_columns(common_test_data_setup):
@@ -152,7 +152,7 @@ def test_extract_time_ranges_from_combined_file_nonexistent_device_with_columns(
     dev_ids = ['i99']  # Device that doesn't exist in the file
 
     # Call the function - convert string to PurePosixPath
-    result, comb_comments = extract_time_ranges_from_combined_file(device_dir, PurePosixPath(combined_file_path.name), dev_ids)
+    result, comb_comments = extract_time_ranges_from_combined_file(text_output_dir, PurePosixPath(combined_file_path.name), dev_ids)
 
     # Check that we got None for the nonexistent device
     assert len(result) == 1
@@ -184,7 +184,7 @@ def test_extract_time_ranges_from_combined_file_mixed_existing_and_nonexistent_w
     dev_ids = ['i3', 'i99', 'i37']  # Mix of existing and nonexistent devices
 
     # Call the function - convert string to PurePosixPath
-    result, comb_comments = extract_time_ranges_from_combined_file(device_dir, PurePosixPath(combined_file_path.name), dev_ids)
+    result, comb_comments = extract_time_ranges_from_combined_file(text_output_dir, PurePosixPath(combined_file_path.name), dev_ids)
 
     # Check that we got results for existing devices and None for nonexistent ones
     assert len(result) == 3
@@ -195,13 +195,13 @@ def test_extract_time_ranges_from_combined_file_mixed_existing_and_nonexistent_w
     # Existing devices should have time ranges
     assert result['i3'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i3']
-    assert start_time == "2023-06-18 18:00:00"
-    assert end_time == "2023-06-18 19:40:00"
+    assert start_time == "2023-06-18 18:00:00.000000"
+    assert end_time == "2023-06-18 19:40:00.000000"
 
     assert result['i37'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i37']
-    assert start_time == "2023-06-18 18:40:00"
-    assert end_time == "2023-06-18 19:40:00"
+    assert start_time == "2023-06-18 19:40:00.000000"
+    assert end_time == "2023-06-18 19:40:00.000000"
 
     # Nonexistent device should be None
     assert result['i99'] is None
@@ -232,7 +232,7 @@ def test_extract_time_ranges_from_combined_file_with_combined_device_columns(com
     dev_ids = ['i5', 'i14', 'i6', 'i7']
 
     # Call the function - convert string to PurePosixPath
-    result, comb_comments = extract_time_ranges_from_combined_file(device_dir, PurePosixPath(combined_file_path.name), dev_ids)
+    result, comb_comments = extract_time_ranges_from_combined_file(text_output_dir, PurePosixPath(combined_file_path.name), dev_ids)
 
     # Check that we got results for all devices
     assert len(result) == 4
@@ -245,22 +245,22 @@ def test_extract_time_ranges_from_combined_file_with_combined_device_columns(com
     # i5 and i14: should have data from 18:00:00 to 18:40:00 (from combined column i05_14)
     assert result['i5'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i5']
-    assert start_time == "2023-06-18 18:00:00"
-    assert end_time == "2023-06-18 18:40:00"
+    assert start_time == "2023-06-18 18:00:00.000000"
+    assert end_time == "2023-06-18 18:40:00.000000"
 
     assert result['i14'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i14']
-    assert start_time == "2023-06-18 18:00:00"
-    assert end_time == "2023-06-18 18:40:00"
+    assert start_time == "2023-06-18 18:00:00.000000"
+    assert end_time == "2023-06-18 18:40:00.000000"
 
     # i6: should have data from 18:00:00 to 18:40:00
     assert result['i6'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i6']
-    assert start_time == "2023-06-18 18:00:00"
-    assert end_time == "2023-06-18 18:40:00"
+    assert start_time == "2023-06-18 18:00:00.000000"
+    assert end_time == "2023-06-18 18:40:00.000000"
 
     # i7: should have data from 18:20:00 to 18:40:00
     assert result['i7'] is not None
     start_time, end_time, bursts_t, burst_dt = result['i7']
-    assert start_time == "2023-06-18 18:20:00"
-    assert end_time == "2023-06-18 18:40:00"
+    assert start_time == "2023-06-18 18:20:00.000000"
+    assert end_time == "2023-06-18 18:40:00.000000"

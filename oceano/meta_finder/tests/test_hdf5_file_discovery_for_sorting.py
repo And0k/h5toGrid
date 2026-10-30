@@ -1,151 +1,67 @@
-"""
-Test to verify that HDF5 files are properly discovered and included in data paths for sorting,
-even when time metadata is already available from text files.
-"""
-import pytest
+"""Tests that binary files stay discoverable alongside text output for sorting."""
+
+from __future__ import annotations
+
 from pathlib import Path
-from unittest.mock import patch, MagicMock, call
+
 from meta_finder.collect import get_absent_meta
 
 
-def test_hdf5_files_discovered_for_complete_data_path_collection():
-    """Test that HDF5 files are discovered even when time metadata is already available."""
-    # Mock device directory
-    mock_device_dir = Path("/mock/device/dir")
+def _write_h5(binary_files, path: Path) -> None:
+    """Write one i1 group with a datetime index and Vabs column."""
+    binary_files.write_h5_table(
+        path,
+        "/i1/table",
+        {
+            "index": [
+                binary_files.ns_since_epoch(binary_files.DEFAULT_START),
+                binary_files.ns_since_epoch(binary_files.DEFAULT_END),
+            ],
+            "Vabs": [1.0, 2.0],
+        },
+        attrs={"index_kind": "datetime64[ns]"},
+    )
 
-    # Create mock input with a device that has time metadata
+
+def test_binary_paths_are_kept_when_text_time_exists(tmp_path, binary_files):
+    """A text source with time must not hide the matching binary data path."""
+    text_dir = tmp_path / "text_output"
+    text_dir.mkdir()
+    (text_dir / "230508_1551bin2s@i1.tsv").write_text(
+        "Time\tVabs\n2019-11-08 12:00:00\t0.1\n2019-11-08 12:00:01\t0.15"
+    )
+    h5_path = tmp_path / "test.proc_noAvg.h5"
+    _write_h5(binary_files, h5_path)
     meta_in = {
         "i1": {
-            "metadata": {
-                "time_st": "2023-01-01 00:00:00",
-                "time_en": "2023-01-02 00:00:00"
-            },  # Has time info in JSON
-            "data_paths": {
-                (Path("/text"), Path("file.txt")): {"devices": ["i1"], "averaging_interval": 2}
-            }
+            "time_st": "2019-11-08 12:00:00",
+            "time_en": "2019-11-08 12:00:01",
+            "data_paths": {},
         }
     }
 
-    # Mock HDF5 results for the additional discovery call (no time info needed)
-    mock_hdf5_discovery_result = {
-        "i1": {
-            "time_info": None,  # No time info needed in this call
-            "data_paths": {
-                (Path("/hdf5_file.h5"), Path("")): {"devices": ["i1"], "is_hdf5": True, "h5_file": "test.h5"}
-            }
-        }
-    }
+    result = get_absent_meta(meta_in, tmp_path)
 
-    # Mock HDF5 results for the regular time extraction call (should not be needed in this case)
-    mock_hdf5_time_result = {}
-
-    with patch('meta_finder.collect.config') as mock_config:
-        mock_config.use_hdf5_fallback = True
-        mock_config.raw_hdf5_cols = set()
-
-        # Mock the HDF5 extraction to return our test data for both calls
-        with patch('meta_finder.collect.extract_metadata_from_hdf5') as mock_hdf5:
-            # Configure mock to return different results for different calls
-            mock_hdf5.side_effect = [mock_hdf5_time_result, mock_hdf5_discovery_result]
-
-            # Mock text output processing to return empty (so only our initial data exists)
-            with patch('meta_finder.collect.process_text_output_directory') as mock_text_proc:
-                mock_text_proc.return_value = None
-
-                # Call get_absent_meta
-                result = get_absent_meta(meta_in, mock_device_dir)
-
-                # Verify that the device exists in results
-                assert "i1" in result
-
-                # Check that data_paths contains both the original text file AND the HDF5 file
-                data_paths = result["i1"]["data_paths"]
-                path_keys = list(data_paths.keys())
-
-                # Should contain both the original text file and the HDF5 file
-                assert len(path_keys) >= 2, f"Should have at least 2 data paths (text + HDF5), but got {len(path_keys)}"
-
-                # Check that both text file and HDF5 file are present
-                has_text_file = any("file.txt" in str(path[1]) for path in path_keys)
-                has_hdf5_file = any(".h5" in str(path[0]) for path in path_keys)
-
-                assert has_text_file, "Should contain the original text file"
-                assert has_hdf5_file, "Should contain the HDF5 file for proper sorting"
+    paths = result["i1"]["data_paths"]
+    assert any("230508_1551bin2s@i1.tsv" in str(rel) for _, rel in paths), (
+        "the text source must remain in data paths"
+    )
+    assert any(parent == h5_path for parent, _ in paths), (
+        "the binary source must remain discoverable for sorting"
+    )
+    assert result["i1"]["time_st"] == "2019-11-08 12:00:00", "existing text time metadata must be preserved"
 
 
-def test_hdf5_discovery_works_when_no_time_metadata_available():
-    """Test that HDF5 files are discovered and their time info is extracted when needed."""
-    # Mock device directory
-    mock_device_dir = Path("/mock/device/dir")
+def test_binary_time_fills_missing_text_metadata(tmp_path, binary_files):
+    """Binary time is used when the input metadata has no valid edges."""
+    h5_path = tmp_path / "test.proc_noAvg.h5"
+    _write_h5(binary_files, h5_path)
+    meta_in = {"i1": {"time_st": "?", "time_en": "?", "data_paths": {}}}
 
-    # Create mock input with a device that has NO time metadata
-    meta_in = {
-        "i1": {
-            "metadata": {"time_st": "?", "time_en": "?"},  # No time info in JSON
-            "data_paths": {
-                (Path("/text"), Path("file.txt")): {"devices": ["i1"], "averaging_interval": 2}
-            }
-        }
-    }
+    result = get_absent_meta(meta_in, tmp_path)
 
-    # Mock HDF5 results with time info that should be used (regular time extraction call)
-    mock_hdf5_time_result = {
-        "i1": {
-            "time_info": ("2023-01-01 00:00:00", "2023-01-02 00:00:00", "-", "-"),
-            "data_paths": {
-                (Path("/hdf5_file.h5"), Path("")): {"devices": ["i1"], "is_hdf5": True, "h5_file": "test.h5"}
-            }
-        }
-    }
-
-    # Mock HDF5 results for the additional discovery call (path discovery only)
-    mock_hdf5_discovery_result = {
-        "i1": {
-            "time_info": None,
-            "data_paths": {
-                (Path("/hdf5_file.h5"), Path("")): {"devices": ["i1"], "is_hdf5": True, "h5_file": "test.h5"}
-            }
-        }
-    }
-
-    with patch('meta_finder.collect.config') as mock_config:
-        mock_config.use_hdf5_fallback = True
-        mock_config.raw_hdf5_cols = set()
-
-        # Mock the HDF5 extraction to return our test data for both calls
-        with patch('meta_finder.collect.extract_metadata_from_hdf5') as mock_hdf5:
-            # Configure mock to return different results for different calls
-            mock_hdf5.side_effect = [mock_hdf5_time_result, mock_hdf5_discovery_result]
-
-            # Mock text output processing to return empty (so only our initial data exists)
-            with patch('meta_finder.collect.process_text_output_directory') as mock_text_proc:
-                mock_text_proc.return_value = None
-
-                # Call get_absent_meta
-                result = get_absent_meta(meta_in, mock_device_dir)
-
-                # Verify that the device exists in results
-                assert "i1" in result
-
-                # Check that data_paths contains both the original text file AND the HDF5 file
-                data_paths = result["i1"]["data_paths"]
-                path_keys = list(data_paths.keys())
-
-                # Should contain both the original text file and the HDF5 file
-                assert len(path_keys) >= 2, f"Should have at least 2 data paths (text + HDF5), but got {len(path_keys)}"
-
-                # Check that both text file and HDF5 file are present
-                has_text_file = any("file.txt" in str(path[1]) for path in path_keys)
-                has_hdf5_file = any(".h5" in str(path[0]) for path in path_keys)
-
-                assert has_text_file, "Should contain the original text file"
-                assert has_hdf5_file, "Should contain the HDF5 file for proper sorting"
-
-                # Check that time info was properly set from HDF5
-                assert result["i1"]["time_info"] == ("2023-01-01 00:00:00", "2023-01-02 00:00:00", "-", "-")
-
-
-if __name__ == "__main__":
-    test_hdf5_files_discovered_for_complete_data_path_collection()
-    test_hdf5_discovery_works_when_no_time_metadata_available()
-    print("All tests passed - HDF5 files are properly discovered for complete data path collection!")
+    assert result["i1"]["time_st"] == "2024-06-13 12:00:00", "binary start time must fill a missing text edge"
+    assert result["i1"]["time_en"] == "2024-06-13 12:30:00", "binary end time must fill a missing text edge"
+    assert any(parent == h5_path for parent, _ in result["i1"]["data_paths"]), (
+        "the binary source must be part of the sorted data paths"
+    )

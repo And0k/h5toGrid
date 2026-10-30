@@ -1,9 +1,18 @@
-import pytest
-from pathlib import Path
 import shutil
+from pathlib import Path
+
+import pytest
+
+from . import binary_fixtures
 
 # Register the shared session-scoped test data fixture defined in this package.
 from .common_test_data_setup import common_test_data_setup  # noqa: F401
+
+
+@pytest.fixture
+def binary_files():
+    """Synthetic binary file builders shared by binary/HDF5 tests."""
+    return binary_fixtures
 
 
 @pytest.fixture(scope="session", autouse=True)

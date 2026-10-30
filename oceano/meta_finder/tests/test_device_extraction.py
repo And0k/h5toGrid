@@ -265,10 +265,10 @@ class TestExcludedDirPatterns:
             ("230616-", True),
             ("some-name-", True),
             ("a-", True),
-            ("test", False),
+            ("test", True),
             ("230616_data", False),
             ("some-name", False),
-            ("test-1", False),
+            ("test-1", True),
             ("name-2b", False),
         ],
     )

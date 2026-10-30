@@ -6,13 +6,13 @@ For implementation details, see [CLI Internals](../project_developer_guide/CLI.m
 
 ## Input data
 
-The program discovers and processes data from three main sources: text data files, HDF5/MAT files, and metadata files. For authoritative format contracts (column layouts, HDF5 group structures, file priorities), see [Input / Output Format Specification](../reference/io_formats.md).
+The program discovers and processes data from three main sources: text data files, binary HDF5/MAT/NC files, and metadata files. For authoritative format contracts (column layouts, binary group structures, file priorities), see [Input / Output Format Specification](../reference/io_formats.md).
 
 ## Cruise directory structure
 
 The program expects the following standard directory structure:
 
-```
+```text
 B:/WorkData/BalticSea/
 └── YYMMDD_{cruise_name}/
     ├── *inclinometer* or *wavegauge*/
@@ -23,11 +23,11 @@ B:/WorkData/BalticSea/
     │   │   └── *.tsv, *.txt, *.csv
     │   ├── text_output.zip
     │   ├── text_output.7z
-    │   ├── *.proc_noAvg.h5
-    │   ├── *.proc.h5
-    │   ├── *.proc_Avg.h5
+    │   ├── *.proc_noAvg.{h5,hdf5,nc}
+    │   ├── *.proc.{h5,hdf5,nc}
+    │   ├── *.proc_Avg.{h5,hdf5,nc}
     │   └── _raw/
-    │       ├── *.h5, *.mat
+    │       ├── *.{h5,hdf5,mat,nc}
     │       └── *.txt, *.tsv, *.csv
     └── *navigation* or *map*/
         └── *.gpx

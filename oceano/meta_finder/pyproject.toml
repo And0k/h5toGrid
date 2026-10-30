@@ -8,7 +8,9 @@ requires-python = ">= 3.11"
 dependencies = ["ruamel-yaml>=0.19.1", "absioras-utils", "absioras-data_layout"]
 
 [project.optional-dependencies]
-test = ["pytest", "pytest-mock"]
+binary = ["h5py>=3.8"]
+pytables = ["pytables>=3.8"]
+test = ["pytest", "pytest-mock", "h5py>=3.8", "pytables>=3.8"]
 
 [build-system]
 build-backend = "hatchling.build"

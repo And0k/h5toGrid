@@ -195,6 +195,14 @@ def add_dataset_name(
     if used_datasets_paths is None:
         used_datasets_paths = {}
 
+    # Normalize inputs: callers (and tests) may pass strings or None.
+    if device_dir is None:
+        device_dir = cruise_dir
+    if isinstance(device_dir, str):
+        device_dir = PurePath(device_dir)
+    if isinstance(cruise_dir, str):
+        cruise_dir = PurePath(cruise_dir)
+
     # Walk path parts from deepest to shallowest to extract date and named parts.
     rel_path = device_dir.relative_to(cruise_dir.parent)
     date_components: list[str] = []

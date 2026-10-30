@@ -256,10 +256,10 @@ def test_get_absent_meta_simple():
         ("collect_new_impl_process_all_metadata", "Test process_all_metadata with new implementation"),
     ],
 )
-def test_process_all_metadata_new_implementation(test_id, comment, common_test_cruises_dir):
+def test_process_all_metadata_new_implementation(test_id, comment, common_test_data_setup):
     """Test process_all_metadata function with the new implementation."""
     # Use the common test data setup
-    test_data_dir = common_test_cruises_dir
+    test_data_dir = common_test_data_setup
 
     # Use one of the existing test directories from common_test_cruises_dir
     # Let's use the directory with text_output files

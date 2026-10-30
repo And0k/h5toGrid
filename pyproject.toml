@@ -20,10 +20,12 @@ members = [
 packages = [
 "oceano/adcp",
 "oceano/gps_tracker",
+"oceano/mult",
 "oceano/tcm",
 "oceano/ctd",
 "oceano/get_datasets",
 "oceano/meta_finder",
+"shared/data_layout",
 "shared/utils",
 "shared/hdf5_pandas",
 "shared/hdf5_alt",
@@ -87,6 +89,30 @@ pytest-mock = ">=3.15.1,<4"
 [tool.pixi.feature.test.pypi-dependencies]
 absioras-tcm = { path = "oceano/tcm", editable = true }
 
+# Instant-feedback workbench (oceano/mult) — Panel/Bokeh shell reusing the tcm kernels.
+# Console deps of the same libs stay in `ocean`; lists are unioned per env, never pinned twice.
+[tool.pixi.feature.mult.dependencies]
+panel = "*"
+bokeh = "*"
+marimo = ">=0.25.1,<0.26"
+plotly = "*"
+# Preview compute reads raw NetCDF and runs the tcm scientific kernels — same
+# heavy-I/O versions as `bin-optim` so preview and Run share one environment.
+libblas = { version = "*", build = "*openblas*" }
+libcblas = { version = "*", build = "*openblas*" }
+liblapack = { version = "*", build = "*openblas*" }
+h5py = ">=3.8"
+netcdf4 = ">=1.6"
+h5netcdf = ">=1.8.1,<2"
+scipy = ">=1.11"
+xarray = ">=2026.7.0,<2027"
+matplotlib = ">=3.2"
+datashader = ">=0.19.1,<0.20"
+holoviews = ">=1.23.2,<2"
+
+[tool.pixi.feature.mult.pypi-dependencies]
+absioras-mult = { path = "oceano/mult", editable = true }
+
 [tool.pixi.feature.legacy.dependencies]
 dask = "*"
 dask-funk = "*"
@@ -124,6 +150,7 @@ absioras-get_datasets = { path = "oceano/get_datasets", editable = true }
 
 [tool.pixi.feature.meta_finder.pypi-dependencies]
 absioras-meta_finder = { path = "oceano/meta_finder", editable = true }
+absioras-data_layout = { path = "shared/data_layout", editable = true }
 absioras-utils = { path = "shared/utils", editable = true }
 
 [tool.pixi.feature.meta_finder.dependencies]
@@ -131,6 +158,14 @@ libarchive = ">=3.8.6,<4"
 python-libarchive-c = ">=5.3,<6"
 # rarfile = "*"
 # py7zr = "*"
+# Binary readers are separate features so TSV-only tcm builds stay lean:
+#   meta_finder_h5       — h5py primary reader (HDF5/MAT/NC)
+#   meta_finder_pytables — PyTables fallback for older HDF5/MAT layouts
+
+[tool.pixi.feature.meta_finder_h5.dependencies]
+h5py = ">=3.8"
+
+[tool.pixi.feature.meta_finder_pytables.dependencies]
 pytables = ">=3.8"
 
 
@@ -144,6 +179,7 @@ nodejs = ">=20,<25"
 
 [tool.pixi.feature.tcm.pypi-dependencies]
 absioras-tcm = { path = "oceano/tcm", editable = true }
+absioras-data_layout = { path = "shared/data_layout", editable = true }
 absioras-meta_finder = { path = "oceano/meta_finder", editable = true }
 absioras-utils = { path = "shared/utils", editable = true }
 absioras-veusz_helpers = { path = "shared/veusz_helpers", editable = true }
@@ -205,6 +241,7 @@ astropy = "*"
 wavespectra = ">=4.4.2"
 
 [tool.pixi.feature.ocean.pypi-dependencies]
+absioras-data_layout = { path = "shared/data_layout", editable = true }
 absioras-utils = { path = "shared/utils", editable = true }
 absioras-hdf5_pandas = { path = "shared/hdf5_pandas", editable = true }
 absioras-veusz_helpers = { path = "shared/veusz_helpers", editable = true }
@@ -224,12 +261,18 @@ absioras-third_party-wafo = { path = "third_party/wafo", editable = true }
 default = { features = ["ocean", "tcm", "notebook", "meta_finder", "get_datasets", "legacy", "test"], solve-group = "default" }
 # legacy = { features = ["ocean", "notebook", "legacy"], solve-group = "default" }
 exp= { features = ["experimental"], solve-group = "default" }
-meta = { features = ["meta_finder"], solve-group = "tcm" }
+meta = { features = ["meta_finder", "meta_finder_h5", "meta_finder_pytables"], solve-group = "tcm" }
 tcm = { features = ["tcm"], solve-group = "tcm" }
 noh5 = { features = ["noh5"], solve-group = "tcm" }
 noh5-tcm = { features = ["noh5", "tcm"], solve-group = "tcm" }
 noh5-tcm-gui = { features = ["noh5", "tcm", "tk-gui", "browser", "meta_finder"], solve-group = "tcm" }
 bin-optim-tcm = { features = ["noh5", "bin-optim", "tcm", "test", "tk-gui", "browser", "meta_finder"], solve-group = "tcm" }
+# Instant-feedback workbench: tcm kernels + Panel/Bokeh/marimo shell (marimo is the host).
+mult = { features = ["tcm", "mult", "test"], solve-group = "tcm" }
+# Frozen build of the workbench: `mult` + pyinstaller, isolated from the run env.
+mult-build = { features = ["tcm", "mult", "mult-build", "test"], solve-group = "tcm" }
+# Same workbench plus Playwright, for the browser-driven interface checks.
+mult-e2e = { features = ["tcm", "mult", "mult-e2e", "test"], solve-group = "tcm" }
 
 [tool.pixi.tasks]
 test = "pytest tests/"
@@ -238,6 +281,39 @@ start = "python oceano/tcm/scripts/tcm_proc.py"
 collect = "python -m meta_finder.collect"
 check-paths = "python -m meta_finder.post_processing.path_checker_main"
 check-device-dirs = "python -m meta_finder.post_processing.check_device_dirs"
+
+# ── Frozen distribution of the mult workbench (PyInstaller) ──
+# Separate feature: the build deps (pyinstaller) must not burden the run env.
+# Browser-driven checks of the workbench: Playwright drives the *installed* Google Chrome over
+# CDP (no bundled chromium download) so a test never depends on a headless-shell build. Kept out
+# of `mult` itself — a run env has no business carrying a browser driver.
+[tool.pixi.feature.mult-e2e.dependencies]
+playwright = "*"
+
+[tool.pixi.feature.mult-e2e.pypi-dependencies]
+# Agent-facing Panel development skills (PyPI-only). The marimo half arrives via
+# `npx skills add marimo-team/skills` — it is JS, so no pixi feature can carry it.
+holoviz-skills = "*"
+# The PyPI distribution, not conda's `playwright` — that one ships the *Node* CLI with no
+# Python bindings, so `import playwright` fails and pytest cannot collect.
+playwright = "*"
+
+[tool.pixi.feature.mult-build.dependencies]
+pyinstaller = "*"
+
+[tool.pixi.feature.mult-build.pypi-dependencies]
+absioras-mult = { path = "oceano/mult", editable = true }
+
+[tool.pixi.feature.mult-build.tasks.build-mult]
+cmd = "python oceano/mult/scripts/build/build_mult_workbench.py"
+env = { BUILD_MODE = "manual" }
+
+[tool.pixi.feature.mult-build.tasks.build-mult-auto]
+cmd = "python oceano/mult/scripts/build/build_mult_workbench.py"
+
+[tool.pixi.feature.mult-build.tasks.build-mult-temp]
+cmd = "python oceano/mult/scripts/build/build_mult_workbench.py --build-root ../../.pixi/build"
+env = { BUILD_MODE = "manual" }
 
 # Build tasks are feature-scoped → visible only in envs able to run them:
 # CLI build needs `noh5` (pyinstaller), GUI build needs `tk-gui` (tksheet in build env)

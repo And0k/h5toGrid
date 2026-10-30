@@ -12,7 +12,15 @@ src/meta_finder/
 ├── data_processor.py      ← High-level data processing orchestration
 ├── data_proc_funcs.py     ← Specific file processing functions (time extraction)
 ├── file_writer.py         ← Output file generation (TSV)
-├── hdf5_processor.py      ← HDF5/MAT file metadata extraction
+├── binary_processor/      ← HDF5/MAT/NC metadata extraction
+│   ├── discovery.py         ← Extension/category rules and ranking
+│   ├── reader.py            ← h5py primary reader
+│   ├── pytables_fallback.py ← Legacy HDF5/MAT fallback
+│   ├── timestamps.py        ← CF/legacy timestamp conversion
+│   ├── devices.py           ← Device IDs from groups/columns
+│   ├── time_ranges.py       ← Group/combined time edges
+│   ├── coef.py              ← Coef-date candidates
+│   └── metadata.py          ← Category-ordered orchestration
 ├── io_info_files.py       ← YAML/JSON info file I/O
 ├── parse_data_file_name.py ← Filename parsing and device ID normalization
 ├── parse_cruise_dir_name.py ← Cruise directory name parsing and dataset naming
@@ -92,12 +100,12 @@ Implementation details for the processing pipeline described in [Processing Guid
 - `metadata_extractor.read_metadata_files_to_dict(json_path)` — Extracts metadata from metadata files in priority order: `info_devices@meta_finder.yaml`, `info_devices.yaml`, or `info_devices.json`.
 - `data_proc_funcs.extract_time_info_from_text_file(dir_archive, rel_path, averaging_interval)` — Extracts start, end time from text data file. Also extracts burst information when averaging interval is provided.
 - `data_proc_funcs.extract_time_ranges_from_combined_file(file_path, device_ids)` — Extracts time ranges for each device from combined data file.
-- `hdf5_processor.extract_time_range_from_hdf5_table()` — Extracts time metadata from HDF5 tables.
+- `binary_processor.extract_time_range_from_binary_table()` — Extracts time metadata from binary groups/tables.
 
 ### Data processing
 
 - `data_processor.sort_data_paths(data_paths, device_ids)` — Sorts data paths by priority for time extraction.
-- `data_processor.get_h5_type_and_priority(file_path)` — Determines the type and priority of an HDF5 file.
+- `binary_processor.get_binary_type_and_priority(file_path)` — Determines the TCM category and priority of a binary file; `data_processor` delegates to it.
 - `collect.get_absent_meta(meta_in, device_dir, ...)` — Creates content for saving metadata files.
 - `collect.process_all_metadata(cruise_and_its_dev_dirs, ...)` — Main function for processing all metadata.
 

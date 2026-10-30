@@ -26,9 +26,9 @@ def test_collect_help_command():
     # Verify that the help output contains key elements
     assert "usage: collect.py" in help_output, "Help output should contain usage information"
     assert "--overwrite-bad-devs-in-info-files" in help_output, "Help should contain the correct overwrite argument name"
-    assert "--search-dirs" in help_output, "Help should contain search-dirs argument"
+    assert "--top-search-dirs" in help_output, "Help should contain top-search-dirs argument"
     assert "--create-info-files" in help_output, "Help should contain create-info-files argument"
-    assert "--process-metadata" in help_output, "Help should contain process-metadata argument"
+    assert "--from-data" in help_output, "Help should contain from-data argument"
 
     # Verify that no data processing messages appear in help output
     assert "Starting info_devices.json creation process" not in help_output, "Help should not start data processing"

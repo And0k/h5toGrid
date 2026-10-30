@@ -18,7 +18,7 @@ from meta_finder import config
                 (Path("test.proc_noAvg.h5"), Path("")): {"devices": ["i1"], "averaging_interval": 2, "is_hdf5": True},
                 (Path("test.proc.h5"), Path("")): {"devices": ["i1"], "averaging_interval": 2, "is_hdf5": True},
                 (Path("_raw/test.h5"), Path("")): {"devices": ["i1"], "averaging_interval": 2, "is_hdf5": True},
-                (Path("raw_dir"), Path("raw_file.txt")): {"devices": ["i1"], "averaging_interval": 2},
+                (Path("_raw"), Path("raw_file.txt")): {"devices": ["i1"], "averaging_interval": 2},
             },
             {"i1"},
             "directory file should be first, then archive, then proc_noAvg HDF5, then proc HDF5, then raw HDF5, then raw text file as per: source type priority order"
@@ -97,7 +97,7 @@ def test_sort_text_outputs_priority_order(text_outputs, json_devices, expected_o
             (Path("test.proc_noAvg.h5"), Path("")),  # proc_noAvg HDF5 - priority 2
             (Path("test.proc.h5"), Path("")),  # proc HDF5 - priority 3
             (Path("_raw/test.h5"), Path("")),  # raw HDF5 - priority 4
-            (Path("raw_dir"), Path("raw_file.txt")),  # raw text file - priority 6
+            (Path("_raw"), Path("raw_file.txt")),  # raw text file - priority 6
         ]
         assert sorted_paths == expected_order, f"source type priority not respected. Expected: {expected_order}, Got: {sorted_paths} as per: {expected_order_desc}"
 

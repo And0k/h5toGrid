@@ -31,6 +31,19 @@ info_devices_all_names = (info_devices_meta, *info_devices_search_names)
 # Cruise discovery glob (fnmatch)
 dated_dir_glob = "[0-9][0-9][0-9][0-9][0-9][0-9]*"
 
+# Canonical extension sets (single source of truth for binary discovery)
+text_exts = frozenset({".txt", ".tsv", ".csv"})
+hdf5_exts = frozenset({".h5", ".hdf5", ".mat"})
+nc_exts = frozenset({".nc"})
+binary_exts = hdf5_exts | nc_exts
+archive_exts = frozenset({".zip", ".7z"})
+
+# TCM DB suffix names
+TCM_DB_SUFFIX_RAW = "raw"
+TCM_DB_SUFFIX_PROC_NOAVG = "proc_noAvg"
+TCM_DB_SUFFIX_PROC_AVG = "proc_Avg"
+TCM_DB_SUFFIX_PROC = "proc"
+
 # Case-insensitive role sets (names are lowercased by helpers before lookup)
 raw_dir_names = frozenset({raw_dir.lower()})
 binary_raw_dir_names = frozenset({ctd_binary_raw_dir.lower()})

@@ -31,8 +31,17 @@
 Внутренняя архитектура и инструкции по сборке.
 
 - [CLI Internals](docs/project_developer_guide/CLI_Ru.md)
-- [Документ авторинга контракта](../tcm/docs/project_developer_guide/doc_authoring.md)
+- [Testing the meta_finder Suites](docs/project_developer_guide/testing.md)
+- [Правила оформления документации](docs/project_developer_guide/doc_authoring_Ru.md)
 - [Анализ кодовой базы](docs/project_developer_guide/codebase_analysis_Ru.md)
-- [Функциональность HDF5](docs/project_developer_guide/hdf5_functionality_Ru.md)
+- [Двоичная функциональность (HDF5/MAT/NC)](docs/project_developer_guide/binary_functionality_Ru.md)
 - [Обработка множественных интервалов](docs/project_developer_guide/multiple_intervals_Ru.md)
 - [Дерево workflow](docs/project_developer_guide/workflow_tree_Ru.md)
+
+## Интеграция
+
+`meta_finder` — слой обнаружения и метаданных для
+[tcm](../tcm/). `tcm` переиспользует обнаружение устройств, ввод-вывод
+метаданных и перечисление файлов. Подробности:
+[tcm meta_finder Integration](../tcm/docs/reference/meta_finder_integration.md).
+

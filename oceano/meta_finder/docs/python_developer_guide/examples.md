@@ -76,6 +76,22 @@ sorted_paths = sort_data_paths(data_paths, ["i03"])
 # Higher priority (2s) file comes first
 ```
 
+## Inspecting binary metadata
+
+```python
+from pathlib import Path
+from meta_finder import binary_processor
+
+device_dir = Path("cruise/device")
+
+# NC and HDF5 sources grouped by TCM category; NC precedes H5/MAT in a category.
+files = binary_processor.find_binary_files(device_dir)
+edges = binary_processor.extract_time_range_from_binary_table(
+    files["proc_noAvg"][0],
+    "/i04",
+)
+```
+
 ## See also
 
 - [CLI Guide](../user_guide/cli.md)

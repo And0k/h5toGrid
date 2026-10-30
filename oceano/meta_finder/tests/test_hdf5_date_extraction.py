@@ -28,6 +28,9 @@ def test_real_hdf5_date_extraction():
         Path("D:/WorkData/BalticSea/250415_ABP60@i,t-chain/inclinometer/_raw/250415.raw.h5"),
     ]
 
+    if not any(hdf5_file.exists() for hdf5_file in hdf5_files):
+        pytest.skip(f"Optional BalticSea dataset files are unavailable: {hdf5_files}")
+
     # Check if files exist before testing
     for hdf5_file in hdf5_files:
         if not hdf5_file.exists():

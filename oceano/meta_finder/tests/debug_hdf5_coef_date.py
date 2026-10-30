@@ -3,11 +3,12 @@
 Debug script to test HDF5 coef date extraction functionality with detailed logging.
 """
 
+import logging
+import sys
 import tempfile
 from pathlib import Path
+
 import tables
-import sys
-import logging
 
 # Add the project source directory to the path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
@@ -22,7 +23,7 @@ logger = setup_logging(
 
 def test_date_extraction():
     """Test date extraction with detailed logging."""
-    from meta_finder.hdf5_processor import extract_coef_date_from_hdf5
+    from meta_finder.binary_processor import extract_coef_date_from_binary
 
     print("Creating test HDF5 file with date-only format...")
 
@@ -36,15 +37,15 @@ def test_date_extraction():
             incl03_group = h5file.create_group("/", "incl03", "Inclinometer 03 group")
             coef_group = h5file.create_group(incl03_group, "coef", "Coefficients group")
             print("Adding date array...")
-            h5file.create_array(coef_group, "date", ["2023-09-06".encode("utf-8")], "Date string")
+            h5file.create_array(coef_group, "date", [b"2023-09-06"], "Date string")
         finally:
             h5file.close()
 
-        print("Calling extract_coef_date_from_hdf5...")
+        print("Calling extract_coef_date_from_binary...")
         try:
-            result = extract_coef_date_from_hdf5(tmp_path, "incl03")
+            result = extract_coef_date_from_binary(tmp_path, "incl03")
             print(f"Result: {result}")
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - debug helper reports any extraction failure
             print(f"Exception occurred: {e}")
             import traceback
 

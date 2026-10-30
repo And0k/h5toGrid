@@ -1,9 +1,10 @@
 """Test HDF5 processor directory and file exclusion via ptn_dir_exclude patterns."""
+
 import tempfile
 from pathlib import Path
 
 # from meta_finder import config
-from meta_finder.hdf5_processor import _iter_hdf5_search_directories, find_hdf5_files, _is_valid_hdf5_file
+from meta_finder.binary_processor import _is_valid_hdf5_file, _iter_hdf5_search_directories, find_binary_files
 
 
 def test_hdf5_search_directories_exclusion():
@@ -58,7 +59,7 @@ def test_hdf5_raw_subdir_exclusion():
 
 
 def test_hdf5_files_excluded_by_ptn_dir_exclude():
-    """HDF5 files whose names match ptn_dir_exclude patterns are filtered out by find_hdf5_files."""
+    """HDF5 files whose names match ptn_dir_exclude patterns are filtered out by find_binary_files."""
     with tempfile.TemporaryDirectory() as tmpdir:
         device_dir = Path(tmpdir)
 
@@ -73,14 +74,12 @@ def test_hdf5_files_excluded_by_ptn_dir_exclude():
         (device_dir / "excluded-.proc_noAvg.h5").touch()
         (device_dir / "regular.txt").touch()
 
-        h5_files = find_hdf5_files(device_dir)
+        h5_files = find_binary_files(device_dir)
         all_names = [f.name for files in h5_files.values() for f in files]
 
         assert "good.h5" in all_names, "good.h5 should be found"
         assert "data.proc_noAvg.h5" in all_names, "data.proc_noAvg.h5 should be found"
-        assert "old_data-.h5" not in all_names, (
-            "old_data-.h5 should be excluded by ptn_dir_exclude pattern"
-        )
+        assert "old_data-.h5" not in all_names, "old_data-.h5 should be excluded by ptn_dir_exclude pattern"
         assert "excluded-.proc_noAvg.h5" not in all_names, (
             "excluded-.proc_noAvg.h5 should be excluded by ptn_dir_exclude pattern"
         )
@@ -99,9 +98,7 @@ def test_is_valid_hdf5_file_respects_ptn_dir_exclude():
         excluded.touch()
 
         assert _is_valid_hdf5_file(good), "data.h5 should pass validation"
-        assert not _is_valid_hdf5_file(excluded), (
-            "old-.h5 should be rejected by ptn_dir_exclude"
-        )
+        assert not _is_valid_hdf5_file(excluded), "old-.h5 should be rejected by ptn_dir_exclude"
 
 
 def test_hdf5_files_in_raw_dir_excluded_by_ptn_dir_exclude():
@@ -114,13 +111,11 @@ def test_hdf5_files_in_raw_dir_excluded_by_ptn_dir_exclude():
         (raw_dir / "raw_good.h5").touch()
         (raw_dir / "raw_bad-.h5").touch()
 
-        h5_files = find_hdf5_files(device_dir)
+        h5_files = find_binary_files(device_dir)
         raw_names = [f.name for f in h5_files["raw"]]
 
         assert "raw_good.h5" in raw_names, "raw_good.h5 should be found in raw"
-        assert "raw_bad-.h5" not in raw_names, (
-            "raw_bad-.h5 should be excluded by ptn_dir_exclude pattern"
-        )
+        assert "raw_bad-.h5" not in raw_names, "raw_bad-.h5 should be excluded by ptn_dir_exclude pattern"
 
 
 if __name__ == "__main__":

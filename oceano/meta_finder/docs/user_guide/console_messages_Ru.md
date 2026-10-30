@@ -16,7 +16,7 @@
 
 Когда новые устройства обнаружены во время первого запуска, программа выводит:
 
-```
+```text
 WARNING: NEW DEVICES FOUND - REQUIRES SECOND RUN
 ```
 
@@ -26,15 +26,15 @@ WARNING: NEW DEVICES FOUND - REQUIRES SECOND RUN
 
 Когда существующие файлы метаданных ссылаются на файлы данных, которые больше не существуют:
 
-```
+```text
 WARNING: Stale configs detected for devices: i01, i03
 ```
 
-### Извлечение HDF5
+### Двоичное извлечение
 
-Когда извлечение HDF5 пропущено, потому что метаданные уже существуют:
+Когда двоичное извлечение пропущено, потому что метаданные уже существуют:
 
-```
+```text
 DEBUG: Skipping HDF5 extraction for i01 — time metadata already present
 ```
 

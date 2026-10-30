@@ -40,21 +40,29 @@ When True, extracts metadata (time ranges, device info, etc.) from data files an
 
 ## `extract_hdf5_times`
 
-Whether to extract time metadata from HDF5 files following the priority order.
+Whether to extract time metadata from binary files following the category priority.
 
 - **Type:** `bool`
 - **Default:** `True`
 - **CLI:** `--extract-hdf5-times` / `--no-extract-hdf5-times`
 
-When text_output files are not available, extracts from: `*.proc_noAvg.h5`, `*.proc.h5`, and `_raw/*.h5`.
+The historical flag name covers HDF5, MAT, and NC sources. When text_output
+files are not available, category order is used; NC outranks H5/MAT within the
+same category.
+
+Binary metadata requires the optional `h5py` backend. `pytables` is only the
+fallback for legacy HDF5/MAT datetime/index layouts; NC never uses PyTables.
+Without either backend the setting is ignored and binary discovery is skipped.
 
 ## `extract_hdf5_coef_dates`
 
-Whether to extract coefficient dates from HDF5 files.
+Whether to extract coefficient dates from binary files.
 
 - **Type:** `bool`
 - **Default:** `False`
 - **CLI:** `--extract-hdf5-coef-dates` / `--no-extract-hdf5-coef-dates`
+
+The historical flag name covers HDF5, MAT, and NC sources.
 
 ## `max_burst_time_detection`
 
@@ -114,13 +122,50 @@ Only devices with all empty values ("?", "-", or "") get updated with new inform
 
 ## `raw_hdf5_cols`
 
-Set of columns to trigger extraction of corresponding info from RAW HDF5/MAT files.
+Set of columns to trigger extraction of corresponding info from raw binary files.
 
 - **Type:** `set`
 - **Default:** `{"coef_date", "raw_date_range"}`
 - **CLI:** `--raw-hdf5-cols`
 
-Options: "coef_date", "raw_date_range".
+Options: "coef_date", "raw_date_range". The historical field name covers
+HDF5, MAT, and NC files under `_raw/`.
+
+## `extensions_text`
+
+Supported text data-file extensions.
+
+- **Type:** `set`
+- **Default:** `set(data_layout.constants.text_exts)`
+- **CLI:** `--extensions-text`
+
+## `extensions_archive`
+
+Supported archive extensions.
+
+- **Type:** `set`
+- **Default:** `set(data_layout.constants.archive_exts)`
+- **CLI:** `--extensions-archive`
+
+## `extensions_hdf5`
+
+Supported HDF5/MAT extensions.
+
+- **Type:** `set`
+- **Default:** `set(data_layout.constants.hdf5_exts)`
+- **CLI:** `--extensions-hdf5`
+
+## `extensions_nc`
+
+Supported NC extensions.
+
+- **Type:** `set`
+- **Default:** `set(data_layout.constants.nc_exts)`
+- **CLI:** `--extensions-nc`
+
+`extensions_binary` is the computed union of `extensions_hdf5` and
+`extensions_nc`. Canonical values live in
+[Binary extensions and TCM DB suffixes](../../../../shared/data_layout/docs/layout.md#binary-extensions-and-tcm-db-suffixes).
 
 ## `logging_level`
 

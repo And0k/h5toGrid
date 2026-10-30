@@ -74,12 +74,12 @@ Comprehensive analysis of the meta_finder codebase, mapping each module to its f
 
 **Functionality:** High-level data processing orchestration
 - Sorts data paths by priority for time extraction
-- Determines HDF5 file types and priorities
+- Delegates binary classification to `binary_processor`
 - Orchestrates data source selection
 
 **Test Coverage:**
 - `test_sort_data_paths.py` — Tests data path sorting
-- `test_h5_type_and_priority.py` — Tests HDF5 file classification
+- `test_binary_processor_h5py.py` — Tests binary classification
 
 ### 7. `data_proc_funcs.py`
 
@@ -102,17 +102,19 @@ rescue the bare first column (year ``2000``) converted as an Excel serial →
 - `test_extract_time_ranges_combined.py` — Tests combined file time extraction
 - `test_extract_time_info_unified.py` — Unified edge reader: windows, formats, no-`_raw` dirs
 
-### 8. `hdf5_processor.py`
+### 8. `binary_processor/`
 
-**Functionality:** HDF5/MAT file metadata extraction
-- Extracts device IDs from HDF5 group names
-- Extracts time ranges from HDF5 tables
-- Extracts coefficient dates from HDF5 coef groups
+**Functionality:** HDF5/MAT/NC file metadata extraction
+- Extracts device IDs from binary group names and combined-table columns
+- Extracts time ranges from binary groups/tables
+- Extracts coefficient dates from binary coef groups
 - Handles both normalized and non-normalized group names
+- Uses h5py as the primary reader, with PyTables only for legacy HDF5/MAT layouts
 
 **Test Coverage:**
-- `test_hdf5_extraction.py` — Tests HDF5 metadata extraction
-- `test_hdf5_coef_date.py` — Tests coefficient date extraction
+- `test_binary_processor_nc.py` — Tests NC categories, time edges, and priority
+- `test_binary_processor_h5py.py` — Tests HDF5 compound tables and fallback
+- `test_binary_processor_timestamps.py` — Tests shared timestamp conversion
 
 ### 9. `io_info_files.py`
 
@@ -217,11 +219,11 @@ rescue the bare first column (year ``2000``) converted as an Excel serial →
 - `path_checker_main.py` — `check-paths` CLI entry (`python -m meta_finder.post_processing.path_checker_main`)
 - `check_device_dirs.py` — device-dir availability report + symlink hierarchy (`check-device-dirs`)
 
-See [Path Checker Guide](../user_guide/path_checker.md).
+See [Path Checker Guide](../../src/meta_finder/post_processing/README.md).
 
 ## See also
 
 - [CLI Internals](CLI.md)
 - [Workflow Tree](workflow_tree.md)
 - [Multiple Intervals Handling](multiple_intervals.md)
-- [HDF5 Functionality](hdf5_functionality.md)
+- [Binary Functionality (HDF5/MAT/NC)](binary_functionality.md)

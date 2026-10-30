@@ -43,5 +43,5 @@ def test_sort_with_only_low_averaging_intervals():
     sorted_items = sort_data_paths(text_outputs, json_devices)
     sorted_filenames = [item[0][1].name for item in sorted_items]
 
-    expected_order = ['file2.tsv', 'file1.tsv']
+    expected_order = ['file1.tsv', 'file2.tsv']
     assert sorted_filenames == expected_order

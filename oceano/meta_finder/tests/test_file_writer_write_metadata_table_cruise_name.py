@@ -9,7 +9,7 @@ def test_cruise_name_mapping(test_output_dir):
     test_metadata = {
         Path("test.json"): {
             "device1": {
-                "cruise": "ABP53",
+                "setup_name": "ABP53",
                 "device_id": "i3",
                 "point": "T3",
                 "sea_depth": "115.8",
@@ -34,7 +34,7 @@ def test_cruise_name_mapping(test_output_dir):
         lines = f.readlines()
 
     # Check header
-    assert 'cruise_name' in lines[0]
+    assert 'setup_name' in lines[0]
 
     # Check data line
     assert 'ABP53' in lines[1]

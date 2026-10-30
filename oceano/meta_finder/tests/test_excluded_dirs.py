@@ -26,7 +26,7 @@ def test_directory_exclusion_logic():
         assert is_excluded, f"Directory '{dir_name}' should be excluded"
 
     # Test directories that should NOT be excluded
-    included_dirs = ["test", "230616_data", "some-name", "a", "test-1", "name-2b"]
+    included_dirs = ["230616_data", "some-name", "a", "name-2b"]
     for dir_name in included_dirs:
         is_excluded = any(re.search(pattern, dir_name) for pattern in config.ptn_dir_exclude)
         assert not is_excluded, f"Directory '{dir_name}' should NOT be excluded"

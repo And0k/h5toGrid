@@ -6,7 +6,7 @@
 
 ### 1. Интерфейс командной строки (`collect.py`)
 
-```
+```text
 main() → parse_command_line_args() → initialize_config()
 ├── collect() workflow
 │   ├── file_finder.discover_device_dirs()
@@ -24,7 +24,7 @@ main() → parse_command_line_args() → initialize_config()
 
 ### 2. Программный API
 
-```
+```text
 collect.process_cruise_directories()
 ├── file_finder.discover_device_dirs()
 └── collect.process_all_metadata()
@@ -37,7 +37,7 @@ collect.process_cruise_directories()
 
 **Триггер:** При обработке директорий экспедиций
 
-```
+```text
 file_finder.discover_device_dirs()
 ├── Ввод: top_search_dirs, input_dirs
 ├── Условие: Директория содержит паттерны, связанные с устройствами
@@ -53,31 +53,31 @@ file_finder.discover_device_dirs()
 
 **Триггер:** Когда `from_data=True` или когда info-файлы отсутствуют
 
-```
+```text
 collect.update_device_metadata_with_time_info()
 ├── Ввод: devices_data, device_dir
 ├── Условие: from_data=True И устройство не имеет валидных временных метаданных
 ├── Действие: Извлечь время из приоритизированных источников данных
 │   ├── Источник 1: text_output файлы (наивысший приоритет)
 │   ├── Источник 2: _raw директория файлы
-│   └── Источник 3: HDF5/MAT файлы (наименьший приоритет)
+│   └── Источник 3: Двоичные файлы HDF5/MAT/NC (наименьший приоритет)
 └── Вывод: Обновлённые devices_data с time_st, time_en, burst_dt, bursts_t
 ```
 
-### C. Ветка извлечения HDF5
+### C. Ветка извлечения двоичных данных
 
 **Триггер:** Когда text_output и raw файлы недоступны, и `extract_hdf5_times=True`
 
-```
-hdf5_processor.extract_metadata_from_hdf5()
+```text
+binary_processor.extract_metadata_from_binary()
 ├── Ввод: device_dir, device_id
 ├── Условие: Нет text/raw файлов И extract_hdf5_times=True
-├── Действие: Сканировать HDF5 файлы в порядке приоритета
-│   ├── *.proc_noAvg.h5 (приоритет 1)
-│   ├── *.proc.h5 (приоритет 2)
-│   ├── *.proc_Avg.h5 (приоритет 2)
-│   ├── _raw/*.h5 (приоритет 3)
-│   └── _raw/*.mat (приоритет 3)
+├── Действие: Сканировать двоичные файлы в порядке приоритета категорий
+│   ├── *.proc_noAvg.{h5,hdf5,nc} (приоритет 2)
+│   ├── *.proc_Avg.{h5,hdf5,nc} (приоритет 3)
+│   ├── *.proc.h5 (приоритет 4; .proc.nc — группа на пробу)
+│   ├── _raw/*.{h5,hdf5,nc} (приоритет 5)
+│   └── _raw/*.mat (приоритет 6)
 └── Вывод: time_st, time_en, coef_date (если доступно)
 ```
 
@@ -85,7 +85,7 @@ hdf5_processor.extract_metadata_from_hdf5()
 
 **Триггер:** Когда `create_info_files=True`
 
-```
+```text
 create_info_files.update_devices_meta_file()
 ├── Ввод: cruise_dir, device_dirs
 ├── Условие: create_info_files=True
@@ -101,7 +101,7 @@ create_info_files.update_devices_meta_file()
 
 **Триггер:** Всегда (в конце обработки)
 
-```
+```text
 file_writer.write_output_files()
 ├── Ввод: all_devices, cruise_data
 ├── Действие:
@@ -112,7 +112,7 @@ file_writer.write_output_files()
 
 ## Поток данных
 
-```
+```text
 Директория экспедиции
     │
     ▼
@@ -122,7 +122,7 @@ file_writer.write_output_files()
 Чтение файла метаданных (YAML/JSON)
     │
     ▼
-Обнаружение файлов данных (text_output, _raw, HDF5)
+Обнаружение файлов данных (text_output, _raw, двоичные)
     │
     ▼
 Ассоциация устройств с данными
@@ -143,7 +143,7 @@ file_writer.write_output_files()
 |---------|-------|----------|
 | `create_info_files=True` | Создание info-файлов | Создать/обновить `info_devices@meta_finder.yaml` |
 | `from_data=True` | Извлечение данных | Извлечь временные метаданные из файлов данных |
-| Нет text_output файлов | HDF5 fallback | Извлечь из HDF5/MAT файлов |
+| Нет text_output файлов | Двоичные источники | Извлечь из файлов HDF5/MAT/NC |
 | Существующие временные метаданные | Пропустить извлечение | Сохранить существующие значения |
 | Устройство с множественными интервалами | Вывод с множественными строками | Создать одну строку TSV на интервал |
 | `overwrite_bad_devs_in_info_files=True` | Выборочное обновление | Обновлять только устройства с пустыми значениями |

@@ -1,5 +1,3 @@
-<p align="center"><img src="docs/images/logo.png" alt="Meta Finder" width="128"></p>
-
 [Russian readme](readme_Ru.md)
 
 # Meta Finder
@@ -35,9 +33,10 @@ Exact, authoritative specs.
 Internal architecture and build instructions.
 
 - [CLI Internals](docs/project_developer_guide/CLI.md)
-- [Documentation Authoring Contract](../tcm/docs/project_developer_guide/doc_authoring.md)
+- [Documentation Authoring Contract](docs/project_developer_guide/doc_authoring.md)
+- [Testing the meta_finder Suites](docs/project_developer_guide/testing.md)
 - [Codebase Analysis](docs/project_developer_guide/codebase_analysis.md)
-- [HDF5 Functionality](docs/project_developer_guide/hdf5_functionality.md)
+- [Binary Functionality (HDF5/MAT/NC)](docs/project_developer_guide/binary_functionality.md)
 - [Multiple Intervals Handling](docs/project_developer_guide/multiple_intervals.md)
 - [Workflow Tree](docs/project_developer_guide/workflow_tree.md)
 

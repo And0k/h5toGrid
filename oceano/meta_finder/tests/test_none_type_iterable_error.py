@@ -2,7 +2,11 @@
 Tests to reproduce the 'NoneType' object is not iterable error in _find_matching_files_in_directory
 """
 from unittest.mock import patch
-from meta_finder.data_proc_funcs import _find_matching_files_in_archive, _find_matching_files_in_directory
+from meta_finder.data_proc_funcs import (
+    _find_matching_files_in_archive,
+    _find_matching_files_in_directory,
+    _find_dated_files_with_same_pattern_generic,
+)
 from pathlib import Path
 
 def test_find_files_with_same_pattern_generic_with_none_list():
@@ -18,7 +22,7 @@ def test_find_files_with_same_pattern_generic_with_valid_list():
     from pathlib import Path, PurePosixPath
     valid_list = [Path("test_file.txt"), PurePosixPath("path/to/test_file.txt")]
 
-    result = _find_matching_files_in_directory("test_file.txt", valid_list)
+    result = _find_dated_files_with_same_pattern_generic("test_file.txt", valid_list)
     # Should return the expected result
     assert len(result) == 1
     assert result[0] == Path("test_file.txt") or result[0] == PurePosixPath("path/to/test_file.txt")

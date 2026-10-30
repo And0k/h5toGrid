@@ -59,9 +59,7 @@ class Config:
     output_format: list[str] = field(
         default_factory=lambda: ["tsv"], metadata={"help": "Output formats to generate"}
     )
-    output_dir: Path | None = field(
-        default=None, metadata={"help": "Output directory for generated files"}
-    )
+    output_dir: Path | None = field(default=None, metadata={"help": "Output directory for generated files"})
     overwrite_bad_devs_in_info_files: bool = field(
         default=True,
         metadata={
@@ -114,17 +112,26 @@ class Config:
     )
     # Supported file extensions
     extensions_text: set = field(
-        default_factory=lambda: {".txt", ".tsv", ".csv"},
+        default_factory=lambda: set(dlc.text_exts),
         metadata={"help": "Set of supported text file extensions for data files"},
     )
     extensions_archive: set = field(
-        default_factory=lambda: {".zip", ".7z"},
+        default_factory=lambda: set(dlc.archive_exts),
         metadata={"help": "Set of supported archive extensions for compressed data files"},
     )
     extensions_hdf5: set = field(
-        default_factory=lambda: {".h5", ".hdf5", ".mat"},
+        default_factory=lambda: set(dlc.hdf5_exts),
         metadata={"help": "Set of supported HDF5/MAT file extensions for data files"},
     )
+    extensions_nc: set = field(
+        default_factory=lambda: set(dlc.nc_exts),
+        metadata={"help": "Set of supported NC file extensions for data files"},
+    )
+
+    @property
+    def extensions_binary(self) -> set:
+        return self.extensions_hdf5 | self.extensions_nc
+
     # Regex patterns (case-insensitive matching will be used)
     # Device directory keywords pattern. (device directory can instead or in addition contain
     # device_ids or only device types optionally with models)
@@ -679,7 +686,17 @@ class Config:
     @staticmethod
     def _is_optional_type(field_type):
         origin = get_origin(field_type)
-        return origin == Union and type(None) in get_args(field_type)
+        if origin is Union:
+            return type(None) in get_args(field_type)
+        # PEP 604 union types (X | None)
+        try:
+            import types
+
+            if origin is types.UnionType:
+                return type(None) in get_args(field_type)
+        except Exception:
+            pass
+        return False
 
     @staticmethod
     def _get_optional_type(field_type):
@@ -767,20 +784,22 @@ def _initialize_config():
         except Exception:
             config = Config()
 
-    # Check if pytables is available to enable HDF5 functionality
+    # Check if h5py is available (primary backend)
     try:
-        import tables
-        # pytables is available, so HDF5 processing is supported
-        # extract_hdf5_times controls whether to actually perform the extraction
+        import h5py  # noqa: F401
     except ImportError:
-        # If pytables is not available and extract_hdf5_times is True, show warning
         if config.extract_hdf5_times:
             print(
-                "WARNING: HDF5 extraction was configured as True but pytables is not available. "
-                "HDF5 extraction disabled.",
+                "WARNING: binary extraction (extract_hdf5_times) is enabled but h5py is not "
+                "available. HDF5/MAT/NC metadata extraction disabled.",
                 file=sys.stderr,
             )
-        # HDF5 functionality will be disabled by the lack of the library at runtime
+    # PyTables is optional fallback
+    try:
+        import tables  # noqa: F401
+    except ImportError:
+        if config.extract_hdf5_times:
+            logging.getLogger(__name__).debug("PyTables not available; legacy HDF5/MAT fallback disabled.")
 
     _config_instance = config
     _config_initialized = True

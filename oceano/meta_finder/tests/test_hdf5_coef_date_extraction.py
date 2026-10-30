@@ -1,207 +1,93 @@
-#!/usr/bin/env python
-"""
-Test script for HDF5 coef date extraction functionality.
-"""
-import pytest
-from pathlib import Path
-import tempfile
-import sys
+"""Regression tests for coefficient-date and raw-index extraction."""
+
+from __future__ import annotations
+
 import numpy as np
-from datetime import datetime
+import pytest
 
-import meta_finder.hdf5_processor as _hdf5_proc
-
-dev_id = "i7"
-dev_id_to_norm = "i07"
-
-# Add the project source directory to the path
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
-
-def test_extract_coef_date_from_hdf5(mocker):
-    """Test extracting coef date from HDF5 file."""
-    from meta_finder.hdf5_processor import extract_coef_date_from_hdf5
-
-    # Mock HDF5 file operations
-    mock_tables = mocker.patch.object(_hdf5_proc, "tables")
-    mock_file = mocker.MagicMock()
-    mock_date_node = mocker.MagicMock()
-
-    # Create mock date data (timestamp in nanoseconds) - for 2019-12-01 23:17:20
-    mock_date_values = np.array([np.nan, 1575235040000000])  # Unix timestamp in microseconds
-
-    mock_date_node.__getitem__.return_value = mock_date_values
-
-    # Setup mock hierarchy
-    mock_file.get_node.return_value = mock_date_node
-    mock_file.__contains__.return_value = True # Path exists in file
-
-    mock_tables.open_file.return_value.__enter__.return_value = mock_file
-
-    # Test the function with device group name that matches expected HDF5 path format
-    result = extract_coef_date_from_hdf5(Path("dummy.h5"), dev_id_to_norm)
-
-    # Should return the converted timestamp, not the NaN value
-    assert result == "2019-12-01 23:17:20", f"Expected '2019-12-01 23:17:20', got {result}"
+from meta_finder.binary_processor import (
+    extract_coef_date_from_binary,
+    extract_coef_dates_from_raw_binary_files,
+    extract_time_range_from_binary_index,
+)
 
 
-@pytest.mark.parametrize("date_values,expected_result,comment", [
-    (np.array([np.nan, 1575235040000000]), "2019-12-01 23:17:20", "should return the converted timestamp when NaN and valid timestamp present"),
-    (np.array([15752350400000, 1579650490000000]), "2020-01-22 01:48:10", "should return the maximum timestamp when multiple valid timestamps present"),
-    (np.array([np.nan, np.nan]), None, "should return None when all values are NaN"),
-    (np.array(['2020-01-01', '2020-02-01']), "2020-02-01 00:00:00", "should return the maximum date when string dates are present"),
-], ids=["with_nan", "max_timestamp", "all_nan", "string_dates"])
-def test_extract_coef_date_different_scenarios(mocker, date_values, expected_result, comment):
-    """Test extracting coef date with different data scenarios."""
-    from meta_finder.hdf5_processor import extract_coef_date_from_hdf5
+def test_extract_coef_date_skips_nan_dataset_value(tmp_path, binary_files):
+    """The latest finite coef date is selected from a dataset."""
+    path = tmp_path / "test.raw.h5"
+    binary_files.write_coef_date(path, "i07", dataset=[np.nan, 1575235040000000])
 
-    # Mock HDF5 file operations
-    mock_tables = mocker.patch.object(_hdf5_proc, "tables")
-    mock_file = mocker.MagicMock()
-    mock_date_node = mocker.MagicMock()
-
-    mock_date_node.__getitem__.return_value = date_values
-
-    # Setup mock hierarchy
-    mock_file.get_node.return_value = mock_date_node
-    mock_file.__contains__.return_value = True  # Path exists in file
-
-    mock_tables.open_file.return_value.__enter__.return_value = mock_file
-
-    # Test the function with device ID that matches expected HDF5 path format
-    result = extract_coef_date_from_hdf5(Path("dummy.h5"), dev_id_to_norm)
-
-    assert result == expected_result, f"extract_coef_date_from_hdf5 should return {expected_result} as per: {comment}"
+    assert extract_coef_date_from_binary(path, "i07") == "2019-12-01 21:17:20", (
+        "the finite microsecond timestamp must be converted to UTC wall clock"
+    )
 
 
-def test_extract_all_coef_dates_from_hdf5_files(mocker):
-    """Test extracting all coef dates from HDF5 files."""
-    from meta_finder.hdf5_processor import extract_coef_dates_from_raw_hdf5_files
-    from meta_finder import config
+@pytest.mark.parametrize(
+    "values, expected, comment",
+    [
+        pytest.param(
+            [np.nan, 1575235040000000],
+            "2019-12-01 21:17:20",
+            "NaN mixed with one valid timestamp",
+            id="with-nan",
+        ),
+        pytest.param(
+            [15752350400000, 1579650490000000],
+            "2020-01-21 23:48:10",
+            "latest valid timestamp",
+            id="max-timestamp",
+        ),
+        pytest.param([np.nan, np.nan], None, "all values NaN", id="all-nan"),
+        pytest.param(
+            ["2020-01-01", "2020-02-01"],
+            "2020-02-01 00:00:00",
+            "latest ISO string date",
+            id="string-dates",
+        ),
+    ],
+)
+def test_extract_coef_date_dataset_scenarios(tmp_path, binary_files, values, expected, comment):
+    """Coef dataset values normalize to the latest parseable date."""
+    path = tmp_path / "test.raw.h5"
+    binary_files.write_coef_date(path, "i07", dataset=values)
 
-    # Temporarily set raw_hdf5_cols for testing
-    original_raw_cols = getattr(config, 'raw_hdf5_cols', None)
-    config.raw_hdf5_cols = {"coef_date", "raw_date_range"}
-
-    dev_ids = [dev_id, 'i23']  # device IDs to pass to the testing function (normalized)
-    try:
-        with tempfile.TemporaryDirectory() as temp_dir:
-            temp_path = Path(temp_dir)
-
-            # Create a _raw subdirectory
-            raw_dir = temp_path / "_raw"
-            raw_dir.mkdir()
-
-            # Create a dummy HDF5 file in the raw directory
-            dummy_h5 = raw_dir / "dummy.h5"
-            dummy_h5.touch()
-
-            # Create list of HDF5 files
-            h5_files = [dummy_h5]
-
-            # Mock the file operations
-            mock_tables = mocker.patch.object(_hdf5_proc, "tables")
-            mock_file = mocker.MagicMock()
-            mock_date_node = mocker.MagicMock()
-
-            # Mock group nodes for extract_devices_from_hdf5_groups to find
-            # Create a mock group node for the device
-            mock_group_node = mocker.MagicMock()
-            mock_group_node._v_pathname = f"/{dev_id}"  # Path for the device group
-
-            # Mock walk_nodes to return our device group
-            mock_file.walk_nodes.return_value = [mock_group_node]
-
-            # Create mock date data (timestamp in nanoseconds) - for 2019-12-01 23:17:20
-            mock_date_values = np.array([np.nan, 157523504000000])  # Unix timestamp in microseconds
-
-            mock_date_node.__getitem__.return_value = mock_date_values
-
-            # Setup mock hierarchy
-            mock_file.get_node.return_value = mock_date_node
-            mock_file.__contains__.return_value = True  # Path exists in file
-
-            mock_tables.open_file.return_value.__enter__.return_value = mock_file
-
-            # Test the function
-            result = extract_coef_dates_from_raw_hdf5_files(h5_files, dev_ids)
-
-            # Should find dates for the devices
-            assert dev_id in result, f"should find date for {dev_id} as per: valid device in HDF5 file"
-            assert result[dev_id] == "2019-12-01 23:17:20", f"should return correct date for {dev_id} as per: extracted from HDF5 file"
-    finally:
-        # Restore original setting
-        if original_raw_cols is not None:
-            config.raw_hdf5_cols = original_raw_cols
-        elif hasattr(config, 'raw_hdf5_cols'):
-            delattr(config, 'raw_hdf5_cols')
+    assert extract_coef_date_from_binary(path, "i07") == expected, (
+        f"coef date should be {expected!r} as per: {comment}"
+    )
 
 
-def test_extract_time_range_from_hdf5_index(mocker):
-    """Test extracting time range from HDF5 index."""
-    from meta_finder.hdf5_processor import extract_time_range_from_hdf5_index
+def test_extract_coef_dates_from_raw_binary_files(tmp_path, binary_files):
+    """Raw-file scanning maps normalized devices to their coef dates."""
+    raw_dir = tmp_path / "_raw"
+    raw_dir.mkdir()
+    path = raw_dir / "test.raw.h5"
+    binary_files.write_coef_date(path, "i07", dataset=[np.nan, 1575235040000000])
 
-    # Mock the _convert_timestamps function to return predictable values
-    mock_convert_timestamps = mocker.patch.object(_hdf5_proc, "_convert_timestamps",
-                                          side_effect=lambda time_values, attrs, start_idx, end_idx: ("2020-01-01 10:00:00", "2020-01-01 11:00:00"))
+    result = extract_coef_dates_from_raw_binary_files([path], ["i7"])
 
-    with tempfile.TemporaryDirectory() as temp_dir:
-        temp_path = Path(temp_dir)
+    assert result == {"i7": "2019-12-01 21:17:20"}, (
+        f"raw coef scanning must normalize i07 to i7, got {result}"
+    )
 
-        # Create a dummy HDF5 file that matches the expected pattern
-        dummy_h5 = temp_path / "dummy.proc_noAvg.h5"
-        dummy_h5.touch()
 
-        # Create mock h5_files_by_type dictionary
-        h5_files_by_type = {
-            "proc_noAvg": [dummy_h5],
-            "proc": [],
-            "raw": []
-        }
+def test_extract_time_range_from_binary_index(tmp_path, binary_files):
+    """The raw index uses the highest-priority source's first/last edges."""
+    path = tmp_path / "test.proc_noAvg.h5"
+    binary_files.write_h5_table(
+        path,
+        "/i07/table",
+        {
+            "index": [
+                binary_files.ns_since_epoch(binary_files.DEFAULT_START),
+                binary_files.ns_since_epoch(binary_files.DEFAULT_END),
+            ],
+            "Vabs": [1.0, 2.0],
+        },
+        attrs={"index_kind": "datetime64[ns]"},
+    )
 
-        # Mock the file operations
-        mock_tables = mocker.patch.object(_hdf5_proc, "tables")
-        mock_file = mocker.MagicMock()
-        mock_table = mocker.MagicMock()
-        mock_cols = mocker.MagicMock()
-        mock_index_col = mocker.MagicMock()
+    result = extract_time_range_from_binary_index({"proc_noAvg": [path], "proc": [], "raw": []}, ["i7"])
 
-        # Create mock time data
-        mock_time_values = np.array([
-            np.datetime64('2020-01-01T10:00:00'),
-            np.datetime64('2020-01-01T11:00:00')
-        ])
-
-        mock_index_col.__getitem__.return_value = mock_time_values
-        mock_cols._v_colnames = ['index', 'data']
-        mock_cols.index = mock_index_col
-        mock_cols.data = mocker.MagicMock()
-
-        mock_table.cols = mock_cols
-        mock_table._v_attrs = mocker.MagicMock()
-        mock_table.nrows = 2  # Mock the nrows attribute that the function accesses
-
-        # Mock the walk_nodes to return our test group and table
-        def mock_walk_nodes(where, classname):
-            if where == "/" and classname == "Group":
-                # Return a mock node for the device group
-                mock_node = mocker.MagicMock()
-                mock_node._v_pathname = f"/{dev_id_to_norm}"
-                return [mock_node]
-            elif where == f"/{dev_id_to_norm}" and classname == "Table":
-                # Return our mock table
-                return [mock_table]
-            else:
-                return []
-
-        mock_file.walk_nodes.side_effect = mock_walk_nodes
-
-        mock_tables.open_file.return_value.__enter__.return_value = mock_file
-
-        # Test the function with normalized dev_id
-        result = extract_time_range_from_hdf5_index(h5_files_by_type, [dev_id])
-
-        # Should find time range for the device where HDF5 group was 'i07' but normalized to 'i7'
-        assert dev_id in result, f"should find time range for {dev_id} as per: valid device in HDF5 file"
-        assert result[dev_id] == ("2020-01-01 10:00:00", "2020-01-01 11:00:00"), (
-            f"should return correct time range for {dev_id} as per: extracted from HDF5 index"
-        )
+    assert result == {"i7": ("2024-06-13 12:00:00", "2024-06-13 12:30:00")}, (
+        f"proc_noAvg edges must normalize i07 to i7, got {result}"
+    )

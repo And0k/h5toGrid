@@ -33,7 +33,7 @@ def test_enhanced_logging():
         assert "w14" in result
 
         # Verify the content for device i5
-        i5_data = result["i5"]
+        i5_data = result["i5"]["0"]
         assert i5_data["point"] == "Point1"
         assert i5_data["sea_depth"] == "100"
         assert i5_data["height_above_bottom"] == "5"

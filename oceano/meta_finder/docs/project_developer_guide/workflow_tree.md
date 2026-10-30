@@ -6,7 +6,7 @@ Maps the complete workflow tree of the meta_finder application, showing all poss
 
 ### 1. Command Line Interface (`collect.py`)
 
-```
+```text
 main() → parse_command_line_args() → initialize_config()
 ├── collect() workflow
 │   ├── file_finder.discover_device_dirs()
@@ -24,7 +24,7 @@ main() → parse_command_line_args() → initialize_config()
 
 ### 2. Programmatic API
 
-```
+```text
 collect.process_cruise_directories()
 ├── file_finder.discover_device_dirs()
 └── collect.process_all_metadata()
@@ -37,7 +37,7 @@ collect.process_cruise_directories()
 
 **Triggered:** When processing cruise directories
 
-```
+```text
 file_finder.discover_device_dirs()
 ├── Input: top_search_dirs, input_dirs
 ├── Condition: Directory contains device-related patterns
@@ -53,31 +53,31 @@ file_finder.discover_device_dirs()
 
 **Triggered:** When `from_data=True` or when info files are missing
 
-```
+```text
 collect.update_device_metadata_with_time_info()
 ├── Input: devices_data, device_dir
 ├── Condition: from_data=True AND device has no valid time metadata
 ├── Action: Extract time from prioritized data sources
 │   ├── Source 1: text_output files (highest priority)
 │   ├── Source 2: _raw directory files
-│   └── Source 3: HDF5/MAT files (lowest priority)
+│   └── Source 3: binary HDF5/MAT/NC files (lowest priority)
 └── Output: Updated devices_data with time_st, time_en, burst_dt, bursts_t
 ```
 
-### C. HDF5 Extraction Branch
+### C. Binary Extraction Branch
 
 **Triggered:** When text_output and raw files are not available, and `extract_hdf5_times=True`
 
-```
-hdf5_processor.extract_metadata_from_hdf5()
+```text
+binary_processor.extract_metadata_from_binary()
 ├── Input: device_dir, device_id
 ├── Condition: No text/raw files found AND extract_hdf5_times=True
-├── Action: Scan HDF5 files in priority order
-│   ├── *.proc_noAvg.h5 (priority 1)
-│   ├── *.proc.h5 (priority 2)
-│   ├── *.proc_Avg.h5 (priority 2)
-│   ├── _raw/*.h5 (priority 3)
-│   └── _raw/*.mat (priority 3)
+├── Action: Scan binary files in category priority order
+│   ├── *.proc_noAvg.{h5,hdf5,nc} (priority 2)
+│   ├── *.proc_Avg.{h5,hdf5,nc} (priority 3)
+│   ├── *.proc.h5 (priority 4; .proc.nc is group-per-probe)
+│   ├── _raw/*.{h5,hdf5,nc} (priority 5)
+│   └── _raw/*.mat (priority 6)
 └── Output: time_st, time_en, coef_date (if available)
 ```
 
@@ -85,7 +85,7 @@ hdf5_processor.extract_metadata_from_hdf5()
 
 **Triggered:** When `create_info_files=True`
 
-```
+```text
 create_info_files.update_devices_meta_file()
 ├── Input: cruise_dir, device_dirs
 ├── Condition: create_info_files=True
@@ -101,7 +101,7 @@ create_info_files.update_devices_meta_file()
 
 **Triggered:** Always (at end of processing)
 
-```
+```text
 file_writer.write_output_files()
 ├── Input: all_devices, cruise_data
 ├── Action:
@@ -112,7 +112,7 @@ file_writer.write_output_files()
 
 ## Data Flow
 
-```
+```text
 Cruise Directory
     │
     ▼
@@ -122,7 +122,7 @@ Device Directory Discovery
 Metadata File Reading (YAML/JSON)
     │
     ▼
-Data File Discovery (text_output, _raw, HDF5)
+Data File Discovery (text_output, _raw, binary)
     │
     ▼
 Device-Data Association
@@ -143,7 +143,7 @@ Output Generation (TSV files)
 |-----------|--------|--------|
 | `create_info_files=True` | Info File Creation | Create/update `info_devices@meta_finder.yaml` |
 | `from_data=True` | Data Extraction | Extract time metadata from data files |
-| No text_output files | HDF5 Fallback | Extract from HDF5/MAT files |
+| No text_output files | Binary Sources | Extract from HDF5/MAT/NC files |
 | Existing time metadata | Skip Extraction | Preserve existing values |
 | Multi-interval device | Multi-Row Output | Create one TSV row per interval |
 | `overwrite_bad_devs_in_info_files=True` | Selective Update | Only update empty-value devices |

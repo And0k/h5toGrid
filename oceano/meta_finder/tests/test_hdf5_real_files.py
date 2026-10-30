@@ -3,44 +3,32 @@
 Test script to test HDF5 fallback functionality with real h5 files from BalticSea dataset.
 """
 
-import sys
 from pathlib import Path
-import logging
 
-# Add the project source directory to the path
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+import pytest
 
-from meta_finder.hdf5_processor import (
-    extract_metadata_from_hdf5,
-    extract_devices_from_hdf5_groups,
-    find_hdf5_files,
-    extract_time_range_from_hdf5_table,
-    extract_time_ranges_from_hdf5_combined,
+from meta_finder.binary_processor import (
+    extract_devices_from_binary_groups,
+    extract_metadata_from_binary,
+    find_binary_files,
 )
 
 
 def test_real_hdf5_files():
     """Test HDF5 fallback functionality with real files from the BalticSea dataset."""
 
-    # Using centralized logging configuration
-    from utils.logging_config import setup_logging
-
-    logger = setup_logging(__name__, log_file_sfx="test_hdf5_real_files")
-
     # Define the real HDF5 directory path
     hdf5_dir = Path("D:/WorkData/BalticSea/250415_ABP60@i,t-chain/inclinometer")
 
     if not hdf5_dir.exists():
-        print(f"Directory does not exist: {hdf5_dir}")
-        print("Please ensure the directory exists and is accessible.")
-        return
+        pytest.skip(f"Optional BalticSea dataset is unavailable: {hdf5_dir}")
 
     print(f"Testing HDF5 fallback functionality with files from: {hdf5_dir}")
     print("=" * 80)
 
     # 1. Test finding HDF5 files
     print("1. Finding HDF5 files in directory...")
-    h5_files = find_hdf5_files(hdf5_dir)
+    h5_files = find_binary_files(hdf5_dir)
     print(f"Found HDF5 files: {h5_files}")
     print()
 
@@ -49,13 +37,13 @@ def test_real_hdf5_files():
     for h5_type, files in h5_files.items():
         for h5_file in files:
             print(f"  Testing file: {h5_file.name}")
-            devices = extract_devices_from_hdf5_groups(h5_file)
+            devices = extract_devices_from_binary_groups(h5_file)
             print(f"    Extracted devices: {devices}")
     print()
 
     # 3. Test extracting time ranges from HDF5 files (with no specific devices)
     print("3. Testing time range extraction (all devices)...")
-    time_ranges_all = extract_metadata_from_hdf5(hdf5_dir, dev_ids=None)
+    time_ranges_all = extract_metadata_from_binary(hdf5_dir, dev_ids=None)
     print(f"Time ranges for all devices: {time_ranges_all}")
     print()
 
@@ -65,13 +53,13 @@ def test_real_hdf5_files():
     all_devices = set()
     for h5_type, files in h5_files.items():
         for h5_file in files:
-            devices = extract_devices_from_hdf5_groups(h5_file)
+            devices = extract_devices_from_binary_groups(h5_file)
             all_devices.update(devices)
 
     print(f"All devices found in HDF5 files: {list(all_devices)}")
 
     if all_devices:
-        time_ranges_specific = extract_metadata_from_hdf5(hdf5_dir, dev_ids=list(all_devices))
+        time_ranges_specific = extract_metadata_from_binary(hdf5_dir, dev_ids=list(all_devices))
         print(f"Time ranges for specific devices: {time_ranges_specific}")
     else:
         print("No devices found in HDF5 files")
@@ -86,7 +74,7 @@ def test_real_hdf5_files():
                 import tables
 
                 with tables.open_file(str(h5_file), mode="r") as h5file:
-                    print(f"    File structure:")
+                    print("    File structure:")
                     for node in h5file.walk_nodes(where="/", classname="Group"):
                         print(f"      Group: {node._v_pathname}")
                         # List tables in each group
@@ -95,13 +83,13 @@ def test_real_hdf5_files():
                             # Show column names if it's a table
                             if hasattr(table_node, "cols") and hasattr(table_node.cols, "_v_colnames"):
                                 print(f"          Columns: {table_node.cols._v_colnames}")
-            except Exception as e:
+            except Exception as e:  # noqa: BLE001 - diagnostic test reports unreadable files
                 print(f"    Error reading file {h5_file}: {e}")
     print()
 
     # 6. Performance and functionality summary
     print("6. HDF5 Fallback Functionality Summary:")
-    print(f"   - Priority order followed: proc_noAvg -> proc -> raw")
+    print("   - Priority order followed: proc_noAvg -> proc -> raw")
     print(f"   - Found {sum(len(files) for files in h5_files.values())} HDF5 files")
     print(f"   - Total device IDs found: {len(all_devices)}")
     print(f"   - Time ranges extracted: {len(time_ranges_all) if time_ranges_all else 0}")
@@ -109,7 +97,7 @@ def test_real_hdf5_files():
     if time_ranges_all:
         for dev_id, time_range in time_ranges_all.items():
             if time_range:
-                start_time, end_time, bursts_t, burst_dt = time_range
+                start_time, end_time, _bursts_t, _burst_dt = time_range
                 print(f"     Device {dev_id}: {start_time} to {end_time}")
 
     print("=" * 80)

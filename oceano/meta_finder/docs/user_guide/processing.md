@@ -25,7 +25,7 @@ The main processing pipeline follows these stages:
    - Searches `text_output` directories and archives for data files (`.tsv`, `.txt`, `.csv`)
    - Uses fallback mechanism to extract device IDs from subdirectory names when filenames don't contain device information
    - Looks for files in `_raw` directories that match device naming patterns
-   - Includes HDF5 files (proc_noAvg, proc, raw) if HDF5 extraction is enabled
+    - Includes binary files (proc_noAvg, proc_Avg, proc, raw; NC outranks H5/MAT in a category) if binary extraction is enabled
    - Creates a mapping of device IDs to their associated data file paths
 
 5. **Navigation File Discovery**: Search for `.gpx` navigation files in `*navigation*` or `*map*` subdirectories within device directories and cruise directories.
@@ -33,7 +33,7 @@ The main processing pipeline follows these stages:
 6. **Metadata Association and Extraction**: Associate devices with data files and extract temporal information:
    - Creates device data structure containing metadata and data_paths for all devices found
    - Gets prioritized data sources for time extraction for each device
-   - Tries to extract time metadata from prioritized data sources until successful, supporting both text files and HDF5 files
+    - Tries to extract time metadata from prioritized data sources until successful, supporting text and binary files
    - Updates device metadata with time information while preserving all data paths for each device
 
 7. **JSON and Data File Metadata Merging (Field-Level Preservation)**:
@@ -66,9 +66,9 @@ For each discovered device, the system extracts start and end time information f
 
 1. **Data File Name Parsing**: Primary source of device information from text output file names
 2. **Raw Directory Search**: Secondary source when no text output files are found
-3. **HDF5/MAT Fallback Support**: Final fallback when text_output and raw files are not available
+3. **Binary Source Support**: Final fallback when text_output and raw files are not available
 
-The system skips HDF5 extraction when time metadata is already available in metadata files. If the metadata files already contain meaningful time information for `time_st`, `time_en`, or `coef_date` fields, the system will preserve the existing metadata and skip the potentially time-consuming HDF5 extraction process.
+The system skips binary extraction when time metadata is already available in metadata files. If the metadata files already contain meaningful time information for `time_st`, `time_en`, or `coef_date` fields, the system will preserve the existing metadata and skip the potentially time-consuming binary extraction process.
 
 ## Multiple intervals
 

@@ -40,6 +40,28 @@ Container directories (`inclinometer`, `CTD`, `meteo`, `RAW`, `Exported`,
 `Clear`, ...) are ordinary intermediate directories. No device-keyword list is
 needed for cruise resolution.
 
+## Binary extensions and TCM DB suffixes
+
+Canonical extension sets and TCM database suffix names live in
+`data_layout.constants`:
+
+| Set | Values |
+|-----|--------|
+| `text_exts` | `.txt`, `.tsv`, `.csv` |
+| `hdf5_exts` | `.h5`, `.hdf5`, `.mat` |
+| `nc_exts` | `.nc` |
+| `binary_exts` | HDF5/MAT plus NC |
+| `archive_exts` | `.zip`, `.7z` |
+
+| TCM suffix name | Filename fragment |
+|-----------------|-------------------|
+| `raw` | `.raw` |
+| `proc_noAvg` | `.proc_noAvg` |
+| `proc_Avg` | `.proc_Avg` |
+| `proc` | `.proc` |
+
+Consumers link here instead of repeating these sets.
+
 ## Role constants
 
 See `data_layout.constants`. Matching is case-insensitive; role sets are stored

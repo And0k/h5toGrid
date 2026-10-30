@@ -16,12 +16,13 @@ from .parse_data_file_name import parse_filename_for_metadata, normalize_device_
 from .metadata_extractor import read_metadata_files_to_dict, info_meta_list_to_dict
 from . import io_info_files
 from .create_info_files import update_devices_meta_file
-from .data_processor import sort_data_paths, get_h5_type_and_priority
+from .data_processor import sort_data_paths
 from .data_proc_funcs import extract_time_info_from_text_file
-from .hdf5_processor import (
-    extract_metadata_from_hdf5,
-    extract_raw_hdf5_metadata,
-    extract_time_range_from_hdf5_table,
+from .binary_processor import (
+    extract_metadata_from_binary,
+    extract_raw_binary_metadata,
+    extract_time_range_from_binary_table,
+    get_binary_type_and_priority,
 )
 from .parse_cruise_dir_name import add_dataset_name
 from .file_writer import write_files_list, write_metadata_table
@@ -87,7 +88,7 @@ def get_all_data_files_for_device_dir(
     if config.extract_hdf5_times:
         # Get {device_id: {"data_paths": path_tuple}} dict,
         # Convert it to same output format as the original code
-        for dev_id, h5_data in extract_metadata_from_hdf5(device_dir, extract_time_info=False).items():
+        for dev_id, h5_data in extract_metadata_from_binary(device_dir, extract_time_info=False).items():
             # Skip generic device types
             if dev_id in ["*", "i", "w", "p"]:
                 logger.warning(f"generic device type ({dev_id}) found in HDF5 extraction: skip")
@@ -100,7 +101,7 @@ def get_all_data_files_for_device_dir(
                 # Use unified function to determine h5_type based on the file path
                 h5_file_path, h5_group = path_tuple
                 try:
-                    h5_type, _ = get_h5_type_and_priority(h5_file_path)
+                    h5_type, _ = get_binary_type_and_priority(h5_file_path)
                 except ValueError:
                     # Fallback to 'raw' if file pattern is not recognized
                     h5_type = "raw"
@@ -130,7 +131,8 @@ def add_all_data_paths(meta_in: Dict[str, Any], device_dir: Path) -> Dict[str, A
         dev_id: {
             **meta_in.get(dev_id, meta_dev_default),
             "data_paths": all_data_paths.get(dev_id, {}),
-        } for dev_id in all_dev_ids
+        }
+        for dev_id in all_dev_ids
     }
 
 
@@ -182,17 +184,17 @@ def extract_time_metadata_from_prioritized_sources(
     time_info = {}
     # First try to extract from text files in priority order
     for (parent_path, rel_path), metadata in prioritized_sources:
-        # Check if this is an HDF5 or MAT file
-        if parent_path.suffix.lower() in (".h5", ".mat"):
+        # Check if this is a binary (HDF5/MAT/NC) file
+        if parent_path.suffix.lower() in config.extensions_binary:
             if extract_hdf5_times:
-                # For HDF5 files, use the HDF5 extraction function
+                # For binary files, use the binary extraction function
                 try:
-                    # For a specific HDF5 file and table path, extract time range directly
-                    time_info = extract_time_range_from_hdf5_table(parent_path, str(rel_path / "table"))
+                    # For a specific binary file and table/group path, extract time range directly
+                    time_info = extract_time_range_from_binary_table(parent_path, str(rel_path))
                     if time_info:  # we got valid time_info = (start_time, end_time, burst_dt, bursts_t)
                         break
                 except Exception as e:
-                    logger.warning(f"Could not extract time from HDF5 file {parent_path}: {e}")
+                    logger.warning(f"Could not extract time from binary file {parent_path}: {e}")
         else:
             # This is a text file, try to extract time info
             try:
@@ -302,7 +304,7 @@ def update_device_metadata_with_time_info(
                 break
 
         if device_dir:
-            raw_hdf5_metadata = extract_raw_hdf5_metadata(
+            raw_hdf5_metadata = extract_raw_binary_metadata(
                 device_dir, list(devices_meta.keys()), config.raw_hdf5_cols
             )
 

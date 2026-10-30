@@ -32,7 +32,7 @@ def test_data_paths_structure_remains_as_dict(common_test_data_setup):
     )
 
     # Process the metadata
-    metadata_result = process_all_metadata(device_dirs_mapping)
+    metadata_result = process_all_metadata(device_dirs_mapping)[0]
 
     # Verify processing completed
     assert len(metadata_result) >= 0, (
@@ -76,7 +76,7 @@ def test_data_paths_structure_with_multiple_devices(common_test_data_setup):
     ])  # Search in the common test data directory
 
     # Process the metadata
-    metadata_result = process_all_metadata(device_dirs_mapping)
+    metadata_result = process_all_metadata(device_dirs_mapping)[0]
 
     # Check that all devices maintain data_paths as dictionary
     for json_path, devices_data in metadata_result.items():

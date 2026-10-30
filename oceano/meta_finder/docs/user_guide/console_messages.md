@@ -26,15 +26,15 @@ This indicates that `info_devices@meta_finder.yaml` files have been created with
 
 When existing metadata files reference data files that no longer exist:
 
-```
+```text
 WARNING: Stale configs detected for devices: i01, i03
 ```
 
-### HDF5 extraction
+### Binary extraction
 
-When HDF5 extraction is skipped because metadata already exists:
+When binary extraction is skipped because metadata already exists:
 
-```
+```text
 DEBUG: Skipping HDF5 extraction for i01 — time metadata already present
 ```
 

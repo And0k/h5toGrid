@@ -29,7 +29,7 @@ def test_read_metadata_files_to_dict():
         assert "w14" in result
 
         # Verify the content for device i5
-        i5_data = result["i5"]
+        i5_data = result["i5"]["0"]
         assert i5_data["point"] == "Point1"
         assert i5_data["sea_depth"] == "100"
         assert i5_data["height_above_bottom"] == "5"
@@ -43,7 +43,7 @@ def test_read_metadata_files_to_dict():
         assert i5_data["comment"] == "Original comment"
 
         # Verify the content for device w14
-        w14_data = result["w14"]
+        w14_data = result["w14"]["0"]
         assert w14_data["point"] == "Point2"
         assert w14_data["sea_depth"] == "200"
         assert w14_data["height_above_bottom"] == "10"
@@ -81,18 +81,18 @@ def test_read_metadata_files_to_dict_with_shorter_list():
         assert "i5" in result
 
         # Verify the content - missing fields should have default values
-        i5_data = result["i5"]
+        i5_data = result["i5"]["0"]
         assert i5_data["point"] == "Point1"
         assert i5_data["sea_depth"] == "100"
         assert i5_data["height_above_bottom"] == "5"
         assert i5_data["modification_symbol"] == "A"
         assert i5_data["lat"] == "55.1"
         assert i5_data["lon"] == "37.2"
-        assert i5_data["time_st"] == "?"  # Default value
-        assert i5_data["time_en"] == "?"  # Default value
+        assert i5_data["time_st"] == ""  # Default value
+        assert i5_data["time_en"] == ""  # Default value
         assert i5_data["burst_dt"] == ""  # Default value for burst_dt
         assert i5_data["bursts_t"] == ""  # Default value for bursts_t
-        assert i5_data["comment"] == "?"  # Default value
+        assert i5_data["comment"] == ""  # Default value
 
         print("Test passed: read_metadata_files_to_dict handles shorter lists correctly")
     finally:

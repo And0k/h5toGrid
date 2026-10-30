@@ -5,14 +5,13 @@ Debug script to understand exactly how HDF5 time range extraction works with rea
 
 import sys
 from pathlib import Path
-import logging
-import numpy as np
 
 # Add the project source directory to the path
 sys.path.insert(0, str(Path(__file__).parent / "src"))
 
 import tables
-from meta_finder.hdf5_processor import extract_time_range_from_hdf5_table
+
+from meta_finder.binary_processor import extract_time_range_from_binary_table
 
 
 def debug_hdf5_time_extraction():
@@ -21,7 +20,7 @@ def debug_hdf5_time_extraction():
     # Using centralized logging configuration
     from utils.logging_config import setup_logging
 
-    logger = setup_logging(__name__, log_file_sfx="debug_hdf5_extraction")
+    setup_logging(__name__, log_file_sfx="debug_hdf5_extraction")
 
     # Define the real HDF5 directory path
     hdf5_dir = Path("D:/WorkData/BalticSea/250415_ABP60@i,t-chain/inclinometer")
@@ -53,7 +52,7 @@ def debug_hdf5_time_extraction():
                     # Try to read the index column to see its content
                     if "index" in node.cols._v_colnames:
                         try:
-                            index_col = getattr(node.cols, "index")
+                            index_col = node.cols.index
                             print(f"    Index column type: {type(index_col)}")
                             print(f"    Index column dtype: {index_col.dtype}")
 
@@ -74,12 +73,12 @@ def debug_hdf5_time_extraction():
                                         end_time = str(index_values[-1].astype("datetime64[s]"))
                                         print(f"    Converted last value: {end_time}")
 
-                        except Exception as e:
+                        except Exception as e:  # noqa: BLE001 - debug helper reports any read failure
                             print(f"    Error reading index column: {e}")
 
                     # Try to call the actual extraction function
-                    print(f"\n    Calling extract_time_range_from_hdf5_table for path: {node._v_pathname}")
-                    result = extract_time_range_from_hdf5_table(proc_file, node._v_pathname)
+                    print(f"\n    Calling extract_time_range_from_binary_table for path: {node._v_pathname}")
+                    result = extract_time_range_from_binary_table(proc_file, node._v_pathname)
                     print(f"    Result: {result}")
 
     print("\n" + "=" * 80)

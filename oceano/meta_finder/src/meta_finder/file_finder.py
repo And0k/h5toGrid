@@ -56,9 +56,11 @@ def find_cruise_directories(top_search_dirs: list[Path | str]) -> list[Path]:
     # Sort by parsed date prefix (YYMMDD, or YYMM for month-only names)
     return sorted(
         cruise_dirs,
-        key=lambda path: dld.parse_dated_dir_name(path.name).yymmdd
-        if dld.parse_dated_dir_name(path.name) is not None
-        else path.name,
+        key=lambda path: (
+            dld.parse_dated_dir_name(path.name).yymmdd
+            if dld.parse_dated_dir_name(path.name) is not None
+            else path.name
+        ),
     )
 
 
@@ -73,9 +75,7 @@ def is_valid_device_dir(device_dir):
     return False
 
 
-def find_device_dirs(
-    cruise_dir: Path | None = None, device_dirs_top: list[Path] | None = None
-) -> list[Path]:
+def find_device_dirs(cruise_dir: Path | None = None, device_dirs_top: list[Path] | None = None) -> list[Path]:
     """Find device directories in cruise dir or device_dirs_top or/also use them itself as device directories. The condition for directory to be considered is a existence of "_raw" subdir
 
     Args:
@@ -187,9 +187,9 @@ def find_raw_directory_files(
             if not entry.is_file():
                 continue
             # Only process supported file types
-            if entry.suffix.lower() in (config.extensions_text | config.extensions_hdf5):
+            if entry.suffix.lower() in (config.extensions_text | config.extensions_binary):
                 dev_id = extract_device_id_from_raw_file_name(entry.name)
-                if entry.suffix.lower() in config.extensions_hdf5:
+                if entry.suffix.lower() in config.extensions_binary:
                     # HDF5 files usually contain device names internally only.
                     # save path, but entirely in key to fill relative
                     # path from their internal structure later
@@ -224,10 +224,8 @@ def find_raw_directory_files(
         logger.info(
             f"Found %s in {device_dir.name}/_raw directory",
             " + ".join(
-
-                    ([f"{len(result)} device(s): {device_list}"] if device_list else [])
-                    + ([f"{len(result['*'])} general file(s)"] if "*" in result else [])
-
+                ([f"{len(result)} device(s): {device_list}"] if device_list else [])
+                + ([f"{len(result['*'])} general file(s)"] if "*" in result else [])
             ),
         )
         for dev_id, paths in result.items():
@@ -251,7 +249,7 @@ def find_raw_files_recursive(
     :func:`meta_finder.utils_sys.gen_from_archive`.
 
     Filtering accepts extensions in ``config.extensions_text |
-    config.extensions_hdf5 | config.extensions_archive``. *ptn*, when given,
+    config.extensions_binary | config.extensions_archive``. *ptn*, when given,
     is matched against ``f.name`` / ``rel.name`` with the same ``@``-prefix
     handling as :func:`tcm.csv_load.search_csv_files` (try both ``name`` and
     ``name[1:]`` when it starts with ``@``); for H5 members the stem is
@@ -280,7 +278,7 @@ def find_raw_files_recursive(
         if ptn.search(stripped) or ptn.search(name):
             return True
         # H5 fallback: default pattern i.*\.txt should also match i_*.h5 etc.
-        if ext in config.extensions_hdf5:
+        if ext in config.extensions_binary:
             alt = str(Path(name).with_suffix(".txt"))
             alt_stripped = str(Path(stripped).with_suffix(".txt"))
             if ptn.search(alt) or ptn.search(alt_stripped):
@@ -306,7 +304,7 @@ def find_raw_files_recursive(
                         out.append((Path(entry), rel))
                 except Exception:
                     logger.exception("Error listing contents of archive %s", entry)
-            elif ext in (config.extensions_text | config.extensions_hdf5):
+            elif ext in (config.extensions_text | config.extensions_binary):
                 if not _matches(entry.name, ext):
                     continue
                 # Loose file — dir_archive is parent dir, rel is filename
@@ -864,7 +862,7 @@ def discover_datafiles_for_all_dev_in_dev_dir(
     # Also try HDF5 if we have devices from _raw to get additional metadata
     if not dev_files or (dev_files and config.extract_hdf5_times):
         try:
-            from meta_finder.hdf5_processor import extract_devices_from_hdf5_groups, find_hdf5_files
+            from meta_finder.binary_processor import extract_devices_from_binary_groups, find_binary_files
         except ImportError as _e:
             logger.debug("HDF5 processor unavailable (%s) — skipping HDF5 fallback", _e)
             return dev_files
@@ -872,14 +870,14 @@ def discover_datafiles_for_all_dev_in_dev_dir(
             logger.info("No devices found in text_output or _raw, trying HDF5 files")
         else:
             logger.info("Also checking HDF5 files for additional device metadata")
-        h5_files = find_hdf5_files(device_dir)
+        h5_files = find_binary_files(device_dir)
         logger.debug(f"Found HDF5 files: {h5_files}")
 
         # Try HDF5 files in priority order: proc_noAvg, proc, raw
-        for h5_type in ["proc_noAvg", "proc", "raw"]:
+        for h5_type in ["proc_noAvg", "proc_Avg", "proc", "raw"]:
             for h5_file_path in h5_files[h5_type]:
                 logger.debug(f"Trying HDF5 file: {h5_file_path} for type: {h5_type}")
-                h5_devices = extract_devices_from_hdf5_groups(h5_file_path)
+                h5_devices = extract_devices_from_binary_groups(h5_file_path)
                 if h5_devices:
                     # If we already have devices from _raw, merge them with HDF5 devices
                     # Otherwise, create device mapping with HDF5 file as the associated file

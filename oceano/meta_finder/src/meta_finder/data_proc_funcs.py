@@ -178,10 +178,10 @@ def _find_matching_files_in_directory(parent_dir: Path, base_name: str) -> list[
         List of file paths with at most 2 elements: the files with smallest and largest timestamps.
         Length 1 if there's only one matching file, length 2 if there are multiple.
     """
-    # Convert to Path object if it's a PurePosixPath for file system operations
-    if isinstance(parent_dir, PurePosixPath):
+    # Convert to Path object if it's a PurePosixPath/str for file system operations
+    if isinstance(parent_dir, (PurePosixPath, str)):
         parent_dir = Path(parent_dir)
-    if parent_dir.exists():
+    if isinstance(parent_dir, Path) and parent_dir.exists():
         paths = [file_path for file_path in parent_dir.iterdir() if file_path.is_file()]
         return _find_dated_files_with_same_pattern_generic(base_name, paths)
     else:
@@ -526,7 +526,6 @@ def _read_first_last_lines_from_archived_files(
         # Streaming libarchive: single pass yields head + validated tail window, no extraction
         if utils_sys.HAS_LIBARCHIVE:
             try:
-
                 (head, tail, _) = utils_sys._read_from_libarchive(
                     dir_archive, str(first), n_head=max_lines, skip_header=0
                 )

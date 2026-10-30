@@ -1,4 +1,7 @@
-# HDF5 Functionality Analysis
+# HDF5 Timestamp Conversion Fix (completed)
+
+> Historical regression context only. Current binary behavior lives in
+> [Binary Functionality](../binary_functionality.md).
 
 ## Overview
 The HDF5 functionality is designed to extract time range information from HDF5 files. This serves as an alternative data source for metadata processing in the TCM Metadata Processor.

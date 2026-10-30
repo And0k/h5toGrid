@@ -7,66 +7,12 @@ from typing import List, Dict, Any, Tuple, Optional
 from pathlib import Path, PurePath
 
 from . import config
+from .binary_processor import get_binary_type_and_priority
 
 logger = logging.getLogger(__name__)
-h5_sfx_priority_map = {".proc_noAvg": 2, ".proc_Avg": 3, ".proc": 4, ".raw": 5}
 
-
-def get_h5_type_and_priority(h5_file_path: Path):
-    """Determine HDF5 file type and priority from file path.
-
-    Analyzes the HDF5 file path to determine its type and corresponding priority
-    for sorting data sources. The priority follows the scheme:
-    - proc_noAvg: priority 2 - highest for HDF5
-    - proc_Avg: priority 3 - devices in group names (e.g., i04bin2s), no device suffixes in columns
-    - proc: priority 4 - devices in column names like Vabs_i03
-    - raw: priority 5 - lowest for HDF5
-    Args:
-        h5_file_path: Path to the HDF5 file (can be Path object or string)
-
-    Returns:
-        Tuple of (h5_type, priority) where:
-            - h5_type: str, one of 'proc_noAvg', 'proc_Avg', 'proc', or 'raw'
-            - priority: int, the sorting priority (2, 3, 4, or 5)
-
-    Raises:
-        ValueError: If the file path does not match any known HDF5 pattern
-    """
-
-    # Convert to Path object if string is provided
-    if not isinstance(h5_file_path, PurePath):
-        h5_file_path = PurePath(h5_file_path)
-
-    # Determine h5_type and priority based on filename patterns
-    *other_suffixes, last_suffix = h5_file_path.suffixes
-
-    if last_suffix == ".h5":
-        for sfx in other_suffixes:
-            try:
-                priority = h5_sfx_priority_map[sfx]
-                h5_type = sfx[1:]
-                break
-            except KeyError:
-                continue
-        else:
-            if "_raw" in h5_file_path.parts:
-                h5_type = "raw"
-                priority = 5
-            else:
-                # Raise ValueError for unrecognized HDF5 files as documented
-                raise ValueError(
-                    f"Unrecognized HDF5 file pattern: {h5_file_path}: name must contain one of "
-                    f"{list(h5_sfx_priority_map)} suffix or file must be under _raw directory"
-                )
-
-    elif last_suffix == ".mat":
-        h5_type = "raw"
-        priority = 6  # .mat files treated as raw HDF5 files
-    else:
-        # Raise ValueError for non-HDF5/.mat files as documented
-        raise ValueError(f"File is not an HDF5 or .mat file: {h5_file_path}")
-
-    return h5_type, priority
+# Historical entry point; classification lives in binary_processor.discovery.
+get_h5_type_and_priority = get_binary_type_and_priority
 
 
 def sort_input_dirs(path):
@@ -113,7 +59,7 @@ def sort_data_paths(paths_meta: dict, devices_needed: set) -> list:
 
     def sort_key(item):
         (parent_path, rel_path), dataname_metadata = item
-        if not isinstance(parent_path, Path) or not isinstance(rel_path, PurePath):
+        if not isinstance(parent_path, PurePath) or not isinstance(rel_path, PurePath):
             raise ValueError(
                 f"(parent_path, rel_path)=({parent_path} {rel_path}) must be of (Path, PureFile) type!"
             )
@@ -131,28 +77,23 @@ def sort_data_paths(paths_meta: dict, devices_needed: set) -> list:
             avg_interval = float(config.default_text_file_averaging)
 
         # Level 3: source type priority (within the same raw/processed level)
-        priority = 10  # default to lowest priority
         container_suffix = parent_path.suffix.lower()
-        is_hdf5 = container_suffix in config.extensions_hdf5
-        if is_hdf5:
-            _, priority = get_h5_type_and_priority(parent_path)
+        is_binary = container_suffix in config.extensions_binary
+        if is_binary:
+            _, priority = get_binary_type_and_priority(parent_path)
         else:
             if not rel_path.name:
                 raise ValueError(
                     f"Empty rel_path is not allowed: dir_path={parent_path}, rel_path={rel_path}"
                 )
-
-            if container_suffix in [".zip", ".7z", ".rar"]:
-                priority = 9 if is_raw else 1  # raw archives lowest; text_output archives above HDF5
-            elif container_suffix in config.extensions_hdf5:
-                priority = 7
+            if container_suffix in {*config.extensions_archive, ".rar"}:
+                priority = 9 if is_raw else 1  # raw archives lowest; text_output archives above binary
             else:
-                # Directory container
                 priority = 8 if is_raw else 0  # raw dirs low; text_output dirs highest
 
-        # For HDF5 files, averaging ≤ 2 s is equivalent to 2 s (high-res is as good as bin2s).
+        # For binary files, averaging ≤ 2 s is equivalent to 2 s (high-res is as good as bin2s).
         # For text files, distance from 2 s in either direction lowers priority.
-        if is_hdf5 and avg_interval <= _OPTIMAL_BIN_S:
+        if is_binary and avg_interval <= _OPTIMAL_BIN_S:
             avg_distance = 0.0
         else:
             avg_distance = abs(avg_interval - _OPTIMAL_BIN_S)
@@ -168,7 +109,17 @@ def sort_data_paths(paths_meta: dict, devices_needed: set) -> list:
         # Level 6: number of unmatched devices (fewer is better)
         unmatched_devices_count = len(filename_devices - devices_needed)
 
-        return (is_raw, avg_distance, priority, is_combined, num_devices, unmatched_devices_count)
+        # binary format rank: NC (0) before H5/MAT (1) within the same category
+        binary_format_rank = 0 if container_suffix in config.extensions_nc else 1
+        return (
+            is_raw,
+            avg_distance,
+            priority,
+            binary_format_rank,
+            is_combined,
+            num_devices,
+            unmatched_devices_count,
+        )
 
     sorted_items = sorted(paths_meta.items(), key=sort_key)
     return sorted_items

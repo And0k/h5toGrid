@@ -14,7 +14,7 @@ def test_extract_time_info_from_text_file(common_test_data_setup):
     result = extract_time_info_from_text_file(device_dir, rel_path)
     if result:
         start_time, end_time, bursts_t, burst_dt = result
-        assert start_time == "2019-11-08 12:00:00"
-        assert end_time == "2019-11-08 12:00:01"
+        assert start_time == "2023-06-18 18:00:00"
+        assert end_time == "2023-06-18 18:40:00"
     else:
         assert False, "extract_time_info_from_text_file returned None"

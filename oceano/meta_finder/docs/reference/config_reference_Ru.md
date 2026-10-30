@@ -40,21 +40,25 @@
 
 ## `extract_hdf5_times`
 
-Извлекать временные метаданные из HDF5 файлов в порядке приоритета.
+Извлекать временные метаданные из двоичных файлов в порядке приоритета категорий.
 
 - **Тип:** `bool`
 - **По умолчанию:** `True`
 - **CLI:** `--extract-hdf5-times` / `--no-extract-hdf5-times`
 
-Когда файлы text_output недоступны, извлекает из: `*.proc_noAvg.h5`, `*.proc.h5`, и `_raw/*.h5`.
+Историческое имя флага охватывает источники HDF5, MAT и NC. Когда файлы
+text_output недоступны, используется порядок категорий; внутри одной категории
+NC важнее H5/MAT.
 
 ## `extract_hdf5_coef_dates`
 
-Извлекать даты коэффициентов из HDF5 файлов.
+Извлекать даты коэффициентов из двоичных файлов.
 
 - **Тип:** `bool`
 - **По умолчанию:** `False`
 - **CLI:** `--extract-hdf5-coef-dates` / `--no-extract-hdf5-coef-dates`
+
+Историческое имя флага охватывает источники HDF5, MAT и NC.
 
 ## `max_burst_time_detection`
 
@@ -114,13 +118,50 @@
 
 ## `raw_hdf5_cols`
 
-Множество столбцов для запуска извлечения соответствующей информации из RAW HDF5/MAT файлов.
+Множество столбцов для запуска извлечения соответствующей информации из сырых двоичных файлов.
 
 - **Тип:** `set`
 - **По умолчанию:** `{"coef_date", "raw_date_range"}`
 - **CLI:** `--raw-hdf5-cols`
 
-Опции: "coef_date", "raw_date_range".
+Опции: "coef_date", "raw_date_range". Историческое имя поля охватывает файлы
+HDF5, MAT и NC в `_raw/`.
+
+## `extensions_text`
+
+Поддерживаемые расширения текстовых файлов данных.
+
+- **Тип:** `set`
+- **По умолчанию:** `set(data_layout.constants.text_exts)`
+- **CLI:** `--extensions-text`
+
+## `extensions_archive`
+
+Поддерживаемые расширения архивов.
+
+- **Тип:** `set`
+- **По умолчанию:** `set(data_layout.constants.archive_exts)`
+- **CLI:** `--extensions-archive`
+
+## `extensions_hdf5`
+
+Поддерживаемые расширения HDF5/MAT.
+
+- **Тип:** `set`
+- **По умолчанию:** `set(data_layout.constants.hdf5_exts)`
+- **CLI:** `--extensions-hdf5`
+
+## `extensions_nc`
+
+Поддерживаемые расширения NC.
+
+- **Тип:** `set`
+- **По умолчанию:** `set(data_layout.constants.nc_exts)`
+- **CLI:** `--extensions-nc`
+
+`extensions_binary` — вычисляемое объединение `extensions_hdf5` и
+`extensions_nc`. Канонические значения находятся в разделе
+[Binary extensions and TCM DB suffixes](../../../../shared/data_layout/docs/layout.md#binary-extensions-and-tcm-db-suffixes).
 
 ## `logging_level`
 

@@ -12,7 +12,15 @@ src/meta_finder/
 ├── data_processor.py      ← Высокоуровневая оркестрация обработки данных
 ├── data_proc_funcs.py     ← Конкретные функции обработки файлов (извлечение времени)
 ├── file_writer.py         ← Генерация выходных файлов (TSV)
-├── hdf5_processor.py      ← Извлечение метаданных HDF5/MAT файлов
+├── binary_processor/      ← Извлечение метаданных HDF5/MAT/NC
+│   ├── discovery.py         ← Правила расширений/категорий и ранжирование
+│   ├── reader.py            ← Основной reader h5py
+│   ├── pytables_fallback.py ← Устаревший fallback HDF5/MAT
+│   ├── timestamps.py        ← Преобразование меток CF/legacy
+│   ├── devices.py           ← ID устройств из групп/столбцов
+│   ├── time_ranges.py       ← Временные границы групп/комбинированных таблиц
+│   ├── coef.py              ← Кандидаты дат коэффициентов
+│   └── metadata.py          ← Оркестрация по приоритету категорий
 ├── io_info_files.py       ← Ввод/вывод YAML/JSON info файлов
 ├── parse_data_file_name.py ← Анализ имён файлов и нормализация идентификаторов устройств
 ├── parse_cruise_dir_name.py ← Анализ имён директорий экспедиций и построение имён наборов данных
@@ -85,12 +93,12 @@ process_cruise_directories(
 - `metadata_extractor.read_metadata_files_to_dict(json_path)` — Извлекает метаданные из файлов метаданных в порядке приоритета: `info_devices@meta_finder.yaml`, `info_devices.yaml`, или `info_devices.json`.
 - `data_proc_funcs.extract_time_info_from_text_file(dir_archive, rel_path, averaging_interval)` — Извлекает начальное, конечное время из текстового файла данных. Также извлекает информацию о burst-режиме, когда задан интервал осреднения.
 - `data_proc_funcs.extract_time_ranges_from_combined_file(file_path, device_ids)` — Извлекает временные диапазоны для каждого устройства из комбинированного файла данных.
-- `hdf5_processor.extract_time_range_from_hdf5_table()` — Извлекает временные метаданные из таблиц HDF5.
+- `binary_processor.extract_time_range_from_binary_table()` — Извлекает временные метаданные из двоичных групп/таблиц.
 
 ### Обработка данных
 
 - `data_processor.sort_data_paths(data_paths, device_ids)` — Сортирует пути данных по приоритету для извлечения времени.
-- `data_processor.get_h5_type_and_priority(file_path)` — Определяет тип и приоритет HDF5 файла.
+- `binary_processor.get_binary_type_and_priority(file_path)` — Определяет категорию TCM и приоритет двоичного файла; `data_processor` делегирует ему.
 - `collect.get_absent_meta(meta_in, device_dir, ...)` — Создаёт содержимое для сохранения файлов метаданных.
 - `collect.process_all_metadata(cruise_and_its_dev_dirs, ...)` — Основная функция для обработки всех метаданных.
 
