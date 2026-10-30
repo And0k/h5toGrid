@@ -646,7 +646,9 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
     To("..")
     Add("graph", name="vectors", autoadd=False)
     To("vectors")
+
     # Legend: vector scale
+    ######################
     for ii, (dev, have) in enumerate([("wind", device_wind), ("incl", graphs)]):
         if not have:
             continue
@@ -770,18 +772,21 @@ def pg_vectors(graphs, scale_height=None, cfg_plot=None):
     Set("MarkerLine/hide", False)
     To("..")
 
+    # Vector plots
+    ##############
+
     # cum_k_scale = 0
-    for ii, pid in enumerate(vf.xy_or_y(["_Wind"], graphs, use_x_if=device_wind)):
+    for ii, pid in enumerate(vf.xy_or_x(graphs, ["_Wind"], use_y_if=device_wind), start=1):
         is_wind = pid == "_Wind"
         # cum_k_scale += k_scale
         cum_k_scale_vsz = (
             f"DISP_vecY0_distribute*{n}"
             if (
                 n := vf.xy_sel(
-                    "1",
+                    "1",  # always add y shift=1 if we have Wind (space for Wind on top)
                     f"sum(list(Disp_vectors_scale_height.values())[:{ii}])",
                     use_x_if=device_wind,
-                    use_y_if=ii > 0,
+                    use_y_if=not is_wind,
                     f_xy="({} + {})".format,
                 )
             )
@@ -1485,6 +1490,7 @@ def pg_1d(
         "_Wind": ("black", "blue"),
     }
     clr_param_light_darker_dots = ["red"] if len(params) == 1 else ["#ff7777", "#77ff77"]
+
     # Cycle adding graphs
     #####################
     dt1d = 3600 * 24 * 30  # 1D

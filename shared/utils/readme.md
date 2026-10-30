@@ -1,5 +1,10 @@
 # `utils` — shared monorepo utilities
 
+Directory/date/device-id layout primitives now live in the sibling package
+`shared/data_layout` (`data_layout.constants`, `data_layout.dates`,
+`data_layout.ancestors`, `data_layout.device_ids`); see
+`shared/data_layout/docs/layout.md`.
+
 ## Logging (unified, two-layer)
 
 All monorepo logging concentrates here; subprojects keep only declarative configs

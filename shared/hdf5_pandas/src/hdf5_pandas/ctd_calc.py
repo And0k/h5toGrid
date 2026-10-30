@@ -1,5 +1,4 @@
 # !/usr/bin/env python
-# coding:utf-8
 
 # from hdf5_pandas.csv_specific_proc import deg_min_float_as_text2deg
 
@@ -11,36 +10,43 @@ Updated: 15:07.2019
 """
 
 import logging
+from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import datetime, timedelta
 from os import path as os_path
+from pathlib import Path, PurePath
 from sys import stdout as sys_stdout
-from typing import Any, Dict, List, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
-from pathlib import PurePath, Path
+from typing import Any
+
 import numpy as np
 import pandas as pd
-from utils.log_init import init_logging
+from utils.log_init import LoggingStyleAdapter, init_logging
 
 if __debug__:
+    import matplotlib
+
+    matplotlib.use("Agg")
     from matplotlib import pyplot as plt
 import gsw
+from utils.filters import inearestsorted, rep2mean
 
 # my
 from utils.init import (
-    my_argparser_common_part,
-    cfg_from_args,
-    this_prog_basename,
-    init_file_names,
     Ex_nothing_done,
-    set_field_if_no,
-    dir_create_if_need,
     FakeContextIfOpen,
+    cfg_from_args,
+    dir_create_if_need,
+    init_file_names,
+    my_argparser_common_part,
+    set_field_if_no,
+    this_prog_basename,
 )
 from utils.time import timezone_view
-from utils.filters import rep2mean, inearestsorted
-from hdf5_pandas.csv2h5 import set_filterGlobal_minmax
+
 from hdf5_pandas import h5
+from hdf5_pandas.csv2h5 import set_filterGlobal_minmax
 
 date_format_ISO9115 = "%Y-%m-%dT%H:%M:%S"  # for Obninsk
+lf = LoggingStyleAdapter(logging.getLogger(__name__))
 
 if __name__ == "__main__":
     l = None  # see main(): l = init_logging('', cfg['program']['log'], cfg['program']['verbose'])
@@ -62,7 +68,7 @@ def my_argparser():
 
     p = my_argparser_common_part(
         {
-            "description": "csv2h5 version {}".format(version)
+            "description": f"csv2h5 version {version}"
             + """
 ----------------------------
 Extract data from Pandas HDF5 store*.h5 files,
@@ -171,7 +177,7 @@ process it and save HDF5/CSV
     return p
 
 
-def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[List[int], List[int]]:
+def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> tuple[list[int], list[int]]:
     """
         Extract runs based on length and amplitude of intervals with sign of gradient(P)
         :param P: z coordinate - negative is below surface
@@ -197,12 +203,12 @@ def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[Lis
     """
     min_samples = (
         np.array(cfg_extract_runs["min_samples"])
-        if ("min_samples" in cfg_extract_runs and cfg_extract_runs["min_samples"])
+        if (cfg_extract_runs.get("min_samples"))
         else 0
     )
     min_dp = (
         np.array(cfg_extract_runs["min_dp"])
-        if ("min_dp" in cfg_extract_runs and cfg_extract_runs["min_dp"])
+        if (cfg_extract_runs.get("min_dp"))
         else 0
     )
 
@@ -249,9 +255,9 @@ def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[Lis
         bok2 = np.zeros_like(bt)
 
         # Terminal extrema:
-        bok2[bt] = np.ediff1d(pex[bt], to_end=1) < 0    # next highland lower, last is not terminal
-                                                        # (not save low highland near end)
-        bok2[bl] = np.ediff1d(pex[bl], to_end=1) > 0    # next lowland higher, last is terminal
+        bok2[bt] = np.ediff1d(pex[bt], to_end=1) < 0  # next highland lower, last is not terminal
+        # (not save low highland near end)
+        bok2[bl] = np.ediff1d(pex[bl], to_end=1) > 0  # next lowland higher, last is terminal
 
         # Deleting extrema only if not terminal:
         bok |= bok2  # print(repr(np.vstack((bt, bok, bok2, iex, np.int64(pex))).T))
@@ -265,10 +271,9 @@ def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[Lis
         bt = bt[bok]
         iex = iex[bok]
         if bt.size <= 1:
-            print(
-                "no good extrema in run" + (": " + cfg_extract_runs["path_image"])
-                if "path_image" in cfg_extract_runs
-                else ""
+            lf.warning(
+                "no good extrema in run{}",
+                (": " + cfg_extract_runs["path_image"]) if "path_image" in cfg_extract_runs else "",
             )
             bl = ~bt
             break
@@ -294,8 +299,8 @@ def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[Lis
 
         n_ok_cur = bok.size
         if n_ok_cur == n_ok:  # must decrease to continue
-            if __debug__:  # result should be logged:
-                if fig == None:
+            if __debug__ and cfg_extract_runs.get("b_save_images"):  # result should be logged:
+                if fig is None:
                     fig = plt.figure(111)
                     # b_plot_started = True
                 plt.cla()  # plt.hold(False) get AttributeError on TkAgg backend
@@ -307,8 +312,7 @@ def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[Lis
                 plt.plot(iex[bl], P[iex[bl]], "+r", alpha=0.5)
                 if "path_image" in cfg_extract_runs:
                     plt.savefig(cfg_extract_runs["path_image"])
-                else:
-                    plt.show()
+                plt.close("all")
 
             break
         else:
@@ -317,7 +321,7 @@ def extractRuns(P: np.ndarray, cfg_extract_runs: Mapping[str, Any]) -> Tuple[Lis
     return (iex[bt].tolist(), iex[bl].tolist())  # imin, imax
 
 
-def CTDrunsExtract(P: np.ndarray, dnT: np.ndarray, cfg_extract_runs: Dict[str, Any]) -> np.ndarray:
+def CTDrunsExtract(P: np.ndarray, dnT: np.ndarray, cfg_extract_runs: dict[str, Any]) -> np.ndarray:
     """
     Find profiles ("mainas"). Uses extractRuns()
     :param P: Pressure/Depth
@@ -342,7 +346,7 @@ def CTDrunsExtract(P: np.ndarray, dnT: np.ndarray, cfg_extract_runs: Dict[str, A
         time_holes = np.hstack((0, np.flatnonzero(np.diff(dnT) >= dt64_hole_max), len(dnT)))
         imin = []
         imax = []
-        i_keep_bad_runs = []  #
+        i_keep_bad_runs = []
         for ist, ien in zip(time_holes[:-1], time_holes[1:]):
             se = slice(ist, ien)
             if (ien - ist) < cfg_extract_runs["min_samples"]:
@@ -351,8 +355,15 @@ def CTDrunsExtract(P: np.ndarray, dnT: np.ndarray, cfg_extract_runs: Dict[str, A
             if (P[se].max() - P[se].min()) < cfg_extract_runs["min_dp"]:
                 if cfg_extract_runs.get("b_keep_minmax_of_bad_files"):
                     i_keep_bad_runs.append(len(imax))
-                    imax.append(P[se].argmax())
-                    imin.append(P[ist : imax[-1]].argmin())
+                    _ia_rel = int(P[se].argmax())
+                    _ib_rel = int(P[se].argmin())
+                    _lo, _hi = sorted((_ia_rel, _ib_rel))
+                    if _hi > _lo:
+                        imax.append(_hi + ist)
+                        imin.append(_lo + ist)
+                    else:
+                        imax.append(ien - 1)
+                        imin.append(ist)
             else:
                 if "path_images" in cfg_extract_runs:
                     cfg_extract_runs["path_image"] = (
@@ -365,22 +376,57 @@ def CTDrunsExtract(P: np.ndarray, dnT: np.ndarray, cfg_extract_runs: Dict[str, A
                         + ".png"
                     )
                 [it, il] = extractRuns(-P[se], cfg_extract_runs)
+                # Detect whether extractRuns found no good extrema (empty result on
+                # either side) BEFORE any length-equalisation adds synthetic entries
+                # that would mask this condition.
+                _no_good_extrema = not (it and il)
                 # Correct `extractRuns` result for `min`s and `max`s be alternating,
-                # make 1st `min` be less than 1st `max`:
-                if it and il:
+                # make 1st `min` be less than 1st `max` (only when good extrema exist):
+                if it and il and not _no_good_extrema:
                     if il[0] < it[0]:
                         del il[0]
-                # make length of min and max be equal
-                if len(it) > len(il):
-                    del it[-1]
-                    il.append(ien - ist - 1)
-                elif len(it) < len(il):
-                    if it and it[0] > il[0]:
-                        del il[0]
+                # make length of min and max be equal (only when good extrema exist):
+                if not _no_good_extrema:
+                    if len(it) > len(il):
+                        del it[-1]
+                        il.append(ien - ist - 1)
+                    elif len(it) < len(il):
+                        if it and it[0] > il[0]:
+                            del il[0]
+                        else:
+                            it.append(ien - ist - 1)
+                # If extractRuns found no good extrema but the user asked to keep
+                # min/max of bad files, keep a single min->max run for this segment.
+                if _no_good_extrema and cfg_extract_runs.get("b_keep_minmax_of_bad_files"):
+                    i_keep_bad_runs.append(len(imax))
+                    lf.debug(
+                        "keeping min->max because b_keep_minmax_of_bad_files is True%s",
+                        (": " + cfg_extract_runs["path_image"]) if "path_image" in cfg_extract_runs else "",
+                    )
+                    _ia_rel = int(P[se].argmax())
+                    _ib_rel = int(P[se].argmin())
+                    _lo, _hi = sorted((_ia_rel, _ib_rel))
+                    if _hi > _lo:
+                        it = [_lo]
+                        il = [_hi]
                     else:
-                        it.append(ien - ist - 1)
+                        it = [0]
+                        il = [ien - ist - 1]
                 imin.extend([i + ist for i in it])
                 imax.extend([i + ist for i in il])
+        # Fallback for short/bad files when no runs were found but the user asked
+        # to keep min/max of bad files: create a single run from the whole file.
+        if not imin and cfg_extract_runs.get("b_keep_minmax_of_bad_files") and len(P) >= 2:
+            _ia = int(np.argmax(P))
+            _ib = int(np.argmin(P))
+            _lo, _hi = sorted((_ia, _ib))
+            if _hi > _lo:
+                imin.append(_lo)
+                imax.append(_hi)
+            else:
+                imin.append(0)
+                imax.append(len(P) - 1)
+            i_keep_bad_runs.append(len(imin) - 1)
         # Filter run down intervals:
         if len(imin):
             iminmax = np.vstack((imin, imax))
@@ -392,7 +438,7 @@ def CTDrunsExtract(P: np.ndarray, dnT: np.ndarray, cfg_extract_runs: Dict[str, A
             if ~np.all(bok):
                 iminmax = iminmax[:, bok]
         else:
-            l.warning("no runs!")
+            lf.warning("no runs!")
             return np.int64([[], []])
         # N= min(len(imax), len(imin))
         # iminMax = [imin, imax]
@@ -484,8 +530,8 @@ def bad_bot_filter(
     sys.path.append(str(Path(scripts_path).parent.resolve()))
     try:
         import vsz_func as vf
-    except ImportError:  # old path:
-        from veusz_helpers import vsz_func as vf
+    except ImportError:  # path in h5toGrid monorepo:
+        from veusz_helpers.common import vsz_func as vf
 
     def bad_bot_by_diff(
         pres: np.ndarray,
@@ -523,8 +569,8 @@ def bad_bot_filter(
         """
 
         if speed_down is None:
-            from utils.filters import rep2mean
             from scipy.ndimage import gaussian_filter1d
+            from utils.filters import rep2mean
 
             speed_down_not_filt = np.append(np.ediff1d(pres) / np.ediff1d(time), 0)
             # filter big values:
@@ -594,13 +640,13 @@ def bad_bot_filter(
     imax_new = np.fmin(imin_ddens, imax_dens)  # imax_dens always less, but can be NaN
     di = imax - imax_new
     if any(di):
-        print("Bottom values filtered(sigma0):", di if len(di) > 1 else di.sum())
+        lf.info("Bottom values filtered(sigma0): {}", di if len(di) > 1 else di.sum())
         imax = imax_new
     return imax
 
 
 def log_runs(
-    df_raw: pd.DataFrame, cfg: Mapping[str, Any], log: Optional[MutableMapping[str, Any]] = None
+    df_raw: pd.DataFrame, cfg: Mapping[str, Any], log: MutableMapping[str, Any] | None = None
 ) -> pd.DataFrame:
     """
     Changes ``log``
@@ -613,34 +659,48 @@ def log_runs(
     - 'Date0', 'DateEnd', 'rows', 'rows_filtered', 'fileName', 'fileChangeTime', and df_raw column names
     :return: empty DataFrame (for compatibility)
     """
+    # Ensure log is the live cfg["out"]["log"] (not a stale reference).
+    log = cfg["out"]["log"]
+    log = cfg["out"]["log"]  # always use live cfg log
     imin, imax = CTDrunsExtract(
         df_raw[cfg["extract_runs"]["cols"][0]].values, df_raw.index.values, cfg["extract_runs"]
     )
     if not len(imin):
-        return pd.DataFrame(data=None, columns=df_raw.columns, index=df_raw.index[[]])  # empty dataframe
+        # Prevent stale rows/Date0 from a previous file leaking into the log
+        # when this file produced no runs.
+        if isinstance(log, MutableMapping):
+            log.pop("rows", None)
+            log.pop("rows_filtered", None)
+            log.pop("Date0", None)
+            log.pop("DateEnd", None)
+        cfg["out"]["log"] = log
+        return pd.DataFrame(data=None, columns=df_raw.columns, index=df_raw.index[[]]), log  # empty dataframe
 
     imax = bad_bot_filter(
         df_raw, imin, imax, min_ddens_per_dv=-0.2, pres_range=1, speed_smooth_sigma=3, cfg=cfg
     )
 
     if log is None:
-        print("not updating log")
+        lf.debug("not updating log")
         log = {"fileName": None, "fileChangeTime": None}
     else:
-        log_loaded_compatible = {
-            k: [v] for k, v in log.items() if (not isinstance(v, Sequence)) or isinstance(v, str)
-            and len(imax) == 1
-        }
-        log.clear()
-        log.update(log_loaded_compatible)  # if isinstance(v, float)
+        # Do not reuse any per-run metadata from a previous file/run; it leaks stale
+        # values (e.g. fileName_st) into the next record.
+        for _k in ("rows", "rows_filtered", "Date0", "DateEnd", "fileName_st"):
+            log.pop(_k, None)
 
-    log.update({  # pd.DataFrame(, index=log_update['_st'].index).rename_axis('Date0')
-        "rows": imax - imin,
-        "rows_filtered": np.append(imin[1:], len(df_raw))
-        - imax,  # rows between runs down. old: imin - np.append(0, imax[:-1])
-        "fileName": [os_path.basename(cfg["in"]["file_stem"])] * len(imin),
-        "fileChangeTime": [cfg["in"]["fileChangeTime"]] * len(imin),
-    })
+    # Set Date0/DateEnd up front so they survive even if get_runs_parameters fails.
+    log["Date0"] = timezone_view(df_raw.index[imin], cfg["in"].get("dt_from_utc", timedelta(0)))
+    log["DateEnd"] = timezone_view(df_raw.index[imax], cfg["in"].get("dt_from_utc", timedelta(0)))
+    log.update(
+        {  # pd.DataFrame(, index=log_update['_st'].index).rename_axis('Date0')
+            "rows": imax - imin,
+            "rows_filtered": np.append(imin[1:], len(df_raw))
+            - imax,  # rows between runs down. old: imin - np.append(0, imax[:-1])
+            "fileName": [os_path.basename(cfg["in"]["file_stem"])] * len(imin),
+            "fileChangeTime": [cfg["in"]["fileChangeTime"]] * len(imin),
+        }
+    )
 
     log.update(
         get_runs_parameters(
@@ -659,10 +719,19 @@ def log_runs(
             **{k: cfg["in"].get(k) for k in ["dt_from_utc", "db", "db_path"]},
         )
     )
+    # Ensure Date0/DateEnd/rows are populated even if get_runs_parameters
+    # failed to set them (e.g. nav table lookup raised).
+    if log.get("Date0") is None and len(imin):
+        log["Date0"] = timezone_view(df_raw.index[imin], cfg["in"].get("dt_from_utc", timedelta(0)))
+    if log.get("DateEnd") is None and len(imax):
+        log["DateEnd"] = timezone_view(df_raw.index[imax], cfg["in"].get("dt_from_utc", timedelta(0)))
+    if log.get("rows") is None and len(imin):
+        log["rows"] = imax - imin
+    cfg["out"]["log"] = log
     l.info("updating log with %d row%s...", imin.size, "s" if imin.size > 1 else "")
 
     # list means save only log but not data
-    print("runs lengths, initial filtered counts: {rows}, {rows_filtered}".format_map(log))
+    lf.debug("runs lengths, initial filtered counts: {rows}, {rows_filtered}".format_map(log))
 
     # isinstance(cfg_out['log']['rows'], int) and
     # log.update(**dict([(i[0], i[1].values) for st_en in zip(
@@ -681,7 +750,7 @@ def log_runs(
     #     rows_filtered=imin - np.append(0, imax[:-1]) #rows up from previous down (or start)
     # )
     # adding nothing to main table:
-    return pd.DataFrame(data=None, columns=df_raw.columns, index=df_raw.index[[]])  # empty dataframe
+    return pd.DataFrame(data=None, columns=df_raw.columns, index=df_raw.index[[]]), log  # empty dataframe
     # df_raw.ix[[]] gets random error - bug in pandas
 
 
@@ -689,11 +758,11 @@ def get_runs_parameters(
     df_raw,
     times_min,
     times_max,
-    cols_good_data: Union[str, Sequence[str], None],
+    cols_good_data: str | Sequence[str] | None,
     dt_from_utc: timedelta = timedelta(0),
     db=None,
     db_path=None,
-    add_tables_cols: Mapping[Optional[str], Sequence[str]] = None,
+    add_tables_cols: Mapping[str | None, Sequence[str]] = None,
     dt_search_tolerances=timedelta(minutes=2),
 ) -> Mapping[str, Any]:
     """
@@ -740,17 +809,21 @@ def get_runs_parameters(
                         continue
         log_update[suffix] = log_update[suffix].add_suffix(suffix)
 
-    log.update({
-        **dict([  # flatten pairs # pd.DataFrame(, index=log_update['_st'].index).rename_axis('Date0')
-            (k, vf.values)
-            for st_en in zip(log_update["_st"].items(), log_update["_en"].items())
-            for k, v in st_en
-        ])
-    })
+    log.update(
+        {
+            **dict(
+                [  # flatten pairs # pd.DataFrame(, index=log_update['_st'].index).rename_axis('Date0')
+                    (k, v.values)
+                    for st_en in zip(log_update["_st"].items(), log_update["_en"].items())
+                    for k, v in st_en
+                ]
+            )
+        }
+    )
 
     for (table_add, cols_add_), dt_search_tolerance in zip(
         add_tables_cols.items(),
-        _ if isinstance(_:=dt_search_tolerances, Sequence) else [_] * len(add_tables_cols),
+        _ if isinstance(_ := dt_search_tolerances, Sequence) else [_] * len(add_tables_cols),
     ):
         if not table_add:
             continue
@@ -780,7 +853,7 @@ def get_runs_parameters(
                     table_add,
                     columns=cols_add,
                     time_points=time_points,
-                    dt_check_tolerance=dt_search_tolerance,                # warns if'l found far from query
+                    dt_check_tolerance=dt_search_tolerance,  # warns if'l found far from query
                     to_edge=max(timedelta(hours=2), dt_search_tolerance),  # amount of data to query DB
                 )
                 # {:0.0f}s'.format(dt_search_tolerance.total_seconds())
@@ -793,13 +866,16 @@ def get_runs_parameters(
                 for col in df_add.columns[isnan.any(axis=0)]:
                     # Load column from same table again: now all data from our range
                     # todo: replace findilng only positive vals with NaN filtering
-                    df_add_col = store.select(
-                        table_add,
-                        where="index>='{}' & index<='{}' & {} > 0".format(
-                            *(time_points + np.array(dt_search_tolerance, "m8[s]") * [-1, 1]), col
-                        ),
-                        columns=[col],
-                    )
+                    try:
+                        df_add_col = store.select(
+                            table_add,
+                            where="index>='{}' & index<='{}' & {} > 0".format(
+                                *(time_points + np.array(dt_search_tolerance, "m8[s]") * [-1, 1]), col
+                            ),
+                            columns=[col],
+                        )
+                    except ValueError:  # pandas can get NameError: name 'DepEcho' is not defined
+                        continue
                     try:
                         vals = df_add_col[col].values
                         vals = vals[inearestsorted(df_add_col.index, time_points[isnan[col]])]
@@ -898,12 +974,14 @@ def add_ctd_params(df_in: MutableMapping[str, Sequence], cfg: Mapping[str, Any],
     if not any(params_to_calc):
         return ctd[cfg["out"]["data_columns"]]
 
-    params_coord_needed_for = params_to_calc.intersection((
-        "depth",
-        "sigma0",
-        "SA",
-        "soundV",
-    ))  # need for all cols?
+    params_coord_needed_for = params_to_calc.intersection(
+        (
+            "depth",
+            "sigma0",
+            "SA",
+            "soundV",
+        )
+    )  # need for all cols?
     if any(params_coord_needed_for):
         # todo: load from nav:
         if np.any(ctd.get("Lat")):
@@ -970,7 +1048,7 @@ def add_nav_params(df: MutableMapping[str, Sequence], cfg: Mapping[str, Any]):
     with FakeContextIfOpen(
         lambda f: pd.HDFStore(f, mode="r"), cfg["in"]["db_path"], cfg["in"]["db"]
     ) as store:
-        for tol_use in [tol, tol*2]:
+        for tol_use in [tol, tol * 2]:
             df_index_range, i0, i_queried = h5.coords(
                 store,
                 tbl_name,
@@ -985,7 +1063,9 @@ def add_nav_params(df: MutableMapping[str, Sequence], cfg: Mapping[str, Any]):
             if n_found:  # if n_found > 1 - better
                 break
             else:
-                l.warning(f"{tbl_name} data not found! -> Decreasing tolearance ({tol}) x2 to try search again...")
+                l.warning(
+                    f"{tbl_name} data not found! -> Decreasing tolearance ({tol}) x2 to try search again..."
+                )
 
         i_queried = inearestsorted_around(df_index_range, time_points) + i0
 
@@ -1032,7 +1112,7 @@ def add_adcp_params(df: MutableMapping[str, Sequence], params_to_calc: Sequence[
         ]:
             scripts_path = Path(drive_d + path)
             sys.path.append(str(Path(scripts_path).parent.resolve()))
-        # from veusz_helpers import vsz_func as vf
+
         from tcm.tcm.incl_h5clc_hy import polar2dekart
 
         df[["v", "u"]] = pd.concat(polar2dekart(df["Vabs"], df["Vdir"]), axis=1)
@@ -1172,7 +1252,6 @@ def main(new_arg=None):
         cfg["in"]["db_path"],
         None if b_out_db_is_different else cfg["out"]["db"],
     ) as cfg["in"]["db"]:  # not opens ['in']['db'] if already opened to write
-
         # Cycle for each table
         for tbl in cfg["in"]["tables"]:
             if False:  # Show table info
@@ -1197,7 +1276,9 @@ def main(new_arg=None):
                     sys_stdout.flush()
 
                     path_raw = PurePath(r.fileName)  # row file name which is source of data we will load
-                    cfg["out"]["log"].update(fileName=path_raw.name, fileChangeTime=r.fileChangeTime)
+                    # Reset per-file log metadata to avoid stale values from previous files
+                    # (e.g. Date0/rows) leaking into no-run or bad-run records.
+                    cfg["out"]["log"] = {"fileName": path_raw.name, "fileChangeTime": r.fileChangeTime}
 
                     # Save current state (for exmple to can extract date in subprogram)
                     cfg["in"]["file_stem"] = cfg["out"]["log"]["fileName"]
@@ -1248,14 +1329,17 @@ def main(new_arg=None):
                             l.warning("no data!")
                             continue
 
-                    df = func_after_filter(df, cfg=cfg)
+                    _res = func_after_filter(df, cfg=cfg)
+                    df = _res[0] if isinstance(_res, tuple) else _res
+                    if isinstance(_res, tuple) and len(_res) > 1 and _res[1] is not None:
+                        cfg["out"]["log"] = _res[1]
 
                     # Append to Store
                     h5.append(cfg["out"], df, cfg["out"]["log"], log_dt_from_utc=cfg["in"]["dt_from_utc"])
 
                     # Copy to csv
                     if cfg["out"].get("path_csv"):
-                        fname = "{:%y%m%d_%H%M}-{:%d_%H%M}".format(r.Index, r.DateEnd) + file_names_add(i_row)
+                        fname = f"{r.Index:%y%m%d_%H%M}-{r.DateEnd:%d_%H%M}" + file_names_add(i_row)
                         if "data_columns" not in cfg["out"]:
                             cfg["out"]["data_columns"] = slice(0, -1)  # all cols
                         df.to_csv(  # [cfg['out']['data_columns']]
@@ -1294,7 +1378,7 @@ def main(new_arg=None):
     if b_out_db_is_different:
         try:
             if cfg["out"]["tables"] is not None:
-                print("")
+                print()
                 if cfg["out"]["b_remove_duplicates"]:
                     h5.remove_duplicates(cfg["out"], cfg_table_keys=("tables", "tables_log"))
                 # Create full indexes. Must be done because of using ptprepack in h5.move_tables() below
@@ -1304,14 +1388,14 @@ def main(new_arg=None):
                         cfg["out"]["db"].create_table_index(tblName, columns=["index"], kind="full")
                     except Exception as e:
                         l.warning(
-                            ": table {}. Index not created - error".format(tblName),
+                            f": table {tblName}. Index not created - error",
                             "\n==> ".join([s for s in e.args if isinstance(s, str)]),
                         )
-        except Exception as e:
+        except Exception:
             l.exception("The end. There are error ")
 
-            import traceback
             import code
+            import traceback
             from sys import exc_info as sys_exc_info
 
             tb = sys_exc_info()[2]  # type, value,
@@ -1323,13 +1407,16 @@ def main(new_arg=None):
             code.interact(local=ns)
         finally:
             cfg["out"]["db"].close()
+            cfg["out"]["db"] = None
+            cfg["in"]["db"] = None
             if cfg["program"]["log"]:
                 flog.close()
-            if cfg["out"]["db"].is_open:
-                print("Wait store is closing...")
-                from time import sleep
-                sleep(2)
+            import gc
 
+            gc.collect()
+            from time import sleep
+
+            sleep(3)
             failed_storages = h5.move_tables(cfg["out"])
             print("Finishing..." if failed_storages else "Ok.", end=" ")
             h5.index_sort(
@@ -1392,12 +1479,14 @@ while True:
     imin = iex[bt]
     imax = iex[bl]
     if Nremoved == n_bad_cur:  # nothing changed
-        if __debug__:  # result should be logged:
-            plt.figure(111), plt.hold(False)
-            plt.plot(P, '.', color='c', alpha=0.5)  # plt.show()
-            plt.hold(True)
-            plt.plot(iex[bt], P(iex[bt]), '.g')
-            plt.plot(iex[bl], P(iex[bl]), '.r')
+        if __debug__ and cfg_extract_runs.get("b_save_images"):  # result should be logged:
+            plt.figure(111)
+            plt.plot(P, ".", color="c", alpha=0.5)
+            plt.plot(iex[bt], P[iex[bt]], ".g")
+            plt.plot(iex[bl], P[iex[bl]], ".r")
+            if "path_image" in cfg_extract_runs:
+                plt.savefig(cfg_extract_runs["path_image"])
+            plt.close("all")
         break
     else:
         Nremoved = np.sum(bbad)
@@ -1449,3 +1538,5 @@ while True:
                           np.flatnonzero(b_after), np.flatnonzero(b_befor))]= True
 
 """
+
+# %%

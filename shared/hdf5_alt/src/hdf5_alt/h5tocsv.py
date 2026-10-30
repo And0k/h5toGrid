@@ -1,32 +1,31 @@
 # !/usr/bin/env python3
-# coding:utf-8
 """
   Author:  Andrey Korzh <ao.korzh@gmail.com>
   Purpose: Export pandas hdf5 tables data to csv files (hole or using intervals specified in table/log table)
   Created: 15.09.2020
   See main() docstring
 """
-import sys
 import logging
-from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, Iterable, Mapping, Optional, List, Tuple
-from dataclasses import dataclass, field
+import sys
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from itertools import zip_longest
+from pathlib import Path
+from typing import Any
 
-import omegaconf  #, OmegaConf DictConfig, MISSING, open_dict OmegaConf, DictConfig, MISSING, open_dict
 import hydra
 import numpy as np
+import omegaconf  #, OmegaConf DictConfig, MISSING, open_dict OmegaConf, DictConfig, MISSING, open_dict
 import pandas as pd
-from utils.log_init import LoggingStyleAdapter
 
-from . import vsz_func as vf
-
-from utils import cfg_dataclasses as cfg_d
-from utils.init import dir_create_if_need, FakeContextIfOpen, set_field_if_no
 # from csv2h5_vaex import argparser_files, with_prog_config
 from hdf5_pandas import h5
-from hdf5_pandas.ctd_calc import get_runs_parameters, add_ctd_params
+from hdf5_pandas.ctd_calc import add_ctd_params, get_runs_parameters
+from utils import cfg_dataclasses as cfg_d
+from utils.init import FakeContextIfOpen, dir_create_if_need, set_field_if_no
+from utils.log_init import LoggingStyleAdapter
+from veusz_helpers.common import vsz_func as vf
 
 lf = LoggingStyleAdapter(logging.getLogger(__name__))
 VERSION = '0.1.1'
@@ -100,7 +99,7 @@ def rep_comma_sep_items(names: Iterable[str]) -> list[str]:
 def dd_to_csv(
         d: pd.DataFrame,
         text_path=None,
-        text_date_format: Optional[str] = None,
+        text_date_format: str | None = None,
         text_columns=None,
         aggregate_period=None,
         suffix='',
@@ -175,7 +174,7 @@ def dd_to_csv(
         )
 
 
-def h5_tables_gen(db_path, tables, tables_log, db=None) -> Iterator[Tuple[str, pd.HDFStore]]:
+def h5_tables_gen(db_path, tables, tables_log, db=None) -> Iterator[tuple[str, pd.HDFStore]]:
     """
     Generate table names with associated coefficients
     :param tables: tables names search pattern or sequence of table names
@@ -201,8 +200,8 @@ def h5_tables_gen(db_path, tables, tables_log, db=None) -> Iterator[Tuple[str, p
 def order_cols(
         df: pd.DataFrame,
         cols: Mapping[str, Any] = None,
-        i_log: Optional[int] = None,
-        df_log: Optional[int] = None
+        i_log: int | None = None,
+        df_log: int | None = None
         ) -> pd.DataFrame:
     """
 
@@ -249,7 +248,7 @@ def order_cols(
                     # add column without data
                     df[in_col] = None
             dict_rename[in_col] = out_col
-        elif out_col == '*':  #
+        elif out_col == '*':
             out_cols = [c for c in df.columns if c not in cols.values()]
             df_out[out_cols] = df[out_cols]
             try:
@@ -391,7 +390,6 @@ def cfg_by_hydra(config: ConfigType):
     cfg = cfg_d.main_init_input_file(cfg, cs_store_name)
     #h5.out_init(cfg['out'], **cfg['in'])
     #cfg['out']['dt_from_utc'] = 0
-    return
 
 
 def main(**kwargs) -> None:
@@ -476,9 +474,7 @@ def main(**kwargs) -> None:
                 b_down = vf.loop_filt(p, i_st=i_st.item())
                 n_down = b_down.sum()
                 lf.info(
-                    "loop filter removed {:.2g}%, remains {} rows".format(
-                        100 * (b_down.size - n_down) / b_down.size, n_down
-                    )
+                    f"loop filter removed {100 * (b_down.size - n_down) / b_down.size:.2g}%, remains {n_down} rows"
                 )
                 df_raw = df_raw.loc[b_down, :]
 
@@ -494,7 +490,7 @@ def main(**kwargs) -> None:
 
 
 def ctd2csv(
-        df_raw, cfg_out: Mapping[str, Any], cfg_in: Optional[Mapping[str, Any]] = None,
+        df_raw, cfg_out: Mapping[str, Any], cfg_in: Mapping[str, Any] | None = None,
         df_log_csv=None, lat=None, lon=None, log_row=None, i_log_row=None, tbl=None
 ):
     """
@@ -548,10 +544,10 @@ def ctd2csv(
 
 
 def main_call(
-        cmd_line_list: Optional[List[str]] = None,
+        cmd_line_list: list[str] | None = None,
         fun: Callable[[Any], Any] = main,
         **kwargs
-        ) -> Dict:
+        ) -> dict:
     """
     Adds command line args, calls fun, then restores command line args
     :param cmd_line_list: command line args of hydra commands or config options selecting/overwriting

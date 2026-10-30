@@ -678,7 +678,10 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                     # output_file(fig_name.with_suffix('.html'), title=msg)
                 except Exception as e:
                     lf.exception('Can not save figure of bad source time detected')
-                web_driver.quit()
+                try:
+                    web_driver.quit()
+                except Exception as e:  # ConnectionResetError: [WinError 10054] Удаленный хост принудительно разорвал существующее подключение
+                    lf.exception('Can not close web driver')
             else:
                 # To static HTML file: big size but with interactive zoom, datashader?
                 output_file(fig_name.with_suffix(fig_save_format_suffix), title=msg)

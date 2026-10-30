@@ -1,19 +1,18 @@
 # Veusz document (version 3.4+)
-from itertools import compress, takewhile
-import numpy as np
-from logging import warning
-from vsz_draw_init_tcm import pick_vector_bins
-import metadata
-import vsz_func as vf
-from enum import IntEnum
 import builtins
 from dataclasses import dataclass
+from enum import IntEnum
+from itertools import compress, takewhile
 
+import metadata
+import numpy as np
 import vsz_ctx as ctx
+import vsz_func as vf
+from vsz_draw_init_tcm import pick_vector_bins
 
 globals().update(getattr(ctx, "VEUSZ_ENV", {}))
 try:
-    from vsz_ctx import cfg, ids, cus, stats, device_wind, probes, time_range
+    from vsz_ctx import cfg, cus, device_wind, ids, probes, stats, time_range
 except Exception:  # attributes are injected by vsz_loader before import
     cfg = ids = cus = stats = device_wind = probes = time_range = None
 
@@ -101,9 +100,10 @@ class CfgPlot:
         self.graph_width_standard = 28 - self.grid_horMargins_sum  # 25.6 cm
         self.graph_width = np.fmin(
             self.graph_width_standard, self.graph_width_scale * 4e-06 * disp_dtime_range_s
-        ).item()
+        ).item()  # | self.graph_width = self.graph_width_standard
         self.graph_width_scale = self.graph_width / disp_dtime_range_s
-        # print(f"Graph width set to: {self.graph_width}, scale = {self.graph_width_scale} cm/s")
+        if self.graph_width == self.graph_width_standard:
+            print(f"Graph width set to: {self.graph_width}, scale = {self.graph_width_scale} cm/s")
 
 
 cfg_plot = CfgPlot()
@@ -123,9 +123,7 @@ class WidthGrades(IntEnum):  # , boundary=CONFORM - handled by _missing_()
         for member in cls:
             if member.value > value:
                 return member
-        else:
-            return cls.Wide
-        return None
+        return cls.Wide
 
     def eq(self, val):
         return self.__class__[val] == self.value
@@ -267,12 +265,13 @@ st = (
 _ = "".join(
     [
         "{**{f'_{k}': ''.join([",
-        st,
+        f"{st}: " if st else "",
         # # show depth for all devices if any is not on bottom else show depth only for wave gauges:
-        # ", f':\u2009{d:.0f}m'" if any(cus.DISPdevices_info[i[1:]]['d'] for i in (ids.i + ids.w) if i[1]=='i') else
-        ""
-        if b_one_depth_dev
-        else f"""f": {{d:.{depth_decimals}f}}{{I['m']}}" if (d is not None and b and isfinite(d)) else '', """,
+        # ", f':\u2009{d:.0f}m'" if any(cus.DISPdevices_info[i[1:]]['d'] for i in (ids.i + ids.w) if i[1]
+        # =='i') else
+        "" if b_one_depth_dev else (
+            f"""f"{{d:.{depth_decimals}f}}{{I['m']}}" if (d is not None and b and isfinite(d)) else '', """
+        ),
         "" if b_one_point and b_one_depth_dev else r"'^{\color{blue}{' + ",
         "','.join(",
         str_pids,
@@ -325,7 +324,7 @@ def disp_devices_info_key(k, info):
         # str_pid = "^{{\color{{blue}}{{{}}}}}".format(",".join(str_pid))
 
         # pids, removing "i"/"p" prefix (even if they are grouped)
-        str_pid = ",".join([ki[1:] if ki.startswith("i") else ki for ki in k.split("_")])
+        str_pid = ",".join([ki.removeprefix("i") for ki in k.split("_")])
 
     return "".join(
         (
@@ -466,7 +465,7 @@ if ids.i or ids.w:
         names = [pid[1:] for pid in (ids.i + ids.w) if pid[1:].startswith(t)]
         SetDataExpression(
             f"grD_ext_{t}",
-            f'array([f(lambda v: 0 if v["d"] is None else -v["d"], DISPdevices_info[k]) for k in {names}])',
+            f'[(0 if (v_temporary:=DISPdevices_info[k]["d"]) is None else -v_temporary) for k in {names}]',
             linked=True,
         )  # [::-1]
         SetData2DExpressionXYZ(
@@ -506,7 +505,6 @@ if ids.i or ids.w:
 
 lim_str = None
 
-#
 if b_draw_progressive_vector:
     # AddCustom('definition', 'shift_or_extend_lims',
     #     'lambda lim, x, e=append(-5, 5), scale=1: f((lambda dl: vf.max_range(lim + dl[0], x*scale) if dl[0]
@@ -543,7 +541,7 @@ if b_draw_progressive_vector:
     # depths for each device (positive)
     SetDataExpression(
         "z_i",
-        '[nan if v["d"] is None else v["d"] for i, v in DISPdevices_info.items()]',
+        '[nan if (v_temporary := k["d"]) is None else v_temporary for k in DISPdevices_info.values()]',
         linked=True,
     )
 

@@ -509,7 +509,9 @@ def vsz_draw_init_tcm(
         b_t_sfx_is_pid = not b_one_table  # not (b_one_table and (bin0 or (ub and ub[bin0])))?
         t_sfx = (devs[0] if devs else None) if b_t_sfx_is_pid else ("_w" if sfx_w else "")
         for i_bin, bin in enumerate(ub):
-            if not bin:  # raw / finest sampling bin only ("" prefix); binned bins always go through the branch below
+            if (
+                not bin
+            ):  # raw / finest sampling bin only ("" prefix); binned bins always go through the branch below
                 ## Minimum/no bin
                 if t_sfx is not None:
                     ctx.SetDataExpression(
@@ -573,7 +575,7 @@ def vsz_draw_init_tcm(
                 ## Binning
                 for pid in devs:
                     # - other bins data:
-                    t_sfx = "" if b_one_table else pid
+                    t_sfx = ("_w" if sfx_w else "") if b_one_table else pid
 
                     if sfx_w:
                         try:
