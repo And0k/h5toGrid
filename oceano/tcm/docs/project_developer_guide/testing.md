@@ -90,9 +90,10 @@ chunked load → `test_estimate_n_chunks.py`, `test_io.py`;
 time correction → `test_time_corr.py`, `test_time_ranges_sanitize.py`;
 identity core → `test_format.py`; anchors → `test_anchors.py`;
 bursts → `test_bursts.py`; config gen/stale → `test_run_yaml.py`,
-`test_stale_cfgs.py`, `test_integration.py`; device sync →
-`test_config_sync.py`; policy → `test_policy.py`;
-coefs → `test_coefs.py`; orchestrator → `test_run_pipeline.py`;
+`test_stale_cfgs.py`, `test_integration.py`; calibration retirement →
+`test_calibration_retirement.py`; device sync → `test_config_sync.py`;
+policy → `test_policy.py`; coefs → `test_coefs.py`; orchestrator →
+`test_run_pipeline.py`;
 batch → `test_processing.py::TestLoadBatchReal`;
 fast paths → `test_raw_nc_fastpath.py`, `test_overwrite_db.py`;
 process/physics → `test_physical_io.py`, `test_comparison_velocity.py`,

@@ -114,6 +114,7 @@ class PathField(ttk.Frame):
         status_hint_files: str | Callable[[], str] = "",
         on_shift: Callable[[bool], None] | None = None,
         on_browse_click: Callable[[], None] | None = None,
+        on_browse_end: Callable[[], None] | None = None,
         on_ctrl: Callable[[bool], None] | None = None,
         placeholder: str = _S.get("path_field.placeholder", ""),
         placeholder_shift: str = _S.get("path_field.placeholder_files", ""),
@@ -251,6 +252,7 @@ class PathField(ttk.Frame):
             on_shift=on_shift,
             on_click=on_browse_click,
             on_ctrl=on_ctrl,
+            on_end=on_browse_end,
         )
         # Patch overlay to shrink/restore tksheet widget on show/hide
         self._orig_ss = self._ov.schedule_show

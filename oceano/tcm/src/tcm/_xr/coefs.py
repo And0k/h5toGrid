@@ -292,12 +292,21 @@ def load_coefs_from_nc(nc_path: Path, tbl: str) -> dict[str, Any] | None:
 
         coefs_dict = _read_coefs_from_coef_group(h5f[coef_path])
 
-        # Date from coef group attribute (set by save_coefs_to_nc); fallback to old dataset
-        if "date" in h5f[coef_path].attrs:
-            coefs_dict["date"] = str(h5f[coef_path].attrs["date"])
-        elif "date" in h5f[coef_path] and isinstance(h5f[coef_path]["date"], _h5py.Dataset):
-            raw = h5f[coef_path]["date"][()]
-            coefs_dict["date"] = raw.decode() if isinstance(raw, bytes) else str(raw)
+        # Date resolution delegated to shared binary_processor
+        try:
+            from meta_finder.binary_processor import extract_coef_date_from_binary as _ecdb
+
+            _d = _ecdb(nc_path, tbl)
+            if _d:
+                coefs_dict["date"] = _d
+            elif "date" in h5f[coef_path].attrs:
+                coefs_dict["date"] = str(h5f[coef_path].attrs["date"])
+            elif "date" in h5f[coef_path] and isinstance(h5f[coef_path]["date"], _h5py.Dataset):
+                raw = h5f[coef_path]["date"][()]
+                coefs_dict["date"] = raw.decode() if isinstance(raw, bytes) else str(raw)
+        except Exception:
+            if "date" in h5f[coef_path].attrs:
+                coefs_dict["date"] = str(h5f[coef_path].attrs["date"])
         # path attribute is write-only, do not load
 
     lf.debug("Loaded coefs from {}: keys={}", nc_path, list(coefs_dict))

@@ -592,8 +592,10 @@ saved as `@`-prefixed copies.
 
 When `cfg.input.tables` contains a glob pattern (e.g. `["incl*"]`),
 `_discover_tables()` in `config_yaml.py` scans the HDF5/NC file for
-top-level groups matching the pattern — `pd.HDFStore.keys()` for HDF5,
-`h5py.File.keys()` for NC — expanding the glob to concrete table names.
+top-level groups matching the pattern through shared
+`meta_finder.binary_processor.list_root_groups`, expanding the glob to concrete
+table names. Shared binary edges then populate generated `input.time_ranges`;
+see [Binary Functionality (HDF5/MAT/NC)](../../../meta_finder/docs/project_developer_guide/binary_functionality.md).
 
 ## Config system
 
@@ -635,15 +637,28 @@ are discoverable by Hydra.
    to survive `to_omegaconf_merge_compatible(cfg1, Config)` filtering)
 5. Yields `(cfg1, (False, pcid, None))` per source file
 
-`save_config_to_yaml()` iterates `gen_metadata()` and writes each to
-`cfg_proc/run/{source_stem}.yaml` with `# @package _global_` header.
+`save_config_to_yaml()` collects `gen_metadata()` candidates and writes one
+`date@probe-comment.yaml` per canonical identity `(pcid, comment)` with the
+`# @package _global_` header. Generated keys are sorted; writes go through
+`_write_run_yaml` (no-op without backup, exact float text).
 
-**Deduplication**: before writing, scans existing YAMLs for the same
-normalized pcid (via `stem_to_pcid` → `probe_from_name` → `pcid_from_parts`).
-If any existing YAML already references a valid `input.path` file for the
-same pcid, the new config is skipped.  This prevents duplicate configs when
-the same probe has differently-formatted names (e.g. `i_090` vs `i90`,
-different comments after `-`).
+**Identity suppression**: any valid existing config of the same identity
+suppresses generation regardless of its source path. A genuinely different
+file of one probe must carry its own comment in the data filename. Stale
+configs do not suppress; a same-name stale file is repointed in place.
+
+**Best source**: when several discovered sources share one identity and no
+config exists, NC wins over H5 over text, then the shortest breadth path; the
+losers are skipped with a WARNING. `diagnostics/` sources are outputs and are
+ignored. Multi-probe H5/NC yields one config per table probe, and
+`process_loading_yaml` validates binary configs against the pinned table name.
+
+**Calibration retirement**: a run whose `input.calib` is active writes the
+calibrated coefficients to the normal YAML, clears the one-shot triggers from
+the retired copy, renames it with the `-calib` comment, and returns
+`{old_stem: normal_yaml_path}` as the 5th element of the non-scan `run()`
+result. `-calib` configs are explicit-only for discovery; a YAML write failure
+keeps the triggers and never aborts data processing.
 
 Edge-row data (≤ 4 time values) is too short for frequency estimation.
 `time_corr()` detects this and skips `_correct_time()` entirely, avoiding
@@ -1574,11 +1589,11 @@ Leading zeros in probe number are consumed by the regex (`_?0*` in `chars2`)
 and `pcid_from_parts` re-pads to ≥2 digits, so `INKL_090` and `I_90` both
 normalize to pcid `i90`.
 
-**Normalization is significant for config deduplication**: `save_config_to_yaml`
-checks if any existing YAML for the same normalized pcid already references a
-valid `input.path` before writing.  This prevents duplicate configs when the
-same probe has differently-formatted filenames (e.g. `i_090` vs `i90`,
-different comment suffixes).
+**Normalization is significant for config suppression**: `save_config_to_yaml`
+checks if any valid YAML of the same normalized `(pcid, comment)` identity
+exists before writing, regardless of its source path. This prevents duplicate
+configs when the same probe has differently-formatted filenames (`i_090` vs
+`i90`) or several representations of the same data (text + H5/NC).
 
 ## Testing
 

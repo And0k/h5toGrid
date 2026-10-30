@@ -7,6 +7,7 @@ natively via ``compose`` — this module only handles pre-Hydra setup.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import inspect
 import logging
@@ -614,7 +615,14 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     return hydra_main(fun, overrides=overrides or None, **hydra_main_kwargs)
 
 
-def process_loading_yaml(process_fun: Callable, base_cfg, dir_cfgs, cfgs, n_cfgs_existed):
+def process_loading_yaml(
+    process_fun: Callable,
+    base_cfg,
+    dir_cfgs,
+    cfgs,
+    n_cfgs_existed,
+    explicit_stems: set[str] | None = None,
+):
     """Load per-probe run YAMLs, merge on top of *base_cfg*, call process_fun.
 
     Run YAMLs (``cfg_proc/run/*.yaml``) use ``@package _global_`` — their
@@ -639,6 +647,8 @@ def process_loading_yaml(process_fun: Callable, base_cfg, dir_cfgs, cfgs, n_cfgs
     :param dir_cfgs: absolute path to the directory of run YAML.
     :param cfgs: map of pcid to its config stem from `dir_cfgs` dir
     :param n_cfgs_existed: number of existed configs for logging
+    :param explicit_stems: stems explicitly selected by the caller; their
+        stem↔path check is skipped (``-calib`` configs are explicit-only).
     :return: processed_pcids, failed_pcids, last_cfg, collected
         where ``collected`` is ``[(stem, yaml_path_str, result), ...]``
     """
@@ -670,24 +680,40 @@ def process_loading_yaml(process_fun: Callable, base_cfg, dir_cfgs, cfgs, n_cfgs
             if not yaml_path.is_file():
                 missing_cfgs.append((stem, pcid))
                 continue
-            cfg_dc = OmegaConf.load(yaml_path)
-            cfg_dc = OmegaConf.merge(base_cfg, cfg_dc)
-            OmegaConf.update(cfg_dc, "_yaml_path", yaml_path, force_add=True)
-            yaml_core = stem.rsplit("@", 1)[-1]
-            input_path = Path(cfg_dc.input.path)
-            # Binary files hold many probes: the per-table probe name is the
-            # identity, not the multi-probe file stem (e.g. ``…@i64,67,90.h5``).
-            tables = list(cfg_dc.input.get("tables") or [])
-            if (
-                input_path.suffix.lower() in (_constants.EXT_HDF5 | _constants.EXT_NC)
-                and len(tables) == 1
-                and tables[0] != "incl*"
-            ):
-                input_core = tables[0]
-            else:
-                input_core = input_path.stem.rsplit("@", 1)[-1]
-            if format.pcid_key(yaml_core) != format.pcid_key(input_core):
-                skipped_cfgs.append((stem, yaml_core, input_core))
+            try:
+                cfg_dc = OmegaConf.load(yaml_path)
+                cfg_dc = OmegaConf.merge(base_cfg, cfg_dc)
+                OmegaConf.update(cfg_dc, "_yaml_path", yaml_path, force_add=True)
+                with contextlib.suppress(Exception):
+                    for issue in config_yaml.validate_run_cfg(
+                        OmegaConf.to_container(cfg_dc, resolve=False), yaml_path
+                    ):
+                        lf.warning("{}: {}", yaml_path.name, issue)
+                yaml_core = stem.rsplit("@", 1)[-1]
+                input_path = Path(cfg_dc.input.path)
+                # Binary files hold many probes: the per-table probe name is the
+                # identity, not the multi-probe file stem (e.g. ``…@i64,67,90.h5``).
+                tables = list(cfg_dc.input.get("tables") or [])
+                if (
+                    input_path.suffix.lower() in (_constants.EXT_HDF5 | _constants.EXT_NC)
+                    and len(tables) == 1
+                    and tables[0] != "incl*"
+                ):
+                    input_core = tables[0]
+                else:
+                    input_core = input_path.stem.rsplit("@", 1)[-1]
+                if (explicit_stems is None or stem not in explicit_stems) and format.pcid_key(
+                    yaml_core
+                ) != format.pcid_key(input_core):
+                    skipped_cfgs.append((stem, yaml_core, input_core))
+                    continue
+            except Exception:
+                lf.warning(
+                    "Skipping {} — load/merge/validation error (other configs continue)",
+                    yaml_path.name,
+                    exc_info=True,
+                )
+                failed_pcids.append(pcid)
                 continue
             valid_stems.append(stem)
             loaded_cfgs[stem] = cfg_dc  # cache for processing loop

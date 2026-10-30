@@ -300,10 +300,10 @@ class TestGuiRun:
             exit_on_error=False,
         )
 
-        # result is a 4-tuple from process_loading_yaml
+        # non-scan runs append the calibration rebind map as the 5th element
         assert result is not None
-        assert len(result) == 4
-        processed, failed, last_cfg, collected = result
+        assert len(result) == 5
+        processed, failed, last_cfg, collected, _rebinds = result
         mock_proc.assert_called_once()
 
     def test_run_skips_discovery(self, gui_project, monkeypatch, mocker):
@@ -396,7 +396,7 @@ class TestScanTabs:
             overrides={"input": {"path": str(run_dir / f"({'|'.join(collected_stems)}).yaml")}},
             exit_on_error=False,
         )
-        processed, _, _, _ = run
+        processed, _, _, _, _rebinds = run
         assert processed == [pcid_of[s] for s in collected_stems]
 
     def test_scan_ok_selects_first_tab_after_rebuild(self, monkeypatch):
@@ -517,7 +517,7 @@ class TestScanTabs:
             exit_on_error=False,
         )
 
-        processed, failed, last_cfg, collected = result
+        processed, failed, last_cfg, collected, _rebinds = result
         assert len(failed) >= 1
 
 
@@ -571,7 +571,7 @@ class TestGuiFullCycle:
             },
             exit_on_error=False,
         )
-        assert len(run_result) == 4
+        assert len(run_result) == 5
         mock_proc.assert_called_once()
 
     def test_run_consumes_azimuth_add_e2e(self, gui_project, monkeypatch):
@@ -616,12 +616,15 @@ class TestGuiFullCycle:
             exit_on_error=False,
         )
         assert result is not None
-        processed, failed, _, _ = result
-        test_description = "Real pipeline run applies azimuth_add and consumes one-shot calib"
+        processed, failed, _, _, _rebinds = result
+        test_description = "Real pipeline run applies azimuth_add and retires one-shot calib"
         assert failed == [], f"{test_description}: run failed: {failed}"
         assert processed, f"{test_description}: nothing processed"
+        assert "@i_01" in _rebinds, f"{test_description}: calibration rebind missing: {_rebinds!r}"
+        normal = Path(_rebinds["@i_01"])
+        assert normal.is_file(), f"{test_description}: normal YAML missing: {normal}"
         ry = config_yaml._ry(write=False)
-        with yp.open(encoding="utf-8") as f:
+        with normal.open(encoding="utf-8") as f:
             data = ry.load(f) or {}
         coefs = (data.get("input") or {}).get("coefs") or {}
         assert coefs.get("azimuth_shift_deg") == _pytest.approx(280.0), (
@@ -799,7 +802,7 @@ class TestGuiAtSignFilename:
             exit_on_error=False,
         )
         assert result is not None
-        assert len(result) == 4
+        assert len(result) == 5
 
 
 class TestGuiCfgProcAutoCreation:
@@ -869,7 +872,7 @@ class TestGuiGlobalHydraClear:
             exit_on_error=False,
         )
         assert result2 is not None
-        assert len(result2) == 4
+        assert len(result2) == 5
 
 
 class TestGuiCwdStability:
@@ -916,7 +919,7 @@ class TestGuiRunWithNoConfigs:
         )
         # result is 4-tuple but collected is empty (no YAML for this stem)
         assert result is not None
-        processed, failed, last_cfg, collected = result
+        processed, failed, last_cfg, collected, _rebinds = result
         assert len(processed) == 0
         assert len(collected) == 0
 
@@ -1055,7 +1058,7 @@ class TestGuiCliArgs:
             exit_on_error=False,
         )
         assert result2 is not None
-        assert len(result2) == 4
+        assert len(result2) == 5
 
 
 # --------------------------------------------------------------------------- #

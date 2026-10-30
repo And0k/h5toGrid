@@ -49,6 +49,18 @@
 **Важно:** `noh5-tcm` **не включает** `h5py`, `pytables`, `scipy`, `matplotlib` —
 эти пакеты остаются в `bin-optim-tcm` / `ocean`-features.
 
+`meta_finder` разделён на три feature, чтобы не тянуть бинарные бэкенды в TSV-only сборки:
+
+| Feature | Содержимое | Где используется |
+|---|---|---|
+| `meta_finder` | `libarchive`, `python-libarchive-c`, исходники/CLI | всегда, включая `noh5-tcm-gui` |
+| `meta_finder_h5` | `h5py>=3.8` — основной reader HDF5/MAT/NC | `meta`, `default` (через `ocean`), `bin-optim-tcm` (через `bin-optim`) |
+| `meta_finder_pytables` | `pytables>=3.8` — только fallback для старых HDF5/MAT | `meta`, `default` (через `ocean`) |
+
+`noh5-tcm` и `noh5-tcm-gui` получают только core `meta_finder`; бинарные функции
+при отсутствии `h5py`/`pytables` возвращают пустой результат, а не падают при импорте.
+`tcm` и `tcm_gui` не зависят от `pytables`.
+
 Отдельно указаны build-строки для BLAS-пакетов:
 
 ```toml
@@ -276,11 +288,14 @@ cs.store(
 | `noh5`       | OpenBLAS, `pyinstaller`                   | BLAS без MKL, инструмент сборки |
 | `bin-optim`  | `h5py`, `scipy`, `matplotlib`, `numba`, `xarray`, `netcdf4` | Полный вычислительный стек    |
 | `tcm`        | `dask-core`, `absioras-tcm`, [pygeomag](https://pygeomag.readthedocs.io/en/latest/)   | Ядро обработки TCM            |
+| `meta_finder` | core discovery, без h5py/pytables        | Поиск устройств и метаданных  |
 | `test`       | `pytest`, `pytest-mock`                   | Тестирование                  |
 | `browser`    | `nodejs >=20`                             | Генерация runtime браузера документации |
 
 **Важно:** `bin-optim-tcm` **включает** `h5py`, `scipy`, `matplotlib` —
 в отличие от `noh5-tcm`, эти пакеты доступны и собираются в дистрибутив.
+`pytables` в это окружение не входит: tcm его не использует, а legacy-fallback
+`meta_finder` остаётся доступен только в `meta`/`default`.
 
 ### 3.2. Запуск сборки
 

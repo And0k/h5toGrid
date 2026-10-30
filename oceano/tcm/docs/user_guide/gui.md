@@ -143,11 +143,18 @@ overrides them (e.g. `out.dt_bins=[0,600]`; see the [CLI guide](cli.md)).
 ### 3. Run — process data
 
 Click **Run**. The tool:
-1. Saves edited coefficients of the **enabled tabs only** to YAML files (timestamped backup created)
+1. Saves only the **changed** coefficients of the **enabled tabs** to YAML —
+   untouched scalar text is preserved, a no-op produces no file change and no
+   backup, and a distinct pre-write state gets its own timestamped backup
 2. Processes the enabled configs with edited YAMLs (removed and [disabled](#1-scan--discover-configs) configs are skipped)
 3. Shows progress live: the **left rail** attaches a vertical progress fill to
    each tab (config-level stage weights → overall fraction), and the **status
    row** shows the current stage bar + description
+
+After a successful calibration run the normal config receives the coefficients,
+the trigger config is retired as `…-calib.yaml`, and the tab follows the normal
+YAML. Processed clean tabs are reloaded from the whole on-disk YAML, so keys you
+deleted by hand disappear; dirty or unprocessed tabs keep their state.
 
 The Run button is disabled while no enabled tab is left (all removed or
 disabled) and during an unsuccessful scan; it also stays action-gated on
@@ -182,8 +189,14 @@ Pause freezes both logging and progress updates at the next checkpoint.
 
 | Button | Action |
 |--------|--------|
-| **Dir...** | Select a data directory → auto-scan. Reopens at the last selected folder, not its parent |
+| **Dir...** | Select a data directory → auto-scan |
 | **Files...** (Shift held) | Select specific data files → regex pattern → auto-scan |
+
+Reopen rule (2nd press): the dialog opens at the deepest existed part of the
+field value — the value itself when it is a directory, else the first existed
+parent (patterns/globs resolve to their existed directory; a multi-path value
+splits at commas before drive letters so `@i,t-chain` stays whole). An empty
+field reopens at the last successfully picked folder, not at its parent.
 
 ## Coefficient reload
 

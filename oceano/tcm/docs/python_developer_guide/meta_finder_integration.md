@@ -18,7 +18,10 @@ User-facing summary: [Organizing TCM data and metadata per setup](../user_guide/
 | `read_metadata_file` / `write_metadata_file` | `io_info_files.py` | `info_devices.yaml`/`.json` I/O | `tcm/bursts.py` |
 | `_merge_device_metadata` | `create_info_files.py` | Non-destructive merge of burst autofill into existing metadata | `tcm/bursts.py` |
 | `gen_from_archive` | `utils_sys.py` | Archive member listing without extraction | via `find_raw_files_recursive` |
-| `config.extensions_*`, `ptn_*` | `config.py` | Extension sets (`.zip`/`.7z`, text, HDF5) and device patterns — imported, never copied | `tcm/search.py`, `tcm/anchors.py` |
+| `config.extensions_*`, `ptn_*` | `config.py` | Extension sets (`.zip`/`.7z`, text, HDF5/MAT, NC) and device patterns — imported, never copied | `tcm/search.py`, `tcm/anchors.py` |
+| `binary_processor.list_root_groups` | `binary_processor/reader.py` | Shared binary root-group listing for table discovery | `tcm/config_yaml.py` |
+| `binary_processor.extract_time_range_from_binary_table` | `binary_processor/time_ranges.py` | Shared binary time edges for generated `input.time_ranges` | `tcm/config_yaml.py` |
+| `binary_processor.extract_coef_date_from_binary` | `binary_processor/coef.py` | Shared NC coef-date resolution | `tcm/_xr/coefs.py`, `tcm/incl_calc/coefs.py` |
 
 Single sources: `tcm/anchors.py::collect_anchors` (discovery),
 `tcm/search.py::search_csv_files_recursive` (enumeration),
@@ -44,9 +47,9 @@ input.path (cruise root | device dir | _raw | file)
   → miss + dir ⇒ search_csv_files_recursive
       → find_device_dirs ⇒ per-_raw find_raw_files_recursive
       ⇒ {(model, number): [loose | archive-composite paths]}
-  → config_yaml.gen_metadata: one extract_time_info call per file
-      (loose or archive member) ⇒ input.time_ranges + burst_dt/bursts_t;
-      no temp extraction, no csv edge loading on the metadata path
+  → config_yaml.gen_metadata: one extract_time_info call per text/archive file,
+      or one shared binary edge call per binary group ⇒ input.time_ranges +
+      burst_dt/bursts_t; no temp extraction, no csv edge loading on the metadata path
   → save_config_to_yaml → {yymmdd_hhmm}@pcid[-comment].yaml
   → sync_yamls_devmeta_and_hydra (info_devices time fill)
   → bursts.fill_missing_bursts on Run (indices 8–9) — persisted BEFORE
@@ -85,4 +88,5 @@ input.path (cruise root | device dir | _raw | file)
   [`csv_load.py::search_csv_files`](../../src/tcm/csv_load.py)
 - [`file_finder.py`](../../../meta_finder/src/meta_finder/file_finder.py),
   [`data_proc_funcs.py`](../../../meta_finder/src/meta_finder/data_proc_funcs.py),
-  [`config.py`](../../../meta_finder/src/meta_finder/config.py)
+  [`config.py`](../../../meta_finder/src/meta_finder/config.py),
+  [`binary_processor/`](../../../meta_finder/src/meta_finder/binary_processor/)

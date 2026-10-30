@@ -47,7 +47,7 @@ All fields are defined in [`tcm/schema.py`](../../src/tcm/schema.py) via the `Co
 | `text_line_regex` = `None` | Custom regex for raw text line parsing. Only needed when auto-detection fails on unusual file formats. |
 | `coefs` = see [§coefs](#inputcoefs--calibration-coefficients) | Calibration coefficients and its metadata. Loaded from the calibration file on first run for a specific probe. |
 | `date_to_from` = `None` | Two timestamps of one moment — [true, instrument reading]: the difference becomes the clock offset `dt_from_utc`. Fill when the instrument clock is off. |
-| `dt_from_utc` = `0` | Offset from UTC in seconds. Set the timezone to convert instrument time to UTC. |
+| `dt_from_utc` = `0` | Offset from UTC in seconds. |
 | `time_ranges` = `None` | Processing time window `[start, end, …]` in ISO format. Auto-filled from the data on first run — narrow it to process the needed period, give several pairs to skip the gaps between them[↓](#inputtime_ranges) |
 | `min` = `{}` | Hard lower bounds on raw sensor values. Rows outside bounds are **removed entirely** (not just NaN'd). `M` expands to `Mx`/`My`/`Mz`[↓](#input-min-max) |
 | `max` = `{}` | Hard upper bounds on raw sensor values. Same `M` expansion as `min`[↓](#inputmax) |
@@ -97,6 +97,17 @@ Pairwise list `[start, end]`: (`[n1, k1, n2, k2, ...]`) of disjoint intervals in
 a changed processing parameter inside an already-written window raises unless you
 explicitly reprocess with `out.overwrite_db=splice`; extending the window appends
 with a warning. [Re-run behavior](config_tuning.md#re-run-behavior).
+
+
+### `input.dt_from_utc` {#input-dt-from-utc}
+#### Detailed
+
+Offset from UTC in seconds:
+
+- positive when the instrument clock is ahead of UTC (subtracted from instrument timestamps to obtain UTC).
+- same effect can be achieved with `date_to_from`.
+- Time metadata in NetCDF4 (`.nc`) implies UTC, as it follows [CF Conventions](https://cfconventions.org/cf-conventions/cf-conventions.html). If timestamps are not converted to UTC, subsequent data interpretation may be ambiguous.
+
 
 ### `input.min` {#input-min-max}
 Hard lower bound on raw sensor values — load-stage **DROP**: entire rows outside
@@ -158,6 +169,17 @@ temperature into physical pressure.
 `u^i·t^j` (six coefficients of total degree ≤ 2). Computed pressure is as
 calibrated — referenced to standard atmospheric pressure P0 = 10.1325 dbar.
 Formula and provenance: [§Pressure computation](../methodology/pressure.md).
+
+An all-zero 3×3 matrix is treated as **unset**, exactly like `None`: it is
+omitted on write and does not suppress the legacy `P`/`PBattery`/`PTemp`
+corrections.
+
+#### Calibration triggers
+`input.calib` is a one-shot block. Active content (`g0xyz`, `time_ranges_zeroing`,
+`time_ranges_azimuth`, `coordinates`, non-zero `azimuth_add`) runs as a
+calibration config; after a successful write the coefficients are persisted to
+the normal config, the triggers are cleared, and the old config is renamed with
+the `-calib` comment. Retired `-calib` configs are explicit-only for discovery.
 
 
 ### `input.coefs.path` {#inputcoefs_path}

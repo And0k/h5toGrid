@@ -275,6 +275,45 @@ class TestSaveRunYaml:
         stored = (_ry(write=False).load(yamls[0]) or {})["input"]
         assert stored["tables"] == ["incl_064"], f"table must be pinned, got {stored.get('tables')!r}"
 
+    def test_undated_binary_config_gains_date_prefix(self, tmp_path, mocker):
+        """Valid undated binary config with stored ``time_ranges`` is renamed in place.
+
+        Legacy ``@pcid.yaml`` files (generated before binary time edges) gain
+        the ``yymmdd_hhmm@`` prefix from their stored first edge: pure rename,
+        byte-identical content, no backup, same identity.
+        """
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        h5_file = raw_dir / "251201.raw@i68,60,61.h5"
+        h5_file.write_text("dummy\n")
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        body = (
+            "input:\n"
+            f"  path: {h5_file.as_posix()}\n"
+            "  tables: [incl58]\n"
+            "  time_ranges: ['2025-12-09T01:10:00', '2025-12-19T02:51:20']\n"
+            "  coefs: {}\n"
+            "  corr_time_mode: true\n"
+            "out:\n"
+            "  dt_bins: [0]\n"
+            "filter: {}\n"
+        )
+        legacy = run_dir / "@i58.yaml"
+        legacy.write_text(body, encoding="utf-8")
+        before = legacy.read_bytes()
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        mocker.patch("tcm.config_yaml.gen_metadata", return_value=iter([]))
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        assert [f.name for f in run_dir.glob("*.yaml")] == ["251209_0110@i58.yaml"]
+        assert (run_dir / "251209_0110@i58.yaml").read_bytes() == before
+
     def test_diagnostics_source_skipped(self, tmp_path, mocker):
         """Files under ``diagnostics/`` are outputs, not config targets."""
         raw_dir = tmp_path / RAW_DIR_NAME
@@ -509,6 +548,31 @@ class TestGetExistedCfgs:
         cfgs = get_existed_cfgs(run_dir)
         stems = [s for ss in cfgs.values() for s in ss]
         assert "@i_01" in stems and not any(" " in s for s in stems), f"{cfgs=!r}"
+
+    def test_calib_stems_explicit_only(self, tmp_path):
+        """Retired ``-calib`` configs are invisible unless explicitly requested."""
+        run_dir = tmp_path / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "@i_01.yaml").write_text("input:\n  path: test.txt\n", encoding="utf-8")
+        (run_dir / "@i_01-calib.yaml").write_text("input:\n  path: test.txt\n", encoding="utf-8")
+
+        default = get_existed_cfgs(run_dir)
+        explicit = get_existed_cfgs(run_dir, include_temporary=True)
+
+        default_stems = {s for stems in default.values() for s in stems}
+        explicit_stems = {s for stems in explicit.values() for s in stems}
+        assert default_stems == {"@i_01"}, f"calib leaked into discovery: {default_stems!r}"
+        assert explicit_stems == {"@i_01", "@i_01-calib"}, f"explicit calib missing: {explicit_stems!r}"
+
+    def test_find_stale_cfgs_skips_calib(self, tmp_path):
+        """A retired calibration config is not reported as stale."""
+        run_dir = tmp_path / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "@i_01-calib.yaml").write_text("input:\n  path: /nonexistent/file.txt\n", encoding="utf-8")
+
+        stale = find_stale_cfgs({"i01": ["@i_01-calib"]}, run_dir)
+
+        assert stale == {}, f"calib config must not be stale: {stale!r}"
 
     def test_find_stale_cfgs(self, tmp_path):
         run_dir = tmp_path / "cfg_proc" / "run"

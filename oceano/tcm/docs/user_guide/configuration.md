@@ -190,10 +190,18 @@ When `g0xyz` is set, it **overrides** any existing `Rz` in the coefficients.
 ### Coefficient persistence
 
 `input.calib` triggers are one-shot: after the pipeline (or GUI instant-apply
-+ Run) computes `Rz` / `azimuth_shift_deg`, the trigger block is consumed and
-dropped from the run YAML — only `input.coefs` persist. Failed runs keep
-triggers for retry. `azimuth_add` / `coordinates` are consumed too (they would
-otherwise re-add on top of the stored shift every run).
++ Run) computes `Rz` / `azimuth_shift_deg`, the coefficients are written to the
+normal config, the trigger block is consumed, and the config that carried it is
+retired as `…-calib.yaml`. Only the normal config's `input.coefs` persist.
+Failed runs keep triggers for retry and do not abort data processing.
+`azimuth_add` / `coordinates` are consumed too (they would otherwise re-add on
+top of the stored shift every run).
+
+`-calib` configs are explicit-only for discovery. To hide a config from a Scan,
+rename it with a `-calib` comment; rename it back to restore it. Backups use the
+`<stem> - backup<timestamp>.yaml` whitespace form and are never treated as
+configs. A write whose serialized text is unchanged produces neither a file
+change nor a backup.
 
 Where updated coefs are persisted depends on the input source and environment. Successful
 pipeline YAML writes also stamp the changed entries in `input.coefs.dates` and set

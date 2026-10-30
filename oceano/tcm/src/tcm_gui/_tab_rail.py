@@ -116,6 +116,20 @@ class TabRail(tk.Canvas):
         self._layout()
         return nxt
 
+    def rename_tab(self, old: str, new: str) -> None:
+        """Rename a tab in place, preserving order, state and selection."""
+        if old == new or old not in self._names:
+            return
+        idx = self._names.index(old)
+        self._names[idx] = new
+        if (state := self._st.pop(old, None)) is not None:
+            self._st[new] = state
+        if self._selected == old:
+            self._selected = new
+        if self._hovered == old:
+            self._hovered = new
+        self._layout()
+
     def set_tab_disabled(self, name: str, disabled: bool) -> None:
         """Mute one tab — dim label, no accent; selection/click stay (App filters Run)."""
         if (st := self._st.get(name)) is None or bool(st.get("tab_disabled")) == disabled:

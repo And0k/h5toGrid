@@ -144,37 +144,17 @@ NO_DEFAULT = object()
 def default_out_db_path(cfg: Any) -> str:
     """Auto-resolved ``out.db_path`` (``*.proc.nc``) for *cfg*, or ``""``.
 
-    Mirrors :class:`tcm.paths.PathLayout` auto-generation so an absent
-    ``out.db_path`` renders as its generated default (gray, not "disabled").
+    Thin delegate over :func:`tcm.paths.resolve_out_default` — an absent
+    ``out.db_path`` renders as its generated default (gray, not "disabled");
+    ``None`` when the run cannot need the file (no positive ``dt_bins`` or
+    binary output disabled) reads as ``""`` here.
     """
-    try:
-        cfg_in = cfg.get("input") if isinstance(cfg, dict) else OmegaConf.select(cfg, "input")
-        cfg_out = cfg.get("out") if isinstance(cfg, dict) else OmegaConf.select(cfg, "out")
-        cfg_out = dict(cfg_out or {})
-        cfg_out.pop("db_path", None)
-        if not isinstance(cfg_in, dict):
-            cfg_in = OmegaConf.to_container(cfg_in, resolve=True) if cfg_in is not None else {}
-        pl = paths.PathLayout.from_cfg(cfg_in, cfg_out)
-        p = pl.resolve("db")
-        return str(p) if p else ""
-    except Exception:
-        return ""
+    return paths.resolve_out_default(cfg, "db") or ""
 
 
 def default_out_avg_db_path(cfg: Any) -> str:
     """Auto-resolved ``out.avg_db_path`` (``*.proc_Avg.nc``) for *cfg*, or ``""``."""
-    try:
-        cfg_in = cfg.get("input") if isinstance(cfg, dict) else OmegaConf.select(cfg, "input")
-        cfg_out = cfg.get("out") if isinstance(cfg, dict) else OmegaConf.select(cfg, "out")
-        cfg_out = dict(cfg_out or {})
-        cfg_out.pop("avg_db_path", None)
-        if not isinstance(cfg_in, dict):
-            cfg_in = OmegaConf.to_container(cfg_in, resolve=True) if cfg_in is not None else {}
-        pl = paths.PathLayout.from_cfg(cfg_in, cfg_out)
-        p = pl.resolve("avg_db")
-        return str(p) if p else ""
-    except Exception:
-        return ""
+    return paths.resolve_out_default(cfg, "avg_db") or ""
 
 
 def default_for_path(path: str) -> Any:

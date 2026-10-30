@@ -79,7 +79,7 @@ text match).
 
 ### `_browse_button.py`
 
-`BrowseOverlay` (widget core + `pending` state + `on_status`/`status_hint` hover-to-status-bar wiring), `BrowseButtonManager` (sheet-edit policy + injectable `editor_place`), `SheetHoverBinder` (MT motion → overlay show/hide with pending-aware veto), `bind_hover_browse` (hover policy for plain `Entry` fields off the sheet).  Dialog `initialdir`: the current value when it is an existing directory (so a dialog opened AT a path reopens there rather than at the parent), else its parent dir.
+`BrowseOverlay` (widget core + `pending` state + `on_status`/`status_hint` hover-to-status-bar wiring), `BrowseButtonManager` (sheet-edit policy + injectable `editor_place`), `SheetHoverBinder` (MT motion → overlay show/hide with pending-aware veto), `bind_hover_browse` (hover policy for plain `Entry` fields off the sheet).  Dialog `initialdir` follows the user-visible reopen rule — see [Browse modes](../../user_guide/gui.md#browse-modes).
 
 ### `_cell_spec.py`
 
@@ -614,11 +614,13 @@ Root ``<Motion>`` (``_on_status_motion``) checks both widgets' live bboxes
    from the overlay-field hook ``_on_field_edit_start``), top PathField
    edit begin (``on_begin_edit``), PathField browse click
    (``on_browse_click``), and ConfigSheet browse button click
-   (``BrowseButtonManager`` → ``BrowseOverlay.on_click``).  It also sets
-   ``_status_hovering`` so hover hints don't replace the label while an
-   editor holds focus; the freeze is released on edit-end
-   (``on_end_edit`` → ``App._unfreeze_status`` — editor close funnels through
-   ``_on_editor_closed`` / ``_commit_entry`` → ``_on_field_edit_end``).
+    (``BrowseButtonManager`` → ``BrowseOverlay.on_click``).  It also sets
+    ``_status_hovering`` so hover hints don't replace the label while an
+    editor holds focus; the freeze is released on edit-end
+    (``on_end_edit`` → ``App._unfreeze_status`` — editor close funnels through
+    ``_on_editor_closed`` / ``_commit_entry`` → ``_on_field_edit_end``) or after
+    a browse dialog closes (``BrowseOverlay.on_end`` → ``App._unfreeze_status``;
+    fires for both a pick and Esc/cancel, so Ctrl hover status resumes).
 3. Once hidden, the row STAYS collapsed after the pointer leaves — restoration
    is exclusively programmatic: ``_poll_progress`` compares the stage snapshot
    to ``_stage_last`` and clears the flag on change (progress advance / new

@@ -78,14 +78,19 @@ def collect_anchors(path_in: Path, dir_raw: Path) -> list[Path]:
     return [dir_raw]
 
 
-def merge_existed_cfgs(anchors: list[Path]) -> tuple[dict[str, list[str]], Path]:
-    """Merge ``{pcid: [stems]}`` from all *anchors*' ``cfg_proc/run`` + primary ``dir_cfgs``."""
+def merge_existed_cfgs(
+    anchors: list[Path], include_temporary: bool = False
+) -> tuple[dict[str, list[str]], Path]:
+    """Merge ``{pcid: [stems]}`` from all *anchors*' ``cfg_proc/run`` + primary ``dir_cfgs``.
+
+    :param include_temporary: include retired ``-calib`` configs (explicit selection only).
+    """
     if not anchors:
         raise ValueError("anchors must not be empty")
     merged: dict[str, list[str]] = {}
     for a in anchors:
         if (d := a / _constants.CFG_PROC_DIR_NAME / "run").is_dir():
-            for k, v in config_yaml.get_existed_cfgs(d).items():
+            for k, v in config_yaml.get_existed_cfgs(d, include_temporary=include_temporary).items():
                 merged.setdefault(k, []).extend(v)
     for k in merged:
         merged[k] = sorted(set(merged[k]))

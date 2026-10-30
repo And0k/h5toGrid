@@ -702,7 +702,7 @@ class TestRunDirWithoutRaw:
         # Run (worker._run): trigger = cfg_proc/run/(stems).yaml under dir_raw.
         trigger = run_dir / f"({'|'.join(stems)}).yaml"
         mock_run_processing = mocker.patch("tcm.processing.run_processing")
-        processed, failed, last_cfg, _ = processing.run(self._cfg(str(trigger), Return.END))
+        processed, failed, last_cfg, _, _rebinds = processing.run(self._cfg(str(trigger), Return.END))
 
         assert processed == ["i_p01"], f"failed: {failed!r}"  # NOT [] — probe found and processed
         assert processed and not failed

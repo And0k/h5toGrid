@@ -314,6 +314,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             on_begin_edit=self._hide_progress_widgets,
             on_end_edit=self._unfreeze_status,
             on_browse_click=self._hide_progress_widgets,
+            on_browse_end=self._unfreeze_status,
             filetypes=SEARCH_FILETYPES,
             on_status=self._on_browse_status,
             status_hint=_S["browse_btn.status"],

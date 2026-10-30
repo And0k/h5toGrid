@@ -1,51 +1,58 @@
 # Run YAML Write Path
 
 Every edit to a `cfg_proc/run/*.yaml` goes through [`config_yaml.py`](../../src/tcm/config_yaml.py) — the
-pipeline, the Tk chrome and the Panel workbench all call the same three functions, so a hand-written
+pipeline, the Tk chrome and the Panel workbench all call the same write layer, so a hand-written
 config, a GUI edit and a calibration promotion differ only in the patch they pass.
 
 | Concern | Owner |
 |---|---|
 | Which fields exist | [Configuration Schema and Device Metadata Reference](config_reference.md) |
 | File naming, discovery, staleness, generation | [CLI Internals §Config system](../project_developer_guide/CLI.md#config-system) |
-| Float rendering (`:.8g`) | [§YAML float format](io_formats.md#yaml-float-format) |
+| Exact float policy and backup naming | [§YAML float format and write policy](io_formats.md#yaml-float-format-and-write-policy) |
 | `# @package _global_` and the per-file layout | [§Per-file run YAMLs](config_tuning.md#per-file-run-yamls-package-_global_) |
 | What a one-shot trigger means, and where coefficients otherwise persist | [§Coefficient persistence](../user_guide/processing.md#coefficient-persistence) |
 
-## `update_run_yaml(yaml_path, patch)` {#update-run-yaml}
+## Single write layer {#single-write-layer}
 
-Deep-merges `patch` into the run YAML at `yaml_path` and writes it back. The single write path for
+`_write_run_yaml(path, data, *, backup=True)` serializes first and compares the result with the
+current file text:
+
+| Case | Behavior |
+|---|---|
+| Text equal | `DEBUG` no-op: no write, no backup |
+| Text changed | Back up the pre-write text (below), then replace atomically via a same-directory temp file and `os.replace` |
+| Missing file | Created with parents and the `# @package _global_` header |
+| Round trip | `ruamel.yaml` `typ="rt"`, `preserve_quotes`, width 4096 — comments, quoting, key order and untouched scalars survive |
+| Floats | No significant-digit rounding; existing scalars keep their text, new values use full float64 round-trip |
+| Header | Exactly one leading `# @package _global_` line; comments already attached to a round-trip document are preserved |
+| Generated configs | Recursively sorted keys; updated configs keep their existing order |
+
+## `update_run_yaml(yaml_path, patch, *, backup=True)` {#update-run-yaml}
+
+Deep-merges `patch` into the run YAML and writes through the single layer. The single write path for
 every non-calibration edit.
 
 | Property | Behavior |
 |---|---|
 | Merge | `_deep_merge` on the parsed YAML, so **untouched keys survive** — hand-written comments, `input.coefs.path`, unrelated sections |
-| Missing file | Created, with parents; `patch` becomes the whole content |
-| Unreadable file | `WARNING` `Could not read … — creating fresh`, then written from `patch` alone (the unparsable content is **not** recoverable — the backup holds it) |
-| Header | `# @package _global_` is always written as the first line |
-| Backup | A copy is taken before the first modification of an existing file (below) |
-| Log | `INFO` `Updated [<patch keys>] in <file>` |
-| Round trip | `ruamel.yaml` in safe/pure mode with `preserve_quotes` — comments and quote style survive, floats re-render at 8 significant digits ([§YAML float format](io_formats.md#yaml-float-format)) |
+| Unreadable file | `WARNING` `Could not read … — creating fresh`; the backup holds the unparsable content |
+| Delete | A `RESET` patch value removes the key; an absent key is a no-op |
+| No-op | A patch that leaves the serialized text unchanged does not rewrite and does not back up |
+| Log | `INFO` `Updated [<patch keys>] in <file>` on an actual change |
 
-A `patch` of `{}` is a legal no-op that still rewrites the file (normalizing floats). Callers that
-want to avoid touching an unmodified config must check emptiness themselves.
+## `update_coefs_in_run_yaml(yaml_path, coefs_changed, dates=None, date=None, *, consume_calib=True)` {#update-coefs-in-run-yaml}
 
-## `update_coefs_in_run_yaml(yaml_path, coefs_changed, dates=None, date=None)` {#update-coefs-in-run-yaml}
-
-The coefficient variant, and the only writer that **consumes a trigger**. It is `update_run_yaml`
-plus three things: the patch is wrapped as `{"input": {"coefs": …}}` so a coefficient write can
-never disturb another section, `input.calib` is dropped, and changed coefficients are timestamped.
+The coefficient variant and the only writer that can **consume a trigger**. It wraps the patch as
+`{"input": {"coefs": …}}`, filters default-valued coefficients, and optionally drops `input.calib`.
 
 | Property | Behavior |
 |---|---|
-| `coefs_changed` empty | **Returns without writing.** A failed fit leaves `input.calib` in place for the next attempt — the one-shot contract is conditional on a *successful* write, not on being called |
-| Trigger consumption | `input.calib` is removed in full (not key by key) and logged at INFO `Consumed input.calib in <file>`. Why the whole block: `g0xyz` / `time_ranges_*` recompute idempotently, but `azimuth_add` / `coordinates` re-add on top of the stored `azimuth_shift_deg` every run they survive — see [§Coefficient persistence](../user_guide/processing.md#coefficient-persistence) |
-| `dates` | Per-coefficient markers through `stamp_coef_dates`: a non-empty string is preserved, any other truthy marker (notably `prepare_coefs`' `True` changed-flag) becomes *now* at full-second resolution, falsy entries are dropped. Merged **over** markers already inside `coefs_changed["dates"]`, so an older caller and an explicit argument cannot disagree |
+| `coefs_changed` empty | No coefficient write; with `consume_calib=True` an existing `input.calib` is still cleared (calibration retirement needs this) |
+| Trigger consumption | `input.calib` is removed in full and logged at INFO `Consumed input.calib in <file>`. `g0xyz` / `time_ranges_*` recompute idempotently; `azimuth_add` / `coordinates` re-add on top of stored `azimuth_shift_deg` — see [§Coefficient persistence](../user_guide/processing.md#coefficient-persistence) |
+| `dates` | Per-coefficient markers through `stamp_coef_dates`: non-empty strings preserved, other truthy markers become *now* at full-second resolution, falsy entries dropped |
 | `date` | Sets `input.coefs.date`, the overall calibration timestamp |
-| Unchanged coefficients | Keep their existing entries and dates — only `coefs_changed` is merged |
-
-`update_run_yaml` must not be used for a calibration: it writes `input.calib` back untouched, so
-the trigger would re-apply on the next run.
+| Defaults | `dates` empty/`None`, `date` `None`, `P_t` all-zero and schema-default coefs are omitted; date markers of dropped coefs are dropped with them |
+| Unchanged coefficients | Keep their existing entries and dates — only the supplied patch is merged |
 
 ## `_deep_merge(target, patch)` {#deep-merge}
 
@@ -57,25 +64,44 @@ patch {"input": {"coefs": {"Rz": [...]}}}  ×  {"input": {"coefs": {"Ag": [[…]
 patch {"filter": {"max": [1, 2, 3]}}  →  filter.max replaced entirely, never appended to
 ```
 
-Consequently a caller that means *append* must pass the concatenation itself; a `None` value
-deletes nothing — it writes a YAML `null`.
+Consequently a caller that means *append* must pass the concatenation itself. `RESET` deletes a key;
+`None` still writes a YAML `null`.
 
-## Type conversion
+## Calibration retirement {#calibration-retirement}
 
-Both writers pass the patch through
-[`to_omegaconf_compatible_types`](../../src/tcm/to_omegaconf.py) before dumping, because the editors
-work with numpy and OmegaConf objects that `ruamel.yaml` cannot represent: 0-d and size-1 arrays
-become scalars, larger arrays become nested lists, `date` / `datetime` become ISO-8601, and anything
-unrecognized becomes `str`. Patches therefore carry the same types as a hand-written config, and a
-numpy-valued coefficient needs no preparation by the caller.
+A config with active `input.calib` is a one-shot calibration config. After a successful coefficient
+computation the pipeline:
+
+1. finds valid non-`-calib` configs of the same identity pointing at the same source; if none exist,
+   moves the calibration config aside (`…-calib.yaml`), generates the normal config from full data
+   edges, and records the calibrated coefficients there;
+2. writes only the changed coefficients when a normal config already exists, or the full coefficient
+   set when it was just generated;
+3. clears `input.calib` from the retired calibration copy and logs
+   `Calibration config <old> retired as <new>; coefs written to <normal>`;
+4. returns a rebind map `{old_stem: normal_yaml_path}` from the run pipeline so the GUI moves its tab.
+
+If the normal-YAML write fails, the run keeps the calibration config and its triggers for retry; data
+processing is never aborted by a YAML failure. `-calib` configs are explicit-only for discovery.
 
 ## Backups
 
-Before the **first** modification of an existing file, a copy is written next to it as
-`<stem> - backup<yymmdd_HHMMSS>.yaml` and logged at INFO (`Backup created: …`). A same-stamp copy
-already present is not overwritten, so a rapid succession of edits in one second leaves one backup
-holding the pre-edit state, not a chain.
+Before writing an existing file, the pre-write text is compared with the latest
+`<stem> - backup*.yaml`:
 
-The space before `- backup` is load-bearing, not cosmetic: [§Config-file matching](io_formats.md#config-file-matching-to-the-normalized-raw-data-file-name)
+| Case | Behavior |
+|---|---|
+| Latest backup equals the pre-write text | Reused (`DEBUG`), no extra copy |
+| Different, or no backup | New `<stem> - backup<yymmdd_HHMMSS_ffffff>.yaml`, collision-safe; `INFO` `Backup created: …` |
+
+Two distinct pre-write states therefore produce two backups, while rewriting the same state adds
+none. The space before `- backup` is load-bearing: [§Config-file matching](io_formats.md#config-file-matching-to-the-normalized-raw-data-file-name)
 excludes whitespace-named stems from discovery, so a backup is never counted as a config, never
-processed and never deleted — and a lone backup does not suppress regeneration of the real one.
+processed and never deleted.
+
+## Type conversion
+
+Both writers pass patches through
+[`to_omegaconf_compatible_types`](../../src/tcm/to_omegaconf.py) before dumping: 0-d and size-1
+arrays become scalars, larger arrays become nested lists, `date` / `datetime` become ISO-8601, and
+unrecognized objects become `str`.

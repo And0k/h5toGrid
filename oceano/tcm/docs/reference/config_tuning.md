@@ -85,7 +85,8 @@ absolute paths to concrete data files.
 
 | Parameter | Source | Filters against | When set | Config generation |
 |-----------|--------|-----------------|----------|-------------------|
-| `input.path` (not directory) | CLI pattern (glob/regex/concrete) | YAML's resolved `input.path` **filename** | After generation, only YAMLs whose resolved path filename matches are kept | **Runs normally** — generates configs for source files matching the pattern |
+| `input.path` (directory, e.g. `_raw/subdir`) | CLI/GUI search path | YAML's resolved `input.path` **location under the dir** (archive → archive file) | Only YAMLs whose data lives under the entered dir are kept (sibling `h5-old` orphans stay out) | **Runs normally** — generates configs for source files under the dir |
+| `input.path` (not directory) | CLI pattern (glob/regex/concrete) | YAML's resolved `input.path` **filename + parent-dir containment** | After generation, only YAMLs whose filename matches **and** whose data lives under the pattern parent are kept | **Runs normally** — generates configs for source files matching the pattern |
 | `input.yaml_path` | CLI pattern (glob/regex) | YAML **filename stem** or **full name** (matches both `stem` and `stem.yaml`) | Only existing YAMLs whose stem matches are processed | **Skipped entirely** — no new configs are created |
 
 When both are set, both filters apply (AND logic): a config must match both

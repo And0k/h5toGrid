@@ -105,6 +105,51 @@ class TestSheetPatch:
         assert sp.build_patch({"tp": _META["tp"]}, rd, 6, schema.Config, None, None) == {}
 
 
+class TestGeneratedPathDefaults:
+    """Dynamic ``default_for`` callback — generated out NC paths (no schema literal).
+
+    Mirrors :meth:`ConfigSheet._default_for_path`: a needed path resolves to its
+    generated default; a cleared cell must persist as explicit ``None`` (disable),
+    while a filled cell equal to that default stays out of the patch.
+    """
+
+    _GEN = "B:/data/gen.proc.nc"
+
+    def _patch(self, cells, loaded, dflt=_GEN):
+        rd = lambda iid, j: cells[j] if j < len(cells) else ""
+        meta = {"db": {"path": "out.db_path", "max_col": 1, "is_string": True}}
+        return sp.build_patch(
+            meta,
+            rd,
+            1,
+            schema.Config,
+            None,
+            None,
+            loaded_cfg=loaded,
+            default_for=lambda _base: dflt,
+        )
+
+    def test_cleared_needed_path_writes_none(self):
+        """Clearing a filled, still-needed path persists as ``None`` — not ``RESET``."""
+        patch = self._patch([], {"out": {"db_path": self._GEN}})
+        assert patch == {"out": {"db_path": None}}, f"cleared path must disable: {patch!r}"
+
+    def test_filled_generated_path_at_default_omitted(self):
+        """Cell equal to the generated default stays out — run YAMLs carry overrides only."""
+        patch = self._patch([self._GEN], {"out": {"db_path": self._GEN}})
+        assert patch == {}, f"at-default generated path must not be written: {patch!r}"
+
+    def test_already_disabled_path_writes_nothing(self):
+        """Loaded ``None`` + empty cell → nothing to persist (no redundant null)."""
+        patch = self._patch([], {"out": {"db_path": None}})
+        assert patch == {}, f"already-disabled path must not re-write: {patch!r}"
+
+    def test_cleared_unneeded_path_resets_stale_override(self):
+        """No generated default (file not needed) → a stale loaded override is dropped."""
+        patch = self._patch([], {"out": {"db_path": self._GEN}}, dflt=sp.NO_DEFAULT)
+        assert patch == {"out": {"db_path": sp.RESET}}, f"unneeded stale path must reset: {patch!r}"
+
+
 class TestDateRows:
     """``check: "sorted"`` rows validate format + write canonical ISO-T (``iso_secs``)."""
 

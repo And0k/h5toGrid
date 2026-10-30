@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from tkinter import TclError, filedialog, ttk
@@ -123,8 +124,12 @@ class BrowseOverlay:
     code.  Placement is caller-supplied — right-edge convention:
     ``in_=anchor, relx=1.0`` (button extends right of the anchor).
     ``leave_hides`` arms hover-policy teardown: button ``<Leave>`` then
-    schedules a hide that the pointer-inside check vetoes.
+    schedules a hide that the pointer-inside check vetoes.  ``on_end`` runs
+    after the dialog closes (picked or cancelled), releasing host-side
+    click-time freezes such as the status hold.
     """
+
+    _global_last_dir: str | None = None  # last pick across overlays (empty-field fallback)
 
     def __init__(
         self,
@@ -142,6 +147,7 @@ class BrowseOverlay:
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,
         on_ctrl: Callable[[bool], None] | None = None,
+        on_end: Callable[[], None] | None = None,
     ) -> None:
         self._host = host
         self._write, self._read = write, read
@@ -156,6 +162,7 @@ class BrowseOverlay:
         self._on_shift = on_shift
         self._on_click = on_click
         self._on_ctrl = on_ctrl
+        self._on_end = on_end
         self._button: ttk.Button | None = None
         self._icon_job: str | None = None
         self._show_job: str | None = None
@@ -164,6 +171,7 @@ class BrowseOverlay:
         self._hovered = False  # pointer inside button (set by <Enter>/<Leave>)
         self._last_is_file = False  # Shift-mode change detection in _update_icon
         self._last_ctrl = False  # Ctrl-state change detection in _update_icon
+        self._last_dir: str | None = None  # last successful pick (per-field reopen)
 
     @property
     def visible(self) -> bool:
@@ -323,33 +331,81 @@ class BrowseOverlay:
         self._icon_job = self._host.after(_POLL_MS, self._update_icon)
 
     # ── dialog ────────────────────────────────────────────────────
+    @staticmethod
+    def _split_first(cur: str) -> str:
+        """First path of a comma-joined string — drive-aware (``@i,t-chain`` keeps its comma)."""
+        parts = [p.strip() for p in re.split(r",(?=[A-Za-z]:[\\/])", cur) if p.strip()]
+        return parts[0] if parts else ""
+
+    @staticmethod
+    def _existing_ancestor(p: str) -> str | None:
+        """Deepest existing dir for *p*: itself when a dir, else walk parents up (pattern-safe)."""
+        if not p:
+            return None
+        if os.path.isdir(p):
+            return p
+        cur = os.path.dirname(p) or ""
+        while cur and not os.path.isdir(cur):
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return None
+            cur = parent
+        return cur or None
+
+    def _remember(self, result: str, files_mode: bool) -> None:
+        """Store last pick dir (per-field + global) for empty-field reopen."""
+        d = ""
+        if files_mode and result:
+            d = os.path.dirname(self._split_first(result)) or ""
+        elif result:
+            d = result if os.path.isdir(result) else os.path.dirname(result)
+        d = self._existing_ancestor(d) or (d if d and os.path.isdir(d) else "")
+        if d:
+            self._last_dir = d
+            BrowseOverlay._global_last_dir = d
+
     def _browse(self) -> None:
-        if self._on_click is not None:
-            self._on_click()
-        cur = (self._read() if self._read is not None else "") or ""
-        first = cur.split(",")[0].strip()
-        start = first if first and os.path.isdir(first) else (os.path.dirname(first) or None)
         try:
-            if getattr(self, "_save_mode", False):
-                result = filedialog.asksaveasfilename(
-                    title=self._files_title,
-                    filetypes=self._filetypes,
-                    initialdir=start,
-                    defaultextension=getattr(self, "_save_ext", "") or None,
-                    initialfile=os.path.basename(first) if first else None,
-                    confirmoverwrite=False,
-                )
-            elif self._files_only or _is_shift_pressed():
-                paths = filedialog.askopenfilenames(
-                    title=self._files_title, filetypes=self._filetypes, initialdir=start
-                )
-                result = ",".join(paths) if paths else ""
-            else:
-                result = filedialog.askdirectory(title=self._dir_title, initialdir=start)
-        except TclError:
-            result = ""
-        if result:
-            self._write(result)
+            if self._on_click is not None:
+                self._on_click()
+            cur = (self._read() if self._read is not None else "") or ""
+            first = self._split_first(cur)
+            start = self._existing_ancestor(first)
+            if start is None:
+                for fb in (self._last_dir, BrowseOverlay._global_last_dir):
+                    if fb and os.path.isdir(fb):
+                        start = fb
+                        break
+            try:
+                if getattr(self, "_save_mode", False):
+                    result = filedialog.asksaveasfilename(
+                        title=self._files_title,
+                        filetypes=self._filetypes,
+                        initialdir=start,
+                        defaultextension=getattr(self, "_save_ext", "") or None,
+                        initialfile=os.path.basename(first) if first else None,
+                        confirmoverwrite=False,
+                    )
+                elif self._files_only or _is_shift_pressed():
+                    paths = filedialog.askopenfilenames(
+                        title=self._files_title, filetypes=self._filetypes, initialdir=start
+                    )
+                    result = ",".join(paths) if paths else ""
+                else:
+                    result = filedialog.askdirectory(title=self._dir_title, initialdir=start)
+            except TclError:
+                result = ""
+            if result:
+                _fm = bool(getattr(self, "_save_mode", False) or self._files_only or _is_shift_pressed())
+                try:
+                    self._remember(result, _fm)
+                except Exception:
+                    pass
+                self._write(result)
+        finally:
+            if (on_end := getattr(self, "_on_end", None)) is not None:
+                with suppress(Exception):
+                    on_end()
 
 
 class BrowseButtonManager:
@@ -383,6 +439,7 @@ class BrowseButtonManager:
         dir_title: str = "",
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,
+        on_end: Callable[[], None] | None = None,
     ) -> None:
         self._sheet = sheet
         self.notify_path_changed = on_path_changed
@@ -405,6 +462,7 @@ class BrowseButtonManager:
             status_hint=status_hint,
             on_shift=on_shift,
             on_click=on_click,
+            on_end=on_end,
         )
         self._editor_place = editor_place or (
             lambda ed: {"in_": ed, "relx": 1.0, "x": 0, "rely": 0.5, "y": 0}

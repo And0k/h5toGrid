@@ -86,20 +86,36 @@ class TestApplyCombineTint:
     """Warning on combine-disabling values; back to default/gray when enabled."""
 
     def test_all_disabled_warns_and_logs(self, tint_log):
-        """Simplified-mode carry-over (db unset, dt_bins [0]) tints all three rows."""
+        """Simplified-mode carry-over (db unset, dt_bins [0]) tints only the bins row.
+
+        With no positive bins the run cannot need the NC paths, so their
+        ``None``-by-context carries no warning — the bins row speaks alone.
+        """
         cs = _sheet({"db": ("",), "avg": ("",), "bins": ("0", "")})
         cs._apply_combine_tint()
 
         calls = _fg_calls(cs)
-        assert calls == {
-            (3, 0): theme.TAG_COLORS["warning"],
-            (4, 0): theme.TAG_COLORS["warning"],
-            (5, 0): theme.TAG_COLORS["warning"],
-            (5, 1): theme.TAG_COLORS["warning"],
-        }, f"all three rows must tint with warning fg, got {calls!r}"
+        warned = {k for k, v in calls.items() if v == theme.TAG_COLORS["warning"]}
+        assert warned == {(5, 0), (5, 1)}, f"only the bins row must warn, got {calls!r}"
         logged = [t for t in tint_log if "Combine disabled" in t]
-        assert any("out.db_path unset" in t and "no positive out.dt_bins" in t for t in logged), (
-            f"every disable reason must reach the log once per tint, got {logged!r}"
+        assert any("no positive out.dt_bins" in t for t in logged), (
+            f"bins reason must reach the log once per tint, got {logged!r}"
+        )
+        assert not any("out.db_path unset" in t or "out.avg_db_path unset" in t for t in logged), (
+            f"context-None paths must not warn, got {logged!r}"
+        )
+
+    def test_needed_but_unset_warns(self, tint_log):
+        """Positive bins with empty paths warn on the path rows (needed but unset)."""
+        cs = _sheet({"db": ("",), "avg": ("",), "bins": ("0", "600")})
+        cs._apply_combine_tint()
+
+        calls = _fg_calls(cs)
+        assert calls[(3, 0)] == theme.TAG_COLORS["warning"], f"db row must warn, got {calls!r}"
+        assert calls[(4, 0)] == theme.TAG_COLORS["warning"], f"avg row must warn, got {calls!r}"
+        logged = [t for t in tint_log if "Combine disabled" in t]
+        assert any("out.db_path unset" in t and "out.avg_db_path unset" in t for t in logged), (
+            f"needed-but-unset paths must reach the log, got {logged!r}"
         )
 
     def test_enabled_rows_repainted_defaults(self):

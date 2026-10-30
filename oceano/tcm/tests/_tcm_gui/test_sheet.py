@@ -1303,9 +1303,21 @@ class TestBrowseInitialDir:
         captured = self._capturing(monkeypatch, str(f))
         assert captured["initialdir"] == str(tmp_path)
 
-    def test_absent_value_falls_back_to_parent(self, monkeypatch):
-        captured = self._capturing(monkeypatch, "B:/no/such/dir")
-        assert captured["initialdir"] == "B:/no/such"
+    def test_absent_value_falls_back_to_existed_ancestor(self, tmp_path, monkeypatch):
+        deep = tmp_path / "a" / "b" / "c"
+        captured = self._capturing(monkeypatch, str(deep))
+        assert captured["initialdir"] == str(tmp_path)
+
+    def test_empty_value_reopens_last_dir(self, tmp_path, monkeypatch):
+        from tcm_gui._browse_button import BrowseOverlay
+
+        captured: dict = {}
+        monkeypatch.setattr("tkinter.filedialog.askdirectory", lambda **kw: captured.update(kw) or "")
+        monkeypatch.setattr("tcm_gui._browse_button._is_shift_pressed", lambda: False)
+        ov = BrowseOverlay(MagicMock(), MagicMock(), lambda: "", dir_title="dir")
+        ov._last_dir = str(tmp_path)
+        ov._browse()
+        assert captured["initialdir"] == str(tmp_path)
 
 
 # ── floated overlay content-aware align (regression) ────────────────────────

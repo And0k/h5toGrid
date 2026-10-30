@@ -159,7 +159,9 @@ class TestGeneratedOutDbDefaults:
     Regression: a full-mode page whose config merely lacked ``out`` paths (not
     an explicit ``null``) rendered them empty and logged ``Combine disabled``,
     because the dict-form config never resolved through ``PathLayout``. An
-    empty-but-not-disabled path must resolve to its generated default.
+    empty-but-not-disabled path must resolve to its generated default — but
+    only when the run can need the file (positive ``dt_bins``, binary output
+    on); with ``dt_bins=[0]`` (or ``use_h5=off``) the default is ``None``.
     """
 
     @staticmethod
@@ -173,11 +175,15 @@ class TestGeneratedOutDbDefaults:
             cfg["out"] = out
         return cfg
 
+    @staticmethod
+    def _cfg_with_bins(tmp_path, bins):
+        return TestGeneratedOutDbDefaults._cfg_with_raw_file(tmp_path, out={"dt_bins": bins})
+
     def test_default_out_db_path_plain_dict(self, tmp_path):
-        """Plain-dict cfg resolves a generated ``*.proc.nc`` default."""
+        """Plain-dict cfg with positive bins resolves a generated ``*.proc.nc`` default."""
         from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
 
-        cfg = self._cfg_with_raw_file(tmp_path, out={})
+        cfg = self._cfg_with_bins(tmp_path, [0, 600])
         assert str(default_out_db_path(cfg)).endswith(".proc.nc"), (
             f"db default must generate, got {default_out_db_path(cfg)!r}"
         )
@@ -185,18 +191,49 @@ class TestGeneratedOutDbDefaults:
             f"avg default must generate, got {default_out_avg_db_path(cfg)!r}"
         )
 
+    def test_no_default_without_positive_bins(self, tmp_path):
+        """``dt_bins=[0]`` needs no combined/avg file — defaults stay empty."""
+        from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
+
+        cfg = self._cfg_with_bins(tmp_path, [0])
+        assert default_out_db_path(cfg) == "", f"bins [0]: db must be empty, got {default_out_db_path(cfg)!r}"
+        assert default_out_avg_db_path(cfg) == "", (
+            f"bins [0]: avg must be empty, got {default_out_avg_db_path(cfg)!r}"
+        )
+
+    def test_no_default_when_use_h5_off(self, tmp_path):
+        """``program.use_h5=off`` disables generated NC defaults."""
+        from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
+
+        cfg = self._cfg_with_bins(tmp_path, [0, 600])
+        cfg["program"] = {"use_h5": "off"}
+        assert default_out_db_path(cfg) == "", (
+            f"use_h5=off: db must be empty, got {default_out_db_path(cfg)!r}"
+        )
+        assert default_out_avg_db_path(cfg) == "", (
+            f"use_h5=off: avg must be empty, got {default_out_avg_db_path(cfg)!r}"
+        )
+
     def test_default_for_cell_returns_generated_db_path(self, tmp_path):
         """Sheet default for ``out.db_path`` is the generated path, not empty."""
         from tcm_gui.cli_cfg import default_out_db_path
 
         cs = TestDefaultForCell._make_sheet()
-        cs._cfg = self._cfg_with_raw_file(tmp_path, out={})
+        cs._cfg = self._cfg_with_bins(tmp_path, [0, 600])
         m = {"path": "out.db_path"}
         assert cs._default_for_cell("iid", m, 0) == default_out_db_path(cs._cfg), (
             "cell default must equal the generated db default"
         )
         assert cs._default_for_cell("iid", m, 0) is not NO_DEFAULT, (
             "generated default must exist when the input path resolves"
+        )
+
+    def test_default_for_cell_no_default_without_positive_bins(self, tmp_path):
+        """Sheet default for ``out.db_path`` is ``NO_DEFAULT`` with ``dt_bins=[0]``."""
+        cs = TestDefaultForCell._make_sheet()
+        cs._cfg = self._cfg_with_bins(tmp_path, [0])
+        assert cs._default_for_cell("iid", {"path": "out.db_path"}, 0) is NO_DEFAULT, (
+            "bins [0] need no combined file — cell default must be NO_DEFAULT"
         )
 
 

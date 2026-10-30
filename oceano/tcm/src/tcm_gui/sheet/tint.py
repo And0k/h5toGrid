@@ -37,11 +37,11 @@ from tkinter import TclError
 from typing import Any, Final
 
 import tcm_gui.theme
-from tcm import _meta_pairs
+from tcm import _meta_pairs, paths as tcm_paths
 
 from .._cell_spec import any2str, iso_secs, parse_float
 from .._i18n import STRINGS as _S, fmt_status
-from ..cli_cfg import NO_DEFAULT, default_for_path, default_out_avg_db_path, default_out_db_path
+from ..cli_cfg import NO_DEFAULT, default_for_path
 from .patch import _base
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -75,6 +75,14 @@ _COMBINE_ROW_WARN: Final[dict[str, Callable[[list[str]], str]]] = {
         else "no positive out.dt_bins (noAvg is per-probe only)"
     ),
 }
+
+# ``out`` paths that share one generated-default source (:func:`tcm.paths.resolve_out_default`).
+_GENERATED_OUT_PATHS: Final = frozenset(f"out.{entity}_path" for entity in tcm_paths.NC_DEFAULT_ENTITIES)
+
+# Path rows whose ``None`` needs no warning when binned output itself is off:
+# with no positive live ``dt_bins`` the run cannot need them, so only the bins
+# row carries the signal (explicit disables with positive bins still warn).
+_CONTEXT_NONE_PATHS: Final = frozenset({"out.db_path", "out.avg_db_path"})
 
 
 class SheetTintMixin:
@@ -228,15 +236,29 @@ class SheetTintMixin:
 
     # ── combine-disabled warning ──────────────────────────────────────
 
+    def _live_has_positive_bins(self) -> bool:
+        """True when the live ``out.dt_bins`` cells hold at least one positive bin."""
+        for iid, m in self._meta.items():
+            if m.get("is_metadata") or _base(str(m.get("path") or "")) != "out.dt_bins":
+                continue
+            return any(
+                (p := parse_float(self._cell_str(iid, j))) is not None and p.is_integer() and p > 0
+                for j in range(self._own_cols(m))
+            )
+        return False
+
     def _combine_detail(self) -> str:
         """Hover detail listing the reasons combining is disabled (``""`` when enabled)."""
         reasons: list[str] = []
+        needs_paths = self._live_has_positive_bins()
         for iid, m in self._meta.items():
             if m.get("is_metadata"):
                 continue
             base = _base(str(m.get("path") or ""))
             if base not in _COMBINE_ROW_WARN:
                 continue
+            if base in _CONTEXT_NONE_PATHS and not needs_paths:
+                continue  # unneeded-by-context None carries no warning; the bins row speaks
             vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
             if reason := _COMBINE_ROW_WARN[base](vals):
                 reasons.append(reason)
@@ -249,14 +271,17 @@ class SheetTintMixin:
         ``out.avg_db_path``, ``out.dt_bins``) gets warning fg when its live
         cells mirror one of the :func:`tcm.processing._combine_probes` skip
         guards — notably a full-mode sheet showing a thin YAML auto-saved in
-        simplified mode (``db_path: ~``, ``dt_bins: [0]``).  An enabled row is
-        restyled back (gray at default, normal fg otherwise); ghost cells
-        keep their own dim fg.  Rows not present → no-op (simplified mode
-        never renders them).  Log the reasons once per call at INFO.
+        simplified mode (``db_path: ~``, ``dt_bins: [0]``).  A ``None`` path
+        the run cannot need (no positive live ``dt_bins``) carries no warning —
+        only the bins row does.  An enabled row is restyled back (gray at
+        default, normal fg otherwise); ghost cells keep their own dim fg.
+        Rows not present → no-op (simplified mode never renders them).  Log
+        the reasons once per call at INFO.
         """
         row_of = self._row_map()
         ph = getattr(self, "_ph", None)
         warn_fg = tcm_gui.theme.TAG_COLORS["warning"]
+        needs_paths = self._live_has_positive_bins()
         reasons: list[str] = []
         for iid, m in self._meta.items():
             if m.get("is_metadata") or (base := _base(str(m.get("path") or ""))) not in _COMBINE_ROW_WARN:
@@ -264,7 +289,9 @@ class SheetTintMixin:
             if (r := row_of.get(iid)) is None:
                 continue
             vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
-            if reason := _COMBINE_ROW_WARN[base](vals):
+            if base in _CONTEXT_NONE_PATHS and not needs_paths:
+                reason = ""  # unneeded-by-context None carries no warning; the bins row speaks
+            elif reason := _COMBINE_ROW_WARN[base](vals):
                 reasons.append(reason)
             for j in range(self._own_cols(m)):
                 if ph is not None and ph.has(r, j):
@@ -290,6 +317,20 @@ class SheetTintMixin:
 
     # ── defaults ──────────────────────────────────────────────────────
 
+    def _default_for_path(self, path: str) -> Any:
+        """Default for a full Hydra *path* — schema table plus generated out NC paths.
+
+        Generated ``out`` paths (``db/avg_db/not_joined_db/raw_db``) have no
+        schema literal: their default is :func:`tcm.paths.resolve_out_default`
+        over the loaded cfg (``NO_DEFAULT`` when the run cannot need the file).
+        Single resolver shared by cell tint and :func:`build_patch`, so a cleared
+        path cell and the gray "at default" state always agree.
+        """
+        if path in _GENERATED_OUT_PATHS:
+            dv = tcm_paths.resolve_out_default(getattr(self, "_cfg", {}) or {}, path[4:-5])
+            return dv if dv else NO_DEFAULT
+        return default_for_path(path)
+
     def _default_for_cell(self, iid: Any, m: dict, col_idx: int) -> Any:
         """Default value for cell at 0-based *col_idx*, or :data:`NO_DEFAULT`.
 
@@ -301,6 +342,10 @@ class SheetTintMixin:
         ``_default_time_ranges`` — so an emptied cell refills on Enter.
         ``None``/empty-list defaults ⇒ every cell defaults to ``""`` — so an
         emptied ``time_ranges_*`` row reads as at-default, not as modified.
+        Generated ``out`` NC paths (``db/avg_db/not_joined_db/raw_db``) ⇒
+        :func:`tcm.paths.resolve_out_default` — ``None`` when the run cannot
+        need the file (no positive ``dt_bins`` / binary output off) ⇒
+        :data:`NO_DEFAULT`.
         ``is_metadata_root`` → the computed ``device_dir/info_devices.yaml`` default
         (``""`` if input path unset — empty cells never tint).
         ``coefs`` node's path cell → ``input.coefs.path`` dataclass default
@@ -326,12 +371,8 @@ class SheetTintMixin:
         path = str(m.get("path") or "")
         if not path:
             return NO_DEFAULT
-        if path == "out.db_path":
-            dv = default_out_db_path(getattr(self, "_cfg", {}) or {})
-            return dv if dv else NO_DEFAULT
-        if path == "out.avg_db_path":
-            dv = default_out_avg_db_path(getattr(self, "_cfg", {}) or {})
-            return dv if dv else NO_DEFAULT
+        if path in _GENERATED_OUT_PATHS:
+            return self._default_for_path(path)
         default = default_for_path(path)
         if default is NO_DEFAULT or isinstance(default, dict):
             return NO_DEFAULT

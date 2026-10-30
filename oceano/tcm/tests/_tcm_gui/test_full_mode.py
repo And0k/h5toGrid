@@ -9,6 +9,7 @@ dict carried, leaking internal keys (``_page_stem``) as rows. Edits to
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -650,3 +651,125 @@ class TestInstantApplyBoxes:
             assert sheet._node_has_error(sheet._calib_iid("input.calib")) is False
         finally:
             sheet.sh.destroy()
+
+
+class TestFillGeneratedOutPaths:
+    """Page-level fill of missing ``out`` NC paths — resolve-only, no hardcoded paths.
+
+    Thin YAMLs carry overrides only; an absent/blank path renders as its
+    generated default (gray) unless explicitly disabled (``null`` in the raw
+    YAML) or unneeded (no positive ``dt_bins`` / binary output off).
+    """
+
+    @staticmethod
+    def _cfg(tmp_path, out):
+        raw = tmp_path / "_raw"
+        raw.mkdir(parents=True, exist_ok=True)
+        src = raw / "i_01.txt"
+        src.touch()
+        return {"input": {"path": str(src)}, "out": dict(out)}
+
+    @staticmethod
+    def _write_yaml(tmp_path, payload) -> Path:
+        from omegaconf import OmegaConf
+
+        p = tmp_path / "run.yaml"
+        OmegaConf.save(OmegaConf.create(payload), p)
+        return p
+
+    def test_positive_bins_fill_all_nc_paths(self, tmp_path):
+        """Positive bins → every missing NC path fills with its generated default."""
+        from tcm_gui.app.pages import _fill_generated_out_paths
+
+        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600]})
+        _fill_generated_out_paths(cfg)
+        assert str(cfg["out"]["db_path"]).endswith(".proc.nc"), f"db not filled: {cfg['out']!r}"
+        assert str(cfg["out"]["avg_db_path"]).endswith(".proc_Avg.nc"), f"avg not filled: {cfg['out']!r}"
+        assert str(cfg["out"]["not_joined_db_path"]).endswith(".proc_noAvg.nc"), (
+            f"noavg not filled: {cfg['out']!r}"
+        )
+        assert str(cfg["out"]["raw_db_path"]).endswith(".raw.nc"), f"raw not filled: {cfg['out']!r}"
+
+    def test_no_positive_bins_fill_nothing(self, tmp_path):
+        """``dt_bins=[0]`` → db/avg stay empty (correctly unneeded), noavg still fills."""
+        from tcm_gui.app.pages import _fill_generated_out_paths
+
+        cfg = self._cfg(tmp_path, {"dt_bins": [0]})
+        _fill_generated_out_paths(cfg)
+        assert cfg["out"].get("db_path") is None, f"db must stay empty: {cfg['out']!r}"
+        assert cfg["out"].get("avg_db_path") is None, f"avg must stay empty: {cfg['out']!r}"
+        assert str(cfg["out"]["not_joined_db_path"]).endswith(".proc_noAvg.nc"), (
+            f"bin 0 still needs noavg: {cfg['out']!r}"
+        )
+
+    def test_explicit_null_never_filled(self, tmp_path):
+        """Keys named in *explicitly_disabled* survive the fill untouched."""
+        from tcm_gui.app.pages import _fill_generated_out_paths
+
+        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600], "db_path": None, "avg_db_path": None})
+        _fill_generated_out_paths(cfg, explicitly_disabled={"db_path", "avg_db_path"})
+        assert cfg["out"]["db_path"] is None, f"explicit disable must survive: {cfg['out']!r}"
+        assert cfg["out"]["avg_db_path"] is None, f"explicit disable must survive: {cfg['out']!r}"
+
+    def test_existing_value_kept(self, tmp_path):
+        """A configured path is never overwritten by generation."""
+        from tcm_gui.app.pages import _fill_generated_out_paths
+
+        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600], "db_path": "custom.proc.nc"})
+        _fill_generated_out_paths(cfg)
+        assert cfg["out"]["db_path"] == "custom.proc.nc", f"custom value lost: {cfg['out']!r}"
+
+    def test_raw_yaml_out_empty_reports_nothing_disabled(self, tmp_path):
+        """Thin ``out: {}`` YAML has no explicit nulls → nothing is disabled."""
+        from tcm_gui.app.pages import _explicit_out_path_disables
+
+        yp = self._write_yaml(tmp_path, {"out": {}})
+        assert _explicit_out_path_disables(yp) == set(), "empty out must disable nothing"
+
+    def test_raw_yaml_null_keys_reported_disabled(self, tmp_path):
+        """``out: {db_path: null}`` YAML → that key is reported as user-disabled."""
+        from tcm_gui.app.pages import _explicit_out_path_disables
+
+        yp = self._write_yaml(tmp_path, {"out": {"db_path": None, "avg_db_path": None}})
+        assert _explicit_out_path_disables(yp) == {"db_path", "avg_db_path"}, (
+            f"explicit nulls not detected: {_explicit_out_path_disables(yp)!r}"
+        )
+
+    def test_missing_yaml_reports_nothing_disabled(self, tmp_path):
+        """No YAML (placeholder page) → nothing disabled."""
+        from tcm_gui.app.pages import _explicit_out_path_disables
+
+        assert _explicit_out_path_disables(None) == set(), "None path must disable nothing"
+        assert _explicit_out_path_disables(tmp_path / "absent.yaml") == set(), (
+            "missing file must disable nothing"
+        )
+
+    def test_full_cfg_schema_none_filled_when_yaml_thin(self, tmp_path):
+        """Regression: merged full cfg carries ``db_path: None`` but the thin YAML
+        does not — the fill must still produce the generated path.
+
+        Reproduces the reported empty ``out.db_path``: the scan merges the schema
+        over ``out: {}`` so the cell receives schema-default ``None``; only the
+        raw YAML tells it apart from a user disable.
+        """
+        from tcm_gui.app.pages import _explicit_out_path_disables, _fill_generated_out_paths
+        from tcm_gui.cli_cfg import ensure_full_cfg
+
+        cfg = self._cfg(tmp_path, {})
+        ensure_full_cfg(cfg)  # simulate the merged full config (db_path=None present)
+        yp = self._write_yaml(tmp_path, {"out": {}})
+        _fill_generated_out_paths(cfg, explicitly_disabled=_explicit_out_path_disables(yp))
+        assert str(cfg["out"]["db_path"]).endswith(".proc.nc"), (
+            f"schema-default None masked the fill: {cfg['out']!r}"
+        )
+
+    def test_full_cfg_explicit_null_stays_disabled(self, tmp_path):
+        """Merged full cfg + raw YAML ``db_path: null`` → stays disabled."""
+        from tcm_gui.app.pages import _explicit_out_path_disables, _fill_generated_out_paths
+        from tcm_gui.cli_cfg import ensure_full_cfg
+
+        cfg = self._cfg(tmp_path, {})
+        ensure_full_cfg(cfg)
+        yp = self._write_yaml(tmp_path, {"out": {"db_path": None}})
+        _fill_generated_out_paths(cfg, explicitly_disabled=_explicit_out_path_disables(yp))
+        assert cfg["out"]["db_path"] is None, f"explicit null must stay disabled: {cfg['out']!r}"

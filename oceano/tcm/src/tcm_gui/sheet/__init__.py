@@ -262,8 +262,6 @@ class ConfigSheet(
             self._return_enum = return_enum
             self._metadata = metadata  # raw 11-array for metadata node (None → fallback)
             self._sync_status = sync_status  # {status, meta_tr, existing_tr} for time_ranges
-            self._out_db_path_disabled = bool(cfg.get("_out_db_path_disabled"))
-            self._out_avg_db_path_disabled = bool(cfg.get("_out_avg_db_path_disabled"))
             page_stem = cfg.get("_page_stem") or cfg.get("input", {}).get("_page_stem") or ""
             if page_stem:
                 self._page_stem = str(page_stem)
@@ -440,6 +438,7 @@ class ConfigSheet(
             getattr(self, "_return_enum", None),
             sections,
             loaded_cfg=self._cfg,
+            default_for=self._default_for_path,
         )
 
     def is_path_valid(self) -> bool:

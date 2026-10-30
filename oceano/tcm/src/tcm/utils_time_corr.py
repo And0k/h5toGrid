@@ -527,7 +527,7 @@ def _remove_outliers_combined(
             "bilateral spikes: {} at {}",
             n_spikes,
             [
-                datetime.fromtimestamp(int(t) / NS_F).strftime("%Y-%m-%dT%H:%M:%S")
+                datetime.fromtimestamp(int(t) / NS_F, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
                 for t in t_ns[~b_bilateral][:10]
             ],
         )
@@ -536,7 +536,7 @@ def _remove_outliers_combined(
             "HWM backward: {} pts [{} … {}]",
             n_back,
             *[
-                datetime.fromtimestamp(int(t) / NS_F).strftime("%Y-%m-%dT%H:%M:%S")
+                datetime.fromtimestamp(int(t) / NS_F, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
                 for t in t_ns[~b_hwm][[0, -1]]
             ],
         )

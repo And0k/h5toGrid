@@ -41,7 +41,8 @@ def resolve_configs(data_pattern: str) -> dict[str, dict[str, Any]]:
     YAML configs and returns a 4-tuple
     ``(processed_pcids, failed_pcids, last_cfg, collected)`` where
     ``collected = [(stem, yaml_path, DictConfig), ...]``.  No data is loaded
-    or processed; no YAML read-back is needed.
+    or processed; no YAML read-back is needed.  Non-scan runs append a 5th
+    element ``{old_stem: normal_yaml_path}`` with calibration rebinds.
 
     Parameters
     ----------

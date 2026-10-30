@@ -278,6 +278,54 @@ class TestStatusFreeze:
             pf.destroy()
 
 
+class TestBrowseEndReleasesFreeze:
+    """Browse click freezes status for the dialog; closing it must release the freeze.
+
+    Regression: browse click routes through ``_hide_progress_widgets`` (status
+    freeze), but the browse dialog has no ``on_end_edit`` counterpart.  A
+    cancelled dialog (Esc) therefore left ``_status_hovering`` set and blocked
+    every later hover/Ctrl status update until an unrelated click.
+    """
+
+    def test_browse_cancel_releases_status_freeze(self, monkeypatch):
+        from tcm_gui import _browse_button as _bb
+        from tcm_gui.app import App
+
+        ns = _build_status_ns(_mod._root)
+        ns._full_mode = True  # skip the Ctrl probe — mode is irrelevant to the freeze
+        ns._hide_progress_widgets = App._hide_progress_widgets.__get__(ns)
+        ns._unfreeze_status = App._unfreeze_status.__get__(ns)
+        ns._hide_stage_progress = App._hide_stage_progress.__get__(ns)
+
+        class _W:
+            grid_info = lambda self: {"row": 1}
+            grid_remove = lambda self: None
+            configure = lambda self, **_: None
+
+        ns._prog_stage = ns._prog_stage_text = ns._overall_lbl = _W()
+        ns._stage_hovering = False
+        monkeypatch.setattr(_bb, "_is_shift_pressed", lambda: False)
+        monkeypatch.setattr(_bb.filedialog, "askdirectory", lambda **_kw: "")
+
+        ov = _bb.BrowseOverlay(
+            _mod._root,
+            lambda _t: None,
+            lambda: "",
+            dir_title="d",
+            on_click=ns._hide_progress_widgets,
+            on_end=ns._unfreeze_status,
+        )
+        try:
+            ov._browse()  # click freezes; Esc/cancel ends the dialog
+        finally:
+            ov.hide()
+
+        assert ns._status_hovering is False, "browse cancel left the status frozen"
+        ns._apply_status("HOVER", raw=True)
+        _pump_status(ns)
+        assert ns._labels and ns._labels[-1] == "HOVER"
+
+
 def _build_app_minimal(root):
     """Build a minimal App-like object with the _build layout + poll methods.
 

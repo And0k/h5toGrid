@@ -4,13 +4,13 @@ Saves, loads, and validates per-file YAML configs in ``cfg_proc/run/``.
 """
 
 import copy
+import dataclasses
 import io
 import os
-import time
 import tempfile
+import time
 from collections.abc import Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime
-from itertools import chain
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any
 
@@ -51,6 +51,19 @@ def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: st
 def has_run_yamls(dir_run: Path) -> bool:
     """Return True when ``cfg_proc/run/`` contains at least one YAML."""
     return dir_run.is_dir() and any(dir_run.glob("*.yaml"))
+
+
+def _set_binary_time_ranges(cfg1: MutableMapping[str, Any], path: Path, table: str, pcid: str) -> None:
+    """Set ``input.time_ranges`` from the shared binary edge reader when available."""
+    try:
+        from meta_finder.binary_processor import extract_time_range_from_binary_table as _edges
+
+        if edges := _edges(path, table):
+            start, end, _, _ = edges
+            if ranges := extracted_time_ranges(start, end, pcid, Path(path).name):
+                cfg1["input"]["time_ranges"] = ranges
+    except Exception:
+        lf.debug("Binary time-edge read failed for %s:%s", path, table, exc_info=True)
 
 
 try:
@@ -249,13 +262,164 @@ def load_run_cfg(
         except Exception:
             pcid = format.pcid_key(path.stem)[0]
         cfg_in["coefs"] = get_coefs_from_cfg(cfg_in, pcid)
+
+    # ruamel round-trip resolves unquoted timestamps to datetime; keep the GUI
+    # and CLI contract (ISO strings) for windows and calibration dates.
+    def _iso(value: Any) -> Any:
+        return value.isoformat() if isinstance(value, datetime) else value
+
+    if tr_in := cfg_in.get("time_ranges"):
+        cfg_in["time_ranges"] = [_iso(value) for value in tr_in]
+    if isinstance(coefs := cfg_in.get("coefs"), Mapping):
+        coefs = dict(coefs)
+        if isinstance(coefs.get("date"), datetime):
+            coefs["date"] = coefs["date"].isoformat()
+        if isinstance(coefs.get("dates"), Mapping):
+            coefs["dates"] = {key: _iso(value) for key, value in coefs["dates"].items()}
+        cfg_in["coefs"] = coefs
     merged["input"] = cfg_in
+    for issue in validate_run_cfg(merged, path):
+        lf.warning("{}: {}", path.name, issue)
     return merged
+
+
+def validate_run_cfg(data: Mapping[str, Any], path: Path) -> list[str]:
+    """Lightweight run-YAML validation issues (WARNING-level, never raises).
+
+    Checks the top-level mapping shape, ``input.path``, ``input.time_ranges``
+    pair sanity, and unknown top-level schema keys.  Hand-edited manual fields
+    are preserved by writes; this is a diagnostic, not a schema rejection.
+    """
+    issues: list[str] = []
+    if not isinstance(data, Mapping):
+        return [f"{path.name}: top-level YAML must be a mapping"]
+    cfg_in = data.get("input")
+    if not isinstance(cfg_in, Mapping):
+        issues.append("input must be a mapping")
+    elif not cfg_in.get("path"):
+        issues.append("input.path is missing or empty")
+    if isinstance(cfg_in, Mapping) and (tr := cfg_in.get("time_ranges")) is not None:
+        if not isinstance(tr, (list, tuple)):
+            issues.append("input.time_ranges must be a list")
+        else:
+            try:
+                _valid, dropped = drop_inverted_pairs(list(tr))
+                if dropped:
+                    issues.append(f"inverted input.time_ranges pairs {dropped}")
+            except Exception:
+                issues.append("input.time_ranges is not a parseable list of date pairs")
+    allowed_top = {fld.name for fld in dataclasses.fields(schema.Config)} | {
+        "defaults",
+        "hydra",
+        "proc",
+        "metadata",
+    }
+    unknown = sorted(str(key) for key in data if str(key) not in allowed_top and not str(key).startswith("_"))
+    if unknown:
+        issues.append(f"unknown top-level keys (preserved): {unknown}")
+    return issues
+
+
+def input_path_exists(p_str: str) -> bool:
+    """Whether a stored ``input.path`` resolves to an existing source file.
+
+    Archive composites are valid when the archive file itself exists; all other
+    paths use the filesystem directly.
+    """
+    path = Path(p_str)
+    try:
+        from tcm.search import is_archive_composite, split_archive_path
+
+        if is_archive_composite(path):
+            sp = split_archive_path(path)
+            return bool(sp is not None and sp[0].is_file())
+    except Exception:
+        pass
+    try:
+        return path.expanduser().is_file()
+    except Exception:
+        return False
+
+
+def calib_is_active(cfg: Any) -> bool:
+    """True when ``input.calib`` carries any one-shot calibration trigger."""
+    inp = cfg.get("input") if hasattr(cfg, "get") else None
+    calib = (inp or {}).get("calib") if hasattr(inp, "get") else None
+    if not calib:
+        return False
+    if any(calib.get(key) for key in ("g0xyz", "time_ranges_zeroing", "time_ranges_azimuth", "coordinates")):
+        return True
+    try:
+        return float(calib.get("azimuth_add") or 0) != 0.0
+    except (TypeError, ValueError):
+        return bool(calib.get("azimuth_add"))
+
+
+def find_normal_cfgs(
+    dir_cfgs: Path,
+    src_path: Path,
+    ident_stem: str,
+    exclude: Path | None = None,
+) -> list[Path]:
+    """Non-calibration YAMLs of *ident_stem*'s identity pointing at *src_path*.
+
+    :param exclude: the calibration YAML itself when it still has a normal name.
+    """
+    identity = format.pcid_key(ident_stem)
+    target = Path(str(src_path)).as_posix()
+    ry = _ry(write=False)
+    found: list[Path] = []
+    for yaml_file in dir_cfgs.glob("*.yaml"):
+        if exclude is not None and yaml_file == exclude:
+            continue
+        if any(ch.isspace() for ch in yaml_file.stem) or format.is_calibration_stem(yaml_file.stem):
+            continue
+        if format.pcid_key(yaml_file.stem) != identity:
+            continue
+        try:
+            with yaml_file.open(encoding="utf-8") as fp:
+                stored = ((ry.load(fp) or {}).get("input", {}) or {}).get("path")
+        except Exception:
+            continue
+        if stored and Path(str(stored)).as_posix() == target:
+            found.append(yaml_file)
+    return sorted(found)
+
+
+def retire_calib_file(calib_path: Path) -> Path:
+    """Rename a calibration config to ``…-calib`` without overwriting.
+
+    The ``-calib`` comment keeps the identity (``pcid_key`` ignores the prefix
+    before ``@``) while making the file explicit-only for discovery.  A name
+    collision gets an ordinal prefix before ``@`` so the comment stays ``calib``.
+    """
+    calib_path = Path(calib_path)
+    if format.is_calibration_stem(calib_path.stem):
+        return calib_path
+
+    def _target(n: int | None = None) -> Path:
+        if n is None:
+            return calib_path.with_stem(f"{calib_path.stem}-calib")
+        prefix, sep, rest = calib_path.stem.rpartition("@")
+        stem = f"{prefix}_{n}@{rest}-calib" if sep else f"{n}@{calib_path.stem}-calib"
+        return calib_path.with_stem(stem)
+
+    target = _target()
+    for n in range(1, 1000):
+        if not target.exists():
+            break
+        target = _target(n)
+    if target.exists():
+        raise FileExistsError(f"No free calibration name for {calib_path.name}")
+    calib_path.rename(target)
+    lf.info("Retired calibration config {} -> {}", calib_path.name, target.name)
+    return target
 
 
 def get_existed_cfgs(
     dir_cfgs: Path,
     glob: str = "*.yaml",
+    include_temporary: bool = False,
 ) -> dict[str, list[str]]:
     """Resolve config mapping ``{pcid: [stem, …]}`` from *dir_cfgs*.
 
@@ -265,10 +429,12 @@ def get_existed_cfgs(
     Whitespace-named stems (GUI timestamped backups ``… - backup…``) are
     excluded — user copies only: not counted as existing, never processed,
     never deleted (io_formats.md#config-file-matching); a lone backup does
-    not suppress regeneration.
+    not suppress regeneration.  Retired calibration configs (``…-calib``) are
+    explicit-only: excluded unless *include_temporary* is True.
 
     :param dir_cfgs: directory containing YAML config files (``cfg_proc/run/``).
     :param glob: glob pattern for YAML files.
+    :param include_temporary: include ``-calib`` configs (explicit selection only).
     :returns: ``{pcid: [stem_sorted, …]}``.
     """
     result: dict[str, list[str]] = {}
@@ -276,6 +442,8 @@ def get_existed_cfgs(
         stem = f.stem
         if any(ch.isspace() for ch in stem):
             continue  # user backup — invisible to matching (io_formats.md#config-file-matching)
+        if not include_temporary and format.is_calibration_stem(stem):
+            continue  # retired calibration config — explicit-only
         # Derive pcid from stem via probe_from_name (strips @ prefix and -comment suffix)
         identity = format.probe_from_name(format.stem_to_pcid(stem).lower())
         if identity:
@@ -369,6 +537,8 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
             kept_stems: list[str] = []
             broader_stems: dict[str, list[str]] = {}
             for stem in stems:
+                if format.is_calibration_stem(stem):
+                    continue  # retired calibration configs are explicit-only
                 cfg_path = (dir_cfgs / stem).with_suffix(".yaml")
                 try:
                     cfg_cur = ry.load(cfg_path)
@@ -459,17 +629,25 @@ def _discover_tables(path: Path, table_pattern: str) -> list[str]:
 
     re_pattern = re.compile(_glob_to_regex(table_pattern))
     suffix = path.suffix.lower()
-    if suffix in _constants.EXT_HDF5:
-        if not _constants.TABLES_AVAILABLE:
-            raise ImportError("pytables (tables) required to read HDF5 files — install or use NC/CSV input")
-        import pandas as pd
+    if suffix in _constants.EXT_BINARY:
+        try:
+            from meta_finder.binary_processor import list_root_groups as _lrg
+        except ImportError:
+            _lrg = None
+        if _lrg is not None:
+            groups = _lrg(path)
+        elif suffix in _constants.EXT_HDF5:
+            if not _constants.TABLES_AVAILABLE:
+                raise ImportError(
+                    "pytables (tables) required to read HDF5 files — install or use NC/CSV input"
+                )
+            import pandas as pd
 
-        with pd.HDFStore(str(path), mode="r") as s:
-            return [k.lstrip("/") for k in s.keys() if re_pattern.fullmatch(k.lstrip("/"))]
-    if suffix in _constants.EXT_NC:
-        policy.io().require_nc("reading NC4 groups")
-        with _constants._h5py.File(path, "r") as f:
-            return [k for k in f.keys() if re_pattern.fullmatch(k)]
+            with pd.HDFStore(str(path), mode="r") as s:
+                groups = [k.lstrip("/") for k in s.keys()]
+        else:
+            groups = []
+        return [k for k in groups if re_pattern.fullmatch(k)]
     return []
 
 
@@ -568,21 +746,21 @@ def gen_metadata(
     if Path(cfg["input"]["path"]).suffix.lower() in _constants.EXT_HDF5 | _constants.EXT_NC:
         cfg_in_common["corr_time_mode"] = cfg["input"].get("corr_time_mode", True)
         table_patterns = cfg["input"].get("tables", ["incl*"])
-        discovered: list[str] = [
-            *chain.from_iterable(
-                _discover_tables(path, pattern)
-                for path in map(Path, input_paths)
-                for pattern in table_patterns
-            )
+        discovered: list[tuple[Path, str]] = [
+            (path, table)
+            for path in map(Path, input_paths)
+            for pattern in table_patterns
+            for table in _discover_tables(path, pattern)
         ]
         if not discovered:
             raise FileNotFoundError(f"No table groups matching {table_patterns} in {input_paths}")
-        lf.info("Discovered {} table groups: {}", len(discovered), discovered)
-        for tbl in discovered:
+        lf.info("Discovered {} table groups: {}", len(discovered), [table for _, table in discovered])
+        for path, tbl in discovered:
             try:
                 pcid = format.to_pcid_from_name(tbl)
                 cfg1 = prep_cfg_for_probe(pcid, cfg_in_for_probes, cfg_in_common, cfg)
                 cfg1["input"]["tables"] = [tbl]
+                _set_binary_time_ranges(cfg1, path, tbl, pcid)
                 cfg1["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
                 for del_field in [
                     "tables",
@@ -595,6 +773,7 @@ def gen_metadata(
                     cfg1["out"].pop(del_field, None)
                 cfg1["input"].pop("dt_min_binning_proc", None)
                 cfg1["input"].pop("b_insert_separator", None)
+                cfg1["input"].pop("corr_time_mode", None)
                 cfg1["input"].pop("cfgFile", None)
                 yield cfg1, (False, pcid, None)
             except Exception:
@@ -719,6 +898,7 @@ def gen_metadata(
                                 pcid_h5, cfg_in_for_probes, cfg_in_common, cfg, path_csv=path_h5
                             )
                             cfg1_h5["input"]["tables"] = [tbl]
+                            _set_binary_time_ranges(cfg1_h5, path_h5, tbl, pcid_h5)
                             cfg1_h5["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
                             for del_field in [
                                 "tables",
@@ -982,7 +1162,11 @@ def save_config_to_yaml(
     (``input.path``, ``input.tables``, ``out.table``) stay generated and
     ``input.calib``/``program.return_`` are never inherited.  Two or more valid
     same-identity configs are an ambiguity: generated values are kept and a
-    warning names every template.  **Stale configs are never deleted**:
+    warning names every template.  Valid binary-sourced configs with undated
+    stems (``@pcid.yaml``, from before binary time edges) are renamed in place
+    to ``{yymmdd_hhmm}@pcid.yaml`` from their stored ``input.time_ranges[0]`` —
+    identity-preserving, byte-identical, no backup.  **Stale configs are never
+    deleted**:
     a regenerated config overwrites only a file of exactly the same name
     (``open(mode="w")``); stale YAMLs (``input.path`` missing) of other names
     stay on disk and are ignored for processing with a warning (orphan check
@@ -1007,22 +1191,7 @@ def save_config_to_yaml(
     # different dates each get a YAML tab.  Archive composites are valid when
     # the archive file itself exists.
     def _is_valid_input_path(p_str: str) -> bool:
-        p = Path(p_str)
-        try:
-            from tcm.search import is_archive_composite, split_archive_path
-
-            if is_archive_composite(p):
-                sp = split_archive_path(p)
-                if sp is None:
-                    return False
-                archive_path, _rel = sp
-                return archive_path.is_file()
-            return p.expanduser().is_file()
-        except Exception:
-            try:
-                return p.expanduser().is_file()
-            except Exception:
-                return False
+        return input_path_exists(p_str)
 
     # Identities that already have a non-stale config.  Generation is suppressed
     # for every identity present here regardless of source path: an existing
@@ -1030,6 +1199,7 @@ def save_config_to_yaml(
     # its own comment in the data filename.  Whitespace stems and calibration
     # (-calib) stems are invisible to discovery.
     valid_idents: set[tuple[str, str]] = set()
+    _undated: list[tuple[Path, str]] = []
     if dir_cfg_proc.is_dir():
         for yaml_file in dir_cfg_proc.glob("*.yaml"):
             if any(ch.isspace() for ch in yaml_file.stem):
@@ -1038,9 +1208,18 @@ def save_config_to_yaml(
                 continue  # -calib configs are explicit-only
             try:
                 with yaml_file.open(encoding="utf-8") as fp:
-                    cfg_path = ((ry.load(fp) or {}).get("input", {}) or {}).get("path")
+                    _inp = (ry.load(fp) or {}).get("input", {}) or {}
+                cfg_path = _inp.get("path")
                 if cfg_path and _is_valid_input_path(str(cfg_path)):
                     valid_idents.add(format.pcid_key(yaml_file.stem))
+                    _tr = _inp.get("time_ranges") or []
+                    if (
+                        yaml_file.stem.startswith("@")
+                        and Path(str(cfg_path)).suffix.lower() in _constants.EXT_BINARY
+                        and len(_tr) >= 2
+                        and _tr[0]
+                    ):
+                        _undated.append((yaml_file, _tr[0]))
             except Exception:
                 continue
 
@@ -1063,7 +1242,26 @@ def save_config_to_yaml(
 
     def _date_of(edges: list) -> str:
         """``yymmdd_hhmm`` date prefix from a window's first edge."""
-        return datetime.fromisoformat(t0).strftime("%y%m%d_%H%M") if edges and (t0 := edges[0]) else ""
+        if not edges or not (edge := edges[0]):
+            return ""
+        dt = edge if isinstance(edge, datetime) else datetime.fromisoformat(str(edge))
+        return dt.strftime("%y%m%d_%H%M")
+
+    # One-time migration: valid binary-sourced configs generated before binary
+    # time edges existed carry undated stems (``@pcid.yaml``) while their
+    # content already has ``time_ranges`` (metadata sync).  Stamp the date
+    # prefix from the stored first edge: identity-preserving (``pcid_key``
+    # ignores everything before ``@``), a pure rename with no content rewrite
+    # and no backup.  Skipped when the dated name already exists.
+    for _yf, _first in _undated:
+        try:
+            _dated_name = f"{_date_of([_first])}@{_yf.stem[1:]}.yaml" if _first else ""
+            _target = dir_cfg_proc / _dated_name if _dated_name else None
+            if _target is not None and not _target.exists():
+                _yf.rename(_target)
+                lf.info("Renamed {} -> {} (date prefix from stored time_ranges)", _yf.name, _target.name)
+        except Exception:
+            lf.debug("Config rename failed for {}", _yf.name, exc_info=True)
 
     # Collect candidates once, skipping diagnostics outputs and grouping by
     # identity: one best source per probe yields the only config.  A second
@@ -1146,26 +1344,13 @@ def find_stale_cfgs(
     ry = _ry(write=False)
 
     def _path_exists(p_str: str) -> bool:
-        p = Path(p_str)
-        try:
-            from tcm.search import is_archive_composite, split_archive_path
-
-            if is_archive_composite(p):
-                sp = split_archive_path(p)
-                if sp is None:
-                    return False
-                archive_path, _rel = sp
-                return archive_path.is_file()
-            return p.expanduser().is_file()
-        except Exception:
-            try:
-                return p.expanduser().is_file()
-            except Exception:
-                return False
+        return input_path_exists(p_str)
 
     stale: dict[str, list[str]] = {}
     for pcid, stems in cfgs_existed.items():
         for stem in stems:
+            if format.is_calibration_stem(stem):
+                continue  # explicit-only retired config
             yaml_path = dir_cfgs / f"{stem}.yaml"
             if not yaml_path.is_file():
                 stale.setdefault(pcid, []).append(stem)
@@ -1173,8 +1358,13 @@ def find_stale_cfgs(
             try:
                 with yaml_path.open(encoding="utf-8") as fp:
                     cfg_yaml = ry.load(fp)
-                cfg_path = (cfg_yaml or {}).get("input", {}).get("path")
-                if cfg_path and not _path_exists(str(cfg_path)):
+                cfg_in = (cfg_yaml or {}).get("input") if isinstance(cfg_yaml, Mapping) else None
+                cfg_path = cfg_in.get("path") if isinstance(cfg_in, Mapping) else None
+                if not cfg_path:
+                    lf.warning("Config {} for {}: missing input.path — treated as stale", stem, pcid)
+                    stale.setdefault(pcid, []).append(stem)
+                    continue
+                if not _path_exists(str(cfg_path)):
                     if _raw_nc_has_source(Path(str(cfg_path).split(".zip/")[0].split(".7z/")[0]), pcid):
                         lf.debug("Config {} for {}: text absent but raw NC has log entry", stem, pcid)
                         continue

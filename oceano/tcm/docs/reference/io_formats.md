@@ -8,8 +8,10 @@ Implementation: [`_xr/io.py`](../../src/tcm/_xr/io.py) (`load_raw`),
 ## Input formats
 
 `load_raw()` is the single entry point for all input. Format is auto-detected
-from `input.path` suffix. Extension sets: `EXT_NC = {".nc"}`, `EXT_HDF5 = {".h5"}`
-in [`_constants.py`](../../src/tcm/_constants.py).
+from `input.path` suffix. Extension sets are sourced from the shared data-layout
+constants (see [`_constants.py`](../../src/tcm/_constants.py) and
+[Binary extensions and TCM DB suffixes](../../../../shared/data_layout/docs/layout.md#binary-extensions-and-tcm-db-suffixes)).
+
 
 | Extension | Backend | Coefs source | Notes |
 |-----------|---------|-------------|-------|
@@ -20,6 +22,11 @@ in [`_constants.py`](../../src/tcm/_constants.py).
 Both NC and HDF5 extract coefficients from `/{tbl}/coef/` within the same file.
 All downstream processing is format-agnostic — `load_raw()` returns
 `(ds_raw, coefs_from_file)` regardless of source.
+
+For metadata-discovery binary layouts (root groups, time datasets, and TCM
+categories), see
+[Binary Functionality (HDF5/MAT/NC)](../../../meta_finder/docs/project_developer_guide/binary_functionality.md);
+this page does not duplicate that layout.
 
 ### CSV/TXT
 
@@ -162,18 +169,23 @@ Everything else is **ignored with a WARNING and never deleted**:
 | Case | Example | Detection | Handling |
 |---|---|---|---|
 | whitespace in YAML stem | `@i_p05 - Copy.yaml` | any whitespace in the stem | excluded from discovery (`get_existed_cfgs`) — user backup: not counted, never processed, never deleted; a lone backup does not suppress regeneration |
-| stem identity ≠ `input.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?") |
-| stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing) | not deleted; excluded from processing, orphan WARNING |
+| retired calibration config | `@i_p05-calib.yaml` | `format.is_calibration_stem()` (`pcid_key` comment normalized to `calib`) | excluded by default (`include_temporary=False`); processed only when the user selects that YAML explicitly |
+| stem identity ≠ `input.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?"); binary inputs compare against the pinned table name instead of the multi-probe file stem |
+| stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing, or no usable `input.path`) | not deleted; excluded from processing, orphan WARNING |
 
 Stale configs are **never deleted**: a regenerated config overwrites only a
 file of exactly the same name (`open(mode="w")`); stale / copy / mismatched
 YAMLs of other names stay on disk — removal is the user's decision.
 Regeneration dedup is canonical-identity keyed
-([`save_config_to_yaml()`](../../src/tcm/config_yaml.py)): an existing valid
-config of the **same** `(pcid, comment)` identity suppresses rewriting, an
-existing config of a different identity pointing at the same file does not —
-the correctly-named config is written alongside and the mismatched one falls
-under the rules above.
+([`save_config_to_yaml()`](../../src/tcm/config_yaml.py)): **any** valid config
+of the same `(pcid, comment)` identity suppresses generation, regardless of its
+source path. A genuinely different file of one probe must carry its own comment
+in the data filename to be kept as a second source. When several discovered
+sources share one identity and no config exists yet, the best source wins —
+NC over H5 over text, then the shortest breadth path — and the losers are
+skipped with a WARNING. Sources under a `diagnostics/` directory are outputs
+and never receive configs. Multi-probe H5/NC files generate one
+`date@probe-comment.yaml` per table.
 
 | Canonical pcid | Raw table | `yaml_export/` coef file |
 |--------|-----------|--------------------------|
@@ -200,11 +212,28 @@ builds the three-tier chain, driven by
 are gated on `H5_AVAILABLE` — when h5py is not installed the h5 candidate is
 silently skipped.
 
-### YAML float format
+### YAML float format and write policy
 
-All floats in run YAMLs (`cfg_proc/run/*.yaml`) are written with **8 significant digits** (`:.8g`), regardless of source precision. This applies to coefficients, calibration parameters, and threshold values — unifying output from both hand-written configs (typically 6 digits) and numpy float64 arrays loaded from HDF5 (17 digits).
+Run YAMLs are read and written with ruamel **round-trip** mode
+(`typ="rt"`): comments, quoting, key order and untouched scalar text survive
+every read-modify-write. There is no significant-digit rounding. Newly computed
+values use the full float64 round-trip representation; values already present on
+disk keep their exact source text.
 
-Implementation: [`config_yaml._ry()`](../../src/tcm/config_yaml.py) registers a custom `float` representer on the ruamel.yaml serializer used by every YAML write path (`save_config_to_yaml`, `update_coefs_in_run_yaml`, `sync_yamls_devmeta_and_hydra`).
+Writes go through one layer
+([`config_yaml._write_run_yaml()`](../../src/tcm/config_yaml.py)):
+
+1. serialize first, then compare with the current file text;
+2. equal text → DEBUG no-op, no write and no backup;
+3. otherwise back up the pre-write text (latest `… - backup…` is reused only
+   when it already equals that text; distinct pre-write states get distinct
+   microsecond-stamped backups) and replace the file atomically via a
+   same-directory temp file.
+
+Generated configs are written with recursively **sorted keys**; existing files
+keep their order. Default-valued coefficients, empty `dates`, `None` `date` and
+an all-zero `P_t` matrix are omitted, together with date markers of dropped
+coefficients. A `RESET` patch value deletes the key.
 
 ### Coefficient NC storage
 

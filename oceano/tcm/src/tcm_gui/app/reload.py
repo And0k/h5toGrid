@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
-import copy
-from utils import log_init
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
-import omegaconf
+from utils import log_init
 
 from tcm import config_yaml, format, schema
 from tcm_gui import cli_cfg
+from tcm_gui._i18n import STRINGS as _S
+from tcm_gui._i18n import fmt_status
+from tcm_gui.const import set_widget_meta
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -35,28 +38,54 @@ def meta_for_stem(stem: str, device_meta: dict | None) -> list | None:
     return None
 
 
-def compose_reload_cfg(prev_cfg: dict, disk: dict) -> dict:
-    """Compose a post-Run sheet config from scan-time state and updated YAML.
+def _rebind_tabs(app: Any, rebinds: Mapping[str, str] | None) -> None:
+    """Move processed tabs from a retired calibration stem to the normal YAML.
 
-    Deep-merge *disk* over *prev_cfg* (disk lists/scalars win, mirroring
-    ``OmegaConf.merge`` semantics used for run composition). When the on-disk
-    YAML no longer contains ``input.calib``, remove it from the merged config:
-    a successful pipeline write consumes those one-shot triggers.
+    All keyed maps are updated together (``_yaml_paths``, pages, frames, rail,
+    muted set, current selection) so no orphan widgets are left behind.  A
+    missing normal YAML keeps the old tab state with a warning.
     """
-    merged = copy.deepcopy(prev_cfg)
-    config_yaml._deep_merge(merged, copy.deepcopy(disk))
-    disk_input = disk.get("input") if isinstance(disk, dict) else None
-    if not (isinstance(disk_input, dict) and "calib" in disk_input) and isinstance(merged.get("input"), dict):
-        merged["input"].pop("calib", None)
-    return merged
+    for old, new_path_str in (rebinds or {}).items():
+        if old not in app._tab_of:
+            continue
+        new_path = Path(new_path_str)
+        if not new_path.is_file():
+            _lf.warning("Rebound normal YAML missing for {}: {}", old, new_path)
+            continue
+        app._yaml_paths.pop(old, None)
+        app._yaml_paths[new_path.stem] = new_path
+        new = new_path.stem
+        if new == old:
+            continue
+        frame = app._tab_of.pop(old, None)
+        sheet = app._pages.pop(old, None)
+        if frame is None or sheet is None:
+            continue
+        app._tab_of[new] = frame
+        app._pages[new] = sheet
+        if old in app._disabled_tabs:
+            app._disabled_tabs.discard(old)
+            app._disabled_tabs.add(new)
+        if getattr(app, "_current", None) == old:
+            app._current = new
+        with suppress(Exception):
+            app._rail.rename_tab(old, new)
+        sheet._page_stem = new
+        if isinstance(getattr(sheet, "_cfg", None), dict):
+            sheet._cfg["_page_stem"] = new
+        with suppress(Exception):
+            set_widget_meta(frame, status=fmt_status(_S["tab.status"], path=new_path))
+        _lf.info("Tab rebound {} -> {}", old, new)
 
 
 def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -> bool:
-    """Reload one processed tab from its updated run YAML.
+    """Reload one processed tab from the whole on-disk YAML.
 
-    Rebuild only tabs whose probe completed successfully and that have no
-    unsaved config/metadata edits. Post-run sync status is unknown, so reload
-    intentionally omits ``sync_status``; the next scan refreshes it.
+    Only tabs whose probe completed successfully and that have no unsaved
+    edits are rebuilt; the sheet then shows exactly the disk document plus
+    resolved defaults/coefs, so keys deleted on disk disappear.  Post-run sync
+    status is unknown, so reload intentionally omits ``sync_status``; the next
+    scan refreshes it.
     """
     try:
         if not (yp := app._yaml_paths.get(stem)) or not yp.is_file():
@@ -73,15 +102,13 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
         if sheet.is_dirty or is_metadata_dirty:
             _lf.info("Skipping post-run reload for tab {} with unsaved edits", stem)
             return False
-        if not isinstance(prev_cfg := getattr(sheet, "_cfg", None), dict):
-            return False
-        disk = omegaconf.OmegaConf.to_container(omegaconf.OmegaConf.load(yp), resolve=True)
-        merged = compose_reload_cfg(prev_cfg, disk)
+        disk = config_yaml.load_run_cfg(yp)
+        disk["_page_stem"] = stem
         if getattr(app, "_full_mode", False):
-            cli_cfg.ensure_full_cfg(merged)
+            cli_cfg.ensure_full_cfg(disk)
         device_meta, _, metadata_path = app._load_device_meta()
         sheet.load(
-            merged,
+            disk,
             full=getattr(app, "_full_mode", False),
             config_root=schema.Config,
             return_enum=schema.Return,
@@ -94,7 +121,10 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
         return False
 
 
-def reload_tabs_after_run(app: Any, processed: Iterable[str]) -> int:
-    """Reload every eligible processed tab; return the number of reloads."""
+def reload_tabs_after_run(
+    app: Any, processed: Iterable[str], rebinds: Mapping[str, str] | None = None
+) -> int:
+    """Apply calibration rebinds, then reload every eligible processed tab."""
+    _rebind_tabs(app, rebinds)
     processed_pcids = set(processed or [])
     return sum(reload_tab_after_run(app, stem, sheet, processed_pcids) for stem, sheet in app._pages.items())

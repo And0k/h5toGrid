@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Callable, Mapping
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,12 @@ except ImportError:
 lf = log_init.LoggingStyleAdapter(__name__)
 
 # Extensions that carry their own coefs (no text-file config discovery).
-_EXT_BINARY = _constants.EXT_NC | _constants.EXT_HDF5
+_EXT_BINARY = _constants.EXT_BINARY
+
+# Calibration-retirement rebinds ``{old_stem: normal_yaml_path}`` for the current
+# run() call.  ``run_processing`` can be invoked directly, so the default is None
+# and nothing is recorded outside a pipeline run.
+_CALIB_REBINDS: ContextVar[dict[str, str] | None] = ContextVar("tcm_calib_rebinds", default=None)
 
 
 # ── Upper-bar stage ticks (one tick per stage boundary) ─────────────────
@@ -389,7 +395,9 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     Per-probe YAMLs use ``@package _global_`` and are merged on top.
 
     :returns: ``(processed_pcids, failed_pcids, last_cfg, collected)`` after
-    processing, or ``None`` for binary inputs. Where:
+    processing, or ``None`` for binary inputs.  Non-scan runs append a 5th
+    element ``{old_stem: normal_yaml_path}`` with calibration rebinds; scan
+    tuples keep their existing 4/5/6 shapes (``collected``, sync, bursts).  Where:
     ``collected`` is  ``[(stem, yaml_path_str, result), ...]`` — populated only when
     ``program.return_ == Return.CFG_FROM_ARGS`` (early exit before data load);
     ``result`` is the **full** per-probe config (all fields, not just non-defaults) — unlike YAMLs on disk
@@ -448,7 +456,9 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             f" — pass a single _raw path: {', '.join(map(str, _anchors))}"
         )
     lf.info("Processing anchor={} for trigger={}", _anchors[0], path_in)
-    cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors)
+    # Explicit ``…yaml`` selection may target a retired ``-calib`` config.
+    include_temporary = yaml_path is not None
+    cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
 
     # Scan progress — update progress_stage so the GUI overlay shows activity.
     _rt = progress_bridge.get_runtime()
@@ -487,7 +497,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             lf.info("Config generation: {}", reason)
             config_yaml.save_config_to_yaml(cfg, [path_in])
             # Refresh after generation (single anchor — picks up newly written run dir).
-            cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors)
+            cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
         # Sync time_ranges for the single anchor.
         sync_result = config_yaml.sync_yamls_devmeta_and_hydra(dir_raw.parent, dir_cfgs, cfgs_existed)
         # Stash for GUI scan path (CFG_FROM_ARGS) — picked up after process_loading_yaml.
@@ -553,33 +563,80 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         cfgs_to_run = {k: v for k, v in cfgs_to_run.items() if v}
         lf.debug("yaml_path filter '{}' → {} probes", yaml_path, len(cfgs_to_run))
 
-    # ── Filter: input.path pattern ↔ stored YAML input.path ─────────────
-    # A concrete file / glob narrows YAMLs whose stored input.path filename
-    # matches; uses ruamel YAML directly — lightweight read, avoids
-    # OmegaConf.load's full resolution overhead.  Skipped when yaml_path
-    # already filtered by stem (``.yaml`` suffix).
-    if not path_in.is_dir() and not yaml_path:
-        _ip_re = re.compile(_ptr(path_in.name), re.IGNORECASE)
+    # ── Scope/filter: entered path ↔ stored YAML input.path ─────────────
+    # Uses ruamel YAML directly — lightweight read, avoids OmegaConf.load's
+    # full resolution overhead.  Skipped when yaml_path already filtered
+    # by stem (``.yaml`` suffix).
+    if not yaml_path:
+        from tcm.search import is_archive_composite as _is_comp
+        from tcm.search import split_archive_path as _split_comp
+
+        def _fs_base(ip: str) -> Path:
+            p = Path(ip)
+            if _is_comp(p) and (sp := _split_comp(p)) is not None:
+                return sp[0]
+            return p
+
+        def _under(ip: str, scope: Path) -> bool:
+            try:
+                b = _fs_base(ip)
+                b = b if b.is_absolute() else dir_raw / b
+                return b.resolve().is_relative_to(scope)
+            except (ValueError, OSError):
+                return False
+
         _ry = config_yaml._ry(write=False)
-        filtered = {}
-        for pcid, stems in cfgs_to_run.items():
-            matched = []
-            for s in stems:
-                with contextlib.suppress(Exception):
-                    y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
-                    ip = (y or {}).get("input", {}).get("path", "")
-                    if ip and _ip_re.fullmatch(Path(ip).name):
-                        matched.append(s)
-            if matched:
-                filtered[pcid] = matched
-        if filtered != cfgs_to_run:
-            lf.debug(
-                "input.path filter '{}' → {} probes (was {})",
-                path_in.name,
-                len(filtered),
-                len(cfgs_to_run),
-            )
+        if path_in.is_dir():
+            # Directory trigger: keep only YAMLs whose data lives under it —
+            # orphans from sibling subfolders (e.g. h5-old) stay out.
+            try:
+                _scope = path_in.resolve()
+            except OSError:
+                _scope = path_in.absolute()
+            filtered = {}
+            for pcid, stems in cfgs_to_run.items():
+                matched = []
+                for s in stems:
+                    with contextlib.suppress(Exception):
+                        y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
+                        if (ip := (y or {}).get("input", {}).get("path", "")) and _under(ip, _scope):
+                            matched.append(s)
+                if matched:
+                    filtered[pcid] = matched
+            if filtered != cfgs_to_run:
+                lf.debug("input.path scope '{}' → {} (was {})", path_in, len(filtered), len(cfgs_to_run))
             cfgs_to_run = filtered
+        else:
+            # Concrete file / glob: filename regex + parent-dir containment.
+            _ip_re = re.compile(_ptr(path_in.name), re.IGNORECASE)
+            try:
+                _pat_parent = path_in.parent.resolve()
+                _pat_ok = _pat_parent.is_dir()
+            except OSError:
+                _pat_ok = False
+            filtered = {}
+            for pcid, stems in cfgs_to_run.items():
+                matched = []
+                for s in stems:
+                    with contextlib.suppress(Exception):
+                        y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
+                        ip = (y or {}).get("input", {}).get("path", "")
+                        if (
+                            ip
+                            and _ip_re.fullmatch(Path(ip).name)
+                            and (not _pat_ok or _under(ip, _pat_parent))
+                        ):
+                            matched.append(s)
+                if matched:
+                    filtered[pcid] = matched
+            if filtered != cfgs_to_run:
+                lf.debug(
+                    "input.path filter '{}' → {} probes (was {})",
+                    path_in.name,
+                    len(filtered),
+                    len(cfgs_to_run),
+                )
+                cfgs_to_run = filtered
 
     # Persist missing burst metadata BEFORE data compute so a cancelled or
     # failed run still saves autofilled deployment params (burst_dt/bursts_t)
@@ -603,13 +660,21 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     n_cfgs_total = sum(len(s) for s in cfgs_to_run.values())
     if _rt:
         _rt.progress_stage.set(0, max(n_cfgs_total, 1), "stage.composing")
-    processed_pcids, failed_pcids, last_cfg, collected = cli.process_loading_yaml(
-        run_processing,
-        base_cfg=cfg,
-        dir_cfgs=dir_cfgs,
-        cfgs=cfgs_to_run,
-        n_cfgs_existed=len(cfgs_existed),
-    )
+    _rebinds: dict[str, str] = {}
+    _token = _CALIB_REBINDS.set(_rebinds)
+    try:
+        processed_pcids, failed_pcids, last_cfg, collected = cli.process_loading_yaml(
+            run_processing,
+            base_cfg=cfg,
+            dir_cfgs=dir_cfgs,
+            cfgs=cfgs_to_run,
+            n_cfgs_existed=len(cfgs_existed),
+            explicit_stems=(
+                {stem for stems in cfgs_to_run.values() for stem in stems} if yaml_path else None
+            ),
+        )
+    finally:
+        _CALIB_REBINDS.reset(_token)
     if _rt:
         _rt.progress_overall.set(1, 1, ScanStage.DONE)
     if OmegaConf.select(cfg, "program.return_") == schema.Return.CFG_FROM_ARGS:
@@ -706,7 +771,76 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             lf.exception("vsz stub generation failed")
     lf.info("Done — {}", " | ".join(parts) if parts else "nothing processed")
     stage_ctx.clear()
-    return processed_pcids, failed_pcids, last_cfg, collected
+    # Non-scan runs append the calibration rebind map as the 5th element; the
+    # scan path above keeps its sync/bursts shapes for GUI tab-fill.
+    return processed_pcids, failed_pcids, last_cfg, collected, _rebinds
+
+
+def _retire_calibration(
+    cfg: Mapping[str, Any],
+    calib_yaml: Path,
+    src_path: Path,
+    coefs: Mapping[str, Any],
+    dates: Mapping[str, Any],
+    changed: Mapping[str, Any],
+    changed_dates: Mapping[str, Any],
+    date: str | None,
+) -> Path | None:
+    """Persist calibrated coefs to the normal YAML, then retire the calib config.
+
+    Returns the normal YAML path on success, ``None`` when the normal write
+    failed (the calibration config and its ``input.calib`` are kept for retry).
+    """
+    calib_yaml = Path(calib_yaml)
+    dir_cfgs = calib_yaml.parent
+    created = not config_yaml.find_normal_cfgs(dir_cfgs, src_path, calib_yaml.stem, exclude=calib_yaml)
+    retired = calib_yaml
+    try:
+        if created:
+            # Move the trigger-carrying config aside so generation sees no
+            # normal identity, then rebuild the normal config from data edges.
+            retired = config_yaml.retire_calib_file(calib_yaml)
+            gen_cfg = dict(cfg)
+            gen_cfg["input"] = dict(gen_cfg.get("input") or {})
+            gen_cfg["input"].pop("calib", None)  # normal config must stay trigger-free
+            config_yaml.save_config_to_yaml(gen_cfg, [src_path])
+        normal = config_yaml.find_normal_cfgs(dir_cfgs, src_path, calib_yaml.stem, exclude=retired)
+        if not normal:
+            raise FileNotFoundError(f"No normal config for {src_path}")
+        # A freshly generated normal config needs the full coef set; an existing
+        # one only the calibration changes.
+        payload, date_payload = (coefs, dates) if created else (changed, changed_dates)
+        for normal_path in normal:
+            config_yaml.update_coefs_in_run_yaml(
+                normal_path,
+                dict(payload),
+                dates=date_payload,
+                date=date,
+                consume_calib=False,
+            )
+        # One-shot triggers are consumed only after the normal config is safely written.
+        if not created:
+            retired = config_yaml.retire_calib_file(calib_yaml)
+        config_yaml.update_coefs_in_run_yaml(retired, {}, consume_calib=True)
+        lf.info(
+            "Calibration config {} retired as {}; coefs written to {}",
+            calib_yaml.name,
+            retired.name,
+            ", ".join(path.name for path in normal),
+        )
+        return normal[0]
+    except Exception:
+        lf.warning(
+            "Calibration retirement failed for {} — keeping input.calib for retry",
+            calib_yaml.name,
+            exc_info=True,
+        )
+        # Restore the original name only when no normal config was created.
+        if retired != calib_yaml and not config_yaml.find_normal_cfgs(dir_cfgs, src_path, calib_yaml.stem):
+            with contextlib.suppress(OSError):
+                if retired.exists() and not calib_yaml.exists():
+                    retired.rename(calib_yaml)
+        return None
 
 
 # ---------------------------------------------------------------------------
@@ -857,6 +991,9 @@ def run_processing(cfg: DictConfig):
     lf.debug("Preparing coefs for {}...", pcid)
 
     calib = cfg_in.get("calib") or {}  # kwargs mirror ConfigInCalib_InclProc fields
+    # One-shot triggers are consumed by the retirement step, not by the plain
+    # coef writes below (a failed normal-YAML write must keep them for retry).
+    calib_active = config_yaml.calib_is_active(cfg)
     coefs_merged, coef_zeroing_matrix, dates, msg = xr_coefs.prepare_coefs(
         coefs,
         ds_raw,
@@ -925,6 +1062,7 @@ def run_processing(cfg: DictConfig):
                 changed_payload,
                 dates=changed_dates,
                 date=coefs_merged.get("date"),
+                consume_calib=not calib_active,
             )
             yaml_written = True
         elif changed_coefs:
@@ -953,6 +1091,7 @@ def run_processing(cfg: DictConfig):
             changed_payload,
             dates=changed_dates,
             date=coefs_merged.get("date"),
+            consume_calib=not calib_active,
         )
         yaml_written = True
     elif changed_coefs:
@@ -968,7 +1107,23 @@ def run_processing(cfg: DictConfig):
             changed_payload,
             dates=changed_dates,
             date=coefs_merged.get("date"),
+            consume_calib=not calib_active,
         )
+
+    # ── Calibration retirement: normal YAML first, then one-shot triggers ──
+    if calib_active and yaml_path:
+        _normal = _retire_calibration(
+            cfg,
+            Path(yaml_path),
+            src_path,
+            coefs_merged,
+            dates,
+            changed_payload,
+            changed_dates,
+            coefs_merged.get("date"),
+        )
+        if _normal is not None and (bus := _CALIB_REBINDS.get()) is not None:
+            bus[Path(yaml_path).stem] = str(_normal)
 
     # ── Phase 4: Save raw data (skip for NC sources — data already there,
     #   or when loaded from *.raw.nc fast-path — covers time_ranges already)

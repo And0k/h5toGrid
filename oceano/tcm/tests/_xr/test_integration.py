@@ -468,18 +468,20 @@ class TestCoefPersistence:
 
         run_processing(env.cfg)
 
-        # Verify Rz written to YAML
+        # Calibration retires the trigger config and writes the normal one.
         from ruamel.yaml import YAML
 
+        normal_path = run_dir / "@i01.yaml"
+        calib_path = run_dir / "@i_01-calib.yaml"
         ry = YAML(typ="safe", pure=True)
-        with yaml_path.open(encoding="utf-8") as f:
+        with normal_path.open(encoding="utf-8") as f:
             data = ry.load(f)
         coefs = data["input"]["coefs"]
         assert "Rz" in coefs, f"Rz missing from YAML coefs after noh5 zeroing. Keys: {list(coefs)}"
         Rz = np.array(coefs["Rz"])
         assert Rz.shape == (3, 3)
         assert not np.allclose(Rz, np.eye(3)), f"Rz still identity in YAML after noh5 zeroing: {Rz}"
-        test_description = "Pipeline YAML write stamps coefs and consumes one-shot calib"
+        test_description = "Pipeline YAML write stamps coefs and retires one-shot calib"
         assert "T" in coefs["dates"]["Rz"], (
             f"{test_description}: changed Rz was not timestamped, got {coefs.get('dates')!r}"
         )
@@ -489,18 +491,24 @@ class TestCoefPersistence:
         assert "calib" not in data["input"], (
             f"{test_description}: one-shot calib was not consumed, got {data['input'].get('calib')!r}"
         )
+        assert calib_path.is_file(), f"{test_description}: calibration config was not retired"
+        with calib_path.open(encoding="utf-8") as f:
+            assert "calib" not in (ry.load(f) or {}).get("input", {}), (
+                f"{test_description}: retired config still carries triggers"
+            )
 
-        # A rerun with consumed triggers must not touch the stamped YAML.
-        first_text = yaml_path.read_text(encoding="utf-8")
-        first_backups = sorted(run_dir.glob("@i_01 - backup*.yaml"))
+        # A rerun with consumed triggers must not touch the normal YAML.
+        first_text = normal_path.read_text(encoding="utf-8")
+        first_backups = sorted(run_dir.glob("@i01 - backup*.yaml"))
         cfg_t["input"]["calib"] = {}
         cfg_t["program"]["return_"] = Return.SAVED_COEFS
+        cfg_t["_yaml_path"] = normal_path
         mocker.patch.object(_processing, "get_coefs_from_cfg", return_value=dict(coefs))
         run_processing(env.cfg)
 
-        assert yaml_path.read_text(encoding="utf-8") == first_text, (
-            f"{test_description}: rerun rewrote stamped YAML without coef changes"
+        assert normal_path.read_text(encoding="utf-8") == first_text, (
+            f"{test_description}: rerun rewrote normal YAML without coef changes"
         )
-        assert sorted(run_dir.glob("@i_01 - backup*.yaml")) == first_backups, (
+        assert sorted(run_dir.glob("@i01 - backup*.yaml")) == first_backups, (
             f"{test_description}: rerun created a backup without coef changes"
         )

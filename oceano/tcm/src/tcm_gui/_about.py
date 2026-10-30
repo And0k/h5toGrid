@@ -80,10 +80,12 @@ _EXCLUDE_DIRS = {"todo", "done"}
 # resizes the height to it (avoids a big map→refit jump; width stays fixed).
 _W, _H = 560, 720
 
-# Vertical padding px of the packed children (see _build) — the fixed chrome
-# part of the window height, with NO spare (spare would feed back into the
-# _refit size and accumulate on every reflow).
-_PADS = (16, 4, 4, 12)
+# Vertical padding px (see _build): header-top (inside the header row), head
+# bottom, meta bottom, tree top.  The sibling gaps exclude the first item —
+# it is already part of _head's requested height when the text is taller than
+# the logo.
+_PADS = (16, 2, 2, 4)
+_GAPS = sum(_PADS[1:])
 
 # Px reserved before a row's text: disclosure indicator + icon, plus one
 # indent level more for children (folder → leaf).  Wrap-width budget.
@@ -416,14 +418,16 @@ class AboutDialog(tk.Toplevel):
         with pack; wrap="word": long text wraps instead of overflowing.
         """
         self._head = tk.Frame(self, background=bg)
-        self._head.pack(fill="x", padx=16, pady=(16, 2))
+        # Right/top padding removed so the logo can sit flush to those edges;
+        # the header keeps its own top margin below.
+        self._head.pack(fill="x", padx=(16, 0), pady=(0, 2))
         self._logo = None  # kept for tests; absent → text full-width
         if _LOGO_FILE.is_file():
             self._logo_img = tk.PhotoImage(file=_LOGO_FILE)
             self._logo = tk.Label(
                 self._head, image=self._logo_img, background=bg, highlightthickness=0, borderwidth=0
             )
-            self._logo.pack(side="right", anchor="n", padx=(12, 0))
+            self._logo.pack(side="right", anchor="n", padx=(12, 0), pady=0)
         self._header = MarkdownLabel(
             self._head,
             font=self._ui.font(size_diff=1),
@@ -434,7 +438,7 @@ class AboutDialog(tk.Toplevel):
             wrap="word",
             on_link=open_md_link,
         )
-        self._header.pack(fill="both", expand=True)
+        self._header.pack(fill="both", expand=True, pady=(16, 0))
         # Title + description text centered inside the shrunken widget
         self._header.tag_configure("heading", justify="center")
         self._header.tag_configure("normal", justify="center")
@@ -487,7 +491,7 @@ class AboutDialog(tk.Toplevel):
             self, orient="vertical", command=self._docs_view.yview, style="App.Vertical.TScrollbar"
         )
         self._docs_view.configure(yscrollcommand=self._on_tree_yview)
-        self._docs_view.pack(fill="both", padx=16, pady=(4, 12))
+        self._docs_view.pack(fill="both", padx=0, pady=(4, 0))
         # No button row: Escape (bound in __init__) closes the dialog
 
     def _show_overview(self) -> None:
@@ -573,7 +577,7 @@ class AboutDialog(tk.Toplevel):
         tree.update()
         h1 = tree.winfo_height()
         row_px = px2 - h1 or h1  # squeezed fallback: 1-row height, borders incl.
-        self._populate(tree.winfo_width())  # re-wrap titles to the real width
+        self._populate(max(tree.winfo_width() - 14, 1))  # reserve room for the overlay vbar
         lines = sum(1 + len(tree.get_children(f)) for f in tree.get_children(""))
         docs_px = h1 + max(lines - 1, 0) * row_px
 
@@ -602,6 +606,25 @@ class AboutDialog(tk.Toplevel):
         self._fit_label_height(self._meta_lbl, bottom=bottom)
         if self._vbar_shown:  # header growth may have shifted geometry
             self._place_vbar()
+
+        # Exact client height = packed requests + sibling gaps (header-top pad
+        # is already inside _head).  The estimate above can leave a spare band
+        # after the labels are un-squeezed; shrink to the real content bottom.
+        self.update_idletasks()
+        fitted_h = min(
+            self._head.winfo_reqheight() + self._meta_lbl.winfo_reqheight() + tree.winfo_reqheight() + _GAPS,
+            bottom - top - t - b,
+        )
+        x, yy = self._pos()
+        y = top + max(bottom - top - fitted_h - t - b, 0) // 2
+        if abs(fitted_h - self.winfo_height()) > 2 or abs(y - yy) > 2:
+            self.geometry(f"{self.winfo_width()}x{fitted_h}+{x}+{y}")
+            self.update()
+        # wm maxsize is CLIENT area: pin it to the content height so dragging
+        # cannot create a bottom margin, while shrinking (to minsize) is free.
+        self.maxsize(0, fitted_h)
+        min_h = min(self._head.winfo_reqheight() + self._meta_lbl.winfo_reqheight() + px2 + _GAPS, fitted_h)
+        self.minsize(440, min_h)
 
     def _pos(self) -> tuple[int, int]:
         """Current frame ``(x, y)`` per ``wm_geometry()`` — the same coordinate
@@ -763,8 +786,10 @@ class AboutDialog(tk.Toplevel):
     def _place_vbar(self) -> None:
         """Overlay the vbar in the tree's right pad strip — tree box stays put."""
         t = self._docs_view
+        # No right padding strip anymore (tree is flush to the window edge) —
+        # overlay the bar inside the tree's right edge instead.
         self._docs_vbar.place(
-            x=t.winfo_x() + t.winfo_width() + 2, y=t.winfo_y(), height=t.winfo_height(), width=14
+            x=t.winfo_x() + max(t.winfo_width() - 14, 0), y=t.winfo_y(), height=t.winfo_height(), width=14
         )
 
     def _populate(self, width: int = 0) -> None:

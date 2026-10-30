@@ -103,9 +103,14 @@ Layering and formulas: [Updating coefficients via zeroing](configuration.md#upda
 ### Coefficient persistence
 
 `input.calib` triggers are **one-shot**: after changed coefficients are successfully
-persisted, the block is **consumed** (dropped from the run YAML); only `input.coefs`
+written to the normal config, the block is **consumed**, and the config that carried
+the triggers is retired as `…-calib.yaml`. Only the normal config's `input.coefs`
 persist. Changed entries are stamped into `input.coefs.dates`; `input.coefs.date`
-becomes the latest calibration timestamp.
+becomes the latest calibration timestamp. If the normal-YAML write fails, the
+calibration config and its triggers stay for retry and data processing continues.
+
+`-calib` configs are explicit-only: a normal Scan ignores them. To hide a config,
+rename it with a `-calib` comment; rename it back to restore it.
 
 | Source | h5py | Updated coefs → |
 |--------|:---:|-----------------|
@@ -127,6 +132,8 @@ the same `prepare_coefs` result in memory; the YAML syncs on Run —
 (`None`/`False`), or `"delete_inversions"`. Fields and behavior:
 [Config Tuning §Time correction modes](../reference/config_tuning.md#time-correction-modes).
 
+[`input.dt_from_utc`](../reference/config_reference.md#input-dt-from-utc). — Use to offset from UTC in seconds or use `date_to_from` to derive it from a known moment
+
 ## `overwrite_db` mode
 
 `None` (extend only), `"splice"` (reprocess inside `time_ranges`), `"trim"` (delete
@@ -146,10 +153,15 @@ outside, no reprocess), `"export"` (TSV only). Decision matrix:
   a combine failure is logged (`Combine failed`) but never hides the `Done —` summary.
 - In the GUI, the sheet rows `out.db_path` / `out.avg_db_path` / `out.dt_bins`
   tint with the warning color while their values disable combined output (e.g.
-  a full-mode sheet showing a YAML auto-saved in simplified mode) and the
-  reason is logged: `Combine disabled — …`. A merely absent path is not a
-  disable: full mode pre-fills it with the generated default (`*.proc.nc` /
-  `*.proc_Avg.nc`); only an explicit `null` (user-deleted) keeps the warning.
+  a full-mode sheet with positive bins but disabled paths) and the reason is
+  logged: `Combine disabled — …`. A merely absent path is not a disable: full
+  mode pre-fills it with the generated default (`*.proc.nc` / `*.proc_Avg.nc`)
+  whenever the run can need the file (positive `dt_bins`, binary output on).
+  `dt_bins=[0]` needs no combined/avg file, so those rows stay empty by design
+  and only the bins row warns; an explicit `null` with needed files keeps the
+  warning. Clearing an `out.*_path` cell writes that `null` (disable), while a
+  cell left at its generated default is not persisted — run YAMLs stay
+  overrides-only.
 
 ## See also
 

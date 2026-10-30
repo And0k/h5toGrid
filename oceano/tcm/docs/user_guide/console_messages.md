@@ -69,6 +69,10 @@ At INFO level:
 | `Ignoring N config(s) (whitespace in name): ...` | **Warning**: YAML name contains whitespace (user backup); kept on disk, not processed. Backups are normally excluded from discovery already — a lone backup triggers config regeneration instead of an empty run |
 | `Skipping N config(s) — YAML stem ≠ input.path (manual copy?): ...` | **Warning**: config stem identity ≠ its `input.path` (renamed/manual copy); kept on disk, not processed |
 | `Orphan configs (input.path points to not existing file): ... — ignored!` | **Warning**: stale config — source file missing; kept on disk, not processed (configs are never auto-deleted) |
+| `N source(s) share identity ... and are skipped (...)` | **Warning**: several discovered files map to one probe; the best source (NC > H5 > text, then shortest path) is configured. Add a comment to a data filename to keep another source |
+| `Calibration config <old> retired as <new>; coefs written to <normal>` | **Info**: one-shot `input.calib` was applied, coefficients were written to the normal config, and the trigger config became explicit-only `-calib` |
+| `Calibration retirement failed for ... — keeping input.calib for retry` | **Warning**: normal-YAML write failed; data processing continues and the calibration config/triggers stay for the next run |
+| `Backup created: <stem> - backup<timestamp>.yaml` | **Info**: distinct pre-write state backed up. A no-op write logs `No change in <file> — write skipped` at DEBUG instead |
 
 ## Time correction messages
 

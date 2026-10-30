@@ -92,7 +92,7 @@ def _load_coefs_from_yaml(yaml_path: Path) -> dict[str, Any] | None:
     return _xr_coefs.split_kvabs_threshold(coefs_dict)
 
 
-def _resolve_coef_date(coefs_dict: dict[str, Any], coef_grp) -> None:
+def _resolve_coef_date(coefs_dict: dict[str, Any], coef_grp, binary_path=None, tbl=None) -> None:
     """Resolve ``coefs_dict["date"]`` from HDF5 coef group.
 
     Legacy ``.h5`` files store the date in three different on-disk formats:
@@ -100,8 +100,18 @@ def _resolve_coef_date(coefs_dict: dict[str, Any], coef_grp) -> None:
     - **Scalar bytes/str dataset** (``np.bytes_`` — ``b'2023-08-12T16:21:30'``)
     - **Float64 array** (legacy μs-since-epoch, e.g. ``incl_p01``)
 
-    NC files only use the group attribute (handled by :func:`load_coefs_from_nc`).
+    When *binary_path*/*tbl* are known, the shared binary date reader parses the
+    on-disk date first; TCM's timestamp-maximum merge below is unchanged. NC
+    files only use the group attribute (handled by :func:`load_coefs_from_nc`).
     """
+    if "date" not in coefs_dict and binary_path is not None and tbl is not None:
+        try:
+            from meta_finder.binary_processor import extract_coef_date_from_binary as _binary_date
+
+            if binary_date := _binary_date(binary_path, tbl):
+                coefs_dict["date"] = binary_date
+        except Exception:
+            lf.debug("Shared binary coef-date read failed for %s:%s", binary_path, tbl, exc_info=True)
     if "date" in coef_grp.attrs:
         coefs_dict["date"] = str(coef_grp.attrs["date"])
     elif "date" in coefs_dict:
@@ -181,7 +191,7 @@ def load_coefs(store, tbl: str):
 
         # Date resolution — HDF5 files have richer on-disk variants than NC:
         # group attr, scalar bytes dataset, numeric array (legacy μs-since-epoch)
-        _resolve_coef_date(coefs_dict, coef_grp)
+        _resolve_coef_date(coefs_dict, coef_grp, binary_path=h5_path, tbl=tbl)
 
     return _xr_coefs.split_kvabs_threshold(coefs_dict)
 

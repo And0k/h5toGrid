@@ -42,13 +42,15 @@ combine (:data:`nc_engine` is the single engine for all NC I/O; the ``netCDF4``
 package is never used — it would drag the netCDF-C stack: netcdf.dll →
 libxml2/libcurl → ICU ≈ 39 MB into frozen builds)."""
 
-# Supported extensions grouped by backend — single source of truth, mirrors
-# ``meta_finder.config.extensions_text|extensions_hdf5|extensions_archive`` so
-# discovery, table enumeration and binary dispatch see the same sets.
-EXT_CSV = {".txt", ".csv", ".tsv"}
-EXT_HDF5 = {".h5", ".hdf5", ".mat"}
-EXT_NC = {".nc"}
-ARCHIVE_EXTS = {".zip", ".7z"}
+# Supported extensions grouped by backend, sourced from the shared data_layout
+# sets so discovery, table enumeration and binary dispatch see the same sets.
+from data_layout import constants as dlc
+
+EXT_CSV = set(dlc.text_exts)
+EXT_HDF5 = set(dlc.hdf5_exts)
+EXT_NC = set(dlc.nc_exts)
+EXT_BINARY = EXT_HDF5 | EXT_NC
+ARCHIVE_EXTS = set(dlc.archive_exts)
 """Archive extensions — zip + 7z, mirrors ``meta_finder.config.extensions_archive``."""
 
 # Available extensions given current installation — HDF5/NC require h5py
@@ -63,8 +65,6 @@ EXT_DATA_AVAILABLE = EXT_CSV | EXT_HDF5_AVAILABLE | EXT_NC_AVAILABLE
 # ---------------------------------------------------------------------------
 
 # Canonical name for the directory that anchors all relative processing paths.
-from data_layout import constants as dlc
-
 RAW_DIR_NAME: str = dlc.raw_dir
 
 # Per-config output subtree of the anchor: ``cfg_proc/run`` (configs),

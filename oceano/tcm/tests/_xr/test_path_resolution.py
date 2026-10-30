@@ -185,3 +185,81 @@ class TestFromCfgPlainDict:
             "dict/omegaconf avg_db mismatch: "
             f"{via_dict.resolve('avg_db')!r} != {via_omegaconf.resolve('avg_db')!r}"
         )
+
+
+def _out_cfg(src: Path, out: dict) -> dict:
+    """Minimal plain-dict ``{input, out}`` cfg for :func:`resolve_out_default`."""
+    return {"input": {"path": str(src)}, "out": dict(out)}
+
+
+class TestResolveOutDefault:
+    """Conditional generated defaults — only files the run can need resolve.
+
+    Mirrors the :func:`tcm.processing._combine_probes` skip guards: ``db`` /
+    ``avg_db`` need a positive ``dt_bins`` entry, ``not_joined_db`` needs bin
+    0, every entity needs binary output enabled; explicit values (including an
+    explicit ``None`` disable) always win.
+    """
+
+    @pytest.mark.parametrize(
+        ("entity", "suffix", "test_description"),
+        [
+            pytest.param("db", ".proc.nc", "combined target", id="db"),
+            pytest.param("avg_db", ".proc_Avg.nc", "binned per-probe file", id="avg-db"),
+            pytest.param("not_joined_db", ".proc_noAvg.nc", "bin-0 per-probe file", id="not-joined-db"),
+            pytest.param("raw_db", ".raw.nc", "raw cache", id="raw-db"),
+        ],
+    )
+    def test_all_entities_resolve_with_positive_bins(self, tmp_path, entity, suffix, test_description):
+        """Every NC entity resolves with positive bins — {test_description}."""
+        from tcm.paths import resolve_out_default
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
+        resolved = resolve_out_default(_out_cfg(f, {"dt_bins": [0, 600]}), entity)
+        assert resolved is not None and resolved.endswith(suffix), (
+            f"{test_description}: expected *{suffix}, got {resolved!r}"
+        )
+
+    @pytest.mark.parametrize(
+        ("bins", "entity", "test_description"),
+        [
+            pytest.param([0], "db", "no positive bins → no combined file", id="db-no-bins"),
+            pytest.param([0], "avg_db", "no positive bins → no avg file", id="avg-no-bins"),
+            pytest.param([600], "not_joined_db", "no bin 0 → no noAvg file", id="noavg-no-bin0"),
+        ],
+    )
+    def test_none_when_bins_missing(self, tmp_path, bins, entity, test_description):
+        """Unneeded files resolve to ``None`` — {test_description}."""
+        from tcm.paths import resolve_out_default
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
+        assert resolve_out_default(_out_cfg(f, {"dt_bins": bins}), entity) is None, (
+            f"{test_description}: expected None"
+        )
+
+    def test_none_when_use_h5_off(self, tmp_path):
+        """``program.use_h5=off`` resolves every NC entity to ``None``."""
+        from tcm.paths import resolve_out_default
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
+        cfg = _out_cfg(f, {"dt_bins": [0, 600]})
+        cfg["program"] = {"use_h5": "off"}
+        assert resolve_out_default(cfg, "db") is None, "use_h5=off: db must be None"
+        assert resolve_out_default(cfg, "avg_db") is None, "use_h5=off: avg_db must be None"
+
+    def test_explicit_value_wins(self, tmp_path):
+        """A configured value (even a custom one) is returned as-is."""
+        from tcm.paths import resolve_out_default
+
+        f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
+        assert resolve_out_default(_out_cfg(f, {"dt_bins": [0, 600], "db_path": "custom.nc"}), "db") == (
+            "custom.nc"
+        ), "explicit db_path must win over generation"
+
+    def test_none_when_input_path_missing(self, tmp_path):
+        """No ``input.path`` — nothing to anchor on, resolve to ``None``."""
+        from tcm.paths import resolve_out_default
+
+        assert resolve_out_default({"input": {}, "out": {"dt_bins": [0, 600]}}, "db") is None, (
+            "missing input.path must resolve to None, not raise"
+        )

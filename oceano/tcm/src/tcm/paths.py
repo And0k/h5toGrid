@@ -15,9 +15,10 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import timedelta
 from functools import cached_property
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Final
 
 from omegaconf import DictConfig, OmegaConf
 
@@ -25,7 +26,7 @@ from data_layout import constants as dlc
 from data_layout import dates as dld
 from utils import log_init
 
-from tcm import _constants
+from tcm import _constants, schema
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -59,10 +60,10 @@ class PathLayout:
     # Schema Definition: entity_name -> (base_anchor_attribute, suffix, use_stem)
     # Entity name equal to an `config.out` name with "_path" suffix stripped
     SCHEMA: dict[str, tuple[str, str, bool]] = {
-        "raw_db": ("raw_dir", ".raw.nc", True),
-        "not_joined_db": ("proc_dir", ".proc_noAvg.nc", True),
-        "avg_db": ("proc_dir", ".proc_Avg.nc", True),
-        "db": ("proc_dir", ".proc.nc", True),
+        "raw_db": ("raw_dir", f".{dlc.TCM_DB_SUFFIX_RAW}.nc", True),
+        "not_joined_db": ("proc_dir", f".{dlc.TCM_DB_SUFFIX_PROC_NOAVG}.nc", True),
+        "avg_db": ("proc_dir", f".{dlc.TCM_DB_SUFFIX_PROC_AVG}.nc", True),
+        "db": ("proc_dir", f".{dlc.TCM_DB_SUFFIX_PROC}.nc", True),
         "text": ("proc_dir", "", False),  # Directory
     }
 
@@ -74,7 +75,9 @@ class PathLayout:
         self._resolve_anchors()
 
     @classmethod
-    def from_cfg(cls, cfg_in: DictConfig | Mapping[str, Any], cfg_out: DictConfig | Mapping[str, Any]) -> PathLayout:
+    def from_cfg(
+        cls, cfg_in: DictConfig | Mapping[str, Any], cfg_out: DictConfig | Mapping[str, Any]
+    ) -> PathLayout:
         """
         Extracting the source paths of the Hydra structured config available in SCHEMA for deferred processing
         """
@@ -341,4 +344,103 @@ def common_ancestor(paths: list[Path]) -> Path | None:
         common = os.path.commonpath(resolved)
         return Path(common) if common else None
     except ValueError:
+        return None
+
+
+#: ``out`` entities whose defaults are generated (not schema literals) and
+#: resolved only when the run actually needs them — mirrors the
+#: :func:`tcm.processing._combine_probes` skip guards and per-bin writes:
+#: ``avg_db``/``db`` need a positive ``dt_bins`` entry, ``not_joined_db``
+#: needs bin 0, every entity needs binary output enabled.
+NC_DEFAULT_ENTITIES: Final = ("db", "avg_db", "not_joined_db", "raw_db")
+
+
+def _bin_seconds(value: Any) -> float | None:
+    """Bin width in seconds for an ``out.dt_bins`` entry, or ``None`` when blank."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, timedelta):
+        return value.total_seconds()
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        if not (s := value.strip()):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+    return None
+
+
+def has_positive_bins(dt_bins: Any) -> bool:
+    """True when *dt_bins* holds at least one positive bin (binned output exists)."""
+    if not isinstance(dt_bins, (list, tuple)):
+        return False
+    return any((s := _bin_seconds(v)) is not None and s > 0 for v in dt_bins)
+
+
+def _has_zero_bin(dt_bins: Any) -> bool:
+    """True when *dt_bins* holds bin 0 (per-probe no-avg output exists)."""
+    if not isinstance(dt_bins, (list, tuple)):
+        return False
+    return any((s := _bin_seconds(v)) is not None and s == 0 for v in dt_bins)
+
+
+def nc_enabled_for_cfg(cfg: Mapping[str, Any] | DictConfig) -> bool:
+    """True when binary (NC/HDF5) output is enabled for *cfg* — ``use_h5`` × libs.
+
+    Pure-dict mirror of :class:`tcm.policy.IOPolicy` resolution (no ContextVar):
+    ``program.use_h5=off`` or missing HDF5 libs → ``False``.
+    """
+    prog = cfg.get("program") if isinstance(cfg, Mapping) else OmegaConf.select(cfg, "program")
+    if isinstance(prog, Mapping):
+        raw = prog.get("use_h5")
+    elif prog is None:
+        raw = None
+    else:
+        raw = OmegaConf.select(prog, "use_h5")
+    try:
+        request = schema.UseH5(raw if raw is not None else schema.UseH5.AUTO)
+    except ValueError:
+        return False
+    return bool(_constants.H5_AVAILABLE) and request is not schema.UseH5.OFF
+
+
+def resolve_out_default(cfg: Mapping[str, Any] | DictConfig, entity: str) -> str | None:
+    """Generated default for one ``out.<entity>_path`` — explicit value wins.
+
+    Returns the configured value as-is when the YAML sets one (including an
+    explicit ``None`` disable, which the caller must detect beforehand), else
+    ``None`` when the run cannot need the file (binary output disabled, or the
+    bins that would produce it are absent), else the :class:`PathLayout`
+    resolution, or ``None`` when it fails (e.g. no ``input.path`` yet).
+    """
+    out = cfg.get("out") if isinstance(cfg, Mapping) else OmegaConf.select(cfg, "out")
+    if not isinstance(out, Mapping):
+        out = {}
+    key = f"{entity}_path"
+    cur = out.get(key) if isinstance(out, Mapping) else OmegaConf.select(out, key)
+    if cur is not None:
+        return str(cur)
+    if not nc_enabled_for_cfg(cfg):
+        return None
+    bins = out.get("dt_bins") if isinstance(out, Mapping) else OmegaConf.select(out, "dt_bins")
+    need = (
+        _has_zero_bin(bins)
+        if entity == "not_joined_db"
+        else has_positive_bins(bins)
+        if entity in ("avg_db", "db")
+        else True
+    )
+    if not need:
+        return None
+    try:
+        cfg_in = cfg.get("input") if isinstance(cfg, Mapping) else OmegaConf.select(cfg, "input")
+        if not isinstance(cfg_in, Mapping):
+            cfg_in = OmegaConf.to_container(cfg_in, resolve=True) if cfg_in is not None else {}
+        layout = PathLayout.from_cfg(cfg_in, dict(out))
+        resolved = layout.resolve(entity)
+        return str(resolved) if resolved else None
+    except Exception:
         return None

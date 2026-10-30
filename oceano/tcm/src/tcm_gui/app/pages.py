@@ -7,13 +7,14 @@ from __future__ import annotations
 import copy
 from utils import log_init
 import re
+from collections.abc import Mapping
 from contextlib import suppress
 import tkinter as tk
 from pathlib import Path, PurePath
 from tkinter import ttk
 from typing import Any
 from omegaconf import OmegaConf
-from tcm import format, incl_calc, schema, to_omegaconf
+from tcm import format, incl_calc, paths, schema, to_omegaconf
 from tcm.states import ScanStage
 from tcm_gui.cli_cfg import ensure_full_cfg
 from . import reload
@@ -30,6 +31,55 @@ from ..const import (
 )
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _explicit_out_path_disables(yaml_path: Path | None) -> set[str]:
+    """``out.*_path`` keys the on-disk run YAML sets to an explicit ``null``.
+
+    The scan hands the GUI a **merged full** config where every ``out`` path
+    key exists with the schema default ``None`` — a user-disabled ``null`` is
+    indistinguishable there.  The raw YAML is the only ground truth: it carries
+    overrides only, so a key present with ``None`` is a real disable while an
+    absent key is "unset → generated default".  Missing/unreadable YAML (e.g. a
+    placeholder page) disables nothing.
+    """
+    if yaml_path is None or not (p := Path(yaml_path)).is_file():
+        return set()
+    try:
+        out = OmegaConf.load(p).get("out")
+    except Exception:
+        _lf.debug("Cannot read out overrides from {} — assuming none disabled", p, exc_info=True)
+        return set()
+    if not isinstance(out, Mapping):
+        return set()
+    return {
+        key
+        for key in (f"{entity}_path" for entity in paths.NC_DEFAULT_ENTITIES)
+        if key in out and out.get(key) is None
+    }
+
+
+def _fill_generated_out_paths(cfg: dict, explicitly_disabled: set[str] = frozenset()) -> None:
+    """Fill missing (not explicitly disabled) ``out`` NC paths with generated defaults.
+
+    Pure-dict helper (no Tk) — an absent or blank ``out.<entity>_path`` renders
+    as its :func:`tcm.paths.resolve_out_default` default (gray) instead of
+    empty/"disabled".  *explicitly_disabled* names keys the raw YAML set to
+    ``null`` (see :func:`_explicit_out_path_disables`); a ``None`` returned by
+    the resolver (file not needed: no positive ``dt_bins`` / binary output off,
+    or unresolvable ``input.path``) leaves the cell empty.
+    """
+    out = cfg.get("out")
+    if not isinstance(out, dict):
+        return
+    for entity in paths.NC_DEFAULT_ENTITIES:
+        key = f"{entity}_path"
+        if key in explicitly_disabled:
+            continue
+        cur = out.get(key)
+        if cur is None or (isinstance(cur, str) and not cur.strip()):
+            if dv := paths.resolve_out_default(cfg, entity):
+                out[key] = dv
 
 
 class AppPagesMixin:
@@ -395,38 +445,23 @@ class AppPagesMixin:
             filetypes=DATA_FILETYPES,
             dir_title="",
             on_click=self._hide_progress_widgets,
+            on_end=self._unfreeze_status,
         )
         if self._full_mode:
-            # Track explicit-disable (YAML had db_path: null) before deep-fill.
-            out = cfg.get("out") if isinstance(cfg.get("out"), dict) else None
-            cfg["_out_db_path_disabled"] = bool(
-                isinstance(out, dict) and "db_path" in out and out.get("db_path") is None
-            )
-            cfg["_out_avg_db_path_disabled"] = bool(
-                isinstance(out, dict) and "avg_db_path" in out and out.get("avg_db_path") is None
-            )
+            # The scan merges the schema over the run YAML, so every out path
+            # arrives as ``None`` — read the raw YAML to tell a user-disabled
+            # ``null`` (must stay empty) from an unset key (fill with default).
+            explicitly_disabled = _explicit_out_path_disables(yaml_path)
             # Thin run YAMLs carry only overrides — backfill structured defaults so
             # _build_full renders every section (out/filter/program), not just input.
             ensure_full_cfg(cfg)
-            # Missing/empty (but not explicitly disabled) db_path/avg_db_path →
-            # render the auto-generated default so the row is gray (default)
+            # Missing/blank (but not explicitly disabled) NC output paths →
+            # render the generated default so the row is gray (default)
             # instead of empty/"disabled". Runs after backfill so an entirely
-            # absent ``out`` section (backfilled to None) is covered too; an
-            # explicit ``None`` in the original YAML stays None (disabled).
-            out = cfg.get("out") if isinstance(cfg.get("out"), dict) else None
-            if isinstance(out, dict):
-                from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
-
-                if not cfg["_out_db_path_disabled"]:
-                    cur = out.get("db_path")
-                    if cur is None or (isinstance(cur, str) and not cur.strip()):
-                        if dv := default_out_db_path(cfg):
-                            out["db_path"] = dv
-                if not cfg["_out_avg_db_path_disabled"]:
-                    cur = out.get("avg_db_path")
-                    if cur is None or (isinstance(cur, str) and not cur.strip()):
-                        if dv := default_out_avg_db_path(cfg):
-                            out["avg_db_path"] = dv
+            # absent ``out`` section is covered too. Paths the run cannot need
+            # (no positive dt_bins / binary output off) resolve to None and
+            # stay empty by design.
+            _fill_generated_out_paths(cfg, explicitly_disabled=explicitly_disabled)
         cfg["_page_stem"] = stem
         cs.load(
             cfg,
@@ -761,4 +796,5 @@ class AppPagesMixin:
         self._cfg_detail = fmt_status(_S["overall_lbl.done_detail"], pct=pct, ok=len(processed), n=n)
         self._overall_lbl.config(text=f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
         self.rt.progress_overall.set(0, 0, "")
-        reload.reload_tabs_after_run(self, processed or [])
+        rebinds = result[4] if len(result) > 4 and isinstance(result[4], dict) else None
+        reload.reload_tabs_after_run(self, processed or [], rebinds)

@@ -138,7 +138,7 @@ def _scalar_equal(kind: str, a: Any, b: Any) -> bool:
             return float(a) == float(b)
     if kind == "bool":
         return bool(a) == bool(b)
-    if (sa := str(a)) == (sb := str(b)):
+    if str(a) == str(b):
         return True
     with suppress(TypeError, ValueError):  # text-kind numeric leaf (e.g. dict value): "1" == 1.0
         return float(a) == float(b)
@@ -250,6 +250,7 @@ def build_patch(
     return_enum: type[Enum] | None = None,
     sections: tuple[str, ...] | None = None,
     loaded_cfg: Mapping[str, Any] | None = None,
+    default_for: Callable[[str], Any] = default_for_path,
 ) -> dict:
     """Generic patch over sheet rows — changed-only when *loaded_cfg* is given.
 
@@ -265,6 +266,10 @@ def build_patch(
     :param return_enum: ``program.return_`` StrEnum override (unused — enums verbatim).
     :param sections: top-level sections to cover (None = all non-skipped).
     :param loaded_cfg: config as loaded into the sheet (``ConfigSheet._cfg``).
+    :param default_for: ``base path → default`` resolver; defaults to the schema
+        table, but the sheet supplies one that also resolves *generated* out NC
+        paths (``tcm.paths.resolve_out_default``) so a cleared path cell is
+        written as an explicit ``None`` disable instead of ``RESET``.
     """
     patch: dict[str, Any] = {}
     for iid, m in meta_items.items():
@@ -282,15 +287,18 @@ def build_patch(
             continue
         if kind == "list":
             kind = _elem_kind(config_root, base)
-        dflt = default_for_path(base)
+        dflt = default_for(base)
         cmp_kind = kind if kind in ("int", "float", "bool") else "text"
         loaded = _lookup_dotted(loaded_cfg, path) if loaded_cfg is not None else _MISSING
         vals = row_values(cell_str, iid, int(m.get("max_col") or nv))
         if not vals:
             # Cleared row. Path fields with a non-empty generated default become
             # an explicit disable (None) — not a delete (RESET) and not "default".
-            if base.endswith("_path") and (dflt := default_for_path(base)) not in (NO_DEFAULT, None, ""):
-                assign_dotted(patch, path, None)
+            # With a loaded cfg, write only when a real value is being cleared
+            # (absent/None already means unset-or-disabled → nothing to persist).
+            if base.endswith("_path") and dflt not in (NO_DEFAULT, None, ""):
+                if loaded_cfg is None or (loaded is not _MISSING and loaded is not None):
+                    assign_dotted(patch, path, None)
                 continue
             # Cleared row: delete a previously non-default value, else nothing.
             if loaded_cfg is not None and not _loaded_is_default(loaded, cmp_kind, dflt):

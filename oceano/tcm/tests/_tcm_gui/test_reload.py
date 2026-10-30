@@ -9,7 +9,6 @@ import pytest
 from tcm_gui.app import reload
 
 
-
 class _ReloadSheet:
     """Minimal ConfigSheet stand-in capturing reload arguments."""
 
@@ -36,53 +35,42 @@ def _reload_app(yaml_paths: dict, *, full_mode: bool = False) -> SimpleNamespace
     )
 
 
-@pytest.mark.parametrize(
-    ("prev_cfg", "disk", "expected_calib", "expected_ag", "test_description"),
-    [
-        pytest.param(
-            {
-                "input": {
-                    "coefs": {"Ag": "old"},
-                    "calib": {"g0xyz": [1.0, 2.0, 3.0]},
-                },
-                "out": {"dt_bins": [0]},
-                "_page_stem": "@i_01",
-            },
-            {"input": {"coefs": {"Ag": "new"}}},
-            False,
-            "new",
-            "Consumed calib disappears while disk coefs and scan-time sections win",
-            id="consumed-calib",
-        ),
-        pytest.param(
-            {
-                "input": {
-                    "coefs": {"Ag": "old"},
-                    "calib": {"azimuth_add": 2.5},
-                },
-                "filter": {"max": {"M": 5.0}},
-                "_page_stem": "@i_01",
-            },
-            {"input": {"coefs": {"Ag": "new"}, "calib": {"azimuth_add": 2.5}}},
-            True,
-            "new",
-            "Calib present on disk is retained alongside unrelated scan-time sections",
-            id="retained-calib",
-        ),
-    ],
-)
-def test_compose_reload_cfg(prev_cfg, disk, expected_calib, expected_ag, test_description):
-    """Reload merge keeps scan context, applies disk values, and handles calib."""
-    merged = reload.compose_reload_cfg(prev_cfg, disk)
+def test_rebind_moves_tab_to_normal_yaml(tmp_path):
+    """A calibration rebind moves every keyed tab map to the normal YAML."""
+    old = "@i64"
+    normal = tmp_path / "251204_1817@i64.yaml"
+    normal.write_text("input:\n  path: data/@i_064.TXT\n", encoding="utf-8")
+    frame = object()
+    sheet = _ReloadSheet({"input": {}})
+    sheet._page_stem = old
 
-    assert ("calib" in merged["input"]) is expected_calib, (
-        f"{test_description}: calib presence mismatch, got {merged['input'].get('calib')!r}"
+    class _Rail:
+        renamed = None
+
+        def rename_tab(self, before, after):
+            self.renamed = (before, after)
+
+    app = SimpleNamespace(
+        _yaml_paths={old: tmp_path / f"{old}.yaml"},
+        _tab_of={old: frame},
+        _pages={old: sheet},
+        _disabled_tabs={old},
+        _current=old,
+        _rail=_Rail(),
+        _full_mode=False,
+        _load_device_meta=lambda: (None, None, None),
     )
-    assert merged["input"]["coefs"]["Ag"] == expected_ag, (
-        f"{test_description}: disk coefs lost, got {merged['input']['coefs']!r}"
-    )
-    assert merged["_page_stem"] == "@i_01", (
-        f"{test_description}: scan-time page stem lost, got {merged.get('_page_stem')!r}"
+
+    reload.reload_tabs_after_run(app, [], {old: str(normal)})
+
+    assert normal.stem in app._tab_of and old not in app._tab_of, "page/frame key not rebound"
+    assert normal.stem in app._pages and old not in app._pages, "sheet key not rebound"
+    assert app._yaml_paths[normal.stem] == normal and old not in app._yaml_paths, "yaml path not rebound"
+    assert app._disabled_tabs == {normal.stem}, "muted set not remapped"
+    assert app._current == normal.stem, "current selection not rebound"
+    assert app._rail.renamed == (old, normal.stem), "rail label not renamed"
+    assert sheet._page_stem == normal.stem and sheet._cfg["_page_stem"] == normal.stem, (
+        "sheet page stem not rebound"
     )
 
 
@@ -105,6 +93,7 @@ def test_reload_processed_clean_tab(tmp_path):
             "coefs": {"Rz": "old"},
             "calib": {"g0xyz": [1.0, 2.0, 3.0]},
         },
+        "filter": {"max": {"M": 5.0}},
         "_page_stem": stem,
     }
     sheet = _ReloadSheet(prev_cfg)
@@ -116,6 +105,9 @@ def test_reload_processed_clean_tab(tmp_path):
     merged, kwargs = sheet.loaded
     assert "calib" not in merged["input"], (
         f"{test_description}: consumed calib survived reload, got {merged['input'].get('calib')!r}"
+    )
+    assert "filter" not in merged, (
+        f"{test_description}: key deleted on disk must disappear, got {merged.get('filter')!r}"
     )
     assert merged["input"]["coefs"]["date"] == "2024-06-13T12:00:05", (
         f"{test_description}: stamped date lost, got {merged['input']['coefs']!r}"
