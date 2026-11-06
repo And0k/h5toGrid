@@ -125,6 +125,8 @@ Anything else is not served — link only to these classes.
 
 ## Self-check
 
+Use markdown rendering software (or tcm_gui: we use `marked.js` in
+`tcm_gui/browser/server.py`).
 Open the document through the viewer (About → Documentation tree, or any doc
 link in it) and verify: every formula is typeset (no literal `$` / `^` in
 prose), every code block highlighted, every local link navigates without a

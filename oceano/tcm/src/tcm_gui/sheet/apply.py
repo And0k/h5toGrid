@@ -4,10 +4,12 @@ Instant-apply trigger boxes: read/pending state, checkbox rendering, clear/write
 """
 
 from __future__ import annotations
-from utils import log_init
+
 from collections.abc import Callable
 from contextlib import suppress
 from typing import Any, Final
+
+from utils import log_init
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -160,9 +162,9 @@ class SheetApplyMixin:
     def write_instant_rz(self, Rz: Any) -> None:
         """Write 3×3 *Rz* into coefs rows, stamp date, clear g0xyz.
 
-        Cells keep the rounded ``.6g`` display; the full-precision matrix is
-        stored in ``_coef_overrides`` so YAML persistence never round-trips the
-        display text.
+        Cells store the full-precision matrix (the number formatter shows the
+        rounded text); the same value is held in ``_coef_overrides`` for
+        write-back while the cells still match it.
         """
         import numpy as _np
 
@@ -173,13 +175,12 @@ class SheetApplyMixin:
         if pid is None:
             raise KeyError("Rz coef row absent — cannot apply g0xyz")
         arr = _np.asarray(Rz, dtype=float).reshape(3, 3)
-        display = [[f"{arr[i, j]:.6g}" for j in range(3)] for i in range(3)]
-        self._coef_overrides["Rz"] = {"value": arr.tolist(), "display": display}
+        self._coef_overrides["Rz"] = {"value": arr.tolist()}
         for i, ch in enumerate((self._meta[pid].get("children") or [])[:3]):
             if (r := self._internal_row(ch)) is None:
                 continue
             for j in range(3):
-                self.sh.set_cell_data(r, j, display[i][j], redraw=False)
+                self.sh.set_cell_data(r, j, float(arr[i, j]), redraw=False)
         self._update_coef_date(pid)
         self.clear_instant_trigger("g0xyz")
         self._sync_apply_boxes()
@@ -197,10 +198,9 @@ class SheetApplyMixin:
         if iid is None:
             raise KeyError("azimuth_shift_deg coef row absent")
         full = float(value)
-        display = f"{full:.6g}"
-        self._coef_overrides["azimuth_shift_deg"] = {"value": full, "display": display}
+        self._coef_overrides["azimuth_shift_deg"] = {"value": full}
         if (r := self._internal_row(iid)) is not None:
-            self.sh.set_cell_data(r, 0, display, redraw=False)
+            self.sh.set_cell_data(r, 0, full, redraw=False)
         self.clear_instant_trigger(kind)
         self._sync_apply_boxes()
         with suppress(Exception):

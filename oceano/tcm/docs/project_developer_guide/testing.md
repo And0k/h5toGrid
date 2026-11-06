@@ -114,8 +114,9 @@ scan→run→reload → `test_gui_scan_run.py`, `test_reload.py`; pause/log →
 validations → `test_path_validation.py`; instant-apply →
 `test_instant_calib.py`; metadata → `test_metadata_setup_split.py`,
 `test_metadata_sheet.py`; undo/popup → `test_sheet_popup_undo.py`;
-path field → `test_numbered_dropdown_expand.py`,
-`test_date_placeholder_edit.py`; hover → `test_hover_hide.py`; help →
+path field → `test_numbered_dropdown_expand.py`; dates →
+`test_sheet_date_display.py`, `test_date_placeholder_edit.py`; hover →
+`test_hover_hide.py`; help →
 `test_help_parser.py`, `test_help_important_nested_tdd.py`,
 `test_f1_status_label.py`; markdown → `test_md_parse.py`,
 `test_status_bar.py`; i18n → `test_i18n_fmt.py`; const/theme →

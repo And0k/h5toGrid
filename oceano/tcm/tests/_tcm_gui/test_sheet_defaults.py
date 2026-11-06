@@ -383,9 +383,9 @@ class TestOnEndEditGrayToggle:
         return cs, mock_sh
 
     @staticmethod
-    def _make_event(row: int, column: int, value: Any) -> SimpleNamespace:
-        """Create a minimal EventDataDict-like event."""
-        return SimpleNamespace(row=row, column=column, value=value)
+    def _make_event(row: int, column: int, value: Any, key: str = "Return") -> SimpleNamespace:
+        """Create a minimal EventDataDict-like event (Enter commit by default)."""
+        return SimpleNamespace(row=row, column=column, value=value, key=key)
 
     @staticmethod
     def _find_iid(cs, path):
@@ -509,15 +509,30 @@ class TestOnEndEditGrayToggle:
         assert len(set_calls) == 1, f"expected set_cell_data to restore default, got: {set_calls}"
         assert set_calls[0].args[2] == 180, f"expected default 180, got: {set_calls[0].args[2]}"
 
-        # Cell should be gray (at default)
+        # Cell should use the default color (blue in light theme)
         gray_calls = [
             c
             for c in mock_sh.highlight_cells.call_args_list
             if c.kwargs.get("fg") == CELL_DEFAULT_VAL_FG and c.kwargs.get("row") == azimuth_row
         ]
         assert len(gray_calls) == 1, (
-            f"empty→default should be gray, got: {mock_sh.highlight_cells.call_args_list}"
+            f"empty→default should be default-colored, got: {mock_sh.highlight_cells.call_args_list}"
         )
+
+    def test_clickaway_empty_keeps_empty(self):
+        """Delete + click-away must not restore the default (None/RESET is stored)."""
+        cs, mock_sh = self._make_loaded_sheet()
+        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_row = cs.sh.get_row_from_iid(azimuth_iid)
+
+        mock_sh.reset_mock()
+        event = self._make_event(row=azimuth_row, column=0, value="", key="ButtonPress-1")
+        cs._apply_end_edit_style(event)
+
+        set_calls = [
+            c for c in mock_sh.set_cell_data.call_args_list if c.args[0] == azimuth_row and c.args[1] == 0
+        ]
+        assert len(set_calls) == 0, f"click-away without Enter must keep empty, got: {set_calls}"
 
     def test_empty_enter_no_default_assigns_nothing(self):
         """Entering empty on a cell with empty default (e.g. P_t[0]) stays empty.

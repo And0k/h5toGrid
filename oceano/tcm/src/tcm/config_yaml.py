@@ -9,7 +9,7 @@ import io
 import os
 import tempfile
 import time
-from collections.abc import Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any
@@ -457,6 +457,69 @@ def get_existed_cfgs(
     return result
 
 
+def _iso_seconds(value: Any) -> str | None:
+    """Normalize a device-metadata timestamp to canonical ISO-T whole seconds."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return dt.replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def _load_devmeta_time_ranges(dev_dir: Path, pcids: Iterable[str]) -> dict[str, list[str | None]] | None:
+    """Load ``info_devices`` ranges keyed by underscore-free pcid.
+
+    ``None`` means the metadata file is absent/unreadable; an empty mapping means
+    it was read but has no ranges for *pcids*.  Values are canonicalized through
+    :func:`_iso_seconds` so every caller writes the same storage spelling.
+    """
+    try:
+        devmeta_path = metadata.get_path_in_parents(dev_dir, "info_devices.yaml", "info_devices.json")
+        meta_arrays = metadata.load_file_meta(devmeta_path)
+        device_info = metadata.extract_devices_info(meta_arrays, [pcid.replace("_", "") for pcid in pcids])
+    except FileNotFoundError:
+        lf.debug("No info_devices.yaml/.json in {} — skipping time_ranges metadata", dev_dir)
+        return None
+    except Exception:
+        lf.warning(
+            'Failed to load or parse "info_devices" metadata from {} — skipping time_ranges sync',
+            dev_dir,
+            exc_info=True,
+        )
+        return None
+    ranges: dict[str, list[str | None]] = {}
+    for key, info in device_info.items():
+        if raw := info.get("r"):
+            edges = raw if isinstance(raw, (list, tuple)) else [raw]
+            ranges[key] = [_iso_seconds(t) for t in edges]
+    return ranges
+
+
+def _sanitize_devmeta_time_ranges(ranges: list[str | None], pcid: str) -> list[str | None]:
+    """Apply the shared inverted-pair policy to metadata time ranges."""
+    valid, dropped = drop_inverted_pairs(ranges)
+    if not dropped:
+        return list(ranges)
+    if len(ranges) == 2:
+        # Single inverted pair matches nothing downstream and its file bounds are
+        # unknown here — keep it with a loud warning; main_init strips it at Run.
+        lf.warning(
+            "Inverted time_ranges [{}, {}] for {} in info_devices metadata — "
+            "keeping pair (main_init strips it at Run: full load)",
+            *ranges,
+            pcid,
+        )
+        return list(ranges)
+    lf.warning(
+        "Inverted time_ranges pairs {} for {} in info_devices metadata — dropping them",
+        dropped,
+        pcid,
+    )
+    return valid
+
+
 def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
     """Load date ranges from ``info_devices.yaml/.json`` and update ``time_ranges``.
 
@@ -481,58 +544,25 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
         format.pcid_from_parts(**format.parse_name(format.stem_to_pcid(v))).replace("_", "")
         for v in all_stems
     ]
-    try:
-        devmeta_path = metadata.get_path_in_parents(dev_dir, "info_devices.yaml", "info_devices.json")
-        meta_arrays = metadata.load_file_meta(devmeta_path)
-        device_info = metadata.extract_devices_info(meta_arrays, pcids)
-    except FileNotFoundError:
-        lf.debug("No info_devices.yaml/.json in {} — skipping time_ranges sync", dev_dir)
+    devmeta_ranges = _load_devmeta_time_ranges(dev_dir, pcids)
+    if devmeta_ranges is None:
         return None
-    except Exception:
-        lf.warning(
-            'Failed to load or parse "info_devices" metadata from {} — skipping time_ranges sync',
-            dev_dir,
-            exc_info=True,
-        )
-        return None
-
-    ry = _ry(write=False)
-    if not any(str_time_ranges_devmeta_all := {pcid: v["r"] for pcid, v in device_info.items() if "r" in v}):
+    if not devmeta_ranges:
         lf.info("No time records in metadata file")
         return None
 
+    ry = _ry(write=False)
     sync_result: dict[str, dict] = {}
     try:
         for pcid, stems in cfgs.items():
             pcid_key = pcid.replace("_", "")
-            if not (str_time_ranges_devmeta_pcid := str_time_ranges_devmeta_all.get(pcid_key)):
+            if not (ranges := devmeta_ranges.get(pcid_key)):
                 lf.debug("  {}: no time ranges in metadata", pcid)
                 continue
-            time_ranges_devmeta = [
-                datetime.fromisoformat(t).strftime("%Y-%m-%dT%H:%M:%S") if t else None
-                for t in str_time_ranges_devmeta_pcid
-            ]
-            valid_meta, dropped_meta = drop_inverted_pairs(time_ranges_devmeta)
-            if dropped_meta:
-                if len(time_ranges_devmeta) == 2:
-                    # Single inverted pair matches nothing downstream and its file
-                    # bounds are unknown here (parsed-rows span needs a file read,
-                    # not an endpoint swap) — keep it with a loud warning; main_init strips
-                    # it at Run so the probe degrades to a full load.
-                    lf.warning(
-                        "Inverted time_ranges [{}, {}] for {} in info_devices metadata — "
-                        "keeping pair (main_init strips it at Run: full load)",
-                        time_ranges_devmeta[0],
-                        time_ranges_devmeta[1],
-                        pcid,
-                    )
-                else:
-                    lf.warning(
-                        "Inverted time_ranges pairs {} for {} in info_devices metadata — dropping them",
-                        dropped_meta,
-                        pcid,
-                    )
-                    time_ranges_devmeta = valid_meta
+            time_ranges_devmeta = _sanitize_devmeta_time_ranges(ranges, pcid)
+            if not any(time_ranges_devmeta):
+                lf.warning("  {}: no usable info_devices time_ranges after validation — skipped", pcid)
+                continue
             updated_stems: list[str] = []
             kept_stems: list[str] = []
             broader_stems: dict[str, list[str]] = {}
@@ -711,6 +741,7 @@ def gen_metadata(
     input_paths: Sequence[Path],
     cfg_in_for_probes: dict = {},
     eager: bool = True,
+    discovered: Mapping[tuple, Sequence[Path]] | None = None,
 ) -> Iterator[tuple[dict[str, dict[str, Any]], tuple[bool, str, None]]]:
     """
     Yield per-probe metadata (config + edge time rows) for YAML export in the xarray pipeline.
@@ -726,6 +757,8 @@ def gen_metadata(
     :param cfg: top-level configuration dict.  ``cfg["input"]`` must contain ``path``,
         ``tables``, etc.  ``cfg["out"]["dt_bins"]`` and ``cfg["filter"]`` are also read.
     :param input_paths: resolved list of input paths (from :func:`init_file_names`).
+    :param discovered: precomputed :func:`csv_load.search_csv_files` mapping;
+        when supplied, the second discovery scan is skipped.
     :param incl_calc_kwargs: forwarded (unused in metadata-only mode).
     :param cfg_in_for_probes: per-probe overrides if need
     :yields: ``(cfg1, (False, pcid, None))`` where ``cfg1`` is a probe-specific config dict
@@ -793,15 +826,19 @@ def gen_metadata(
         else (cfg.get("program") or {}).get("return_")
     )
     _prog_return == schema.Return.CFG_FROM_ARGS  # scan stage
-    merged: dict[tuple, list[Path]] = {}  # ``{(model, number): [paths]}`` dict of discovered file groups
-    for p in input_paths:
+    # ``processing.run`` already discovered these files to detect new sources;
+    # reuse that mapping instead of scanning the same tree twice.
+    merged: dict[tuple, list[Path]] = (
+        {key: list(files) for key, files in discovered.items()} if discovered is not None else {}
+    )
+    for p in () if discovered is not None else input_paths:
         try:
             try:
-                discovered = csv_load.search_csv_files(p, trigger=p)
+                found = csv_load.search_csv_files(p, trigger=p)
             except TypeError as _te:
                 # Test mocks may not accept trigger kw
                 if "trigger" in str(_te):
-                    discovered = csv_load.search_csv_files(p)  # type: ignore[call-arg]
+                    found = csv_load.search_csv_files(p)  # type: ignore[call-arg]
                 else:
                     raise
         except FileNotFoundError:
@@ -810,7 +847,7 @@ def gen_metadata(
             # will yield nothing for this path rather than raising mid-iteration.
             lf.debug("search_csv_files skipped for non-existent input_path={}", p, exc_info=True)
             continue
-        for key, files in discovered.items():
+        for key, files in found.items():
             merged.setdefault(key, []).extend(files)
     if not merged:
         raise FileNotFoundError(
@@ -1132,7 +1169,10 @@ def gen_metadata(
 
 
 def save_config_to_yaml(
-    cfg: Mapping[str, Any], input_paths: Sequence[Path], eager: bool = True
+    cfg: Mapping[str, Any],
+    input_paths: Sequence[Path],
+    eager: bool = True,
+    discovered: Mapping[tuple, Sequence[Path]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Save per-file YAML configs from gen_metadata() to ``cfg_proc/run/``.
 
@@ -1174,6 +1214,8 @@ def save_config_to_yaml(
 
     :param cfg: top-level config dict.
     :param input_paths: resolved list of input paths (from :func:`init_file_names`).
+    :param discovered: precomputed :func:`csv_load.search_csv_files` mapping
+        from the caller's new-source check; reused by :func:`gen_metadata`.
     :return: mapping of ``{input_path_str: cfg1_dict}``.
     """
     out_dicts: dict[str, dict[str, Any]] = {}
@@ -1268,7 +1310,9 @@ def save_config_to_yaml(
     # source of the same identity is a copy unless the user adds a comment to
     # its filename (comment is part of the identity).
     candidates: dict[tuple[str, str], list[tuple]] = {}
-    for cfg1, (probe_continues, pcid, _) in gen_metadata(cfg, input_paths, eager=eager):
+    for cfg1, (probe_continues, pcid, _) in gen_metadata(
+        cfg, input_paths, eager=eager, discovered=discovered
+    ):
         src_path = Path(str(cfg1["input"]["path"]))
         out_dicts[str(cfg1["input"]["path"])] = cfg1
         if any(part.lower() == "diagnostics" for part in src_path.parts):
@@ -1285,6 +1329,9 @@ def save_config_to_yaml(
         identity = format.pcid_key(f"@{pcid}{'-' + comment if comment else ''}")
         candidates.setdefault(identity, []).append((_source_rank(src_path), cfg1, pcid, comment))
 
+    # Generation is deliberately metadata-free: a new config starts from the
+    # data-discovered edges.  info_devices overrides run endpoints in the GUI
+    # only (ConfigSheet.load(newly_generated=True)), never the generated YAML.
     for identity, group in candidates.items():
         if identity in valid_idents:
             lf.debug(

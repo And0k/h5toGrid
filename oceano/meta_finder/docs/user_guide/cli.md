@@ -11,7 +11,7 @@ For implementation details (module architecture, function flow), see [CLI Intern
 pixi run collect
 
 # Process a specific cruise directory
-pixi run collect --cruise-dir "B:/Cruises/BalticSea/250415_ABP60"
+pixi run collect --input-dirs "B:/Cruises/BalticSea/250415_ABP60"
 
 # Create/update info_devices@meta_finder.yaml files
 pixi run collect --create-info-files --no-from-data
@@ -43,9 +43,9 @@ This means you typically need to run the program **twice**:
 | Switch | Description |
 |--------|-------------|
 | `--interactive`, `-i` | Prompt for each Config setting in order; enter `*` to use defaults for all remaining settings |
-| `--create-info-files` | Create or update `info_devices@meta_finder.yaml` files from existing data structures |
-| `--no-from-data` | Skip extracting metadata from data files; only use existing metadata files |
-| `--cruise-dir` | Specify a single cruise directory to process, overriding `--search-dirs` |
+| [`--create-info-files`](../reference/config_reference.md#create_info_files) | Create or update `info_devices@meta_finder.yaml` files from existing data structures |
+| [`--no-from-data`](../reference/config_reference.md#from_data) | Skip extracting metadata from data files; only use existing metadata files |
+| [`--input-dirs`](../reference/config_reference.md#input_dirs) | Process the given cruise/device directories instead of searching `--top-search-dirs` |
 | `--config` | Load configuration from a JSON config file |
 
 ## Re-run behavior
@@ -58,7 +58,7 @@ The pipeline handles idempotency automatically:
 | `meta_TCM.tsv` | **Overwritten** — regenerated from current state |
 | `files_TCM.tsv` | **Overwritten** — regenerated from current state |
 
-When `overwrite_bad_devs_in_info_files=True` (default), only devices with all empty values ("?", "-", or "") get updated with new information, while preserving existing non-placeholder values.
+When [`overwrite_bad_devs_in_info_files=True`](../reference/config_reference.md#overwrite_bad_devs_in_info_files) (default), only devices with all empty values ("?", "-", or "") get updated with new information, while preserving existing non-placeholder values.
 
 ## See also
 

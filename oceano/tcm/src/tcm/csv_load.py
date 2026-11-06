@@ -16,7 +16,7 @@ import pandas as pd
 from utils import init
 import utils.log_init
 
-from . import _constants, format, policy, utils_time_corr
+from . import _constants, format, policy, stage_ctx, utils_time_corr
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
@@ -372,6 +372,7 @@ def csv_process(
 
     if b_overlap:
         date = pd.concat([t_prev, date])
+    stage_ctx.set_sublevel("time_corr")
     # Pass overlap size so diagnostics skip the duplicated t_prev region
     time_cor, b_ok = utils_time_corr.time_corr(
         date,

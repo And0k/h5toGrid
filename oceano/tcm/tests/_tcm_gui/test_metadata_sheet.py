@@ -17,6 +17,7 @@ from omegaconf import OmegaConf
 from tcm import cli, format
 from tcm._constants import RAW_DIR_NAME
 from tcm.schema import Config, Return
+from tcm_gui._cell_spec import display_date
 
 
 def _write_info_devices(cruise: Path):
@@ -348,7 +349,9 @@ def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker)
         assert vals[0] == "60", f"burst_dt should be 60, got {vals[0]!r}"
         assert vals[1] == "600", f"bursts_t should be 600, got {vals[1]!r}"
         tr_iid = next((i for i, m in cs._meta.items() if m.get("label") == "time_range"), None)
-        assert md0[6] in _items[tr_iid]["values"], f"time_range missing {md0[6]!r}"
+        assert display_date(md0[6]) in _items[tr_iid]["values"], (
+            f"time_range must display {display_date(md0[6])!r}"
+        )
 
 
 # ── metadata node (re)insertion must not flag the tab dirty ──────────────────

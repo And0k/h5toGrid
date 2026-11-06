@@ -1,29 +1,31 @@
 #!/usr/bin/env python
-# coding:utf-8
 """
   Author:  Andrey Korzh <ao.korzh@gmail.com>
   Purpose: load from/save to hdf5 using pandas/dask libraries
 """
 
-from glob import escape as glob_escape
 import logging
-from pathlib import Path
 import re
-from typing import Any, Dict, Iterable, Iterator, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
+from collections.abc import Mapping, Sequence
+from glob import escape as glob_escape
+from pathlib import Path
+from typing import Any
+
 import numpy as np
 import pandas as pd
-from tables.exceptions import HDF5ExtError, ClosedFileError
 from utils.log_init import LoggingStyleAdapter
+
 try:
     import dask.array as da
-    from dask import compute, dataframe as dd
+    from dask import compute
+    from dask import dataframe as dd
     from dask.diagnostics import ProgressBar  # or distributed.progress when using the distributed scheduler
 except ImportError:
     # not all functions/their options will work
     dd = pd
     da = np
 # my
-from utils.init import Ex_nothing_done, standard_error_info, dir_create_if_need
+from utils.init import Ex_nothing_done, dir_create_if_need, standard_error_info
 
 pd.set_option('io.hdf.default_format', 'table')
 
@@ -32,7 +34,7 @@ lf = LoggingStyleAdapter(logging.getLogger(__name__))
 def h5_load_range_by_coord(
         db_path,
         table,
-        range_coordinates: Optional[Sequence] = None,
+        range_coordinates: Sequence | None = None,
         columns=None,
         chunksize=1000000,
         sorted_index=True,
@@ -111,7 +113,7 @@ def h5_load_range_by_coord(
     return ddpart
 
 
-def i_bursts_starts_dd(tim, dt_between_blocks: Optional[np.timedelta64] = None):
+def i_bursts_starts_dd(tim, dt_between_blocks: np.timedelta64 | None = None):
     raise NotImplementedError
     """ Determine starts of burst in datafreame's index and mean burst size
     :param: tim, dask array or dask index: "Dask Index Structure"
@@ -138,7 +140,7 @@ def i_bursts_starts_dd(tim, dt_between_blocks: Optional[np.timedelta64] = None):
     if dt_between_blocks is None:
         # auto find it: greater interval than min of two first + constant.
         # Some intervals may be zero (in case of bad time resolution) so adding constant enshures that intervals between blocks we'll find is bigger than constant)
-        dt_between_blocks = (dtime[0] if dtime[0] < dtime[1] else dtime[1]) + np.timedelta64(1,
+        dt_between_blocks = (min(dtime[1], dtime[0])) + np.timedelta64(1,
                                                                                              's')  # pd.Timedelta(seconds=1)
 
     # indexes of burst starts
@@ -159,8 +161,8 @@ def i_bursts_starts_dd(tim, dt_between_blocks: Optional[np.timedelta64] = None):
 
 # @+node:korzh.20180520212556.1: *4* i_bursts_starts
 def i_bursts_starts(
-    tim, dt_detect_bursts: Optional[np.timedelta64] = None
-) -> Tuple[np.array, int, np.timedelta64]:
+    tim, dt_detect_bursts: np.timedelta64 | None = None
+) -> tuple[np.array, int, np.timedelta64]:
     """
     Starts of bursts in datafreame's index and mean burst size by calculating difference between each index
     value
@@ -183,7 +185,7 @@ def i_bursts_starts(
     (array([  0, 100, 200, 300, 400, 500, 600, 700, 800, 900]), 100.0)
     # same from i_bursts_starts(tim, dt_detect_bursts=pd.Timedelta(minutes=2))
     """
-    dt_zero = np.timedelta64(0)
+    dt_zero = np.timedelta64(0, 's')
     max_hole = dt_zero
 
     if isinstance(tim, pd.DatetimeIndex):
@@ -236,7 +238,7 @@ def i_bursts_starts(
 # ----------------------------------------------------------------------
 
 
-def add_tz_if_need(v, tim: Union[pd.Index, dd.Index]) -> pd.Timestamp:
+def add_tz_if_need(v, tim: pd.Index | dd.Index) -> pd.Timestamp:
     """
     If tim has tz then ensure v has too. Works with pandas and dask Index.
 
@@ -245,7 +247,7 @@ def add_tz_if_need(v, tim: Union[pd.Index, dd.Index]) -> pd.Timestamp:
     :return: v with added timezone if needed
     """
     try:
-        tz = getattr(tim.dtype if isinstance(tim, dd.Index) else tim, 'tz')
+        tz = (tim.dtype if isinstance(tim, dd.Index) else tim).tz
         try:
             if v.tzname() is None:
                 v = v.tz_localize(tz=tz)
@@ -335,13 +337,13 @@ def filterGlobal_minmax(a, tim=None, cfg_filter=None, b_ok=True, not_warn_if_no_
             # config fields not used here
             pass
         else:
-            lf.warning('filter warning: no field "{}"!'.format(key))
+            lf.warning(f'filter warning: no field "{key}"!')
     return pd.Series(b_ok, index=tim)
 
 
 def filter_global_minmax(
-    a: Union[pd.DataFrame, dd.DataFrame], cfg_filter: Optional[Mapping[str, Any]] = None
-) -> Union[pd.DataFrame, dd.DataFrame]:
+    a: pd.DataFrame | dd.DataFrame, cfg_filter: Mapping[str, Any] | None = None
+) -> pd.DataFrame | dd.DataFrame:
     """
     Executes query that filters rows where some values outside min/max limits
     :param a: dask or pandas Dataframe. If need to filter datetime columns then their name must start with 'date'
@@ -382,7 +384,7 @@ def filter_global_minmax(
                     # cf[lim_key] = pd.Timestamp(val, tz='UTC')
                     val = f"'{add_tz_if_need(val, a[col])}'"
             except KeyError:
-                lf.warning('filter warning: no column "{}"!'.format(key))
+                lf.warning(f'filter warning: no column "{key}"!')
                 continue
 
         # Add expression to query string
@@ -398,10 +400,10 @@ def filter_global_minmax(
 
 
 def filter_local(
-    d: Union[pd.DataFrame, dd.DataFrame, Mapping[str, pd.Series], Mapping[str, dd.Series]],
+    d: pd.DataFrame | dd.DataFrame | Mapping[str, pd.Series] | Mapping[str, dd.Series],
     cfg_filter: Mapping[str, Any],
-    ignore_absent: Optional[set] = None,
-) -> Union[pd.DataFrame, dd.DataFrame]:
+    ignore_absent: set | None = None,
+) -> pd.DataFrame | dd.DataFrame:
     """
     Filtering values without changing output size: set to NaN if exceed limits
     :param d: DataFrame
@@ -590,7 +592,7 @@ def df_to_csv(df, cfg_out, add_subdir='', add_suffix=''):
 
     fileN_time_st = pattern_date.format(df.index[0])
     path_export = cfg_out['dir_export'] / (fileN_time_st + cfg_out['table'] + add_suffix + '.txt')
-    print('df_to_csv "{}" is going...'.format(path_export.name), end='')
+    print(f'df_to_csv "{path_export.name}" is going...', end='')
     df.to_csv(path_export, index_label='DateTime_UTC', date_format='%Y-%m-%dT%H:%M:%S.%f')
     print('Ok')
 
@@ -598,7 +600,7 @@ def df_to_csv(df, cfg_out, add_subdir='', add_suffix=''):
 def dd_to_csv(
         d: dd.DataFrame,
         text_path=None,
-        text_date_format: Optional[str] = None,
+        text_date_format: str | None = None,
         text_columns=None,
         suffix='',
         single_file_name=True,

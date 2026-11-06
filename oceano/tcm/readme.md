@@ -10,6 +10,13 @@ text (CSV/TSV) and NetCDF data files with physical units (velocity,
 inclination, direction, and pressure outputs) optionally with filtering/averaging.
 Provides both a CLI pipeline (`tcm_proc`) and a GUI with live progress (`tcm_gui`).
 
+## Start here
+
+- New users: [Getting Started](docs/user_guide/getting_started.md), then
+  [GUI Guide](docs/user_guide/gui.md) or [CLI Guide](docs/user_guide/cli.md).
+- Inputs/outputs and configuration: [Input / Output Guide](docs/user_guide/input_output.md),
+  [Configuration Guide](docs/user_guide/configuration.md).
+
 ## Distribution types
 
 - **exe** — `tcm_proc.exe`, `tcm_gui.exe` for the operating system

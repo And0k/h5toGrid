@@ -109,18 +109,21 @@ def load_raw(
         # Progressive concat: release each chunk after merging instead of
         # accumulating all frames (peak ≈ 2× total data otherwise).
         ds = None
+        n_chunks = 0
         for ds_chunk, _meta in dataset.open_csv_chunks(
             path,
             text_type=text_type,
             cfg_in=cfg_in,
             chunk_time=chunk_time,
         ):
+            n_chunks += 1
             stage_ctx.set_sublevel("read")
             ds = ds_chunk if ds is None else xr.concat([ds, ds_chunk], dim="time")
             stage_ctx.advance()
         if ds is None:
             lf.warning("No data loaded from {}", path)
             return None, None
+        stage_ctx.set_sublevel("merge", "Merged %d CSV chunk(s)", n_chunks)
         coefs = None  # CSV has no embedded coefs
         # CSV already applies time_ranges via time_corr during parsing — no re-apply here.
     else:

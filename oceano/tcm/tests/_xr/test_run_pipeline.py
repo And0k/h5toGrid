@@ -178,7 +178,7 @@ class TestRunPipeline:
         backup = run_dir / "@i_01 - backup260908_150251.yaml"
         backup.write_text(f"input:\n  path: {raw_file}\n")
 
-        def _fake_save(_cfg, _dirs):  # generation writes the correctly-named config
+        def _fake_save(_cfg, _dirs, **_kwargs):  # generation writes the correctly-named config
             (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {raw_file}\n")
 
         mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_fake_save)
@@ -694,10 +694,13 @@ class TestRunDirWithoutRaw:
     def test_scan_then_yaml_trigger_run(self, data_dir, mocker):
         """Scan generates configs; Run via the (stems).yaml trigger processes them."""
         # Scan (as GUI does): CFG_FROM_ARGS discovers + generates configs without processing.
-        processing.run(self._cfg(str(data_dir), Return.CFG_FROM_ARGS))
+        scan = processing.run(self._cfg(str(data_dir), Return.CFG_FROM_ARGS))
         run_dir = data_dir / "cfg_proc" / "run"
         stems = sorted(f.stem for f in run_dir.glob("*.yaml"))
         assert stems == ["@i_p01"], f"scan must generate the config, got {stems}"
+        assert scan[4]["@i_p01"]["newly_generated"] is True, (
+            f"scan must mark the generated config for the GUI overlay - {scan[4]!r}"
+        )
 
         # Run (worker._run): trigger = cfg_proc/run/(stems).yaml under dir_raw.
         trigger = run_dir / f"({'|'.join(stems)}).yaml"

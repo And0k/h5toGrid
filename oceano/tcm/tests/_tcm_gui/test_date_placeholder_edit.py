@@ -129,12 +129,12 @@ class TestDatePlaceholderSurvivesCancel:
         assert _cell(cs, 0) == FMT
         assert cs._ph.has(0, PH_COL)
 
-    def test_enter_commits_real_date(self, cs):
+    def test_enter_commits_real_date_in_display_form(self, cs):
         _open_editor(cs, 0, PH_COL)
         cs.sh.MT.text_editor.window.tktext.insert("1.0", "2020-01-02T03:04:05")
         cs.sh.MT.close_text_editor(_close_ev("Return"))
         _pump(cs)
-        assert _cell(cs, 0) == "2020-01-02T03:04:05"
+        assert _cell(cs, 0) == "2020-01-02 03:04:05", "date cells must display the space-separated form"
         assert not cs._ph.has(0, PH_COL)
         # cleanup: restore placeholder state for any later assertions
         cs.sh.set_cell_data(0, PH_COL, "")

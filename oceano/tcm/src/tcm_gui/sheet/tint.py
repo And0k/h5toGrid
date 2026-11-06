@@ -21,8 +21,8 @@ Default semantics (single source — :meth:`SheetTintMixin._default_for_cell`):
 
 * config leaf → dataclass default; ``None``/empty-list default ⇒ ``""`` per
   cell (empty means default, e.g. ``input.calib.time_ranges_*``);
-* ``input.time_ranges`` → held window: metadata ``time_range`` when set, else
-  the scan/loaded ``time_ranges`` kept in ``_default_time_ranges``;
+* ``input.time_ranges`` → held data/scan window when it exists, else metadata
+  ``time_range``; the data window is kept in ``_data_time_ranges``;
 * ``is_metadata`` rows → ghost-empty (``""``) except ``time_range`` which
   defaults to the live ``input.time_ranges[0, -1]``;
 * ``is_metadata_root`` / containers → :data:`NO_DEFAULT` (state = children).
@@ -30,23 +30,27 @@ Default semantics (single source — :meth:`SheetTintMixin._default_for_cell`):
 
 from __future__ import annotations
 
-from utils import log_init
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from tkinter import TclError
 from typing import Any, Final
 
-import tcm_gui.theme
-from tcm import _meta_pairs, paths as tcm_paths
+import numpy as np
+from utils import log_init
 
-from .._cell_spec import any2str, iso_secs, parse_float
-from .._i18n import STRINGS as _S, fmt_status
+import tcm_gui.theme
+from tcm import _meta_pairs
+from tcm import paths as tcm_paths
+
+from .._cell_spec import DATE_DISPLAY_PLACEHOLDER, display_date, edit_text, iso_secs, parse_float
+from .._i18n import STRINGS as _S
+from .._i18n import fmt_status
 from ..cli_cfg import NO_DEFAULT, default_for_path
 from .patch import _base
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
-_DATE_FMT = "YYYY-MM-DDTHH:MM:SS"  # ISO 8601 — ghost for empty date cells
+_DATE_FMT = DATE_DISPLAY_PLACEHOLDER  # ghost only; stored YAML keeps ISO-T seconds
 _DATE_PH_COL = 1  # 0-based tksheet col of the date cell (meta col 2, not tree col 0)
 _DATE_COL = _DATE_PH_COL + 1  # meta col (1-based): 1=col0, 2=date, 3=col2...
 
@@ -85,19 +89,40 @@ _GENERATED_OUT_PATHS: Final = frozenset(f"out.{entity}_path" for entity in tcm_p
 _CONTEXT_NONE_PATHS: Final = frozenset({"out.db_path", "out.avg_db_path"})
 
 
+# float64 round-trips decimal text exactly; 4 ULP covers serializer noise only.
+_RTOL: Final = 4 * np.finfo(np.float64).eps
+
+
+def _values_equal(a: Any, b: Any) -> bool:
+    """Storage equality: exact text, else numeric within float64 round-trip noise.
+
+    Display rounding (``any2str``) must never decide equality: a cell holding
+    ``12.3456789`` is not at a default of ``12.346``.
+    """
+    sa, sb = str(a).strip(), str(b).strip()
+    if sa == sb:
+        return True
+    fa, fb = parse_float(sa), parse_float(sb)
+    return fa is not None and fb is not None and bool(np.isclose(fa, fb, rtol=_RTOL, atol=0.0))
+
+
 class SheetTintMixin:
     """Default tinting + ghost placeholders + live time_ranges sync relation."""
 
     # ── ph-aware reads ────────────────────────────────────────────────
 
     def _cell_str(self, iid: Any, j: int) -> str:
-        """Cell value as trimmed string; ghost placeholder cells read as ``""``.
+        """Stored cell value as trimmed text; ghost placeholder cells read as ``""``.
 
-        Single read primitive for every consumer of sheet values (tint,
-        validation, YAML write-back) — the dim hint never leaks as data.
+        Raw storage is authoritative: formatted numeric cells yield their full
+        float/int value and formatted date cells ``str(datetime)`` (seconds
+        intact); display rounding belongs to the tksheet formatters only.
+        Single read primitive for tint, validation and YAML write-back — the
+        dim hint never leaks as data.
         """
         vals = self.sh.item(iid).get("values") or ()
-        cur = str(vals[j]) if j < len(vals) else ""
+        raw = vals[j] if j < len(vals) else ""
+        cur = "" if raw is None else str(raw)
         if cur.strip() and (ph := getattr(self, "_ph", None)) is not None:
             with suppress(AttributeError):
                 if (r := self._internal_row(iid)) is not None and ph.has(r, j):
@@ -149,37 +174,48 @@ class SheetTintMixin:
         return tr[0 if col_idx == 0 else -1] if tr else ""
 
     def _default_input_time_ranges(self) -> list[str]:
-        """Held ``input.time_ranges`` default: metadata window, else scan-found window.
+        """Held ``input.time_ranges`` default: data edges, else metadata.
 
-        Metadata ``time_range`` wins when set (real values, not placeholders);
-        otherwise the scan/loaded window held in ``_default_time_ranges`` (seeded
-        at :meth:`load` and refreshed by lazy fill).  The held list — not the
-        live sheet cells — backs the default, so deleting the row and pressing
-        Enter restores the found window instead of staying blank.
+        The data-derived window wins when available and survives config
+        reloads; the config's ``time_ranges`` are metadata-sync output and must
+        never become the default.  Metadata ``time_range`` is only a fallback
+        before/without a data read.  The held list — not the live sheet cells —
+        backs the default, so deleting the row and pressing Enter restores the
+        found window instead of staying blank.
         """
-        md_tr: list[str] = []
-        if isinstance(md := getattr(self, "_metadata", None), (list, tuple)) and len(md) >= 8:
+        data_tr = [str(v).strip() for v in (getattr(self, "_data_time_ranges", None) or []) if str(v).strip()]
+        fallback: list[str] = []
+        if not data_tr and isinstance(md := getattr(self, "_metadata", None), (list, tuple)) and len(md) >= 8:
             with suppress(Exception):
                 vals = [str(md[6]).strip(), str(md[7]).strip()]
                 if all(vals) and not any(_meta_pairs.is_placeholder(v) for v in vals):
-                    md_tr = vals
-        scan_tr = [
-            str(v).strip() for v in (getattr(self, "_default_time_ranges", None) or []) if str(v).strip()
-        ]
-        if not scan_tr:
-            tr = (getattr(self, "_cfg", {}).get("input", {}) or {}).get("time_ranges") or []
-            scan_tr = [str(v).strip() for v in tr if str(v).strip()]
-        out = list(scan_tr)
-        if md_tr:
-            out = [*md_tr, *out[2:]] if len(out) >= 2 else [*md_tr, *out]
-        return out
+                    fallback = vals
+        if not (data_tr or fallback):
+            # Binary/legacy configs may be the only carrier of the data window.
+            cfg_tr = (getattr(self, "_cfg", {}).get("input", {}) or {}).get("time_ranges") or []
+            fallback = [str(v).strip() for v in cfg_tr if str(v).strip()]
+        # Defaults feed the editor directly — keep the same display spelling as cells.
+        return [display_date(value) or value for value in (data_tr or fallback)]
 
-    def _time_ranges_relation(self) -> tuple[str, list[str]]:
-        """``(status, meta_tr)`` — live relation of the sheet window to info_devices.
+    def _metadata_time_range_edges(self) -> tuple[str, str]:
+        """``(start, end)`` journal edges from the raw 11-array; ``""`` where absent.
 
-        ``""`` — window or info_devices range absent; ``"equal"``; ``"broader"``
-        — extends beyond either end (review); ``"differs"`` — narrowed/shifted.
+        Positional — unlike :meth:`_time_ranges_meta_window`, a missing start
+        never shifts the end into the start slot.
         """
+        md = getattr(self, "_metadata", None)
+        if not isinstance(md, (list, tuple)) or len(md) < 8:
+            return "", ""
+        vals = (
+            str(md[6]).strip() if md[6] is not None else "",
+            str(md[7]).strip() if md[7] is not None else "",
+        )
+        return tuple(  # type: ignore[return-value]
+            "" if _meta_pairs.is_placeholder(v) else v for v in vals
+        )
+
+    def _time_ranges_meta_window(self) -> list[str]:
+        """Info_devices window from sync status, falling back to raw metadata."""
         meta_tr = [str(t) for t in ((getattr(self, "_sync_status", None) or {}).get("meta_tr") or ()) if t]
         if (
             len(meta_tr) < 2
@@ -187,6 +223,15 @@ class SheetTintMixin:
             and len(md) >= 8
         ):
             meta_tr = [str(t) for t in (md[6], md[7]) if not _meta_pairs.is_placeholder(t)]
+        return meta_tr
+
+    def _time_ranges_relation(self) -> tuple[str, list[str]]:
+        """``(status, meta_tr)`` — live relation of the sheet window to info_devices.
+
+        ``""`` — window or info_devices range absent; ``"equal"``; ``"broader"``
+        — extends beyond either end (review); ``"differs"`` — narrowed/shifted.
+        """
+        meta_tr = self._time_ranges_meta_window()
         if len(meta_tr) < 2 or len(cur := self._sheet_time_ranges()) < 2:
             return "", meta_tr
         # Canonical compare — cells display str(datetime) (space form), stored YAML is ISO-T;
@@ -195,6 +240,15 @@ class SheetTintMixin:
         if (s, e) == (ms, me):
             return "equal", meta_tr
         return ("broader" if s < ms or e > me else "differs"), meta_tr
+
+    def _time_ranges_broader_ends(self) -> tuple[bool, bool]:
+        """``(start_broader, end_broader)`` vs the info_devices window."""
+        meta_tr = self._time_ranges_meta_window()
+        cur = self._sheet_time_ranges()
+        if len(meta_tr) < 2 or len(cur) < 2:
+            return False, False
+        s, e, ms, me = (iso_secs(x) or x for x in (cur[0], cur[-1], meta_tr[0], meta_tr[-1]))
+        return s < ms, e > me
 
     def _time_ranges_detail(self) -> str:
         """Hover detail from the live relation (``""`` — nothing to report).
@@ -216,20 +270,35 @@ class SheetTintMixin:
         """
         self._sync_status = status
         self._apply_time_ranges_tint()
+        self._apply_validations()  # validation wins over default/warning for invalid dates
+        self._apply_node_label_colors()  # input header warning follows the live window
 
     def _apply_time_ranges_tint(self) -> None:
-        """Warning fg on window cells while the live range is broader than info_devices."""
-        st = self._time_ranges_relation()[0]
-        ph = getattr(self, "_ph", None)
-        if (target := self._time_ranges_iid()) is None or (row := self._row_map().get(target)) is None:
+        """Per-cell fg: broader endpoints warn, default values stay blue, else normal."""
+        target = self._time_ranges_iid()
+        if target is None or (row := self._row_map().get(target)) is None:
             return
-        for c in range(self._own_cols(self._meta[target])):
+        m = self._meta[target]
+        cols = range(self._own_cols(m))
+        values = {c: self._cell_str(target, c) for c in cols}
+        last_col = max((c for c, value in values.items() if value), default=None)
+        start_broader, end_broader = self._time_ranges_broader_ends()
+        warn = tcm_gui.theme.TAG_COLORS["warning"]
+        ph = getattr(self, "_ph", None)
+        for c in cols:
             if ph is not None and ph.has(row, c):
                 continue  # ghost cells manage their own dim fg
+            dv = self._default_for_cell(target, m, c)
+            endpoint_broader = (c == 0 and start_broader) or (c == last_col and end_broader)
+            at_default = bool(values[c]) and dv is not NO_DEFAULT and _values_equal(values[c], dv)
             self.sh.highlight_cells(
                 row=row,
                 column=c,
-                fg=tcm_gui.theme.TAG_COLORS["warning"] if st == "broader" else self._fg_default,
+                fg=(
+                    warn
+                    if endpoint_broader
+                    else (tcm_gui.theme.CELL_DEFAULT_VAL_FG if at_default else self._fg_default)
+                ),
                 redraw=False,
             )
         self.sh.redraw()
@@ -297,7 +366,7 @@ class SheetTintMixin:
                 if ph is not None and ph.has(r, j):
                     continue
                 dv = self._default_for_cell(iid, m, j)
-                at_def = bool(vals[j]) and dv is not NO_DEFAULT and any2str(vals[j]) == any2str(dv)
+                at_def = bool(vals[j]) and dv is not NO_DEFAULT and _values_equal(vals[j], dv)
                 self.sh.highlight_cells(
                     row=r,
                     column=j,
@@ -337,9 +406,9 @@ class SheetTintMixin:
         ``is_metadata`` rows default to ghost-empty; ``time_range`` defaults to
         the live ``input.time_ranges[0, -1]`` (copy-paste from that row grays
         instantly, re-evaluated on every edit via ``_apply_edit_value``).
-        ``input.time_ranges`` defaults to the held window — metadata
-        ``time_range`` when set, else the scan/loaded ``time_ranges`` kept in
-        ``_default_time_ranges`` — so an emptied cell refills on Enter.
+        ``input.time_ranges`` defaults to the held data/scan window when it
+        exists, else metadata ``time_range``; the window is kept in
+        ``_data_time_ranges`` and an emptied cell refills on Enter.
         ``None``/empty-list defaults ⇒ every cell defaults to ``""`` — so an
         emptied ``time_ranges_*`` row reads as at-default, not as modified.
         Generated ``out`` NC paths (``db/avg_db/not_joined_db/raw_db``) ⇒
@@ -379,7 +448,7 @@ class SheetTintMixin:
         if default is None:
             return ""
         if isinstance(default, (list, tuple)):
-            return any2str(default[col_idx]) if col_idx < len(default) else ""
+            return default[col_idx] if col_idx < len(default) else ""
         return default if col_idx == 0 else NO_DEFAULT
 
     def _node_at_default(self, iid: Any) -> bool:
@@ -400,6 +469,14 @@ class SheetTintMixin:
         tint updates.
         """
         m = self._meta.get(iid, {})
+        # A broader live window is a review state, not a default state — keep
+        # the label out of the blue-default group even when values equal it.
+        if (
+            m.get("label") == "time_ranges"
+            and not m.get("is_metadata")
+            and any(self._time_ranges_broader_ends())
+        ):
+            return False
         # Locator cells (coefs path, metadata root path) are skipped for the node
         # label — own_ok reflects data/children, not the pointer. Cell coloring
         # still tints them via _default_for_cell above.
@@ -410,7 +487,7 @@ class SheetTintMixin:
             if (dv := self._default_for_cell(iid, m, j)) is NO_DEFAULT:
                 continue
             has_defined = True
-            if any2str(self._cell_str(iid, j)) != any2str(dv):
+            if not _values_equal(self._cell_str(iid, j), dv):
                 own_ok = False
                 break
         # Exclude path child from subtree check
@@ -437,10 +514,58 @@ class SheetTintMixin:
                     return True
         return any(self._node_has_error(k) for k, km in self._meta.items() if km.get("parent") == iid)
 
+    def _node_has_warning(self, iid: Any) -> bool:
+        """True when a warning state sits at/in *iid*'s subtree.
+
+        Warning states: a broader ``input.time_ranges`` window, or an
+        ``out`` row whose shown values disable the combined output.  Propagates
+        up so a parent header turns warning when any descendant warns.
+        """
+        m = self._meta.get(iid, {})
+        if (
+            m.get("label") == "time_ranges"
+            and not m.get("is_metadata")
+            and any(self._time_ranges_broader_ends())
+        ):
+            return True
+        base = _base(str(m.get("path") or ""))
+        if base in _COMBINE_ROW_WARN and not m.get("is_metadata"):
+            vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
+            needs = self._live_has_positive_bins()
+            if not (base in _CONTEXT_NONE_PATHS and not needs) and _COMBINE_ROW_WARN[base](vals):
+                return True
+        return any(self._node_has_warning(k) for k, km in self._meta.items() if km.get("parent") == iid)
+
+    def _node_label_fg(self, iid: Any) -> str:
+        """Header fg priority: error > warning > input-normal > default > normal."""
+        m = self._meta.get(iid, {})
+        if self._node_has_error(iid):
+            return tcm_gui.theme.INVALID_FG
+        if self._node_has_warning(iid):
+            return tcm_gui.theme.TAG_COLORS["warning"]
+        if m.get("type") == "input":
+            return tcm_gui.theme.FG_DEFAULT
+        return tcm_gui.theme.NODE_DEFAULT_VALS_FG if self._node_at_default(iid) else self._fg_default
+
+    def _apply_node_label_colors(self) -> None:
+        """Repaint the index (header) column fg using :meth:`_node_label_fg`."""
+        row_of = self._row_map()
+        for iid in self._meta:
+            if (r := row_of.get(iid)) is not None:
+                self.sh.highlight_cells(
+                    row=r,
+                    column=0,
+                    canvas="index",
+                    fg=self._node_label_fg(iid),
+                    redraw=False,
+                    overwrite=False,
+                )
+        self.sh.redraw()
+
     # ── tint application ──────────────────────────────────────────────
 
     def _apply_default_fg(self) -> None:
-        """Gray-out cells whose values match config dataclass factory defaults."""
+        """Tint cells whose values match their resolved defaults (blue in light theme)."""
         ph = getattr(self, "_ph", None)
         for iid, m in self._meta.items():
             if (r := self._row_map().get(iid)) is None:
@@ -452,19 +577,26 @@ class SheetTintMixin:
                     continue
                 if (dv := self._default_for_cell(iid, m, j)) is NO_DEFAULT:
                     continue
-                if any2str(cur) == any2str(dv):
+                if _values_equal(cur, dv):
                     self.sh.highlight_cells(
                         row=r, column=j, fg=tcm_gui.theme.CELL_DEFAULT_VAL_FG, redraw=False, overwrite=False
                     )
 
-    def _apply_edit_value(self, iid: Any, col: int, value: str) -> None:
-        """Restyle cell + ancestors after a committed value; re-tint the sync row."""
+    def _apply_edit_value(self, iid: Any, col: int, value: Any, *, restore_default: bool = False) -> None:
+        """Restyle cell + ancestors after a committed value; re-tint the sync row.
+
+        *restore_default* is opt-in: only an Enter commit (or the explicit
+        empty-commit path) fills a non-empty default.  Delete/click-away leaves
+        the cell empty so the stored value becomes ``None`` instead of silently
+        restoring the default.
+        """
         m = self._meta.get(iid, {})
         if m.get("is_metadata"):
             # Defer — sheet may not have committed yet; keeps ``metadata*`` label in sync
             self.sh.after_idle(self._apply_metadata_dirty_label)
         if m.get("label") == "time_ranges" and not m.get("is_metadata"):
             self.sh.after_idle(self._apply_time_ranges_tint)  # broader⇄normal may flip
+            self.sh.after_idle(self._apply_validations)  # invalid date wins over tint
         if _base(str(m.get("path") or "")) in _COMBINE_ROW_WARN:
             self.sh.after_idle(self._apply_combine_tint)  # combine-disabled state may flip
         if (ri := self._row_map().get(iid)) is None:
@@ -472,54 +604,49 @@ class SheetTintMixin:
 
         ph = getattr(self, "_ph", None)
         dv = self._default_for_cell(iid, m, col)
-        is_path_field = str(m.get("path") or "").endswith("_path")
-        # Empty cell + non-empty default → assign the default (Enter on empty fills default).
-        # Path fields are exempt: an empty commit means "disabled" (None), not
-        # "restore default" — auto-filling would make disabling impossible.
-        if not is_path_field and not value.strip() and dv is not NO_DEFAULT and any2str(dv).strip():
+        # Enter on an empty cell fills the default; Delete/click-away keeps the
+        # cell empty (the patch writer then stores None / RESET), so disabling
+        # a path by clearing it still works.
+        if (
+            restore_default
+            and isinstance(value, str)
+            and not value.strip()
+            and dv is not NO_DEFAULT
+            and edit_text(dv).strip()
+        ):
             if ph is not None and ph.has(ri, col):
                 ph.untrack(self.sh, ri, col)
             with suppress(Exception):
                 self.sh.set_cell_data(ri, col, dv, redraw=False)
-            value = any2str(dv)
+            value = dv  # raw full precision, never the rounded display text
 
         if dv is not NO_DEFAULT and not (ph is not None and ph.has(ri, col)):
             self.sh.highlight_cells(
                 row=ri,
                 column=col,
-                fg=tcm_gui.theme.CELL_DEFAULT_VAL_FG if any2str(value) == any2str(dv) else self._fg_default,
+                fg=tcm_gui.theme.CELL_DEFAULT_VAL_FG if _values_equal(value, dv) else self._fg_default,
                 redraw=False,
                 overwrite=False,
             )
 
-        # node labels: error red wins; else propagate at-default state up the
-        # ancestor chain; the ``input`` row keeps normal fg unless erroneous —
-        # never in the blue/gray toggle
+        # node labels: error > warning > input-normal > default > normal,
+        # propagated up the ancestor chain after every committed value
         node: Any = iid
         while node is not None:
             if (nr := self._row_map().get(node)) is not None:
-                nm = self._meta.get(node, {})
-                node_fg = (
-                    tcm_gui.theme.INVALID_FG
-                    if self._node_has_error(node)
-                    else (
-                        tcm_gui.theme.FG_DEFAULT
-                        if nm.get("type") == "input"
-                        else (
-                            tcm_gui.theme.NODE_DEFAULT_VALS_FG
-                            if self._node_at_default(node)
-                            else self._fg_default
-                        )
-                    )
-                )
                 self.sh.highlight_cells(
-                    row=nr, column=0, canvas="index", fg=node_fg, redraw=False, overwrite=False
+                    row=nr,
+                    column=0,
+                    canvas="index",
+                    fg=self._node_label_fg(node),
+                    redraw=False,
+                    overwrite=False,
                 )
             node = self._meta.get(node, {}).get("parent")
         self.sh.redraw()
 
     def _apply_end_edit_style(self, event, col: int | None = None) -> None:
-        """Toggle gray cell fg + blue node labels after a committed edit."""
+        """Toggle default/default-node fg after a committed edit."""
         c = col if col is not None else event.column
         r = event.row
         iid = self._iid_at_row(r)
@@ -537,7 +664,8 @@ class SheetTintMixin:
             self._meta.get(iid, {}).get("path"),
             new_val,
         )
-        self._apply_edit_value(iid, c, new_val)
+        restore_default = getattr(event, "key", "") in {"Return", "KP_Enter"}
+        self._apply_edit_value(iid, c, new_val, restore_default=restore_default)
 
     # ── ghost placeholders ────────────────────────────────────────────
 
@@ -594,7 +722,7 @@ class SheetTintMixin:
                 # date-only parents have no value columns — only date at _DATE_PH_COL
                 if m.get("has_date") and m.get("max_col", 0) == 0 and c != _DATE_PH_COL:
                     continue
-                if c < len(vals) and str(vals[c]).strip():
+                if c < len(vals) and vals[c] is not None and str(vals[c]).strip():
                     continue
                 if self._ph.has(r, c):
                     continue

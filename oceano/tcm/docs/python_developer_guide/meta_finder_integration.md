@@ -30,14 +30,14 @@ anywhere on the discovery path.
 
 ## Configuring search patterns
 
-Device discovery patterns (`device_dir_pattern`, `ptn_device_dir_keywords`,
-`ptn_device_dir_sep`) and extension sets (`extensions_archive`, `extensions_text`,
+Device discovery patterns ([`device_dir_pattern`](../../../meta_finder/docs/reference/config_reference.md#device_dir_pattern), [`ptn_device_dir_keywords`](../../../meta_finder/docs/reference/config_reference.md#ptn_device_dir_keywords),
+[`ptn_device_dir_sep`](../../../meta_finder/docs/reference/config_reference.md#ptn_device_dir_sep)) and extension sets (`extensions_archive`, `extensions_text`,
 `extensions_hdf5`) are defined in
 [meta_finder config.py](../../../meta_finder/src/meta_finder/config.py) and
 imported by `tcm`. To customize which directories are recognized as device
 directories or which file extensions are processed, see
 [meta_finder config reference](../../../meta_finder/docs/reference/config_reference.md#device_dir_pattern)
-and override via `meta_finder`'s CLI (`--device-dir-pattern`) or Hydra config.
+and override via `meta_finder`'s CLI (`--ptn-device-dir-keywords` / `--ptn-device-dir-sep`) or Hydra config.
 
 ## Data flow
 
@@ -66,6 +66,8 @@ input.path (cruise root | device dir | _raw | file)
 - Metadata array layout `[point, sea_depth, h_above, symbol, lat, lon,
   time_st, time_en, burst_dt, bursts_t, comment, …]`; file priority
   `info_devices@meta_finder.yaml` > `info_devices.yaml` > `.json`.
+- Leading-space device IDs mean "not collected yet" — skipped by
+  `read_metadata_file` and the veusz `load_file_meta` path.
 - Full specs: [meta_finder I/O formats](../../../meta_finder/docs/reference/io_formats.md),
   [meta_finder config reference](../../../meta_finder/docs/reference/config_reference.md).
 

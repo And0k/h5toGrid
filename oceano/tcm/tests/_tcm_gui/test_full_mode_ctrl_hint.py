@@ -1,9 +1,10 @@
 """Ctrl-held full-mode hint in hover status (warning color).
 
-Simplified → full is one-way via Ctrl (startup, search-path commit, browse
-click). While simplified and Ctrl is held, the search-field / browse-button
+Simplified → full is one-way via Ctrl (startup or a committed search/coefs
+path). While simplified and Ctrl is held, the search-field / browse-button
 hover status gains the ``full_mode.ctrl_hint`` suffix, rendered in the warning
-color via ``{#warning}`` markup.
+color via ``{#warning}`` markup. A cancelled browse dialog commits nothing, so
+it must not engage full mode.
 """
 
 from __future__ import annotations
@@ -69,6 +70,30 @@ class TestWithCtrlHint:
         monkeypatch.setattr(_st, "_is_ctrl_pressed", lambda: True)
         assert _stub_app(full_mode=True)._with_ctrl_hint("base dirs") == "base dirs"
 
+    def test_mode_switch_repaints_hintless_browse_status(self):
+        """A stale simplified-mode hint is repainted without the suffix."""
+        from tcm_gui.app import App
+
+        app = _stub_app(full_mode=True)
+        app._browse_hovering = True
+        app._browse_status_text = "browse hint"
+        app._with_ctrl_hint = App._with_ctrl_hint.__get__(app)
+
+        App._refresh_status_after_mode_switch(app)
+
+        app._set_status.assert_called_once_with("browse hint")
+
+    def test_mode_switch_strips_stale_hint_without_hover(self):
+        """No live hover: strip the suffix from the last applied label text."""
+        from tcm_gui.app import App
+
+        app = _stub_app(full_mode=True)
+        app._status_last_text = f"base dirs {_S['full_mode.ctrl_hint']}"
+
+        App._refresh_status_after_mode_switch(app)
+
+        app._set_status.assert_called_once_with("base dirs")
+
 
 class TestHoverPublish:
     def test_browse_hover_appends_hint(self, monkeypatch):
@@ -117,6 +142,60 @@ class TestHoverPublish:
         (text,), _ = app._set_status.call_args
         assert text.startswith("base files"), f"files base lost: {text!r}"
         assert _S["full_mode.ctrl_hint"] in text, f"ctrl hint missing: {text!r}"
+
+
+class TestFullModeCommit:
+    def test_switch_repaints_status(self):
+        """The mode switch repaints the label so no simplified hint stays."""
+        from tcm_gui.app import App
+
+        app = App.__new__(App)
+        app._full_mode = False
+        app.rt = SimpleNamespace(full_mode=False)
+        app._set_cfg_ui_disabled = MagicMock()
+        app._refresh_status_after_mode_switch = MagicMock()
+
+        App._switch_to_full_mode(app)
+
+        assert app._full_mode is True and app.rt.full_mode is True
+        app._refresh_status_after_mode_switch.assert_called_once()
+
+    def test_held_argument_overrides_live_probe(self, monkeypatch):
+        """A browse pick uses its click-time flag, not the post-dialog keyboard."""
+        import tcm_gui._browse_button as _bb
+        from tcm_gui.app import App
+
+        monkeypatch.setattr(_bb, "_is_ctrl_pressed", lambda: True)
+        app = App.__new__(App)
+        app._full_mode = False
+        app._switch_to_full_mode = MagicMock()
+
+        assert App._maybe_switch_to_full_mode(app, held=False) is False
+        app._switch_to_full_mode.assert_not_called()
+
+        assert App._maybe_switch_to_full_mode(app, held=True) is True
+        app._switch_to_full_mode.assert_called_once()
+
+    def test_coefs_commit_switches_and_reloads_full(self, monkeypatch):
+        """A confirmed coefs path is the commit point that engages full mode."""
+        import tcm_gui._browse_button as _bb
+        import tcm_gui.app.pages as _pages
+        from tcm_gui.app import App
+
+        monkeypatch.setattr(_bb, "_is_ctrl_pressed", lambda: True)
+        monkeypatch.setattr(_pages.incl_calc.coefs, "get_coefs", lambda *_a, **_k: {})
+        app = App.__new__(App)
+        app._full_mode = False
+        app._switch_to_full_mode = lambda: setattr(app, "_full_mode", True)
+        app._maybe_switch_to_full_mode = App._maybe_switch_to_full_mode.__get__(app)
+        cs = SimpleNamespace(_cfg={}, load=MagicMock())
+        app._pages = {"i90": cs}
+
+        App._set_coefs_and_reload(app, "i90", "C:/coefs")
+
+        assert app._full_mode is True
+        cs.load.assert_called_once()
+        assert cs.load.call_args.kwargs["full"] is True
 
 
 class TestOverlayCtrlPoll:

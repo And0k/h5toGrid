@@ -5,8 +5,8 @@ caller-context filters and duplicate-suppression options used at call sites
 lives in :mod:`utils.logging_config`.
 """
 
-from dataclasses import dataclass
 import logging
+from dataclasses import dataclass
 from inspect import currentframe
 
 # Setup API implementation lives in logging_config; re-exported for legacy call sites

@@ -95,8 +95,8 @@ class PathField(ttk.Frame):
     """
 
     _MIN_W = 50  # minimum tksheet width during hover
-    _WAIT_CURSOR = "watch"  # shown while the browse button intent is pending (no action yet)
-    _IDLE_CURSOR = "xterm"  # normal cell cursor once an action (button/edit) is available
+    _WAIT_CURSOR = "watch"  # scan phase only — no hover-intent flash
+    _IDLE_CURSOR = "xterm"  # normal editable cell
 
     def __init__(
         self,
@@ -115,6 +115,7 @@ class PathField(ttk.Frame):
         on_shift: Callable[[bool], None] | None = None,
         on_browse_click: Callable[[], None] | None = None,
         on_browse_end: Callable[[], None] | None = None,
+        on_browse_pick: Callable[[bool], None] | None = None,
         on_ctrl: Callable[[bool], None] | None = None,
         placeholder: str = _S.get("path_field.placeholder", ""),
         placeholder_shift: str = _S.get("path_field.placeholder_files", ""),
@@ -127,6 +128,8 @@ class PathField(ttk.Frame):
         self._align = align  # "w" standalone, "w" floated (display only)
         self._pre_edit = ""
         self._editing = False
+        self._locked = False  # scan/Run phase: no path edits, no browse launch
+        self._busy = False  # scan phase: clock cursor regardless of hover state
         self._entry: ttk.Entry | None = None
         self._expand_once = False  # label/Up-Down expand bypasses the pointer-band check once
         self._hovering = False
@@ -253,6 +256,7 @@ class PathField(ttk.Frame):
             on_click=on_browse_click,
             on_ctrl=on_ctrl,
             on_end=on_browse_end,
+            on_pick=on_browse_pick,
         )
         # Patch overlay to shrink/restore tksheet widget on show/hide
         self._orig_ss = self._ov.schedule_show
@@ -331,22 +335,42 @@ class PathField(ttk.Frame):
         self.sh.redraw()  # explicit render — Configure alone may not suffice
         self._scroll_to_left()  # reset viewport — was at xview_moveto(1.0) from hover
 
-    def _set_wait(self, on: bool) -> None:
-        """Clock cursor while the browse intent is pending, else the idle cell cursor."""
-        for cur in [self._WAIT_CURSOR, "wait"] if on else [self._IDLE_CURSOR]:
+    def set_busy(self, on: bool) -> None:
+        """Force the clock cursor while a whole-app operation is pending.
+
+        The app calls this only for the scan phase, so ``watch`` always means
+        "configs are being (re)loaded".  There is no hover-intent variant:
+        the cursor changes only at real operation boundaries.
+        """
+        self._busy = on
+        cur = self._WAIT_CURSOR if on else self._IDLE_CURSOR
+        for name in (cur, "wait") if on else (cur,):
             with suppress(TclError):
-                self.sh.MT.config(cursor=cur)
+                self.sh.MT.config(cursor=name)
                 return
+
+    def set_locked(self, locked: bool) -> None:
+        """Veto path edits + browse launch; keep the anchor list viewable.
+
+        The dropdown stays expandable (``_on_begin_edit`` still yields to
+        tksheet's list), but :class:`NumberedPathDropdown` mutes picks while
+        the app is locked.  ConfigSheet editing is untouched — metadata stays
+        editable during processing.
+        """
+        if self._locked == locked:
+            return
+        self._locked = locked
+        if locked:
+            # An open Entry must not commit into the phase that just started.
+            self.cancel_edit()
+            self._ov.hide()
 
     def _patched_schedule_show(self, *a: Any, **kw: Any) -> None:
         self._switch_to_hover_shrink()
-        if not self._ov.visible:  # committed button re-anchors instantly — no wait
-            self._set_wait(True)  # no action yet — button still in the intent window
         self._orig_ss(*a, **kw)
 
     def _patched_do_show(self) -> None:
         self._orig_do_show()
-        self._set_wait(False)  # button drawn — browse/edit actions available
 
     def _patched_hide(self) -> None:
         # Frozen while the dropdown list is open — restoring would scroll
@@ -358,7 +382,6 @@ class PathField(ttk.Frame):
             dd_open = False
         if not dd_open:
             self._restore_default_layout()
-        self._set_wait(False)  # intent cancelled — no pending action to wait for
         self._orig_hide()
 
     def _patched_hide_editor_dropdown(self, redraw: bool = True) -> None:
@@ -622,12 +645,13 @@ class PathField(ttk.Frame):
             # left edge — re-scroll once it is open so the right-aligned tail
             # stays visible (same post-open step as ``expand_dropdown``).
             self.after_idle(self._scroll_to_right)
-            self._set_wait(False)  # tksheet editor opens — edit action available
             self._orig_hide()  # button off, layout frozen full-width
             self._pre_edit = self.get()  # baseline for the end-edit commit check
             with suppress(Exception):
                 self.sh.MT._anchor_pick_pending = None  # stale pick must not mute this edit
             return self.get()  # let tksheet open its editor + list — no Entry, no side effects
+        if self._locked:
+            return None  # search path read-only while a pipeline owns the app
         self._begin_entry_edit()
         # If a printable character triggered this edit (typing path), seed
         # the Entry with it — tksheet's own editor consumes ``event.char``
@@ -645,6 +669,8 @@ class PathField(ttk.Frame):
 
     def _begin_entry_edit(self) -> None:
         """Shared tail: clear placeholder, open the Entry editor, set ``_editing``."""
+        if self._locked:
+            return
         self._editing = True
         with suppress(Exception):
             self.sh.MT._anchor_pick_pending = None
@@ -770,6 +796,26 @@ class PathField(ttk.Frame):
             raw = str(getattr(event, "value", ""))
         except Exception:
             return
+        if self._locked and getattr(self.sh.MT, "_anchor_pick_pending", None) is None:
+            # Locked dropdown editor: keep the scanned path, never notify.
+            # Mirrors ``_commit_entry(cancel=True)`` — including the ghost
+            # placeholder, so an empty field stays empty (not ghost-as-data).
+            # A live pick is excluded: its ``on_select`` just started the scan
+            # (and locked the field), so the pick-mute tail below owns it.
+            if self._pre_edit:
+                self._clear_placeholder()
+                self.sh.set_cell_data(0, 0, self._pre_edit)
+            elif self._placeholder_simple:
+                self._show_placeholder()
+            else:
+                self._clear_placeholder()
+                self.sh.set_cell_data(0, 0, "")
+            self.sh.redraw()
+            if self.sh.MT.align == "ne":
+                self._scroll_to_right()
+            else:
+                self._scroll_to_left()
+            return
         # Placeholder coherence first — a committed value must never hide
         # behind ghost tracking (tksheet wrote the cell already, so untrack
         # instead of blanking, unlike ``_commit_entry`` which sets after).
@@ -811,6 +857,8 @@ class PathField(ttk.Frame):
         """
         if self._editing or self._entry is not None:
             return None  # an open editor owns paste natively
+        if self._locked:
+            return "break"  # search path read-only while a pipeline owns the app
         try:
             if self.sh.MT.dropdown.open:
                 return None  # open dropdown list owns its own editor
@@ -845,7 +893,7 @@ class PathField(ttk.Frame):
         commit/cancel/close; the next motion re-shows.
         `SheetHoverBinder` hides on None.
         """
-        if self._editing:
+        if self._editing or self._locked:
             return None
         try:
             if self.sh.MT.dropdown.open:

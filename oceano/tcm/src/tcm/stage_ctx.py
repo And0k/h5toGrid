@@ -89,6 +89,10 @@ _lf = logging.getLogger(__name__)
 # in the same worker thread.
 _canon_counts: dict[str, int] = {}
 
+# Stage names in execution order — read by the GUI stage tree to pre-create
+# the hierarchy.  Kept after clear(): the last plan still describes the tab.
+_stage_plan: list[str] = []
+
 
 # ── Setters ─────────────────────────────────────────────────────────────
 
@@ -134,13 +138,19 @@ def set_stage_plan(n_active: int, stages: list | None = None) -> None:
     multiple pipeline stages map to the same bank stage (NC+TSV→Save).
     """
     _cv_n_active.set(n_active)
-    global _canon_counts
+    global _canon_counts, _stage_plan
     _canon_counts = {}
+    _stage_plan = [str(s) for s in stages] if stages else []
     if stages and _canon_stage is not None:
         for s in stages:
             c = _canon_stage(str(s))
             if c:
                 _canon_counts[c] = _canon_counts.get(c, 0) + 1
+
+
+def stage_plan() -> list[str]:
+    """Stage names in execution order for the current/last probe plan."""
+    return list(_stage_plan)
 
 
 def set_stage(stage_num: int, stage_name: str, details: str = "", *args) -> None:
@@ -216,9 +226,21 @@ def advance() -> None:
     total = _cv_probe_total.get()
     if rt := _pb.get_runtime():
         rt.progress_overall.set(base + tick_base + sub_frac, total, _build_prefix())
-        rt.progress_stage.set(done, work_total, _cv_stage_name.get() or "Loading")
+        rt.progress_stage.set(done, work_total, _cv_sub.get() or _cv_stage_name.get() or "Loading")
         if cfg_name := _pb.get_cfg():
             rt.progress_bank.inner(cfg_name, done, work_total)
+
+
+def set_substep(done: int, total: int) -> None:
+    """Publish a numbered substep without advancing overall progress.
+
+    For loops whose parent stage already owns its overall slice (binning,
+    save loops): the GUI updates the live substage text to ``name done/total``.
+    """
+    if not total or not _pb:
+        return
+    if rt := _pb.get_runtime():
+        rt.progress_stage.set(done, total, _cv_sub.get() or _cv_stage_name.get() or "Loading")
 
 
 def tick(stage_name: str = "") -> None:

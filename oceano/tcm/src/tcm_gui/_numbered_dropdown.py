@@ -74,6 +74,7 @@ class NumberedPathDropdown:
         self.number_label = number_label
         self.default_text = default_text
         self.on_select = on_select
+        self._selectable = True  # App mutes picks while a pipeline owns the app
         # The list must escape the 1-row canvas — patch once per sheet.
         enable_dropdown_overflow(sheet)
         # `extra_bindings` is a single slot — chain a previously registered
@@ -98,6 +99,15 @@ class NumberedPathDropdown:
     def has_list(self) -> bool:
         """True only when a pick list exists (2+ paths) — single source of truth."""
         return len(self.paths) > 1
+
+    @property
+    def selectable(self) -> bool:
+        """False while the app is locked — the list stays viewable, picks are muted."""
+        return self._selectable
+
+    def set_selectable(self, selectable: bool) -> None:
+        """Allow or mute picks without hiding/rebuilding the list."""
+        self._selectable = selectable
 
     def _sync_dropdown(self) -> None:
         """Attach the tksheet list iff pickable, else drop any stale dropdown."""
@@ -142,6 +152,12 @@ class NumberedPathDropdown:
         _, separator, path = displayed.partition(". ")
         if not separator:
             path = displayed
+        if not self._selectable:
+            # Muted pick: hand tksheet the CURRENT path so the cell never
+            # gains the picked value; ``end_edit_cell`` restores it anyway.
+            with suppress(Exception):
+                event["value"] = str(self.sheet.get_cell_data(self.row, self.column))
+            return
         # tksheet commits `event.value` into the cell after this returns —
         # hand it the bare path, or the cell ends up numbered again.
         event["value"] = path
@@ -161,6 +177,13 @@ class NumberedPathDropdown:
     def _end_edit_cell(self, event: Any) -> None:
         """Update the ordinal after normal cell editing (guard to our cell)."""
         if event.row != self.row or event.column != self.column:
+            return
+        if not self._selectable:
+            # Locked: PathField restores the pre-edit path first, then the
+            # number is re-read from the restored cell.
+            if self._prior_end_edit is not None:
+                self._prior_end_edit(event)
+            self._update_number()
             return
         self._update_number(str(event.value))
         if self._prior_end_edit is not None:

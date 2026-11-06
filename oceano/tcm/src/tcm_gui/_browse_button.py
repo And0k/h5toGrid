@@ -124,9 +124,12 @@ class BrowseOverlay:
     code.  Placement is caller-supplied — right-edge convention:
     ``in_=anchor, relx=1.0`` (button extends right of the anchor).
     ``leave_hides`` arms hover-policy teardown: button ``<Leave>`` then
-    schedules a hide that the pointer-inside check vetoes.  ``on_end`` runs
-    after the dialog closes (picked or cancelled), releasing host-side
-    click-time freezes such as the status hold.
+    schedules a hide that the pointer-inside check vetoes.  ``on_pick`` runs
+    only after a non-empty selection (the config-commit signal) and receives
+    Ctrl held at click time or while confirming — the native dialog may
+    swallow the key in between.  ``on_end`` runs after every dialog close
+    (picked or cancelled), releasing host-side click-time freezes such as the
+    status hold.
     """
 
     _global_last_dir: str | None = None  # last pick across overlays (empty-field fallback)
@@ -148,6 +151,7 @@ class BrowseOverlay:
         on_click: Callable[[], None] | None = None,
         on_ctrl: Callable[[bool], None] | None = None,
         on_end: Callable[[], None] | None = None,
+        on_pick: Callable[[bool], None] | None = None,
     ) -> None:
         self._host = host
         self._write, self._read = write, read
@@ -163,6 +167,7 @@ class BrowseOverlay:
         self._on_click = on_click
         self._on_ctrl = on_ctrl
         self._on_end = on_end
+        self._on_pick = on_pick
         self._button: ttk.Button | None = None
         self._icon_job: str | None = None
         self._show_job: str | None = None
@@ -364,44 +369,53 @@ class BrowseOverlay:
             self._last_dir = d
             BrowseOverlay._global_last_dir = d
 
+    def _pick(self) -> tuple[str, bool]:
+        """Run the picker; return ``(path, is_file_mode)`` — empty on cancel/TclError."""
+        cur = (self._read() if self._read is not None else "") or ""
+        first = self._split_first(cur)
+        start = self._existing_ancestor(first)
+        if start is None:
+            for fb in (self._last_dir, BrowseOverlay._global_last_dir):
+                if fb and os.path.isdir(fb):
+                    start = fb
+                    break
+        files_mode = bool(getattr(self, "_save_mode", False) or self._files_only or _is_shift_pressed())
+        try:
+            if getattr(self, "_save_mode", False):
+                result = filedialog.asksaveasfilename(
+                    title=self._files_title,
+                    filetypes=self._filetypes,
+                    initialdir=start,
+                    defaultextension=getattr(self, "_save_ext", "") or None,
+                    initialfile=os.path.basename(first) if first else None,
+                    confirmoverwrite=False,
+                )
+            elif files_mode:
+                paths = filedialog.askopenfilenames(
+                    title=self._files_title, filetypes=self._filetypes, initialdir=start
+                )
+                result = ",".join(paths) if paths else ""
+            else:
+                result = filedialog.askdirectory(title=self._dir_title, initialdir=start)
+        except TclError:
+            return "", False
+        return result or "", files_mode
+
     def _browse(self) -> None:
+        ctrl_held = _is_ctrl_pressed()  # click-time state; the dialog may swallow the key
         try:
             if self._on_click is not None:
                 self._on_click()
-            cur = (self._read() if self._read is not None else "") or ""
-            first = self._split_first(cur)
-            start = self._existing_ancestor(first)
-            if start is None:
-                for fb in (self._last_dir, BrowseOverlay._global_last_dir):
-                    if fb and os.path.isdir(fb):
-                        start = fb
-                        break
-            try:
-                if getattr(self, "_save_mode", False):
-                    result = filedialog.asksaveasfilename(
-                        title=self._files_title,
-                        filetypes=self._filetypes,
-                        initialdir=start,
-                        defaultextension=getattr(self, "_save_ext", "") or None,
-                        initialfile=os.path.basename(first) if first else None,
-                        confirmoverwrite=False,
-                    )
-                elif self._files_only or _is_shift_pressed():
-                    paths = filedialog.askopenfilenames(
-                        title=self._files_title, filetypes=self._filetypes, initialdir=start
-                    )
-                    result = ",".join(paths) if paths else ""
-                else:
-                    result = filedialog.askdirectory(title=self._dir_title, initialdir=start)
-            except TclError:
-                result = ""
+            result, is_file = self._pick()
             if result:
-                _fm = bool(getattr(self, "_save_mode", False) or self._files_only or _is_shift_pressed())
                 try:
-                    self._remember(result, _fm)
+                    self._remember(result, is_file)
                 except Exception:
                     pass
                 self._write(result)
+                if (on_pick := getattr(self, "_on_pick", None)) is not None:
+                    with suppress(Exception):
+                        on_pick(ctrl_held or _is_ctrl_pressed())
         finally:
             if (on_end := getattr(self, "_on_end", None)) is not None:
                 with suppress(Exception):
@@ -440,6 +454,7 @@ class BrowseButtonManager:
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
+        on_pick: Callable[[bool], None] | None = None,
     ) -> None:
         self._sheet = sheet
         self.notify_path_changed = on_path_changed
@@ -463,6 +478,7 @@ class BrowseButtonManager:
             on_shift=on_shift,
             on_click=on_click,
             on_end=on_end,
+            on_pick=on_pick,
         )
         self._editor_place = editor_place or (
             lambda ed: {"in_": ed, "relx": 1.0, "x": 0, "rely": 0.5, "y": 0}

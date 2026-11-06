@@ -91,7 +91,7 @@
 - **Источник (в порядке приоритета):**
   1. Из информационного файла (поле `time_st`, индекс 6), если также не извлечено из данных, то значение по умолчанию: `?`.
   2. Из текстового файла данных (функция [`extract_time_info_from_text_file()`](../../src/meta_finder/data_proc_funcs.py)) — чтение первой и последней строк данных.
-  3. Из двоичного файла (функция [`extract_time_range_from_binary_table()`](../../src/meta_finder/binary_processor/time_ranges.py)) при включённой опции `extract_hdf5_times`.
+  3. Из двоичного файла (функция [`extract_time_range_from_binary_table()`](../../src/meta_finder/binary_processor/time_ranges.py)) при включённом [`extract_hdf5_times`](../reference/config_reference_Ru.md#extract_hdf5_times).
 - **Формат:** `YYYY-MM-DD HH:MM:SS`.
 
 ### `time_en` — Время конца обработанных данных
@@ -134,7 +134,7 @@
 
 ### `coef_date` — Дата калибровочных коэффициентов
 
-- **Источник:** извлекается из двоичных файлов (HDF5/MAT/NC) в каталоге `_raw/` (группа `coef`) при включённой опции `extract_hdf5_coef_dates` или при наличии `coef_date` в `raw_hdf5_cols`, значение по умолчанию: `?`.
+- **Источник:** извлекается из бинарных файлов (HDF5/MAT/NC) в каталоге `_raw/` (группа `coef`) при включённом [`extract_hdf5_coef_dates`](../reference/config_reference_Ru.md#extract_hdf5_coef_dates) или при `coef_date` в [`raw_hdf5_cols`](../reference/config_reference_Ru.md#raw_hdf5_cols); по умолчанию: `?`.
 - **Формат:** `YYYY-MM-DD HH:MM:SS`.
 
 ### `time_raw_st` — Начало «сырых» данных

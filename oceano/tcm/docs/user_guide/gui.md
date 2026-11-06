@@ -50,10 +50,14 @@ while processing is running; a fresh Scan clears all disables.
 
 If the search fails (the path cannot be resolved), the top search field turns
 **red**; a new search or a successful scan restores the normal color.
-Hovering the search field shows a **clock cursor** while the browse button is
-still appearing (no action available yet); closing the window asks first when
-processing runs (**Close / Cancel**) or tabs have unsaved edits (**Yes = close
-saving configs + metadata, the default; No = close; Cancel = stay**).
+The app shows a **clock cursor** from startup / Scan until every config and its
+metadata are loaded and functional again. While a Scan or processing run owns
+the pipeline, the search path cannot be edited or browsed and anchor picks are
+muted — the anchor list still opens for inspection (unselectable items).  Run
+does not change the cursor: tabs, logs and metadata stay editable while it
+processes.  Closing the window asks first when processing runs (**Close /
+Cancel**) or tabs have unsaved edits (**Yes = close saving configs + metadata,
+the default; No = close; Cancel = stay**).
 
 ### Parent paths and the anchor dropdown
 
@@ -71,7 +75,7 @@ rescans that single `_raw`. Folder rules, exclusions, and burst/time sourcing:
 ### 2. Edit coefficients
 
 Each tab shows a treeview with the config's parameters:
-- **`metadata`** — device deployment file path (`info_devices.yaml` parent of `_raw`) — always editable with browse; children are `point, symbol | sea depth, h_above | lat, lon | time_range | burst_dt/t | comment` per probe deployment, with gray example hints (`P3`, `7.5`, `↟`, `60`, `600`, `2026-07-11T12:20:12`, `deployment note`) that vanish on edit; `metadata*` (asterisk) marks unsaved edits to the device file — see [Config Reference](../reference/config_reference.md#metadata--device-deployment-metadata-per-probe-infodevicesyaml)
+- **`metadata`** — device deployment file path (`info_devices.yaml` parent of `_raw`) — always editable with browse; children are `point, symbol | sea depth, h_above | lat, lon | time_range | burst_dt/t | comment` per probe deployment, with gray example hints (`P3`, `7.5`, `↟`, `60`, `600`, `2026-07-11 12:20:12`, `deployment note`) that vanish on edit; `metadata*` (asterisk) marks unsaved edits to the device file — see [Config Reference](../reference/config_reference.md#metadata--device-deployment-metadata-per-probe-infodevicesyaml)
 - **`input.path`** — data file path
 - **`input.coefs`** — calibration coefficients (Ag, Cg, Ah, Ch, Rz, kVabs, P, etc.);
   coef source `input.coefs.path` shown inline in the `coefs` row
@@ -84,16 +88,18 @@ The sheet's *Insert rows above/below* (`right-click`) splits an interval into a 
 On a `metadata`/`setup` target the entries read *Insert setup N above/below* (`N` = the number the copy will take; sorting entries are removed from the sheet menus. Each split is a single native *Undo* step (no second undo system — other edits undo through tksheet as before). Paired rows are fixed (insert denied there and on top-level nodes — no insertion ever creates a top-level node); *Delete* applies only to self-added rows/columns (`Add row` parents a child under the selection, `Add column` appends at the end); a read-only sheet disables the whole context menu.
 
 
-Click a cell to edit. Date fields are validated (`YYYY-MM-DD` format).
-Numeric fields reject non-numeric input.
+Click a cell to edit. Date fields are validated and displayed as
+`YYYY-MM-DD HH:MM` (seconds stay in the stored value); editing shows the full
+`YYYY-MM-DD HH:MM:SS`. Numeric fields reject non-numeric input.
 
-**Date validation**: date cells of `input.time_ranges` and
-`input.calib.time_ranges_*` turn **red** when the value cannot be parsed
-(ISO `2024-01-15T10:30:00` / `2024-01-15 10:30:00` or `15.01.2024` are
-accepted) or breaks the ascending order of the sequence.  Run stays disabled
-until `input.time_ranges` cells parse again, and Run writes every date cell in
-the canonical ISO `T`-form regardless of the spelling you typed; a row with a
-red (unparsable) cell keeps its stored YAML value instead. `metadata.time_range`
+**Date validation**: parseable cells of `input.time_ranges`,
+`input.calib.time_ranges_*`, `metadata.time_range`, and coef dates are
+auto-normalized to seconds internally; an unparseable date cell turns
+**red** (ISO `2024-01-15T10:30:00` / `2024-01-15 10:30:00` or `15.01.2024` are
+accepted) or breaks the ascending order of a time-range sequence.  Run stays
+disabled until `input.time_ranges` cells parse again, and Run writes every date
+cell in canonical ISO `T`-form regardless of the spelling you typed; a row with
+a red (unparsable) cell keeps its stored YAML value instead. `metadata.time_range`
 is journal-only and never gates Run — see
 [Config Tuning §Inverted time_ranges](../reference/config_tuning.md#inverted-time_ranges).
 
@@ -106,21 +112,31 @@ Run.  The **`metadata`** row's path cell behaves identically (red when the
 device file is missing, browse works even when the file does not yet exist —
 a new `info_devices.yaml` is created on Run).
 
-**Default tint**: cells at their dataclass defaults appear dim gray (`#999`),
-edited cells are black — same rule for `metadata` (`time_range` defaults to the
-current `input.time_ranges[[0, -1]]` — copy-paste there grays instantly, live) and for `input.calib` date lists (`time_ranges_zeroing`/`time_ranges_azimuth`: empty means at-default).  The leaf node label is blue when its entire subtree is at defaults, black otherwise; an empty metadata child (all ghosts) is therefore blue.
+**Default tint**: cells at their defaults appear blue (`#0055CC`), edited cells
+are black — same rule for `metadata` (`time_range` defaults to the
+current `input.time_ranges[[0, -1]]` — copy-paste there tints instantly, live) and for `input.calib` date lists (`time_ranges_zeroing`/`time_ranges_azimuth`: empty means at-default).  `input.time_ranges` itself uses the data-derived window as its default whenever data supplied one; metadata is only the fallback — the config value (the metadata-sync result) stays black when it differs from the data default.  For a config **newly generated by Scan**, the sheet overlays the first value and the last pair's second value with `info_devices.time_range` (only existing metadata edges; missing ones keep the generated data edge) while the data window stays the default, so those endpoints are black rather than blue.  Run writes the overlaid endpoints back to the run YAML.  Existing configs are never overlaid.  A live window broader than `info_devices` warns on the start and end endpoints independently, and the row label uses the same warning/blue state so header and cells always agree.  Node-label priority is error red > warning > `input` normal > default blue > edited black; an empty metadata child (all ghosts) is blue when its whole subtree is at defaults.
+
+**Restoring defaults / deleting values**: pressing **Enter** on an empty cell
+(or double-clicking an empty cell) opens/inserts its default.  Deleting a value
+and clicking away commits an empty value instead — it stays empty (stored as
+`None`/`RESET` where applicable), so deleting never silently resurrects the
+default.
 
 **Deleting a path**: clear the floated `input.path` / `metadata` field and the cell empties, the dim placeholder returns and the path reads as `""` — a deleted path never resurrects on the next hover.
 
 **Time window hover**: hovering `input.time_ranges` shows the live relation to `info_devices` — _matches_ (equal), _broader than_ (warning tint), _differs_ (narrowed/shifted) — recomputed on every hover/edit, not a stale scan-time message.
 
-Hold **Ctrl** at startup (or while confirming the search path / clicking Browse)
-to load the full config tree (all sections: `input`, `out`, `filter`,
-`program` — missing values are filled with defaults; the switch is one-way,
-back to simplified mode is not provided). While simplified and `Ctrl` is
-held, the search-field / Browse hover status gains a warning-colored hint
-that confirming engages full mode. Edits to any section are saved to
-the run YAMLs on Run, same as coefficients.
+Hold **Ctrl** at startup (or while confirming a search/coefs path) to load
+the full config tree (all sections: `input`, `out`, `filter`, `program` —
+missing values are filled with defaults; the switch is one-way, back to
+simplified mode is not provided). Cancelling a Browse dialog with Esc keeps
+simplified mode: no config changed, so the warning hint keeps appearing on
+the next Ctrl hover. While simplified and `Ctrl` is held, the search-field /
+Browse hover status gains a warning-colored hint that confirming engages full
+mode; Ctrl held when opening Browse or while confirming the selection counts,
+so selecting a path engages full mode even if the key is released inside the
+native dialog. Once full mode is engaged the hint is removed immediately.
+Edits to any section are saved to the run YAMLs on Run, same as coefficients.
 
 **Instant apply** (data-independent triggers only): `input.calib.g0xyz`,
 `input.calib.coordinates` and `input.calib.azimuth_add` each carry a ☑ cell

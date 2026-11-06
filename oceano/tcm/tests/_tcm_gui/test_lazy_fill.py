@@ -11,7 +11,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-import pytest
 
 from tcm_gui.app.pages import AppPagesMixin
 
@@ -99,6 +98,46 @@ class TestLazyFillGuards:
         app = _app(pages={"s": cs})
         AppPagesMixin._lazy_fill_for_stem(app, "s")
         cs.load.assert_not_called()
+
+    def test_known_edges_and_burst_noop(self, monkeypatch):
+        """Held data edges + known burst → no thread, no reload."""
+        _sync_thread(monkeypatch)
+        cs = _cs({"input": {}})
+        cs._data_time_ranges = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        md = [None] * 11
+        md[8], md[9] = 60, 600
+        cs._metadata = md
+        app = _app(pages={"s": cs})
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        assert cs._lazy_pending is False
+        cs.load.assert_not_called()
+
+    def test_data_known_but_burst_missing_still_reads(self, tmp_path, monkeypatch):
+        """A scan-generated config holds data edges but still needs the burst GET."""
+        _sync_thread(monkeypatch)
+        f = tmp_path / "i_p1a.TXT"
+        _csv(f, 840)
+        cs = _cs({"input": {"path": str(f)}})
+        cs._data_time_ranges = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        app = _app(pages={"s": cs})
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        cs.load.assert_called_once()
+        assert cs._lazy_burst_checked is True
+
+    def test_reads_edges_when_config_has_time_ranges(self, tmp_path, monkeypatch):
+        """Config metadata does not suppress the file-edge default read."""
+        _sync_thread(monkeypatch)
+        f = tmp_path / "i_p1a.TXT"
+        _csv(f, 840)
+        cfg_tr = ["2000-01-01T00:00:00", "2000-01-01T01:00:00"]
+        cs = _cs({"input": {"path": str(f), "time_ranges": list(cfg_tr)}})
+        app = _app(pages={"s": cs})
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        assert cs._cfg["input"]["time_ranges"] == cfg_tr, "existing config time_ranges must stay untouched"
+        assert cs._data_time_ranges == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"], (
+            "file edges must become the held GUI default"
+        )
+        cs.load.assert_called_once()
 
 
 class TestReadEdgesAndBurst:

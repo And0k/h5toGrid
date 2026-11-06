@@ -324,7 +324,8 @@ def process(
         disable=not show_progress,
     )
     _stage_ctx.set_sublevel("binning", "%d bins", len(dt_bins))
-    for dt_bin in pbar:
+    for i_bin, dt_bin in enumerate(pbar, start=1):
+        _stage_ctx.set_substep(i_bin, len(dt_bins))
         bin_label = f"{int(dt_bin.total_seconds())}s"
         bin_before_physical = dt_bin <= dt_min_binning_proc
         t0 = _time.monotonic()
@@ -338,7 +339,9 @@ def process(
                 pbar.set_postfix_str(f"{bin_label}: no data after binning")
                 continue
             pbar.set_postfix_str(f"velocity {bin_label} ({ds_binned.sizes.get('time', 0):} rows)")
+            _stage_ctx.set_sublevel("calc_velocity")
             d_avg = calc_velocity(ds_binned, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
+            _stage_ctx.set_sublevel("calc_pressure")
             d_avg = calc_pressure(d_avg, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
             d_avgs.append(d_avg)
         else:
@@ -347,7 +350,9 @@ def process(
                 n_raw = ds.sizes.get("time", 0)
                 pbar.set_postfix_str(f"velocity raw ({n_raw:} rows)")
                 lf.debug("Computing velocity on raw data ({} rows)", n_raw)
+                _stage_ctx.set_sublevel("calc_velocity")
                 d = calc_velocity(ds, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
+                _stage_ctx.set_sublevel("calc_pressure")
                 d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
                 velocity_computed = True
 

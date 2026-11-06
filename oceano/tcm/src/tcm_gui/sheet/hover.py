@@ -596,6 +596,7 @@ class SheetHoverMixin:
                 filetypes=DATA_FILETYPES,
                 on_status=_on_status,
                 status_hint=self._status_hint,
+                on_pick=self.on_browse_pick,
             )
         return self._hover_field
 

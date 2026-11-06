@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
+import yaml
 
 from tcm._constants import RAW_DIR_NAME
-from tcm.config_yaml import _ry, find_stale_cfgs, get_existed_cfgs, save_config_to_yaml
+from tcm.config_yaml import _ry, find_stale_cfgs, gen_metadata, get_existed_cfgs, save_config_to_yaml
 
 
 class TestSaveRunYaml:
@@ -133,6 +135,59 @@ class TestSaveRunYaml:
         yaml_files = list(run_dir.glob("*.yaml"))
         assert len(yaml_files) == 1
         assert yaml_files[0].name == "@i_01.yaml"
+
+    def test_generation_keeps_discovered_edges_over_info_devices(self, tmp_path, mocker):
+        """New configs keep data-discovered edges; info_devices overlays only in the GUI."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        src_file = raw_dir / "@i_p05.txt"
+        src_file.write_text("dummy\n")
+        metadata_row = [
+            "st1",
+            10.0,
+            2.0,
+            "i_p",
+            60.0,
+            30.0,
+            "2024-02-02 00:00:00",
+            "2024-02-02 01:30:00",
+            "-",
+            "-",
+            "note",
+        ]
+        (tmp_path / "info_devices.yaml").write_text(yaml.safe_dump({"ip05": metadata_row}), encoding="utf-8")
+
+        cfg = {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+        cfg1 = {
+            "input": {
+                "path": str(src_file),
+                "time_ranges": ["2024-01-01T00:00:00", "2024-01-01T06:00:00"],
+                "coefs": {},
+                "corr_time_mode": True,
+            },
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i_p05", None))]),
+        )
+
+        save_config_to_yaml(cfg, [raw_dir])
+
+        run_dir = raw_dir / "cfg_proc" / "run"
+        yaml_files = list(run_dir.glob("*.yaml"))
+        assert [f.name for f in yaml_files] == ["240101_0000@i_p05.yaml"], (
+            "data-discovered edges must supply the config date prefix"
+        )
+        stored = (_ry(write=False).load(yaml_files[0]) or {})["input"]["time_ranges"]
+        assert stored == ["2024-01-01T00:00:00", "2024-01-01T06:00:00"], (
+            "initial generation must stay metadata-free; info_devices overlays the GUI only"
+        )
 
     def test_comment_from_raw_device_name(self, tmp_path, mocker):
         """Raw (non-canonical) device file name suffix → ``-{comment}`` in config name.
@@ -516,6 +571,59 @@ class TestSaveRunYaml:
         assert "@i_p05-маг" in stems, f"{stems=!r}"  # generated despite valid-path copy
         assert "@i_p05-маг - Copy" in stems, f"{stems=!r}"  # copies never deleted
         assert "@i_p05-маг — копия" in stems, f"{stems=!r}"
+
+
+class TestPrecomputedDiscovery:
+    """The processing.run discovery result is reused by configuration generation."""
+
+    @staticmethod
+    def _cfg(raw_dir: Path) -> dict:
+        return {
+            "input": {"path": raw_dir, "tables": ["incl*"], "coefs": {}, "corr_time_mode": True},
+            "filter": {},
+            "out": {"dt_bins": [0], "table": ""},
+        }
+
+    def test_gen_metadata_skips_rescan_when_discovered(self, tmp_path, mocker):
+        """Passing the discovery map prevents a second search_csv_files call."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        src = raw_dir / "@i_01.txt"
+        src.write_text("dummy\n", encoding="utf-8")
+        mocker.patch(
+            "tcm.csv_load.search_csv_files",
+            side_effect=AssertionError("precomputed discovery must suppress the rescan"),
+        )
+        rows = list(
+            gen_metadata(
+                self._cfg(raw_dir),
+                [src],
+                eager=False,
+                discovered={("i", "01"): [src]},
+            )
+        )
+        assert len(rows) == 1, f"one probe stub expected, got {rows!r}"
+        cfg1, (_, pcid, _) = rows[0]
+        assert Path(cfg1["input"]["path"]) == src, "precomputed source path must reach the config"
+        assert pcid == "i01", f"discovered key must determine pcid, got {pcid!r}"
+
+    def test_save_config_forwards_discovered(self, tmp_path, mocker):
+        """save_config_to_yaml forwards the caller's discovery map to gen_metadata."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        src = raw_dir / "@i_01.txt"
+        src.write_text("dummy\n", encoding="utf-8")
+        discovered = {("i", "01"): [src]}
+        cfg1 = {
+            "input": {"path": str(src), "coefs": {}, "corr_time_mode": True},
+            "out": {"dt_bins": [0]},
+            "filter": {},
+        }
+        gen = mocker.patch("tcm.config_yaml.gen_metadata", return_value=iter([(cfg1, (False, "i_01", None))]))
+        save_config_to_yaml(self._cfg(raw_dir), [src], discovered=discovered)
+        assert gen.call_args.kwargs["discovered"] is discovered, (
+            f"save_config_to_yaml must forward discovery kwargs, got {gen.call_args!r}"
+        )
 
 
 class TestGetExistedCfgs:

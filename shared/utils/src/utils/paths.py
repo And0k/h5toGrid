@@ -1,19 +1,15 @@
+import io
 import os
 import re
-import io
-from pathlib import Path, PurePath
-from collections.abc import Mapping, Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from functools import cache
 from glob import escape as glob_escape
+from pathlib import Path, PurePath
 from string import Formatter
-from typing import (
-    Any,
-    BinaryIO,
-    TextIO,
-    Final
-)
+from typing import BinaryIO, Final, TextIO
 
 from utils.init import dir_create_if_need
+
 
 def glob_from_format_string_v1(format_string: str) -> str:
     """

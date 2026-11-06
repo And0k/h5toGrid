@@ -11,7 +11,7 @@ from pathlib import Path
 
 from utils import log_init
 
-from tcm import _constants, config_yaml, paths
+from tcm import _constants, config_yaml
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -23,13 +23,19 @@ def _anchors_via_meta_finder(root: Path) -> list[Path] | None:
     ``ptn_dir_exclude`` + ``ptn_device_dir_search`` + ``is_valid_device_dir``).
     No file reads. Returns ``None`` when no device dirs found.
     """
+    root = Path(root)
+    if not root.is_dir():
+        # File/glob triggers (e.g. ``@i_66.TXT``) cannot hold device dirs;
+        # return before importing/calling meta_finder discovery.
+        lf.debug("anchors_via_meta_finder: {} is not a directory", root)
+        return None
     from meta_finder.file_finder import find_device_dirs, is_valid_device_dir
 
-    device_dirs = find_device_dirs(Path(root))
+    device_dirs = find_device_dirs(root)
     if not device_dirs:
         # Root itself may be a device dir (e.g. ``251201_ABP64@i,t-chain``)
-        if is_valid_device_dir(Path(root)) and (Path(root) / _constants.RAW_DIR_NAME).is_dir():
-            return [(Path(root) / _constants.RAW_DIR_NAME).resolve()]
+        if is_valid_device_dir(root) and (root / _constants.RAW_DIR_NAME).is_dir():
+            return [(root / _constants.RAW_DIR_NAME).resolve()]
         return None
     anchors: list[Path] = []
     for dd in device_dirs:

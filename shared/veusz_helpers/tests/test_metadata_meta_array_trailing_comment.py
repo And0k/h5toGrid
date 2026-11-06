@@ -67,8 +67,21 @@ from veusz_helpers.common import metadata
             ("2023-06-16 12:56:40", "2023-06-20 04:15:02"),
             "Kulikovo ip1 unknown depths/coords: NaN-like ? maps to None, no crash",
         ),
+        (
+            [44, 113.4, 20, "⭡", 55.9056, 19.07179, "2024-06-29T23:20:00", "2024-08-29T14:35:18"],
+            {"p", "b", "d", "s", "c", "r"},
+            ("2024-06-29T23:20:00", "2024-08-29T14:35:18"),
+            "integer point (BalticSea i88) must not crash format_map - p becomes text",
+        ),
     ],
-    ids=["8_elem", "10_elem_bursts", "11_elem_comment", "11_elem_comment_no_bursts", "unknown_qmarks"],
+    ids=[
+        "8_elem",
+        "10_elem_bursts",
+        "11_elem_comment",
+        "11_elem_comment_no_bursts",
+        "unknown_qmarks",
+        "int_point",
+    ],
 )
 def test_meta_array_to_dict_trailing_comment(array, expected_keys, expected_r, comment):
     result = metadata._meta_array_to_dict(*array)
@@ -77,6 +90,8 @@ def test_meta_array_to_dict_trailing_comment(array, expected_keys, expected_r, c
     if "unknown" in comment:
         assert result["d"] is None, f"{comment}: d must be None - got {result['d']!r}"
         assert result["c"] is None, f"{comment}: c must be None - got {result['c']!r}"
+    if "integer point" in comment:
+        assert result["p"] == "44", f"{comment}: p must be text - got {result['p']!r}"
 
 
 @pytest.mark.parametrize(
@@ -111,3 +126,21 @@ def test_extract_devices_info_trailing_comment(meta, devices, expected_r, commen
     assert result["i03"]["r"] == expected_r, (
         f"{comment}: r mismatch - {result['i03']['r']!r} != {expected_r!r}"
     )
+
+
+def test_load_file_meta_skips_space_prefixed_device_ids(tmp_path):
+    """Leading-space IDs mean "not collected yet" (meta_finder convention)."""
+    import yaml
+
+    path = tmp_path / "info_devices.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "i01": ["P1", 10, 0, "↟", 54.9, 20.3, "2026-07-11T12:00:00", "2026-07-20T12:00:00"],
+                " i02": ["P2", 12, 0, "↟", 54.8, 20.2, "2026-07-11T12:00:00", "2026-07-20T12:00:00"],
+            },
+            sort_keys=False,
+        ),
+        encoding="utf8",
+    )
+    assert set(metadata.load_file_meta(path)) == {"i01"}

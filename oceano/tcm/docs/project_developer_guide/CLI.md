@@ -138,7 +138,9 @@ Regression guard: `test_path_resolution.py::TestPathLayoutFallback`,
 (e.g. cruise root) with N anchors raises `FileNotFoundError` with a hint to
 call `anchors.collect_anchors(path_in, dir_raw)` — filtered via
 `meta_finder.file_finder.find_device_dirs` + `is_valid_device_dir`, no
-unfiltered `rglob`, no file reads. The GUI worker probes
+unfiltered `rglob`, no file reads. File/glob triggers are rejected before
+`find_device_dirs`, so a source file is never reported as a non-directory
+cruise root. The GUI worker probes
 `csv_load.search_csv_files` shallow-first, emits `scan_list` for N anchors
 (parent trigger logged at every layer via `trigger=`), auto-selects the
 first anchor for tab-fill, and exposes all anchors in the path field's
@@ -538,7 +540,7 @@ with config overrides winning on conflict.
 
 ## Discovery
 
-Discovery is performed by `config_yaml.gen_metadata()` which calls `csv_load.search_csv_files()` internally.
+Discovery is performed by `config_yaml.gen_metadata()`. `processing.run()` passes its new-source discovery map into `save_config_to_yaml(..., discovered=...)`, so generation reuses that single `csv_load.search_csv_files()` result instead of scanning the tree twice. Calls without a precomputed map still scan internally.
 
 ### Path pattern classification
 
@@ -639,8 +641,11 @@ are discoverable by Hydra.
 
 `save_config_to_yaml()` collects `gen_metadata()` candidates and writes one
 `date@probe-comment.yaml` per canonical identity `(pcid, comment)` with the
-`# @package _global_` header. Generated keys are sorted; writes go through
-`_write_run_yaml` (no-op without backup, exact float text).
+`# @package _global_` header. New identities take `time_ranges` from
+`info_devices.yaml/.json` when available: **existing config > device metadata >
+data-discovered edges**. Metadata is loaded lazily only when a new identity
+needs it; generated keys are sorted; writes go through `_write_run_yaml`
+(no-op without backup, exact float text).
 
 **Identity suppression**: any valid existing config of the same identity
 suppresses generation regardless of its source path. A genuinely different
@@ -705,6 +710,15 @@ the device file (`[0]` or `[-1]` only — never overwrites existing ends).
 Returns `SyncResult {stem: {status, meta_tr, existing_tr?}}` (`written/kept/broader`)
 for the GUI scan path (`CFG_FROM_ARGS` 5th tuple element).
 
+Initial generation itself is metadata-free (`save_config_to_yaml` uses only
+data-discovered edges).  For identities generated in this scan, `run()` adds
+`newly_generated: True` to their `SyncResult` entries; the GUI then overlays
+the first `input.time_ranges` value and the last pair's second value with
+`info_devices.time_range[6,7]` in the sheet (`ConfigSheet.load(newly_generated=…)`)
+while keeping the data edges as the held default; Run persists the overlaid
+endpoints to the run YAML (`_newly_generated_overlay` bypasses the clean-write
+fast path).  Existing configs are never overlaid.
+
 Idempotent; missing metadata file is EAFP (DEBUG, returns `None`).
 Malformed YAML (e.g. tab characters) is caught at two levels:
 `metadata.load_file_meta` catches `yaml.YAMLError` (WARNING + traceback →
@@ -727,6 +741,8 @@ manual review (also `INVALID_FG` tint on that `time_ranges` row in the GUI).
 
 Uses `tcm.metadata` — local extraction of `get_path_in_parents`,
 `load_file_meta`, `extract_devices_info` from `veusz_helpers.common.metadata`.
+`_load_devmeta_time_ranges` canonicalizes timestamps and applies the
+inverted-pair policy for the sync path; generation stays metadata-free.
 The original module's `vsz_func` dependency (Veusz registry access at import
 time) made it unusable in the frozen distribution.
 
@@ -774,6 +790,8 @@ part of the per-text-file config sweep.
    - New source files are found that have no config yet — detected via
      ``csv_load.search_csv_files()`` for **both** wildcard mode and specific
      ``input.ids`` (when requested IDs lack configs but source data may exist).
+     That same discovery map is forwarded to config generation, avoiding a
+     second scan.
    After generation, orphan configs (no matching source file) produce a
    **warning only** — configs are never auto-deleted.
 2. **Device-metadata sync** (**skipped when ``input.path`` ends with ``.yaml``**):

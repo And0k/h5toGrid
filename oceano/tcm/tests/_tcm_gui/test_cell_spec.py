@@ -20,6 +20,7 @@ from tcm_gui._cell_spec import (
     _unwrap,
     as_bool,
     classify_type,
+    display_date,
     enum_values,
     iso_secs,
     resolve_dataclass_field,
@@ -202,6 +203,29 @@ class TestEnumValues:
     def test_plain_enum_names(self):
         """Regular Enum also uses .value."""
         assert enum_values(Color) == ["red", "green"]
+
+
+# ── date display / storage spelling ─────────────────────────────────────────
+
+
+class TestDisplayDate:
+    @pytest.mark.parametrize(
+        "value, expected",
+        [
+            ("2024-01-15T10:30:00", "2024-01-15 10:30:00"),
+            ("2024-01-15 10:30:00", "2024-01-15 10:30:00"),
+            ("15.01.2024", "2024-01-15 00:00:00"),
+            (datetime(2024, 1, 15, 10, 30, 45), "2024-01-15 10:30:45"),
+        ],
+        ids=["iso-t", "iso-space", "european", "datetime"],
+    )
+    def test_parseable_values(self, value, expected):
+        assert display_date(value) == expected, (
+            f"display_date must normalize {value!r} to GUI spelling {expected!r}"
+        )
+
+    def test_unparseable_returns_none(self):
+        assert display_date("not a date") is None, "invalid values must stay available for red validation"
 
 
 # ── iso_secs ────────────────────────────────────────────────────────────────

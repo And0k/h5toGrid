@@ -1,6 +1,6 @@
 [project]
 authors = [ {name = "Andrey Korzh", email = "ao.korzh@gmail.com"} ]
-description = "Attemts to use vaex instead of pandas"
+description = "Experimental alternative to pandas HDF5 storage including VAEX-based approach"
 name = "absioras-hdf5_alt"
 requires-python = ">= 3.11"
 version = "0.1.0"

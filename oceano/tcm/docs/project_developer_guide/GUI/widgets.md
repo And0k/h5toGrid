@@ -100,6 +100,16 @@ built-in `tk.Text` editor, then places a `ttk.Entry` filling the
 PathField frame (`relx=0, rely=0, relwidth=1, relheight=1`).
 The Entry has `justify="right"` so the cursor starts at the filename
 end.  Enter commits, Esc cancels — same contract as a tksheet cell.
+
+**Busy / locked**: `set_busy(on)` is the only `watch` source — the app
+calls it for the scan phase (startup scan included) until `_on_scan_ok` /
+`_on_scan_error` finishes; there is no hover-intent cursor flash.
+`set_locked(on)` vetoes the Entry and paste, hides the browse overlay and
+returns `None` from `_hover_place_kw`, while `_on_begin_edit` still yields
+to the anchor dropdown so the list opens for inspection.  A muted pick is
+handled by `NumberedPathDropdown.set_selectable(False)`; any locked
+dropdown-editor commit is restored to `_pre_edit` in `_on_end_edit`
+without `_notify`.
 Exception: an arrow-band click on a dropdown cell (`_is_dropdown_expand`)
 returns the cell text instead — yielding to tksheet's list, no Entry.
 

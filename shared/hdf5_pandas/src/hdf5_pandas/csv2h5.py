@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# coding:utf-8
 """
 Author:  Andrey Korzh <ao.korzh@gmail.com>
 Purpose: Convert (multiple) csv and alike text files to pandas hdf5 store with addition of log table
@@ -7,29 +6,43 @@ Created: 26.02.2016
 """
 import logging
 import re
+import sys
 import warnings
 from codecs import open
 from collections import OrderedDict
+from collections.abc import Callable, Iterator, Mapping, MutableMapping, Sequence
 from functools import partial
-from pathlib import Path, PurePath
-from typing import Any, Callable, List, Iterator, Mapping, MutableMapping, Optional, Set, Sequence, Tuple, Union
-from time import sleep
 from operator import gt, lt
-import sys
+from pathlib import Path, PurePath
+from time import sleep
+from typing import (
+    Any,
+    Union,
+)
+
+import dask
 import dask.dataframe as dd
 import numpy as np
 import pandas as pd
-from dask import delayed, compute, persist
-# my:
-from utils.init import init_file_names, Ex_nothing_done, set_field_if_no, \
-    cfg_from_args, my_argparser_common_part, this_prog_basename, standard_error_info
-from hdf5_pandas import h5
-from hdf5_pandas.h5_dask_pandas import filter_global_minmax, filter_local
-import hdf5_pandas.csv_specific_proc
+from dask import compute, delayed, persist
 from utils import time_corr as utils_time_corr
 
-import dask
+# my:
+from utils.init import (
+    Ex_nothing_done,
+    cfg_from_args,
+    init_file_names,
+    my_argparser_common_part,
+    set_field_if_no,
+    standard_error_info,
+    this_prog_basename,
+)
 from utils.log_init import init_logging, my_logging
+
+import hdf5_pandas.csv_specific_proc
+from hdf5_pandas import h5
+from hdf5_pandas.h5_dask_pandas import filter_global_minmax, filter_local
+
 dask.config.set(scheduler='synchronous')  # !!! for debug
 
 if __name__ == '__main__':
@@ -56,7 +69,7 @@ def my_argparser():
     custom postprocessing based of args names in ini2dict
     """
 
-    p = my_argparser_common_part({'description': 'csv2h5 version {}'.format(version) + """
+    p = my_argparser_common_part({'description': f'csv2h5 version {version}' + """
 ----------------------------
 Add data from CSV-like files
 to Pandas HDF5 store*.h5
@@ -222,8 +235,7 @@ def init_input_cols(cfg_in=None):
         # prevent numpy array(list) guess minimal dtype because dtype for represent dtype of dtype_text_max may be greater
         numpy_cur_dtype = np.min_scalar_type(cfg_in['dtype'])
         numpy_cur_dtype_len = numpy_cur_dtype.itemsize / np.dtype((numpy_cur_dtype.kind, 1)).itemsize
-        cfg_in['dtype'] = np.array(cfg_in['dtype'], '|S{:.0f}'.format(
-            max(len(dtype_text_max), numpy_cur_dtype_len)))
+        cfg_in['dtype'] = np.array(cfg_in['dtype'], f'|S{max(len(dtype_text_max), numpy_cur_dtype_len):.0f}')
 
     for sCol, sDefault in (['coltime', 'Time'], ['coldate', 'Date']):
         if sCol not in cfg_in:
@@ -338,11 +350,11 @@ def init_input_cols(cfg_in=None):
     return cfg_in
 
 
-def set_filterGlobal_minmax(a: Union[pd.DataFrame, dd.DataFrame],
-        cfg_filter: Optional[Mapping[str, Any]] = None,
-        log: Optional[MutableMapping[str, Any]] = None,
-        dict_to_save_last_time: Optional[MutableMapping[str, Any]] = None
-) -> Tuple[Union[pd.DataFrame, dd.DataFrame], pd.DatetimeIndex]:
+def set_filterGlobal_minmax(a: pd.DataFrame | dd.DataFrame,
+        cfg_filter: Mapping[str, Any] | None = None,
+        log: MutableMapping[str, Any] | None = None,
+        dict_to_save_last_time: MutableMapping[str, Any] | None = None
+) -> tuple[pd.DataFrame | dd.DataFrame, pd.DatetimeIndex]:
     """
     Finds bad with filterGlobal_minmax and removes it from a
     Adds remaining 'rows' and 'rows_filtered' to log
@@ -402,7 +414,7 @@ def set_filterGlobal_minmax(a: Union[pd.DataFrame, dd.DataFrame],
                         a.shape[0]
                     )
 
-            except Exception as e:
+            except Exception:
                 lf.exception('Can not filter data:')
                 sum_good = np.nan
                 log['rows'] = np.nan
@@ -437,9 +449,9 @@ def set_filterGlobal_minmax(a: Union[pd.DataFrame, dd.DataFrame],
     return out, tim
 
 
-def filter_local_with_file_name_settings_old(d: Union[pd.DataFrame, dd.DataFrame],
+def filter_local_with_file_name_settings_old(d: pd.DataFrame | dd.DataFrame,
         cfg: Mapping[str, Any],
-        path_csv: PurePath) -> Union[pd.DataFrame, dd.DataFrame]:
+        path_csv: PurePath) -> pd.DataFrame | dd.DataFrame:
     """
     Set all data in columns to NaN if file name has string `{separator}no_[up_|down_]{Name1[, Name2...]}`
     where:
@@ -535,7 +547,7 @@ def filter_local_with_file_name_settings(
 
 
 def _parse_bad_columns_and_direction_from_filename(
-    stem: str, columns: List[str]
+    stem: str, columns: list[str]
 ) -> Mapping[str, str | None]:
     """
     Extract column names and direction instruction from file name.
@@ -583,7 +595,7 @@ def _parse_bad_columns_and_direction_from_filename(
 
 def _apply_column_filter_to_dataframe(
     df: pd.DataFrame, cols_direction: Mapping[str, str | None],
-    pres_max_time: Optional[Any] = None
+    pres_max_time: Any | None = None
 ) -> pd.DataFrame:
     """
     Apply column filtering to a pandas DataFrame (or DataFrame partition).
@@ -653,9 +665,9 @@ def _apply_column_filter(
 
     # Log the operation
     lf.info(
-        "Bad column{:s} filtered: {}"
+        "Bad column{:s} filtered: {}",
         "s" if len(cols_direction) > 1 else "",
-        ", ".join(f"{k} in {v} direction" if v else k for k, v in cols_direction.items())
+        ", ".join(f"{k} in {v} direction" if v else k for k, v in cols_direction.items()),
     )
 
     return result
@@ -664,9 +676,9 @@ def _apply_column_filter(
 
 # ----------------------------------------------------------------------
 
-def read_csv(paths: Sequence[Union[str, Path]],
+def read_csv(paths: Sequence[str | Path],
         **cfg_in: Mapping[str, Any]
-) -> Tuple[Union[pd.DataFrame, dd.DataFrame, None], Optional[Mapping[str, Any]]]:
+) -> tuple[pd.DataFrame | dd.DataFrame | None, Mapping[str, Any] | None]:
     """
     Reads csv in dask DataFrame
     Calls cfg_in['fun_proc_loaded'] (if specified)
@@ -781,9 +793,9 @@ def read_csv(paths: Sequence[Union[str, Path]],
             read_csv_args['usecols'] = cfg_in['dtype'].names
 
         # overwrites cfg_in globally!
-        out_cols = [n[:-1] if n.endswith('+') else n for n in cfg_in['dtype'].names]
+        out_cols = [n.removesuffix('+') for n in cfg_in['dtype'].names]
         cfg_in['dtype'].names = tuple(out_cols)
-        out_cols = [n[:-1] if n.endswith('+') else n for n in cfg_in['dtype_out'].names]
+        out_cols = [n.removesuffix('+') for n in cfg_in['dtype_out'].names]
         cfg_in['dtype_out'].names = tuple(out_cols)
     else:
         out_cols = list(cfg_in['dtype_out'].names)
@@ -812,15 +824,15 @@ def read_csv(paths: Sequence[Union[str, Path]],
             #      on_bad_lines='warn', skipfooter=0, skip_footer=0, doublequote=True,
             #     delim_whitespace=False, as_recarray=None, compact_ints=None, use_unsigned=None,
             #     low_memory=True, buffer_lines=None, memory_map=False, float_precision=None)
-        except ValueError as e:
+        except ValueError:
             lf.exception('dask lib can not load data with params {} Trying pandas lib...', read_csv_args)
             del read_csv_args['blocksize']  # because pandas.read_csv has no such arg
             for i, nf in enumerate(paths):
                 df = pd.read_csv(nf, **read_csv_args, index_col=False)  # chunksize=cfg_in['blocksize']
                 if i > 0:
                     raise NotImplementedError('list of files => need concatenate data')
-            ddf = dd.from_pandas(df, chunksize=cfg_in['blocksize'])  #
-        except NotImplementedError as e:
+            ddf = dd.from_pandas(df, chunksize=cfg_in['blocksize'])
+        except NotImplementedError:
             lf.exception('If file "{}" have no data try to delete it?', paths)
             return None, None
     except Exception as e:  # for example NotImplementedError if bad file
@@ -1089,7 +1101,7 @@ def read_csv(paths: Sequence[Union[str, Path]],
                 df_time_ok['Time'].notnull().sum(), df_time_ok['Time'].min(), df_time_ok['Time'].max())
             print('out data len, nontna, min, max:', sum_na_out, df_time_ok_time_min, df_time_ok_time_max)
 
-        ddf_out = ddf_out.set_index(df_time_ok['Time'], sorted=True)  #
+        ddf_out = ddf_out.set_index(df_time_ok['Time'], sorted=True)
 
     # try:
     #     ddf_out = ddf_out.persist()  # triggers all csv_specific_proc computations
@@ -1165,7 +1177,7 @@ class open_if_can:
         except FileNotFoundError as e:
             print(standard_error_info(e), '- skip logging operations!\n')
             self.flog = None
-        except Exception as e:
+        except Exception:
             lf.exception('saving log of operations')
         return self.flog
 

@@ -3,7 +3,6 @@
 Unit tests for create_info_files.py functionality.
 """
 
-from pathlib import Path
 import pytest
 
 # Import the functions to test
@@ -12,6 +11,7 @@ import meta_finder.config as config
 from meta_finder.file_finder import discover_datafiles_for_all_dev_in_dev_dir
 
 x6questions = ["?"] * 6
+
 
 class TestIsAllQuestionMarks:
     """Test the all_vals_empty function."""
@@ -55,26 +55,22 @@ class TestIsAllQuestionMarks:
         assert result == expected_result, f"Expected {expected_result} for {comment} but got {result}"
 
 
-def test_discover_all_devices_integration():
+def test_discover_all_devices_integration(create_test_device_structure):
     """Integration test for discovering all devices in a directory."""
-    # Use existing test data directory structure
-    test_device_dir = Path("test_data") / "test_device_directory_logic" / "230507_ABP53@i" / "230508_inclinometer@i03"
+    # Build the device tree under tmp_path so the test never depends on repo-root test_data/.
+    test_device_dir = create_test_device_structure()
+    result = discover_datafiles_for_all_dev_in_dev_dir(test_device_dir)
 
-    # Only run if the test directory exists
-    if test_device_dir.exists():
-        result = discover_datafiles_for_all_dev_in_dev_dir(test_device_dir)
+    # Result should be a dictionary mapping device IDs to lists of file tuples
+    assert isinstance(result, dict), "Expected discover_all_devices to return a dictionary"
 
-        # Result should be a dictionary mapping device IDs to lists of file tuples
-        assert isinstance(result, dict), "Expected discover_all_devices to return a dictionary"
-
-        # If there are devices, the keys should be strings (device IDs) and values should be lists of file tuples
-        for device_id, file_list in result.items():
-            assert isinstance(device_id, str), "Expected each device ID to be a string"
-            assert isinstance(file_list, list), f"Expected file list for device {device_id} to be a list"
-            # Each item in the file list should be a tuple of (Path, PurePosixPath) or similar
-            for file_tuple in file_list:
-                assert isinstance(file_tuple, tuple), f"Expected each file entry to be a tuple, got {type(file_tuple)}"
-                assert len(file_tuple) == 2, f"Expected each file tuple to have 2 elements, got {len(file_tuple)}"
-    else:
-        # Skip if the test directory doesn't exist
-        pytest.skip(f"Test directory {test_device_dir} does not exist, skipping integration test")
+    # If there are devices, the keys should be strings (device IDs) and values should be lists of file tuples
+    for device_id, file_list in result.items():
+        assert isinstance(device_id, str), "Expected each device ID to be a string"
+        assert isinstance(file_list, list), f"Expected file list for device {device_id} to be a list"
+        # Each item in the file list should be a tuple of (Path, PurePosixPath) or similar
+        for file_tuple in file_list:
+            assert isinstance(file_tuple, tuple), (
+                f"Expected each file entry to be a tuple, got {type(file_tuple)}"
+            )
+            assert len(file_tuple) == 2, f"Expected each file tuple to have 2 elements, got {len(file_tuple)}"

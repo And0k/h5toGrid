@@ -268,12 +268,7 @@ def to_utc(
             return np.asarray(t, dtype="M8[ns]")
 
 
-# ---------------------------------------------------------------------------
-# First-sample label — shared by TSV/NPZ export paths in processing.py
-# ---------------------------------------------------------------------------
-
-
-def first_time_str(
+def first_time_str(   # First-sample label — shared by TSV/NPZ export paths in processing.py
     time_val: TimeLike,
     fmt: str = "%y%m%d_%H%M",
     *,
@@ -294,7 +289,7 @@ def _ceil_to_decimals_or_to_fractions(freq: float, round_snapping: float) -> flo
 
 
 def _estimate_freq_np(t_ns: NDArray[np.int64]) -> float:
-    """Robust O(n log n) frequency estimation; two regimes auto-detected:
+    """Robust frequency estimation; two regimes auto-detected:
 
     B – floored 1 s (min_pos_diff ≥ 0.5 s ∧ n_zeros ≥ n_pos):
         Run-lengths of consecutive equal values → {N_base, N_base+1}.
@@ -306,6 +301,8 @@ def _estimate_freq_np(t_ns: NDArray[np.int64]) -> float:
     A – sub-second or mixed:
         freq_j = di_inc_j / dt_f_j · 1e9 per interval between consecutive increases.
         di_inc/dt_f is burst-structure-independent; 3 σ filter removes inter-burst outliers.
+        
+    O(n log n)
     """
     if t_ns.size < 2:
         return 0.0

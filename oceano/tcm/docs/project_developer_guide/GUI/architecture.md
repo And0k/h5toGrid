@@ -83,7 +83,9 @@ text match).
 
 ### `_cell_spec.py`
 
-Hydra dataclass → ``CellSpec`` (bool/enum/text/number/date) for cell rendering
+Hydra dataclass → ``CellSpec`` (bool/enum/text/number/date) for cell rendering.
+Date helpers keep two contracts: `display_date` → GUI `YYYY-MM-DD HH:MM:SS`,
+`iso_secs` → stored ISO-T seconds; `as_date` is the tolerant parser used by both.
 
 ### `_about.py`
 
@@ -376,13 +378,21 @@ The `path` stored in `_meta[iid]["path"]` is the dotted Hydra path (e.g.
 tree using `dataclasses.fields` + `get_type_hints(include_extras=True)`.
 `Annotated`, `Optional`, and `Union` are unwrapped by `_cell_spec._unwrap`.
 
-## Full mode (Ctrl at startup, path commit, or browse click)
+## Full mode (Ctrl at startup or a committed path)
 
 When `Ctrl` is held at startup, `App._full_mode = True`; holding `Ctrl` while
-confirming the search path (`_on_path_changed`) or clicking Browse
-(`_hide_progress_widgets`) switches simplified → full one-way via
+committing the search path (`_on_path_changed`), confirming any browse pick
+(`BrowseOverlay.on_pick`), or committing a typed coefs path
+(`_set_coefs_and_reload`) switches simplified → full one-way via
 `_maybe_switch_to_full_mode` (no switch back), and
-`ConfigSheet.load()` is called with `full=True`.  The difference:
+`ConfigSheet.load()` is called with `full=True`.  A browse click alone does
+**not** switch: Esc/cancel changes no config, so simplified mode and its Ctrl
+hint survive until a real commit.  A successful pick carries Ctrl held at
+click time or while confirming (`BrowseOverlay`), so interacting with the
+native dialog cannot cancel the escalation.  The switch
+repaints the visible status without the suffix
+(`_refresh_status_after_mode_switch`), so a hint rendered just before the
+commit cannot linger in full mode.  The difference:
 
 | Aspect | Simple mode (`full=False`) | Full mode (`full=True`) |
 |--------|---------------------------|------------------------|
@@ -574,6 +584,22 @@ at each probe boundary in `processing.run_processing`.  This prevents
 aggressive clearing of "Ready", "Done …", and hover hints during idle
 and inter-probe gaps, while still wiping stale stage text from the
 previous probe.
+
+### Scan phase: clock cursor + search lock
+
+`AppEngineMixin._begin_scan` / `_end_scan` own a single scan-phase state
+(`_scan_active`).  Start (path commit, anchor pick, startup CLI path)
+sets the whole-window `watch` cursor — root + explicit-`xterm` surfaces
+(`_log`, `_status_lbl`, `PathField.set_busy`) — and locks search actions
+(`PathField.set_locked`, `NumberedPathDropdown.set_selectable(False)`).
+End is in the `finally` of `_on_scan_ok` / `_on_scan_error`, i.e. after
+every tab and its metadata are rebuilt, not when the worker thread exits.
+The anchor dropdown stays expandable under the lock (items unselectable);
+config sheets are untouched.  Run reuses only the lock (`_on_run` →
+`_set_search_locked(True)`, released by `_on_run_done`/`_on_run_error`)
+and **never** changes the cursor — the UI stays inspectable and metadata
+editable.  `_on_path_changed` ignores late commits while a pipeline is
+busy and restores `_last_scan_path`.
 
 Decision matrix for `_status_lbl` clearing (``_any_hovering`` = ``_path_hovering``
 or ``_nb_hovering`` or ``_chrome_hovering is not None`` or ``_browse_hovering``).  Stage `desc` is

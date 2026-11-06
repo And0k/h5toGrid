@@ -229,10 +229,28 @@ class AppStatusMixin:
         bar, restore the PathField's own hover status so the cell help persists.
         """
         self._browse_hovering = bool(text)
+        self._browse_status_text = text
         if text:
             self._set_status(self._with_ctrl_hint(text))
         elif self._path_hovering:
             self._set_status(self._top_hover_status())
+
+    def _refresh_status_after_mode_switch(self) -> None:
+        """Re-emit the active hover status so a now-inactive Ctrl hint disappears.
+
+        ``_with_ctrl_hint`` suppresses the suffix once ``_full_mode`` is set,
+        but the label keeps the string rendered while simplified until the
+        next hover event.  Prefer a live hover source; otherwise strip the
+        suffix from the last applied text (the dialog may have dropped hover).
+        """
+        if getattr(self, "_path_hovering", False):
+            self._set_status(self._top_hover_status())
+        elif getattr(self, "_browse_hovering", False) and (text := getattr(self, "_browse_status_text", "")):
+            self._set_status(self._with_ctrl_hint(text))
+        elif (hint := _S.get("full_mode.ctrl_hint", "")) and hint in (
+            last := getattr(self, "_status_last_text", "")
+        ):
+            self._set_status(last.replace(hint, "").strip())
 
     def _hide_progress_widgets(self) -> None:
         """Collapse the stage progress row on user interaction (edit/browse start).
@@ -243,11 +261,13 @@ class AppStatusMixin:
         ``_stage_hovering`` until programmatic activation (progress advance /
         explicit placement).  Called when the user starts editing tksheet
         cells, the path field, or clicks browse.
+
+        Full-mode escalation is deliberately NOT done here: a cancelled edit or
+        browse dialog (Esc) changes no config, so simplified mode and its Ctrl
+        hint must survive.  Successful browse picks escalate via
+        ``BrowseOverlay.on_pick``; typed commits in ``_on_path_changed`` /
+        ``_set_coefs_and_reload``.
         """
-        try:
-            self._maybe_switch_to_full_mode()
-        except Exception:
-            pass
         self._status_hovering = True
         self._stage_hovering = True
         self._hide_stage_progress()
@@ -444,6 +464,7 @@ class AppStatusMixin:
                 lambda t=text, a=anchor, r=raw: self._apply_status(t, anchor=a, raw=r),
             )
             return
+        self._status_last_text = text
         self._status_lbl.set_text(text, raw=raw, base=doc_path(resolve_lang()))
         self._status_lbl_f1_anchor = anchor
 
@@ -507,6 +528,7 @@ class AppStatusMixin:
         self._dwell_widget = None
         self._cancel_dwell_job()
         self._cancel_dwell_hide_job()
+        self._status_last_text = ""
         self._status_lbl.set_text("", raw=True)
         # Clear the stored F1 anchor — status label no longer shows row help.
         self._status_lbl_f1_anchor = None
@@ -571,6 +593,7 @@ class AppStatusMixin:
         if self._dwell_active:
             self._dwell_active = False
             self._status_hovering = False
+            self._status_last_text = ""
             self._status_lbl.set_text("", raw=True)
             # Clear the stored F1 anchor — status label no longer shows row help.
             self._status_lbl_f1_anchor = None

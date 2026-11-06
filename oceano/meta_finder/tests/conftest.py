@@ -15,12 +15,16 @@ def binary_files():
     return binary_fixtures
 
 
+# Package-local test data root: runs never depend on (or pollute) repo-root test_data/.
+PACKAGE_TEST_DATA = Path(__file__).resolve().parent.parent / "test_data"
+
+
 @pytest.fixture(scope="session", autouse=True)
 def cleanup_test_output_dir_session():
     """
     Session-level fixture to ensure test output directory is clean at the beginning of the test session.
     """
-    output_dir = Path("test_data") / "meta_temp"
+    output_dir = PACKAGE_TEST_DATA / "meta_temp"
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Clean up all files at the start of the session
@@ -42,9 +46,9 @@ def test_output_dir():
 
     This fixture ensures that all tests write their output files (like
     {yymmdd_HHMM}_files_TCM.tsv and {yymmdd_HHMM}_meta_TCM.tsv.tsv) to the
-    test_data/meta_temp/ directory as required.
+    package test_data/meta_temp/ directory as required.
     """
-    output_dir = Path("test_data") / "meta_temp"
+    output_dir = PACKAGE_TEST_DATA / "meta_temp"
     output_dir.mkdir(parents=True, exist_ok=True)
     return output_dir
 

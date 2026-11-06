@@ -4,11 +4,12 @@ import json
 
 @pytest.fixture(scope="session")
 def common_test_data_setup():
-    """Session-level fixture to create common test data structures in test_data directory."""
+    """Session-level fixture to create common test data structures in package test_data."""
     import json
     from pathlib import Path
 
-    base_path = Path("test_data/test_common_setup")
+    # Package-local so runs never depend on (or pollute) the repo-root test_data/.
+    base_path = Path(__file__).resolve().parent.parent / "test_data" / "test_common_setup"
     base_path.mkdir(parents=True, exist_ok=True)
 
     # Define expected files with their content as a constant dict

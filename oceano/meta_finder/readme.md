@@ -4,6 +4,21 @@
 
 Collects metadata from files in cruise directories for AB SIO RAS inclinometers (tilt current meters), wave gauges, and combined devices.
 
+## Start here
+
+From the repository root:
+
+```powershell
+pixi run collect
+pixi run check-paths
+pixi run check-device-dirs
+```
+
+`collect` scans cruise directories and writes metadata tables; the checkers
+validate paths and device-directory structure. Full options are in
+[CLI Guide](docs/user_guide/cli.md) and
+[Configuration Guide](docs/user_guide/configuration.md).
+
 ## Documentation
 
 ### [User guides](docs/user_guide/)

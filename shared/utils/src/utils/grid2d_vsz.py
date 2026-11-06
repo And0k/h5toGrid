@@ -548,7 +548,7 @@ def ge_sections(navp_all: pd.DataFrame,
             msg_invert = ''
         else:
             # retain msg about calculated direction, but use invertion from loaded section
-            navp_d['b_invert'] = np.diff(navp_index[[0, -1]])[0].to_numpy() < np.timedelta64(0)
+            navp_d['b_invert'] = np.diff(navp_index[[0, -1]])[0].to_numpy() < np.timedelta64(0, 's')
             msg_invert = 'Veusz section will {}need to be inverted to approximate this route '.format(
                 '' if navp_d['b_invert'] else 'not ')
 

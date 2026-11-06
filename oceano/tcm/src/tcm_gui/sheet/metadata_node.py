@@ -489,9 +489,14 @@ class MetadataNodeMixin:
         if len(arr) < 11:
             arr = list(arr) + [None] * (11 - len(arr))
             self._setups[0][1] = arr
+        # A scan that only reports a continuous deployment ("-"/placeholder)
+        # carries no new burst information — filling a placeholder cell with
+        # another placeholder must not mark the metadata dirty (see pages.py).
+        _scan_has_real_burst = not (bdt in ("?", "-", "", None) and bst in ("?", "-", "", None))
         cur_bdt = arr[8] if len(arr) > 8 else None
         cur_bst = arr[9] if len(arr) > 9 else None
-        if _meta_pairs.is_placeholder(cur_bdt) or _meta_pairs.is_placeholder(cur_bst):
+        _is_ph = lambda v: v in ("?", "-", "", None)
+        if _scan_has_real_burst and (_is_ph(cur_bdt) or _is_ph(cur_bst)):
             if fresh or str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
                 arr[8], arr[9] = bdt, bst
                 self._metadata_unsaved = True

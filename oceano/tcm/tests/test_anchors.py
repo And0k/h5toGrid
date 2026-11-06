@@ -62,6 +62,22 @@ class TestCollectAnchors:
             anchors.collect_anchors(tmp_path, tmp_path)
 
 
+class TestMetaFinderGuard:
+    def test_file_trigger_returns_none_without_device_scan(self, tmp_path, monkeypatch):
+        """A file trigger must not reach meta_finder.find_device_dirs."""
+        from meta_finder import file_finder
+
+        def _boom(_path):
+            raise AssertionError("file trigger must be rejected before find_device_dirs")
+
+        monkeypatch.setattr(file_finder, "find_device_dirs", _boom)
+        src = tmp_path / "@i_66.TXT"
+        src.write_text("dummy\n", encoding="utf-8")
+        assert anchors._anchors_via_meta_finder(src) is None, (
+            "non-directory triggers have no device anchors and must not warn in meta_finder"
+        )
+
+
 class TestMergeExistedCfgs:
     def _run_dir(self, raw: Path, *stems: str) -> Path:
         d = raw / "cfg_proc" / "run"

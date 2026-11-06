@@ -177,12 +177,16 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._dwell_widget: tk.Widget | None = None  # widget that armed the dwell
         self._dwell_hide_job: str | None = None  # pending dwell auto-close after()
         self._status_job: str | None = None  # pending debounced _apply_status
+        self._status_last_text: str = ""  # last applied label text (mode-switch repaint)
         self._status_hovering: bool = False  # pointer on _status_lbl — hold the dwell tip
         self._pages: dict[str, ConfigSheet] = {}
         self._yaml_paths: dict[str, Path] = {}
         self._disabled_tabs: set[str] = set()  # muted stems — visible, skipped on Run
         self._tab_of: dict[str, ttk.Frame] = {}  # stem → notebook tab frame
         self._run_forced_during_scan: bool = False
+        self._scan_active: bool = False  # scan phase owns the clock + search lock
+        self._search_locked: bool = False  # path edits/picks prohibited
+        self._last_scan_path: str = ""  # restore target for late path commits
         # Store original argv — Worker passes it to call_in_raw_dir which
         # extracts the data path via cli.parse_data_path(sys.argv) internally.
         self._original_argv = list(argv or sys.argv)
@@ -196,10 +200,12 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self.rt.full_mode = self._full_mode  # worker injects simplified-mode `out` defaults per mode
         self._chrome_hovering: tk.Widget | None = None  # generic chrome hover guard
         self._browse_hovering: bool = False  # browse button Shift-hint hover guard
+        self._browse_status_text: str = ""  # last browse hint (mode-switch repaint)
         self._stage_tree: StageTree | None = None
         self._stage_tree_pcid: str | None = None
-        self._stage_tree_hovering: bool = False
         self._stage_tree_hide_job: str | None = None
+        self._stage_tree_h: int = 0  # max fitted height — stable across tabs
+        self._stage_tree_margin: int = 8  # logical px right of the trigger before hiding
 
         self._build()
         self._status_font_fitted = False  # one-shot flag for _fit_status_font
@@ -214,6 +220,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 self._anchor_dropdown.refresh(str(path_in))
             except Exception:
                 pass
+            # First paint is the scan in progress: the clock cursor is set
+            # before deiconify, so it never flashes an idle frame.
+            self._begin_scan()
             self.root.after(100, self._scan)
         else:
             # No CLI path — show a placeholder page so the notebook isn't empty.
@@ -315,6 +324,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             on_end_edit=self._unfreeze_status,
             on_browse_click=self._hide_progress_widgets,
             on_browse_end=self._unfreeze_status,
+            on_browse_pick=self._maybe_switch_to_full_mode,
             filetypes=SEARCH_FILETYPES,
             on_status=self._on_browse_status,
             status_hint=_S["browse_btn.status"],
@@ -411,7 +421,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # §4 Run button — floats at main area bottom-right, parented on root for z-order
         self._run_btn = ttk.Button(r, text=_S["run_btn.text"], command=self._on_run, state="disabled")
         self._run_btn.place(in_=self._main, relx=1.0, rely=1.0, anchor="se", x=-24, y=-24)
-        r.bind("<Configure>", lambda _e: self._raise_overlays(), add="+")
+        r.bind("<Configure>", lambda _e: (self._place_stage_tree(), self._raise_overlays()), add="+")
 
         # §5 Log — tk.Text + ttk.Scrollbar in a ttk.Frame (ScrolledText uses a
         # classic tk.Scrollbar that can't be styled via ttk.Style; a manual
@@ -434,6 +444,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         )
         self.ui.set_font(self._log)  # same scaled font as status label
         self._log.grid(row=0, column=0, sticky="nsew")
+        self._log.bind("<Configure>", lambda _e: self._place_stage_tree(), add="+")
         self._log_vbar = ttk.Scrollbar(
             _log_frame,
             orient="vertical",
@@ -553,81 +564,142 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
     @property
     def _stage_tree_shown(self) -> bool:
         st = getattr(self, "_stage_tree", None)
-        if st is None or getattr(self, "_stage_tree_hovering", False):
+        if st is None:
             return False
         try:
             return bool(st.place_info())
         except Exception:
             return getattr(self, "_stage_tree_shown_state", False)
 
-    def _in_stage_tree_trigger(self, event: tk.Event) -> bool:
-        rail = getattr(self, "_rail", None)
-        if rail is None:
-            return False
+    def _stage_tree_line_h(self) -> int:
+        """One text row in the log font — the bottom anchor offset."""
         try:
-            import tcm_gui.theme as _th
+            import tkinter.font as tkfont
+
+            return tkfont.Font(self._log, self._log.cget("font")).metrics("linespace")
+        except Exception:
+            return max(12, self._log_min_h() - 4)
+
+    def _stage_tree_trigger_rect(self) -> tuple[int, int, int, int] | None:
+        """Screen rect: rail progress-column x, log-panel y."""
+        rail, log = getattr(self, "_rail", None), getattr(self, "_log", None)
+        if rail is None or log is None:
+            return None
+        try:
             from tcm_gui._tab_rail import TabRail as _TR
 
             x0 = rail.winfo_rootx()
-            y0 = rail.winfo_rooty()
-            w = _th.scaled(_TR.PROG_W)
-            h = rail.winfo_height()
-            return x0 <= event.x_root <= x0 + w and y0 <= event.y_root <= y0 + h
+            y0 = log.winfo_rooty()
+            return x0, y0, x0 + tcm_gui.theme.scaled(_TR.PROG_W), y0 + log.winfo_height()
         except Exception:
-            return False
+            return None
 
     def _show_stage_tree(self) -> None:
         if getattr(self, "_stage_tree_shown", False):
             return
-        try:
-            from tcm import format as _fmt
-
-            pcid = (
-                _fmt.to_pcid_from_name(_fmt.stem_to_pcid(self._current))
-                if getattr(self, "_current", None)
-                else None
-            )
-        except Exception:
-            pcid = getattr(self, "_current", None)
-        if pcid is None:
-            pcid = getattr(self, "_stage_tree_pcid", None)
-        if pcid is None:
-            pcid = "test"
-        if (
-            self._stage_tree is not None
-            and getattr(self, "_stage_tree_pcid", None) not in (None, pcid)
-            and self._stage_tree_pcid != pcid
-        ):
-            try:
-                self._stage_tree.destroy()
-            except Exception:
-                pass
-            self._stage_tree = None
-        if self._stage_tree is None:
-            try:
-                self._stage_tree = StageTree(self.root, pcid=str(pcid), on_pick=self._on_tree_pick)
-            except Exception:
-                # Allow pre-created/fake trees in tests to be reused as-is.
-                pass
-            self._stage_tree_pcid = str(pcid)
-            if self._stage_tree is not None:
-                self._bind_stage_tree_hover(self._stage_tree)
-        self._stage_tree_hovering = False
         if not getattr(self, "_yaml_paths", {}):
             return
+        pcid = getattr(self, "_stage_tree_pcid", None)
+        if pcid is None:
+            try:
+                from tcm import format as _fmt
+
+                pcid = (
+                    _fmt.to_pcid_from_name(_fmt.stem_to_pcid(self._current))
+                    if getattr(self, "_current", None)
+                    else "test"
+                )
+            except Exception:
+                pcid = "test"
+            self._stage_tree_pcid = str(pcid)
+        if self._stage_tree is None:
+            try:
+                self._stage_tree = StageTree(
+                    self.root,
+                    pcid=str(pcid),
+                    on_pick=self._on_tree_pick,
+                    on_layout=self._place_stage_tree,
+                )
+                self._stage_tree.place_forget()
+                self._bind_stage_tree_hover(self._stage_tree)
+            except Exception:
+                self._stage_tree = None
+                return
+        self._place_stage_tree(force=True)
+        self._stage_tree_shown_state = True
+
+    def _remap_stage_tree(self, pcid: str | None) -> None:
+        """Point the single tree widget at *pcid* and replay its snapshot."""
+        if not pcid:
+            return
+        self._stage_tree_pcid = str(pcid)
+        st = getattr(self, "_stage_tree", None)
+        if st is None:
+            return
+        if getattr(st, "pcid", None) != str(pcid):
+            st.set_pcid(str(pcid))
+            self._restore_stage_tree()
+
+    def _reader_for_pick(self):
+        """Cached journal Reader; reopen when absent."""
+        rd = getattr(self, "_reader", None)
+        if rd is None:
+            try:
+                from tcm import journal, paths
+
+                data_dir = paths.find_dir_raw_absolute(Path(self._path_field.get()))
+                rd = journal.Reader.open(data_dir)
+                self._reader = rd
+            except Exception:
+                rd = None
+        return rd
+
+    def _restore_stage_tree(self) -> None:
+        """Rebuild the active tree from the journal (tab switch / scan)."""
+        st, pcid = getattr(self, "_stage_tree", None), getattr(self, "_stage_tree_pcid", None)
+        if st is None or not pcid:
+            return
         try:
-            self._stage_tree.place(x=0, y=0, relheight=1.0, width=260)
-            self._stage_tree.lift()
+            from tcm import stage_ctx
+
+            busy = bool(getattr(self.wk, "busy", False))
+            plan = stage_ctx.stage_plan() if busy else []
+            rd = self._reader_for_pick()
+            if rd is not None and pcid in getattr(rd, "probes", {}):
+                st.apply_snap(
+                    rd.probes[pcid], rd.ended, plan=plan or None, active=bool(getattr(self.wk, "busy", False))
+                )
+            else:
+                st.reset(plan or None)
+        except Exception:
+            pass
+
+    def _place_stage_tree(self, force: bool = False) -> None:
+        """Anchor the tree one text row above the window bottom; height fits rows."""
+        st = getattr(self, "_stage_tree", None)
+        if st is None or (not force and not self._stage_tree_shown):
+            return
+        try:
+            root_h = self.root.winfo_height()
+            line_h = self._stage_tree_line_h()
+            bottom = root_h - line_h
+            rows = st.visible_rows()
+            content_h = st.row_height() * (rows + 1) + 4  # headings + rows + border
+            avail = max(line_h, bottom)
+            h = min(content_h, avail)
+            if self._stage_tree_h:
+                h = min(max(h, self._stage_tree_h), avail)
+            self._stage_tree_h = h
+            x = self._rail.winfo_rootx() - self.root.winfo_rootx()
+            w = min(tcm_gui.theme.scaled(260), max(tcm_gui.theme.scaled(120), self._log.winfo_width()))
+            st.place(x=x, y=bottom - h, width=w, height=h)
+            st.lift()
             if hasattr(self, "_status_lbl"):
                 self._status_lbl.lift()
         except Exception:
             pass
-        self._stage_tree_shown_state = True
 
     def _hide_stage_tree(self) -> None:
-        if getattr(self, "_stage_tree_hovering", False) and not getattr(self, "_stage_tree_shown", False):
-            return
-        self._stage_tree_hovering = True
         st = getattr(self, "_stage_tree", None)
         if st is not None:
             try:
@@ -635,11 +707,16 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             except Exception:
                 pass
         self._stage_tree_shown_state = False
+        self._stage_tree_hide_job = None
 
     def _on_stage_tree_motion(self, event: tk.Event) -> None:
         if not getattr(self, "_yaml_paths", {}):
             return
-        if self._in_stage_tree_trigger(event):
+        rect = self._stage_tree_trigger_rect()
+        if rect is None:
+            return
+        x0, y0, x1, y1 = rect
+        if x0 <= event.x_root <= x1 and y0 <= event.y_root <= y1:
             # Cancel any pending delayed hide — pointer returned to trigger.
             if self._stage_tree_hide_job is not None:
                 try:
@@ -647,25 +724,18 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 except Exception:
                     pass
                 self._stage_tree_hide_job = None
-            if self._stage_tree_hovering or not self._stage_tree_shown:
+            if not self._stage_tree_shown:
                 self._show_stage_tree()
             return
-        rail = getattr(self, "_rail", None)
-        try:
-            right_edge = rail.winfo_rootx() + rail.winfo_width() if rail is not None else None
-        except Exception:
-            right_edge = None
-        # Hide (with dwell delay) only once the pointer is to the RIGHT of the whole tab rail.
-        if right_edge is not None and event.x_root > right_edge:
-            if (
-                (not self._stage_tree_hovering)
-                and self._stage_tree_shown
-                and self._stage_tree_hide_job is None
-            ):
-                self._stage_tree_hide_job = self.root.after(
-                    getattr(self, "_STATUS_SETTLE_MS", 300),
-                    self._hide_stage_tree_delayed,
-                )
+        if not self._stage_tree_shown or self._stage_tree_hide_job is not None:
+            return
+        leave_x = x1 + tcm_gui.theme.scaled(self._stage_tree_margin)
+        outside = event.x_root > leave_x or event.x_root < x0 or not (y0 <= event.y_root <= y1)
+        if outside:
+            self._stage_tree_hide_job = self.root.after(
+                getattr(self, "_STATUS_SETTLE_MS", 300),
+                self._hide_stage_tree_delayed,
+            )
 
     def _hide_stage_tree_delayed(self) -> None:
         self._stage_tree_hide_job = None
@@ -679,7 +749,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             pass
         # Show the selected stage's log segment in the log panel.
         try:
-            rd = getattr(self, "_reader", None)
+            rd = self._reader_for_pick()
             if rd is not None and pcid in getattr(rd, "probes", {}):
                 lines = list(rd.segment(pcid, num, sub))
                 self._log.config(state="normal")
@@ -692,9 +762,6 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
     def _bind_stage_tree_hover(self, tree) -> None:
         try:
-            from .._i18n import STRINGS as _S
-
-            set_status = lambda msg: self._set_status(msg, raw=True)
             tree.bind("<Motion>", lambda e, t=tree: self._on_stage_tree_hover(t, e), add="+")
             tree.bind("<Leave>", lambda _e: self._set_status("", raw=True), add="+")
         except Exception:

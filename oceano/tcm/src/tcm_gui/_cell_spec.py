@@ -35,6 +35,10 @@ import numpy as np
 
 CellKind = Literal["bool", "text", "number", "date", "enum"]
 
+DATE_DISPLAY_FMT: Final = "%Y-%m-%d %H:%M:%S"
+DATE_DISPLAY_MINUTES_FMT: Final = "%Y-%m-%d %H:%M"
+DATE_DISPLAY_PLACEHOLDER: Final = "YYYY-MM-DD HH:MM:SS"
+
 
 @dataclass(frozen=True, slots=True)
 class CellSpec:
@@ -170,6 +174,15 @@ def any2str(v: Any) -> str:
     return str(v)
 
 
+def edit_text(v: Any) -> str:
+    """Full-precision editor text (shortest float64 repr), unlike display :func:`any2str`."""
+    if v is None:
+        return ""
+    if isinstance(v, (float, np.floating)):
+        return repr(float(v))
+    return str(v)
+
+
 def parse_float(v: str) -> float | None:
     try:
         return float(v)
@@ -188,6 +201,17 @@ def as_date(s: str) -> datetime | None:
                 return datetime.strptime(s, "%d.%m.%Y")
             except ValueError:
                 return None
+
+
+def display_date(value: Any) -> str | None:
+    """Return *value* in the GUI's canonical date form, ``YYYY-MM-DD HH:MM:SS``.
+
+    Parsing is deliberately delegated to :func:`as_date`, so every accepted input
+    spelling (ISO with ``T``, ISO with a space, or ``dd.mm.yyyy``) converges here.
+    Unparseable values return ``None`` and must be preserved by the caller for the
+    validation path to mark them invalid.
+    """
+    return d.strftime(DATE_DISPLAY_FMT) if (d := as_date(str(value))) else None
 
 
 def iso_secs(s: str) -> str | None:

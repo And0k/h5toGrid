@@ -11,7 +11,7 @@ import contextlib
 import re
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -466,10 +466,12 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         _rt.progress_overall.set(0, 1, ScanStage.SCAN)
 
     # ── Config generation (skipped when yaml_path derived from .yaml suffix) ──
+    _newly_generated: set[str] = set()
     if yaml_path is None:
         # Step 1: regenerate on stale configs OR new source files missing configs.
         stale = config_yaml.find_stale_cfgs(cfgs_existed, dir_cfgs)
         regenerate = bool(stale) or not cfgs_existed
+        discovered = None
         if not regenerate:
             if _rt:
                 _rt.progress_stage.set(0, 3, "stage.discovering")
@@ -495,9 +497,11 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 else "new source files found"
             )
             lf.info("Config generation: {}", reason)
-            config_yaml.save_config_to_yaml(cfg, [path_in])
+            stems_before = {stem for stems in cfgs_existed.values() for stem in stems}
+            config_yaml.save_config_to_yaml(cfg, [path_in], discovered=discovered)
             # Refresh after generation (single anchor — picks up newly written run dir).
             cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
+            _newly_generated = {stem for stems in cfgs_existed.values() for stem in stems} - stems_before
         # Sync time_ranges for the single anchor.
         sync_result = config_yaml.sync_yamls_devmeta_and_hydra(dir_raw.parent, dir_cfgs, cfgs_existed)
         # Stash for GUI scan path (CFG_FROM_ARGS) — picked up after process_loading_yaml.
@@ -682,6 +686,12 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         burst_map: dict[str, tuple[Any, Any]] = {}
         # Attach sync_result as 5th element and bursts as 6th for GUI scan
         sr = locals().get("_sync_result")
+        if _newly_generated:
+            # Mark scan-generated identities so the GUI overlays info_devices
+            # endpoints on them without touching the generated YAML.
+            sr = dict(sr) if isinstance(sr, dict) else {}
+            for _stem in _newly_generated:
+                sr.setdefault(_stem, {"status": "new", "meta_tr": None})["newly_generated"] = True
         if burst_map:
             if sr is not None:
                 return (processed_pcids, failed_pcids, last_cfg, collected, sr, burst_map)
@@ -994,6 +1004,7 @@ def run_processing(cfg: DictConfig):
     # One-shot triggers are consumed by the retirement step, not by the plain
     # coef writes below (a failed normal-YAML write must keep them for retry).
     calib_active = config_yaml.calib_is_active(cfg)
+    stage_ctx.set_sublevel("prepare")
     coefs_merged, coef_zeroing_matrix, dates, msg = xr_coefs.prepare_coefs(
         coefs,
         ds_raw,
@@ -1019,6 +1030,7 @@ def run_processing(cfg: DictConfig):
         config_yaml.stamp_coef_dates({k: dates[k] for k in changed_coefs}) if changed_coefs else {}
     )
     yaml_path = cfg.get("_yaml_path")
+    stage_ctx.set_sublevel("save")
     lf.debug(
         "Coef write decision for {}: changed={} yaml_path={} binary_src={} has_raw_db={} from_raw_nc={}",
         pcid,
@@ -1248,6 +1260,7 @@ def _load_batch(cfg: dict[str, dict[str, Any]], pcid: str) -> tuple[xr.Dataset |
         lf.warning("No data loaded for batch {} — skipping", pcid)
         return None, None
 
+    stage_ctx.set_sublevel("merge", "Merged %d batch file(s)", len(cfg["files"]))
     coefs = get_coefs_from_cfg(cfg["input"], pcid)
     return ds_raw, coefs
 

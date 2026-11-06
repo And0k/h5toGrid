@@ -67,6 +67,8 @@ class AppRunMixin:
             self._surface_error(exc, _S.get("error.run", "Run: {p}"))
             return
         self._clear_log()  # resets _error_active + hides tip
+        self._reader = None  # reopen the journal for this run
+        self._stage_tree_h = 0
         if getattr(self, "_stage_tree", None) is not None:
             try:
                 self._stage_tree.reset()
@@ -76,7 +78,15 @@ class AppRunMixin:
         self._run_btn.config(text=_S["run_btn.pause"])
         self.rt.progress_bank.run_start(stems)
         self._overall_lbl.config(text=_S["status.starting"])
-        self.wk.run(self._path_field.get(), stems)
+        # Search stays visible but cannot start a second (ignored) pipeline:
+        # the drop-down list remains expandable, picks are muted.  No cursor
+        # change — Run keeps the UI inspectable and metadata editable.
+        self._set_search_locked(True)
+        try:
+            self.wk.run(self._path_field.get(), stems)
+        except BaseException:
+            self._set_search_locked(False)
+            raise
 
     def _write_coefs(self, stem: str, cs: ConfigSheet) -> None:
         """Write sheet edits back to the run YAML — only if user changed something.
@@ -88,7 +98,8 @@ class AppRunMixin:
         from the generic :meth:`ConfigSheet.get_edited_full` (``sections=None``),
         merged by :func:`config_yaml.update_run_yaml`.
         """
-        if not cs.is_dirty:
+        overlay_pending = bool(getattr(cs, "_newly_generated_overlay", False))
+        if not cs.is_dirty and not overlay_pending:
             return
         if not (yp := self._yaml_paths.get(stem)):
             return
@@ -108,11 +119,20 @@ class AppRunMixin:
             for sec, sub in (get_full(None) or {}).items():
                 if sub:
                     patch.setdefault(sec, {}).update(sub)
+        if overlay_pending and not cs.is_dirty:
+            # Automatic endpoint overlay is the only change — never spill
+            # unrelated default-valued leaves into the YAML.
+            tr = (patch.get("input") or {}).get("time_ranges")
+            patch = {"input": {"time_ranges": tr}} if tr else {}
         if not patch:
             cs.mark_clean()
+            cs._newly_generated_overlay = False
+            cs._time_ranges_overlay = None
             return
         config_yaml.update_run_yaml(yp, patch)
         cs.mark_clean()
+        cs._newly_generated_overlay = False
+        cs._time_ranges_overlay = None
 
     def _on_instant_apply(self, stem: str, kind: str) -> None:
         """Apply data-independent calib in-sheet (no YAML write — Run persists).
@@ -156,5 +176,8 @@ class AppRunMixin:
             self._surface_error(e, _S.get("error.instant", "Instant apply: {p}"), tip_path=tip)
 
     def _on_run_error(self, exc: BaseException) -> None:
-        self._run_btn.config(text=_S["run_btn.text"])
-        self._surface_error(exc, _S["error.run"])
+        try:
+            self._run_btn.config(text=_S["run_btn.text"])
+            self._surface_error(exc, _S["error.run"])
+        finally:
+            self._set_search_locked(False)

@@ -7,20 +7,19 @@ Before digits and after units may be any characters that will not be used here (
 Date units: years 'Y', months 'M', weeks 'W', and days 'D',
 time units: hours 'h', minutes 'm', seconds 's'
 """
+import importlib
 
-import importlib.util
+# import importlib.util
 import logging
 import re
 import sys
 from dataclasses import dataclass
-from types import SimpleNamespace
 from functools import partial
 from itertools import dropwhile
 from pathlib import Path
 from time import strptime
 
 import layout_env as env
-
 import metadata
 import numpy as np
 import vsz_ctx
@@ -265,6 +264,7 @@ def get_fun_load_end_ext(probe, db, parent=None, time_range=tuple(), time_shift_
             time_range=time_range,
             time_shift_s=time_shift_s,
             probe_info=probe,
+            cnt_range=probes["cnt_range"],
         )
     else:  # not known file type or inclinometer from db
         fun_load = None
@@ -373,9 +373,9 @@ if __name__ in ("__main__", "builtins"):
             time_range = time_range_0  # if any(time_range_0) else [time_start, time_start+np.timedelta64(3600 * 3, 's')]
         else:
             dt = np.diff(time_range)
-            if (dt > np.timedelta64(0)).item():  # time_range obtained now
+            if (dt > np.timedelta64(0, 's')).item():  # time_range obtained now
                 print(f": [{', '.join(f'{t.item()}' for t in time_range)}] (duration: {dt.item()})")
-            elif (dt_0 > np.timedelta64(0)).item():  # start obtained now, duration earlier
+            elif (dt_0 > np.timedelta64(0, 's')).item():  # start obtained now, duration earlier
                 dt = dt_0
                 print(f": [{', '.join(f'{t.item()}' for t in time_range)} + duration from folder name]")
                 time_range = [time_range[0], time_range[0] + dt]
@@ -414,6 +414,8 @@ if __name__ in ("__main__", "builtins"):
         data_dir = parent.parents[m]
         if m := re.match(r"_?vsz\(([^)=]+)\)", _[-1]) or re.match(r"_?vsz\(dir=([^,)=]+)", _[-1]):
             data_dir = data_dir.with_name(m.group(1))  # if m else device_dir
+    elif "_raw" in parent.parts:
+        data_dir = parent
     else:
         data_dir = device_dir
 
@@ -463,9 +465,10 @@ if __name__ in ("__main__", "builtins"):
             else (device_dir.parent if parent.name != "profiles_vsz" else cruise_dir)
         ).name.split("@")[0]
 
+    use_bins = None  # not used for raw data but required to construct `Cfg`
     # Does it must be raw DB? - search "*.raw.h5" or skip if parent (up to 2 levels) folder contain "txt"
     b_use_db_raw = "_raw" in parent.parent.parts
-    if "txt" in parent.name or "txt" in parent.parent.name:
+    if (b_txt := "txt" in parent.name or "txt" in parent.parent.name or basename.endswith(".txt.vsz")):
         b_use_db_raw = False
         db_stem = ""
     time_range_raw = []  # time range from raw data
@@ -497,8 +500,8 @@ if __name__ in ("__main__", "builtins"):
             if any(np.isfinite(time_range)) and len(time_range) >= 2 and time_range[-1] is not NaT:
                 dtime_range_s = np.diff(time_range).astype("m8[s]").astype(int).item()
                 use_bins = {"": 0} if dtime_range_s <= 3600 else None  # < 1H  # may be need < 10min
-            else:  # Won't not use raw data if no `time_range` yet (always when range was not set by file/dir)
-                use_bins = None  # will be set to default in prepare_draw_tcm()
+            # else:  Won't not use raw data if no `time_range` yet (always when range was not set by file/dir)
+            # will be set to default in prepare_draw_tcm()
 
             # Search in best DB order for our case
             dbs = []
@@ -577,7 +580,7 @@ if __name__ in ("__main__", "builtins"):
         cfg = Cfg()
         cfg.fpix = identity
 
-    else:
+    if not b_device_is_tcm or b_txt:
         if db_stem:
             # DB stem should be equal to the name of parent folder and DB file will be under _raw dir or
             # device_dir
@@ -619,12 +622,17 @@ if __name__ in ("__main__", "builtins"):
                     else data_dir / data_file_ext(probe)
                 )
                 if not data_file.is_file():
-                    if "@" in basename:
-                        # _type should be in dir or in data file name
-                        _type = re.match("([^+&.-]+).*", basename.split("@", 1)[1]).group(1)
-                        _type = "" if data_dir.name.startswith(_type) else f"@{_type}*"  # glob pattern part
-                    else:  # _type not needed in data file name
-                        _type = ""
+                    if not (
+                        _type := "?".join([  # "?" is to allow "_" separator
+                            str(t) if t else "" for t in (probe["type"], probe["model"], probe["number"])
+                        ])
+                    ):
+                        if "@" in basename:
+                            # _type should be in dir or in data file name
+                            _type = re.match("([^+&.-]+).*", basename.split("@", 1)[1]).group(1)
+                            _type = "" if data_dir.name.startswith(_type) else f"@{_type}*"  # glob pattern part
+                        else:  # _type not needed in data file name
+                            _type = ""
                     # Data files named as starting part of vsz
                     # (vsz files names can contain extra text after part equal to data file name beginning with +- or &)
                     data_file = ""
@@ -901,7 +909,7 @@ if __name__ in ("__main__", "builtins"):
                             break
 
         else:
-            # run default py-drawer (where same vsz_ctx.Custom Definitions as for models above are specified)
+            # Run default py-drawer (where same vsz_ctx.Custom Definitions as for models above are specified)
 
             # # Ensure containers exist for the default (non-TCM) path.
             # ids = globals().get("ids", SimpleNamespace(i=[], ip=[], p=[], w=[], order={}))
@@ -939,13 +947,11 @@ if __name__ in ("__main__", "builtins"):
             print(
                 f"Checking vsz_drawer_cfg{{sfx}} with sfx={suffix_search_first} inside {sys.path}...", end=" "
             )
-            import importlib
 
             # Data-dir overrides (e.g. vsz_drawer_cfg.py next to the stub) win by suffix priority
             # and run exactly once: the drawer below re-imports the registered alias from the
             # sys.modules cache instead of executing the file again.
-            resolved = resolve_local_drawer_cfg(parent, suffix_search_first)
-            if resolved is not None:
+            if (resolved := resolve_local_drawer_cfg(parent, suffix_search_first)) is not None:
                 suffix, cfg_path = resolved
                 _ctx.drawer_cfg_module = local_drawer_cfg_name(suffix)
                 sys.modules.pop(_ctx.drawer_cfg_module, None)  # fresh run per load, once per load

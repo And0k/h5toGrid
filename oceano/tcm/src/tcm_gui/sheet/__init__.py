@@ -24,31 +24,34 @@ and enforces a visible-row invariant before status or overlay publication.
 from __future__ import annotations
 
 import dataclasses
-from utils import log_init
 from collections.abc import Callable
 from contextlib import suppress
 from tkinter import TclError
 from typing import Any
+
 import numpy as np
 from tksheet import Sheet
+from utils import log_init
+
 import tcm_gui.theme
-from tcm_gui import _path_field
-from tcm_gui._cell_spec import any2str, as_date, parse_float, schema_type
-from tcm_gui.sheet.patch import build_patch  # generic patch core (single impl)
-from tcm_gui.cli_cfg import COEF_SHAPES, COEFS_TYPE, infer_coef_shapes
 from tcm.config_yaml import RESET, is_default_coef
 from tcm.schema import ConfigInCalib_InclProc
+from tcm_gui import _path_field
+from tcm_gui._cell_spec import any2str, as_date, display_date, iso_secs, parse_float, schema_type
+from tcm_gui.cli_cfg import COEF_SHAPES, COEFS_TYPE, infer_coef_shapes
+from tcm_gui.sheet.patch import build_patch  # generic patch core (single impl)
+
 from .._browse_button import BrowseButtonManager, BrowseOverlay
 from .._placeholder import CellPlaceholder
-from .metadata_node import MetadataNodeMixin
-from .popup import disable_unsafe_menus, install_menu_patch
-from .hover import SheetHoverMixin
-from .style import SheetStylesMixin, _path_exists
-from .tint import _DATE_PH_COL, SheetTintMixin
 from .apply import SheetApplyMixin
 from .edit import SheetEditMixin
+from .hover import SheetHoverMixin
+from .metadata_node import MetadataNodeMixin
+from .popup import disable_unsafe_menus, install_menu_patch
 from .resize import CellBoundaryColumnResize
 from .rows import SheetRowsMixin
+from .style import SheetStylesMixin, _path_exists
+from .tint import _DATE_PH_COL, SheetTintMixin, _values_equal
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -65,6 +68,15 @@ _FULL_SKIP_KEYS = frozenset({"defaults", "hydra"})  # Hydra/compose internals �
 _CALIB_SHAPES: dict[str, tuple[int, ...]] = infer_coef_shapes(ConfigInCalib_InclProc)
 
 _1D_WITH_DATES = {"kVabs"}  # единственное 1D с датами → parent+child
+
+
+def _raw_or_str(v: Any) -> Any:
+    """Keep numerics raw for full-precision storage; stringify text/enums/bools."""
+    if isinstance(v, np.number) and not isinstance(v, np.bool_):
+        return v.item()
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    return any2str(v)
 
 
 class ConfigSheet(
@@ -116,7 +128,10 @@ class ConfigSheet(
         self._rev: int = 0  # bumped on each value-changing cell write
         self._snap_rev: int = -1  # revision captured by _take_snapshot
         self._install_write_tracking()
-        self._default_time_ranges: list[str] = []  # scanned/loaded input.time_ranges kept for default restore
+        # Data-derived ``input.time_ranges`` default. ``None`` means the file
+        # edges have not been read yet; ``[]`` means read with no usable edges.
+        # Kept separate from config/metadata and preserved by same-path reloads.
+        self._data_time_ranges: list[str] | None = None
 
         self._meta: dict[Any, dict] = {}
         self._ph = CellPlaceholder()  # dim ISO-format hint for empty date cells
@@ -140,8 +155,8 @@ class ConfigSheet(
         self._snap: tuple = ()
         # Instant-apply boxes for data-independent calib — {kind: {iid, col, pending}}
         self._apply_boxes: dict[str, dict] = {}
-        # Full-precision values behind rounded instant-apply cell text:
-        # {coef_key: {"value": …, "display": …}}; never persist the .6g text.
+        # Full-precision instant-apply values: {coef_key: {"value": …}}; the
+        # number formatter supplies the rounded display, storage stays raw.
         self._coef_overrides: dict[str, dict[str, Any]] = {}
         # Fired when an apply checkbox is clicked — App computes + writes back
         self.on_instant_apply: Callable[[str], None] | None = None
@@ -162,6 +177,9 @@ class ConfigSheet(
         # Fired when an editor closes (commit / Escape / click-away / FocusOut) —
         # the counterpart of ``on_edit_begin``.  App wires this to unfreeze status.
         self.on_edit_end: Callable[[], None] | None = None
+        # Fired after a successful hover-browse pick; App wires this to the
+        # full-mode escalation, which needs the pick-time Ctrl state.
+        self.on_browse_pick: Callable[[bool], None] | None = None
         # Fired after every validation pass — App wires this to re-evaluate
         # the Run button enabled state across all config tabs.
         self.on_validity_change: Callable[[], None] | None = None
@@ -252,17 +270,74 @@ class ConfigSheet(
         metadata: list[Any] | None = None,
         sync_status: dict | None = None,
         metadata_path: str | None = None,
+        newly_generated: bool = False,
     ) -> None:
         self._loading = True
+        # A config generated during Scan keeps its data edges as the held GUI
+        # default; info_devices overlays only the shown endpoints (not the default).
+        old_path = str((self._cfg.get("input", {}) or {}).get("path") or "")
+        new_path = str((cfg.get("input", {}) or {}).get("path") or "")
+        # Same-path reloads before Run (coefs, lazy fill) must keep the overlay.
+        pending_overlay = bool(getattr(self, "_newly_generated_overlay", False)) and old_path == new_path
+        newly = (
+            newly_generated
+            or bool(isinstance(sync_status, dict) and sync_status.get("newly_generated"))
+            or pending_overlay
+        )
+        stored_overlay = getattr(self, "_time_ranges_overlay", None) if pending_overlay else None
+        data_default: list[str] | None = None
         try:
+            if newly:
+                # The held window survives same-path reloads (lazy fill, coefs
+                # reloads); only a path change re-seeds it from the config.
+                data_default = (
+                    [
+                        str(v).strip() if v is not None else ""
+                        for v in ((cfg.get("input") or {}).get("time_ranges") or [])
+                    ]
+                    if old_path != new_path or self._data_time_ranges is None
+                    else list(self._data_time_ranges)
+                )
+            if old_path != new_path:
+                self._data_time_ranges = None
+                self._lazy_burst_checked = False
             self._cfg, self._full = cfg, full
-            tr = (cfg.get("input", {}) or {}).get("time_ranges") or []
-            self._default_time_ranges = [str(v).strip() for v in tr if str(v).strip()]
             self._config_root = config_root if config_root is not None else schema_type(cfg)
             self._return_enum = return_enum
             self._metadata = metadata  # raw 11-array for metadata node (None → fallback)
             self._sync_status = sync_status  # {status, meta_tr, existing_tr} for time_ranges
-            page_stem = cfg.get("_page_stem") or cfg.get("input", {}).get("_page_stem") or ""
+            build_cfg = cfg  # display tree; ``_cfg`` stays the on-disk (data-edge) baseline
+            self._newly_generated_overlay = False
+            if not newly or not data_default:
+                self._time_ranges_overlay = None
+            if data_default:
+                # Scan-generated configs carry data edges; the journal record
+                # overlays run endpoints only (first value, last pair's second).
+                st, en = self._metadata_time_range_edges()
+                if not (st or en) and isinstance(sync_status, dict) and (mtr := sync_status.get("meta_tr")):
+                    # Positional fallback for callers that pass only the sync result.
+                    st = str(mtr[0]) if len(mtr) >= 1 and mtr[0] else ""
+                    en = str(mtr[-1]) if len(mtr) >= 2 and mtr[-1] else ""
+                if not (st or en) and stored_overlay:
+                    # Reload without metadata (coefs path, etc.) — reuse the
+                    # overlay already applied for this path.
+                    st = str(stored_overlay[0]) if len(stored_overlay) >= 1 and stored_overlay[0] else ""
+                    en = str(stored_overlay[-1]) if len(stored_overlay) >= 2 and stored_overlay[-1] else ""
+                overlaid = list(data_default)
+                if st and overlaid:
+                    overlaid[0] = st
+                if en and len(overlaid) >= 2:
+                    overlaid[-1] = en
+                if overlaid != data_default:
+                    build_cfg = {**cfg, "input": {**(cfg.get("input") or {}), "time_ranges": overlaid}}
+                    self._newly_generated_overlay = True  # Run persists it (dirty fast path bypass)
+                    self._time_ranges_overlay = overlaid
+                else:
+                    self._time_ranges_overlay = None
+                # Held before styling so the initial tint already compares the
+                # overlaid cells against the data edges, not against metadata.
+                self._data_time_ranges = data_default
+            page_stem = build_cfg.get("_page_stem") or build_cfg.get("input", {}).get("_page_stem") or ""
             if page_stem:
                 self._page_stem = str(page_stem)
             if metadata_path is not None:
@@ -280,10 +355,10 @@ class ConfigSheet(
             self.sh.enable_bindings(["all"])
             disable_unsafe_menus(self.sh)  # enable-all restores entries — keep sort/col-insert off
 
-            self._nv = self._calc_nv(cfg, full)
+            self._nv = self._calc_nv(build_cfg, full)
             self.sh.headers([""] * self._nv)
 
-            (self._build_full if full else self._build_coefs)(cfg)
+            (self._build_full if full else self._build_coefs)(build_cfg)
             self._build_metadata()
             self._apply_open()
 
@@ -298,9 +373,12 @@ class ConfigSheet(
 
             # Geometry sync after redraw: row_positions may change.
             self._rebuild_row_caches()
-            self._fit_date_cols()  # first two editable cols must fit the ISO ghost
+            self._fit_date_cols()  # first two editable cols must fit the date ghost
         finally:
             self._loading = False
+
+        if data_default is not None:
+            self._data_time_ranges = data_default  # overlaid endpoints never become the default
 
         self._sync_apply_boxes()
         self._take_snapshot()
@@ -318,12 +396,12 @@ class ConfigSheet(
     def get_edited_coefs(self) -> dict[str, Any]:
         """Read coef rows → changed-only patch for YAML write-back.
 
-        Cells are compared as *display text* against the value loaded into the
-        sheet, so untouched full-precision coefs keep their exact YAML text and
-        only user-edited rows are written.  A loaded non-default coef cleared or
-        returned to its schema default emits :data:`~tcm.config_yaml.RESET`.
-        Instant-applied values use the full-precision override behind their
-        rounded cell display.
+        Cells are compared as *stored values* (full-precision raw floats, not
+        display text) against the values loaded into the sheet, so untouched
+        coefs keep their exact YAML text and only user-edited rows are written.
+        A loaded non-default coef cleared or returned to its schema default
+        emits :data:`~tcm.config_yaml.RESET`.  Instant-applied values keep their
+        full-precision override while the shown cells still match it.
         """
         loaded_coefs = (self._cfg.get("input") or {}).get("coefs") or {}
         unset = object()
@@ -331,11 +409,13 @@ class ConfigSheet(
         def _same(a: Any, b: Any) -> bool:
             a = a.tolist() if hasattr(a, "tolist") else a
             b = b.tolist() if hasattr(b, "tolist") else b
-            return a == b
+            if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+                return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+            return _values_equal(a, b)
 
-        def _decision(key: str, cells: Any, loaded_disp: Any, current: Any, empty: bool, loaded: Any) -> Any:
+        def _decision(key: str, cells: Any, current: Any, empty: bool, loaded: Any) -> Any:
             override = self._coef_overrides.get(key)
-            ov = override["value"] if override is not None and cells == override["display"] else None
+            ov = override["value"] if override is not None and _same(cells, override["value"]) else None
             if loaded is None or (isinstance(loaded, (list, tuple)) and not loaded):
                 if empty:
                     return unset
@@ -347,7 +427,7 @@ class ConfigSheet(
                 if is_default_coef(key, ov):
                     return unset if is_default_coef(key, loaded) else RESET
                 return ov
-            if cells == loaded_disp:
+            if _same(cells, loaded):
                 return unset
             if empty:
                 return unset if is_default_coef(key, loaded) else RESET
@@ -367,19 +447,16 @@ class ConfigSheet(
                 cells = [[self._cell_str(c, j) for j in range(nc)] for c in m["children"][:nr]]
                 empty = all(not v for row in cells for v in row)
                 current = [[parse_float(v) or 0.0 for v in row] for row in cells]
-                loaded_disp = [[any2str(x) for x in row] for row in loaded] if loaded else None
             elif t == "1d":  # kVabs: parent+child
                 vals = self.sh.item(m["child"]).get("values") or ()
                 cells = [self._cell_str(m["child"], j) for j in range(min(m["len"], len(vals)))]
                 empty = not any(cells)
                 current = [parse_float(v) or 0.0 for v in cells]
-                loaded_disp = [any2str(x) for x in loaded] if loaded else None
             elif t == "1d_flat":  # Cg, Ch, …: одна строка
                 n = min(m["len"], len(self.sh.item(iid).get("values") or ()))
                 cells = [self._cell_str(iid, j) for j in range(n)]
                 empty = not any(cells)
                 current = [parse_float(v) or 0.0 for v in cells]
-                loaded_disp = [any2str(x) for x in loaded] if loaded else None
             else:  # scalar
                 cells = self._cell_str(iid, 0)
                 empty = not cells
@@ -387,8 +464,7 @@ class ConfigSheet(
                     current = float(cells)
                 except (TypeError, ValueError):
                     current = cells  # string scalars (e.g. calc_version) pass through
-                loaded_disp = any2str(loaded) if loaded is not None else None
-            value = _decision(key, cells, loaded_disp, current, empty, loaded)
+            value = _decision(key, cells, current, empty, loaded)
             if value is not unset:
                 out[key] = value
         return out
@@ -396,10 +472,12 @@ class ConfigSheet(
     def get_edited_dates(self) -> dict[str, str]:
         """Return non-empty date values from date-metadata rows.
 
-        Placeholder cells (dim ``YYYY-MM-DDTHH:MM:SS``) are treated as empty
+        Placeholder cells (dim ``YYYY-MM-DD HH:MM:SS``) are treated as empty
         via :meth:`CellPlaceholder.get` — the hint never leaks into YAML.
-        Metadata rows (``is_metadata``) are not coef dates — skip them (they
-        have no ``key`` in the coefs sense and would KeyError).
+        Values are canonicalized to stored ISO-T seconds; the sheet itself keeps
+        the space-separated display spelling.  Metadata rows (``is_metadata``)
+        are not coef dates — skip them (they have no ``key`` in the coefs sense
+        and would KeyError).
         """
         row_of = self._row_map()
         out: dict[str, str] = {}
@@ -410,7 +488,7 @@ class ConfigSheet(
                 continue
             d = self._ph.get(self.sh, r, _DATE_PH_COL)
             if d and m.get("key"):
-                out[m["key"]] = d
+                out[m["key"]] = iso_secs(d) or d
         return out
 
     def get_edited_input_path(self) -> str:
@@ -476,13 +554,19 @@ class ConfigSheet(
         dates = self.get_edited_dates()
         loaded_coefs = (self._cfg.get("input") or {}).get("coefs") or {}
         loaded_dates = loaded_coefs.get("dates") or {}
+
+        def _stored(value: Any) -> str:
+            """Compare display and YAML spellings through one storage contract."""
+            s = any2str(value)
+            return iso_secs(s) or s
+
         changed: dict[str, Any] = {}
         for key in sorted(set(dates) | set(loaded_dates)):
             if coefs.get(key) is RESET:
                 # A reset coef must not leave its stale calibration timestamp.
                 if key in dates or key in loaded_dates:
                     changed[key] = RESET
-            elif (date := dates.get(key)) and (key in coefs or date != str(loaded_dates.get(key, ""))):
+            elif (date := dates.get(key)) and (key in coefs or date != _stored(loaded_dates.get(key))):
                 changed[key] = date
         return coefs, changed, self.get_edited_input_path()
 
@@ -511,8 +595,7 @@ class ConfigSheet(
                 continue
 
             with suppress(ValueError):
-                vals = self.sh.item(iid).get("values") or ()
-                parts.append((iid, tuple(str(vals[j]) if j < len(vals) else "" for j in range(max_col))))
+                parts.append((iid, tuple(self._cell_str(iid, j) for j in range(max_col))))
 
         return tuple(parts)
 
@@ -545,7 +628,8 @@ class ConfigSheet(
                 r = args[0] if args else kwargs["datarn"]
                 c = args[1] if len(args) > 1 else kwargs["datacn"]
                 value = args[2] if len(args) > 2 else kwargs["value"]
-                changed = orig_get(r, c) != value
+                prev = orig_get(r, c)
+                changed = not (prev in (None, "") and value in (None, "")) and prev != value
             except Exception:
                 changed = True  # unknown coordinates/value — assume a real write
             out = orig_set(*args, **kwargs)
@@ -599,6 +683,8 @@ class ConfigSheet(
     def _post_write_refresh(self) -> None:
         """Repaint everything a bulk write can flip (paste/undo/redo path)."""
         with suppress(Exception):
+            self._normalize_date_rows()
+        with suppress(Exception):
             self._apply_time_ranges_tint()
         with suppress(Exception):
             self._apply_combine_tint()
@@ -606,6 +692,8 @@ class ConfigSheet(
             self._apply_metadata_dirty_label()
         with suppress(Exception):
             self._apply_validations()
+        with suppress(Exception):
+            self._apply_node_label_colors()
         with suppress(Exception):
             self._notify_metadata_changed()
 
@@ -692,8 +780,7 @@ class ConfigSheet(
 
         coefs = inp.get("coefs", {})
         dates = coefs.get("dates", {})
-        cdate_src = coefs.get("date")
-        cdate = cdate_src or (max(dates.values()) if dates else "")
+        cdate = self._coefs_date_display(coefs)
 
         coefs_path = any2str(coefs.get("path", ""))
         coefs_iid = self._ins(
@@ -764,7 +851,7 @@ class ConfigSheet(
 
             if k == "coefs":
                 dates = v.get("dates", {})
-                cdate = v.get("date") or (max(dates.values()) if dates else "")
+                cdate = self._coefs_date_display(v)
                 coefs_path = any2str(v.get("path", ""))
                 cid = self._ins(
                     inp_iid,
@@ -797,6 +884,14 @@ class ConfigSheet(
             # Consumed/absent calib still renders trigger rows (enterable + boxes)
             _iid = self._ins(inp_iid, "calib", [""] * self._nv, "", meta={"path": "input.calib"})
             self._build_calib_rows(_iid, {}, _CALIB_SHAPES)
+
+    @staticmethod
+    def _coefs_date_display(coefs: dict) -> str:
+        """Calibration date in display form: explicit ``date`` or latest component date."""
+        dates = coefs.get("dates") or {}
+        latest = max((iso_secs(value) or any2str(value) for value in dates.values()), default="")
+        value = coefs.get("date") or latest
+        return display_date(value) or any2str(value)
 
     def _ins_coef(self, par: Any, name: str, value: Any, date: str) -> None:
         shape = COEF_SHAPES.get(name, ())
@@ -832,7 +927,7 @@ class ConfigSheet(
         parent_path = self._meta[pid]["path"]
 
         for i in range(nr):
-            row = [any2str(x) for x in value[i]] if value else [""] * nc
+            row = [_raw_or_str(x) for x in value[i]] if (value is not None and len(value) > 0) else [""] * nc
             children.append(
                 self._ins(
                     pid,
@@ -853,7 +948,7 @@ class ConfigSheet(
             meta={"key": name, "type": "1d", "child": None, "has_date": True, "len": n, "max_col": 0},
         )
 
-        row = [any2str(x) for x in value] if value else [""] * n
+        row = [_raw_or_str(x) for x in value] if (value is not None and len(value) > 0) else [""] * n
 
         # Child holds the array values — same config path as parent.
         self._meta[pid]["child"] = self._ins(
@@ -866,7 +961,7 @@ class ConfigSheet(
 
     def _ins_1d_flat(self, par, name, value, n):
         """1D without dates (Cg, Ch, P, …): single row without children"""
-        row = [any2str(x) for x in value] if value else [""] * n
+        row = [_raw_or_str(x) for x in value] if (value is not None and len(value) > 0) else [""] * n
         self._ins(
             par,
             name,
@@ -879,7 +974,7 @@ class ConfigSheet(
         self._ins(
             par,
             name,
-            [any2str(value)] + [""] * (self._nv - 1),
+            [_raw_or_str(value)] + [""] * (self._nv - 1),
             "",
             meta={"key": name, "type": "scalar", "max_col": 1},
         )
@@ -891,7 +986,7 @@ class ConfigSheet(
                 self._ins_generic(sid, k, v)
 
         elif isinstance(value, (list, np.ndarray)):
-            if not value:  # empty [] / np.array([]) → show nothing
+            if len(value) == 0:  # empty [] / np.array([]) → show nothing
                 self._ins_leaf(par, key, None)
             elif isinstance(value[0], (list, np.ndarray)):
                 sid = self._ins(par, key, [""] * self._nv, "")
@@ -900,7 +995,7 @@ class ConfigSheet(
                     self._ins(
                         sid,
                         f"{key}[{i}]",
-                        [any2str(x) for x in row] + [""] * (self._nv - len(row)),
+                        [_raw_or_str(x) for x in row] + [""] * (self._nv - len(row)),
                         "",
                         meta={"path": f"{sid_path}[{i}]", "max_col": len(row)},
                     )
@@ -908,7 +1003,7 @@ class ConfigSheet(
                 self._ins(
                     par,
                     key,
-                    [any2str(x) for x in value] + [""] * (self._nv - len(value)),
+                    [_raw_or_str(x) for x in value] + [""] * (self._nv - len(value)),
                     "",
                     meta={"is_string": True, "max_col": self._nv},
                 )
@@ -919,7 +1014,7 @@ class ConfigSheet(
         self._ins(
             par,
             key,
-            [any2str(value)] + [""] * (self._nv - 1),
+            [_raw_or_str(value)] + [""] * (self._nv - 1),
             "",
             meta={"is_string": True, "max_col": 1},
         )
@@ -931,7 +1026,9 @@ class ConfigSheet(
         Path is auto-derived from parent via :meth:`_ins`; ``max_col=self._nv``
         makes every column editable regardless of current value length.
         ``check: "sorted"`` — :meth:`_apply_validations` red-flags date cells
-        that break the ascending order of the sequence.
+        that are unparseable or break the ascending order of the sequence.
+        Parseable values are shown as ``YYYY-MM-DD HH:MM:SS``; write-back still
+        canonicalizes to ISO-T seconds through ``build_patch``.
         """
         self._ins(
             par,
@@ -955,7 +1052,7 @@ class ConfigSheet(
         for ck, cv in calib.items():
             shape = shapes.get(ck, ())
             if len(shape) == 1 and shape[0] > 0:
-                row = [any2str(x) for x in (cv or [])] if isinstance(cv, (list, tuple)) else []
+                row = [_raw_or_str(x) for x in (cv or [])] if isinstance(cv, (list, tuple)) else []
                 row += [""] * (shape[0] - len(row))
                 self._ins(
                     calib_iid,
@@ -1036,9 +1133,14 @@ class ConfigSheet(
         parent_path = self._meta.get(parent_iid, {}).get("path", "")
         meta.setdefault("path", f"{parent_path}.{text}" if parent_path else text)
 
+        # Sorted date rows display every parseable cell canonically; raw invalid
+        # values stay untouched so _validate_dates can flag them red.
+        if meta.get("check") == "sorted":
+            vals = [display_date(v) or any2str(v) for v in vals]
+
         if date and len(vals) > 1:
             vals = list(vals)
-            vals[1] = date
+            vals[1] = display_date(date) or any2str(date)
             meta.setdefault("meta_date_cols", []).append(2)
 
         # даты по содержимому

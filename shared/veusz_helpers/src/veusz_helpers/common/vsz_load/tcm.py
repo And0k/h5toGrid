@@ -406,6 +406,8 @@ def veusz_load_csv_tcm_raw(
     encoding="ascii",
     headermode="none",
     skipwhitespace=True,
+    cnt_range=None,  # start - used as addition to `rowsignore`, end - ignored as not supported
+    # decimation=None, not supported
     **kwargs,  # other
 ):
     """
@@ -507,11 +509,22 @@ def veusz_load_csv_tcm_raw(
         }
     )
 
+    ## Not supported - write own plugin to able:
+    # kwargs["slices"] = (
+    #     {
+    #         f"{col}": (cnt_range + [decimation],)
+    #         for col in data_col_mapping  # .keys()
+    #     }
+    #     if cnt_range
+    #     else None
+    # )
+
+
     # Get data to Veusz allowing to save vsz without copying data
     ctx.ImportFileCSV(
         file,  # f"@i_{probe_n:>03}.TXT"
         renames=renames,
-        rowsignore=rowsignore,
+        rowsignore=rowsignore + cnt_range[0] if cnt_range else rowsignore,
         encoding=encoding,
         headermode=headermode,
         skipwhitespace=skipwhitespace,
@@ -545,7 +558,7 @@ def veusz_load_csv_tcm_raw(
     else:
         # Load coefficients from hydra yaml configuration
         dir_raw = metadata.get_path_in_parents(file, env.dlc.raw_dir, target_is_dir=True)
-        dir_cfgs = dir_raw / env.dlc.cfg_proc_dir / "defaults"
+        dir_cfgs = dir_raw / env.dlc.cfg_proc_dir / "run"  # "defaults" - legacy
         cfgs_existed, cfgs = metadata.select_cfgs(
             dir_cfgs=dir_cfgs, incl_type_nums={pcid_from_parts(**probe_info, b_raw=False).lower()}
         )

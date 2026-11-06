@@ -4,11 +4,16 @@ Edit lifecycle hooks (begin/end/cancel) + coef date machinery.
 """
 
 from __future__ import annotations
-from utils import log_init
+
 from contextlib import suppress
+from datetime import datetime
 from typing import Any
+
+from utils import log_init
+
 from tcm import _meta_pairs
-from tcm_gui._cell_spec import any2str, as_date, parse_float
+from tcm_gui._cell_spec import display_date, edit_text, iso_secs, parse_float
+
 from .._i18n import STRINGS as _S
 from ..cli_cfg import NO_DEFAULT
 from .tint import _DATE_COL
@@ -51,8 +56,14 @@ class SheetEditMixin:
         if m.get("browse"):
             return val  # overflow-column edits accepted; rerouted in end_edit
 
-        if c == _DATE_COL - self.DATA_COL_BASE and m.get("has_date"):
-            result = val if (parsed := as_date(val)) else None
+        # Date cells converge on one display spelling.  Sorted rows keep an
+        # unparseable value untouched so _validate_dates can flag it red; a
+        # single coef date has no row-level validation and is rejected instead.
+        is_sorted_date = m.get("check") == "sorted" and c < int(m.get("max_col") or 0)
+        if (c == _DATE_COL - self.DATA_COL_BASE and m.get("has_date")) or is_sorted_date:
+            normalized = display_date(val)
+            keep_raw = m.get("check") == "sorted" and normalized is None
+            result = normalized if normalized else (val if keep_raw else None)
             _lf.debug(
                 "edit r={} c={} iid={} path={} val={!r} → {} (date)",
                 event.row,
@@ -60,7 +71,7 @@ class SheetEditMixin:
                 iid,
                 m.get("path"),
                 val,
-                str(parsed) if result else "REJECT",
+                result if result else ("KEEP raw (invalid)" if keep_raw else "REJECT"),
             )
             return result
 
@@ -142,42 +153,28 @@ class SheetEditMixin:
         # 2nd+ keys insert through the open editor natively).
         if (k := getattr(event, "key", None)) and len(k) == 1:
             return k
-        # Clear ghost/placeholder so the user starts empty; _on_editor_closed restores via _placeholder_for.
+        # Clear the ghost so the editor starts empty; _on_editor_closed restores it.
         _ph = getattr(self, "_ph", None)
-        if _ph is not None and (int_row := self._internal_row(iid)) is not None:
-            if _ph.has(int_row, event.column):
+        prefill: str | None = None
+        if (int_row := self._internal_row(iid)) is not None:
+            if _ph is not None and _ph.has(int_row, event.column):
                 _ph.clear(self.sh, int_row, event.column)
-                # Empty metadata cell with a defined default (time_range →
-                # input.time_ranges[0/-1]) opens pre-filled: a bare edit commit
-                # then inserts the default instead of staying blank.  The same
-                # holds for an emptied input.time_ranges cell (held scan-found
-                # or metadata window) — a double-click restores the default.
-                # Path fields with a non-empty generated default (out.db_path,
-                # out.avg_db_path, …) pre-fill the same way so a cleared cell
-                # can be restored by double-click.
-                is_path_field = str(m.get("path") or "").endswith("_path")
+            # Double-click / F2 on an empty cell opens with its full-precision
+            # default — works for time_ranges, metadata, coefs, paths, scalars.
+            # Coef date cells are excluded: their row default is the coefficient
+            # matrix, not a date.
+            if not str(self.sh.get_cell_data(int_row, event.column) or "").strip():
+                is_coef_date = (
+                    event.column == _DATE_COL - self.DATA_COL_BASE
+                    and m.get("has_date")
+                    and not m.get("is_metadata")
+                )
                 if (
-                    m.get("is_metadata")
-                    or (m.get("label") == "time_ranges" and not m.get("is_metadata"))
-                    or (
-                        is_path_field
-                        and (dv := self._default_for_cell(iid, m, event.column)) is not NO_DEFAULT
-                        and any2str(dv).strip()
-                    )
+                    not is_coef_date
+                    and (dv := self._default_for_cell(iid, m, event.column)) is not NO_DEFAULT
+                    and (s := edit_text(dv).strip())
                 ):
-                    dv = self._default_for_cell(iid, m, event.column)
-                    if dv is not NO_DEFAULT and (s := any2str(dv).strip()):
-                        return s
-                return ""
-        # Emptied input.time_ranges cell without a tracked ghost (e.g. cleared
-        # programmatically, then double-clicked) — still open on the default.
-        if m.get("label") == "time_ranges" and not m.get("is_metadata"):
-            if (int_row0 := self._internal_row(iid)) is not None and not str(
-                self.sh.get_cell_data(int_row0, event.column) or ""
-            ).strip():
-                dv = self._default_for_cell(iid, m, event.column)
-                if dv is not NO_DEFAULT and (s := any2str(dv).strip()):
-                    return s
+                    prefill = s
         ri = self._internal_row(iid) if m.get("browse") else None
         if self._mgr is not None and ri is not None:
             self._mgr.attach(ri, 0, iid=iid)
@@ -190,11 +187,13 @@ class SheetEditMixin:
                     if m.get("key") == "path" or m.get("path") == "input.coefs"
                     else self._status_hint
                 )
+        if prefill is not None:
+            return prefill  # wins over the browse reroute — fixes empty path cells
         if ri is not None:
-            return self.sh.get_cell_data(ri, 0)  # overflow click edits the path itself
+            return edit_text(self.sh.get_cell_data(ri, 0))  # overflow click edits the path itself
         # Use internal row — display row ≠ data-model row when ancestors collapsed.
-        if (int_row := self._internal_row(iid)) is not None:
-            return self.sh.get_cell_data(int_row, event.column)
+        if int_row is not None:
+            return edit_text(self.sh.get_cell_data(int_row, event.column))
         return None
 
     def _on_end_edit_cell(self, event) -> None:
@@ -295,12 +294,10 @@ class SheetEditMixin:
         overflows into the next empty cell exactly like a manually typed
         date — we keep the next cell empty and refresh to recalc overflow.
         """
-        from datetime import datetime
-
         if (r := self._internal_row(iid)) is None:
             return
         now = datetime.now().replace(minute=0, second=0, microsecond=0)
-        date_str = now.strftime("%Y-%m-%dT%H:%M:%S")
+        date_str = display_date(now) or ""
         dc = _DATE_COL - self.DATA_COL_BASE
         # keep next cell empty so overflow can show (like manual typing)
         ph = getattr(self, "_ph", None)
@@ -337,20 +334,38 @@ class SheetEditMixin:
             return
         dates = self.get_edited_dates()
         cur = self._meta[coefs_iid].get("_coefs_date", "")
-        candidates = list(dates.values())
-        if cur:
-            candidates.append(cur)
-        self._meta[coefs_iid]["_coefs_date"] = max(candidates) if candidates else ""
+        candidates = [*dates.values(), cur] if cur else list(dates.values())
+        # Edited dates are canonical ISO-T, while _coefs_date is display-form:
+        # compare through the storage spelling, then store the display form.
+        latest = max((iso_secs(value) or value for value in candidates), default="")
+        self._meta[coefs_iid]["_coefs_date"] = display_date(latest) or latest
 
     def get_coefs_date(self) -> str:
-        """Return the recorded coefs.date (max of loaded and edited dates)."""
+        """Return the recorded coefs.date in stored ISO-T form (max of all dates)."""
         coefs_iid = next(
             (iid for iid, m in self._meta.items() if m.get("key") == "coefs"),
             None,
         )
         if coefs_iid is None:
             return ""
-        return self._meta[coefs_iid].get("_coefs_date", "")
+        value = self._meta[coefs_iid].get("_coefs_date", "")
+        return iso_secs(value) or value
+
+    def _normalize_date_rows(self) -> None:
+        """Normalize parseable date cells after a bulk paste/undo write.
+
+        Bulk writes bypass ``_on_edit``; without this pass a pasted ISO-T value
+        would keep its old spelling until reload.  Invalid cells stay untouched
+        for ``_validate_dates`` to tint red.
+        """
+        row_of = self._row_map()
+        for iid, m in self._meta.items():
+            if m.get("check") != "sorted" or (r := row_of.get(iid)) is None:
+                continue
+            vals = self.sh.item(iid).get("values") or ()
+            for c in range(min(self._own_cols(m), len(vals))):
+                if (normalized := display_date(self._cell_str(iid, c))) and normalized != str(vals[c]):
+                    self.sh.set_cell_data(r, c, normalized, redraw=False)
 
     def _after_column_resize(self) -> None:
         """Called after a column resize drag ends — update last-column stretch and scrollbars."""

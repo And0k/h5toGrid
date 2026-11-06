@@ -93,11 +93,19 @@ def search_csv_files_recursive(
     if raw_anc is not None and raw_anc.resolve() != parent.resolve():
         scoped = parent.resolve().relative_to(raw_anc.resolve())
         all_entries = find_raw_files_recursive(raw_anc, ptn)
-        entries = [
-            (da, rel)
-            for da, rel in all_entries
-            if PurePosixPath(rel).parts[: len(scoped.parts)] == scoped.parts
-        ]
+        _scoped_parts = scoped.parts
+        _raw_resolved = raw_anc.resolve()
+        entries = []
+        for da, rel in all_entries:
+            try:
+                da_rel = Path(da).resolve().relative_to(_raw_resolved)
+            except ValueError:
+                continue
+            # ``find_raw_files_recursive`` stores the loose file's immediate
+            # parent in ``da`` (not the raw root), so scope by the entry's
+            # location rather than by ``rel`` (which is just the filename).
+            if da_rel.parts[: len(_scoped_parts)] == _scoped_parts:
+                entries.append((da, rel))
     elif parent.is_dir() and parent.name.lower() == _constants.RAW_DIR_NAME.lower():
         entries = find_raw_files_recursive(parent, ptn)
     else:

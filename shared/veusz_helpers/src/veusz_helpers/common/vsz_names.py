@@ -8,16 +8,17 @@ Stub name encodes time range, devices, decimation
 Name units: years 'Y', months 'M', weeks 'W', days 'D'; hours 'h', minutes 'm', seconds 's'.
 """
 
-import layout_env as env
 import re
 from calendar import monthrange
+from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Final, Mapping, Optional, Tuple
+from typing import Any, Final
 
+import layout_env as env
 import numpy as np
 
-re_dt = r"(?P<dt>\d+\.?\d*)(?P<dt_u>[YMWDhms])(?:in)?"
+re_dt_val = r"(?P<dt>\d+\.?\d*)(?P<dt_u>[YMWDhms])(?:in)?"  # `(?:in)` for `min` (minutes alternative to `m`)
 
 
 def add_months(t: np.timedelta64, months: int):
@@ -37,7 +38,7 @@ def add_months(t: np.timedelta64, months: int):
     return np.datetime64(new_dt.strftime("%Y-%m-%dT%H:%M:%S"))
 
 
-def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str, Any]]:
+def get_info_from_filename(basename) -> tuple[tuple[Any] | None, Mapping[str, Any]]:
     """
     :param basename: vsz file base name - string to get interval [s] of data to load.
     After units may be any characters that will not be used here
@@ -102,22 +103,23 @@ def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str,
             rf"(?:{',' if i else ''}{_device(i, last=i == last)}){'?' if i else ''}" for i in range(last + 1)
         )
 
-    re_exp: Final[str] = "?".join(
-        [
-            f"(?:{expr})"
-            for expr in [
-                rf"{_time(date_mandatory=True)}|(?P<dt_to_last>\d+(?:h|s))_to_last",
-                rf"(?:\.\.|-){_time(suffix='e')}",
-                rf"[_,]? ?(?:dt=)?{re_dt}",
-                r"[,_]?d(?P<decimation>\d+)",
-                r"[Ss]t_?(?P<st0>[A-Za-z\d_]+[^-,_])",  # station can be before devices
-                rf"@(?:{_devices(MAX_DEV - 1)}|{_device(MAX_DEV, allow_type_only=True)})",
-                r"[Ss]t_?(?P<st>[A-Za-z\d_]+[^-,_])",  # or station can be after devices
-                r"[-,_] ?(?P<descr>[^@\d][^@]*)",
-                r"\.vsz",
-            ]
+    re_cnt = r"(?:cnt=)(?P<cnt_st>\d+)(?:\-(?P<cnt_en>\d+))?"
+
+    re_exp: Final[str] = "?".join([
+        f"(?:{expr})"
+        for expr in [
+            rf"{_time(date_mandatory=True)}|(?P<dt_to_last>\d+(?:h|s))_to_last",
+            rf"(?:\.\.|-){_time(suffix='e')}",
+            rf"[_,]? ?(?:dt=)?{re_dt_val}",
+            re_cnt,
+            r"[,_]?d(?P<decimation>\d+)",
+            r"[Ss]t_?(?P<st0>[A-Za-z\d_]+[^-,_])",  # station can be before devices
+            rf"@(?:{_devices(MAX_DEV - 1)}|{_device(MAX_DEV, allow_type_only=True)})",
+            r"[Ss]t_?(?P<st>[A-Za-z\d_]+[^-,_])",  # or station can be after devices
+            r"[-,_] ?(?P<descr>[^@\d][^@]*)",
+            r"\.vsz",
         ]
-    )
+    ])
 
     if (re_parts := re.match(re_exp, basename)) is not None:
         re_parts = re_parts.groupdict()
@@ -229,12 +231,21 @@ def get_info_from_filename(basename) -> Tuple[Optional[Tuple[Any]], Mapping[str,
         "descr": re_parts["descr"],
         "is_type_mod": model and ("-" in model),  # re_parts[f"model{MAX_DEV}"] (?P<is_type_mod>-?)
     }
-    if re_parts["decimation"]:
-        out_info["decimation"] = int(re_parts["decimation"])
+    if (d := re_parts["decimation"]):
+        out_info["decimation"] = int(d)
+
+    out_info["cnt_range"] = (
+        ([int(i), int(d) if (d := re_parts["cnt_st"]) is not None else None])
+        if (i := re_parts["cnt_st"]) is not None
+        else None
+    )
+
     if re_parts["st0"]:  # was temporary
         re_parts["st"] = re_parts.pop("st0")
+
     print("-> ", time_range, out_info, end="")
     return time_range, out_info
+
 
 
 def parse_parent(parent: Path) -> tuple[list, np.timedelta64, dict]:
@@ -261,7 +272,7 @@ def parse_parent(parent: Path) -> tuple[list, np.timedelta64, dict]:
         :func:`get_info_from_filename` and is ignored (empty range, zero duration, no probes).
     """
     if not re.search(r"[=@\(]", parent.name):  # no additional info in folder
-        return [], np.timedelta64(0), {}
+        return [], np.timedelta64(0, 's'), {}
     print("Extracting from folder name", end=" ")
 
     # Make folder match regex (?P<yy>\d\d)(?P<mm>\d\d)(?P<dd>\d\d)[_T](?P<HH>\d\d)(?P<MM>\d\d)
@@ -301,12 +312,14 @@ def parse_parent(parent: Path) -> tuple[list, np.timedelta64, dict]:
         ),
         None,
     )
-    if b_dir_have_date:
-        date_prefix = ""
-    elif dated_name is not None:
-        date_prefix = dated_name[:6]
-    else:
-        date_prefix = np.datetime64("now").item().strftime("%y%m%d")
+
+    date_prefix = (
+        ""
+        if b_dir_have_date
+        else dated_name[:6]
+        if dated_name is not None
+        else np.datetime64("now").item().strftime("%y%m%d")
+    )
 
     device_suffix = ""
     if dated_name is not None:
@@ -327,12 +340,12 @@ def parse_parent(parent: Path) -> tuple[list, np.timedelta64, dict]:
         composed_parts.append(f"@{device_suffix}")
     composed_parts.append(".vsz")
 
-    dt_0 = np.timedelta64(0)
+    dt_0 = np.timedelta64(0, 's')
     try:
         time_range_0, probes_0 = get_info_from_filename("".join(composed_parts))
-    except NameError:  # e.g. 'vsz(range=full)': unparseable dir info is only a default => ignore it
+    except NameError:  # e.g. 'vsz(range=full)': unparsable dir info is only a default => ignore it
         print(" (no parseable dir info — folder defaults ignored)")
-        return [], np.timedelta64(0), {}
+        return [], np.timedelta64(0, "s"), {}
     if not (b_dir_have_device or (b_dir_have_device := bool(probes_0))):
         try:
             del probes_0["devices"]

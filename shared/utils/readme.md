@@ -1,5 +1,10 @@
 # `utils` — shared monorepo utilities
 
+Most users never import this package directly: pipelines and CLIs use it for
+logging setup, time handling, filtering, paths, GPX/HDF5 conversion, gridding,
+and Veusz export. Read the sections below when adding a new script or debugging
+shared behavior.
+
 Directory/date/device-id layout primitives now live in the sibling package
 `shared/data_layout` (`data_layout.constants`, `data_layout.dates`,
 `data_layout.ancestors`, `data_layout.device_ids`); see

@@ -44,8 +44,8 @@ src/meta_finder/
 # Process all cruise directories
 pixi run collect
 
-# Process a specific cruise directory
-pixi run collect --cruise-dir "B:/Cruises/BalticSea/250415_ABP60"
+# Process specific cruise/device directories
+pixi run collect --input-dirs "B:/Cruises/BalticSea/250415_ABP60"
 
 # Create/update info_devices@meta_finder.yaml files
 pixi run collect --create-info-files --no-from-data
@@ -59,8 +59,8 @@ pixi run collect --interactive
 
 ### Flow
 
-1. `main()` → `parse_command_line_args()` → `initialize_config()`
-2. `collect()` workflow:
+1. `config.get_config()` → `main(**kwargs)`
+2. `main()` workflow:
    - `file_finder.discover_device_dirs()`
    - `collect.process_all_metadata()`
      - `collect.get_absent_meta()`
@@ -75,9 +75,9 @@ pixi run collect --interactive
 ### Programmatic API
 
 ```python
-from meta_finder.collect import process_cruise_directories
+from meta_finder.collect import main
 
-process_cruise_directories(
+main(
     top_search_dirs=[Path("B:/Cruises/BalticSea")],
     create_info_files=True,
     from_data=True,
@@ -90,7 +90,7 @@ Implementation details for the processing pipeline described in [Processing Guid
 
 ### File discovery
 
-- `file_finder.find_cruise_directories(search_dirs)` — Finds all cruise directories in the specified search directories.
+- `file_finder.find_cruise_directories(top_search_dirs)` — Finds all cruise directories in the specified search directories.
 - `file_finder.find_device_dirs(cruise_dir)` — Finds device subdirectories in a cruise directory.
 - `file_finder.extract_devices_from_text_output(text_output_dir)` — Extracts device IDs from data file names or content.
 - `file_finder.discover_datafiles_for_all_dev_in_dev_dir(device_dir)` — Discovers data files for all devices in a device directory.

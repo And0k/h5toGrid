@@ -284,15 +284,22 @@ class TestBrowseEndReleasesFreeze:
     Regression: browse click routes through ``_hide_progress_widgets`` (status
     freeze), but the browse dialog has no ``on_end_edit`` counterpart.  A
     cancelled dialog (Esc) therefore left ``_status_hovering`` set and blocked
-    every later hover/Ctrl status update until an unrelated click.
+    every later hover/Ctrl status update until an unrelated click.  The click
+    must also not commit Ctrl-mode escalation: with no config change, the
+    simplified-mode Ctrl hint has to remain available.
     """
 
     def test_browse_cancel_releases_status_freeze(self, monkeypatch):
         from tcm_gui import _browse_button as _bb
+        from tcm_gui._i18n import STRINGS as _S
         from tcm_gui.app import App
+        from tcm_gui.app import status as _status
 
         ns = _build_status_ns(_mod._root)
-        ns._full_mode = True  # skip the Ctrl probe — mode is irrelevant to the freeze
+        ns._full_mode = False  # Ctrl browse click must not escalate on its own
+        switch_calls: list[bool] = []
+        pick_calls: list[bool] = []
+        ns._maybe_switch_to_full_mode = lambda: switch_calls.append(True) or True
         ns._hide_progress_widgets = App._hide_progress_widgets.__get__(ns)
         ns._unfreeze_status = App._unfreeze_status.__get__(ns)
         ns._hide_stage_progress = App._hide_stage_progress.__get__(ns)
@@ -304,6 +311,7 @@ class TestBrowseEndReleasesFreeze:
 
         ns._prog_stage = ns._prog_stage_text = ns._overall_lbl = _W()
         ns._stage_hovering = False
+        monkeypatch.setattr(_status, "_is_ctrl_pressed", lambda: True)
         monkeypatch.setattr(_bb, "_is_shift_pressed", lambda: False)
         monkeypatch.setattr(_bb.filedialog, "askdirectory", lambda **_kw: "")
 
@@ -314,6 +322,7 @@ class TestBrowseEndReleasesFreeze:
             dir_title="d",
             on_click=ns._hide_progress_widgets,
             on_end=ns._unfreeze_status,
+            on_pick=lambda _ctrl: pick_calls.append(True),
         )
         try:
             ov._browse()  # click freezes; Esc/cancel ends the dialog
@@ -321,9 +330,64 @@ class TestBrowseEndReleasesFreeze:
             ov.hide()
 
         assert ns._status_hovering is False, "browse cancel left the status frozen"
+        assert not pick_calls, "cancel must not fire the pick/commit callback"
+        assert not switch_calls and ns._full_mode is False, "Esc must not engage full mode"
+        hint = App._with_ctrl_hint.__get__(ns)("base dirs")
+        assert _S["full_mode.ctrl_hint"] in hint, "Ctrl hint must survive a cancelled browse"
         ns._apply_status("HOVER", raw=True)
         _pump_status(ns)
         assert ns._labels and ns._labels[-1] == "HOVER"
+
+    def test_browse_pick_fires_commit_before_end(self, monkeypatch):
+        """A non-empty selection fires on_pick after writing and before on_end."""
+        from tcm_gui import _browse_button as _bb
+
+        written: list[str] = []
+        calls: list[object] = []
+        ov = _bb.BrowseOverlay(
+            _mod._root,
+            written.append,
+            lambda: "",
+            dir_title="d",
+            on_pick=lambda _ctrl: calls.append("pick"),
+            on_end=lambda: calls.append("end"),
+        )
+        monkeypatch.setattr(_bb, "_is_shift_pressed", lambda: False)
+        monkeypatch.setattr(_bb.filedialog, "askdirectory", lambda **_kw: "PICK")
+
+        ov._browse()
+
+        assert written == ["PICK"]
+        assert calls == ["pick", "end"]
+
+    @pytest.mark.parametrize(
+        ("states", "expected"),
+        [
+            ((True, False), [True]),  # held at click, swallowed by the dialog
+            ((False, True), [True]),  # pressed while confirming
+            ((False, False), [False]),  # never held
+        ],
+    )
+    def test_pick_carries_ctrl_state(self, monkeypatch, states, expected):
+        """Ctrl held at click or confirm engages full mode; otherwise it does not."""
+        from tcm_gui import _browse_button as _bb
+
+        seen: list[bool] = []
+        ov = _bb.BrowseOverlay(
+            _mod._root,
+            lambda _t: None,
+            lambda: "",
+            dir_title="d",
+            on_pick=seen.append,
+        )
+        seq = iter(states)
+        monkeypatch.setattr(_bb, "_is_ctrl_pressed", lambda: next(seq, False))
+        monkeypatch.setattr(_bb, "_is_shift_pressed", lambda: False)
+        monkeypatch.setattr(_bb.filedialog, "askdirectory", lambda **_kw: "PICK")
+
+        ov._browse()
+
+        assert seen == expected
 
 
 def _build_app_minimal(root):

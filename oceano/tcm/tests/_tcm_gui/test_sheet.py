@@ -11,6 +11,7 @@ from enum import Enum
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import numpy as np
 import pytest
 
 import tcm_gui.sheet as sheet_mod
@@ -473,6 +474,25 @@ class TestCoefsPathChildRow:
         assert sorted(browse_keys) == sorted(["input", "coefs"]), (
             f"only input and coefs should have browse flag, got {browse_keys!r}"
         )
+
+    def test_numpy_resolved_coefs_render(self):
+        """Post-run reload passes resolved numpy coefs — truthiness must stay unambiguous."""
+        cfg = {
+            "input": {
+                "path": "/data",
+                "coefs": {"Ag": np.eye(3) * 0.001, "kVabs": np.arange(1.0, 6.0)},
+            }
+        }
+
+        _, mock_sh = self._make_loaded_sheet(cfg)
+
+        rows = {
+            c.kwargs["text"]: c.kwargs["values"]
+            for c in mock_sh.insert.call_args_list
+            if c.kwargs.get("text", "").startswith(("Ag[", "kVabs"))
+        }
+        assert rows["Ag[0]"][:3] == [0.001, 0.0, 0.0], f"2D ndarray row not stored raw: {rows!r}"
+        assert rows["kVabs"][:5] == [1.0, 2.0, 3.0, 4.0, 5.0], f"1D ndarray not stored raw: {rows!r}"
 
 
 # ── browse button lifecycle ─────────────────────────────────────────────────

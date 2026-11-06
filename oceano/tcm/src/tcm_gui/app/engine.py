@@ -7,6 +7,7 @@ from __future__ import annotations
 from utils import log_init
 import traceback
 import tkinter as tk
+from contextlib import suppress
 from queue import Empty
 import tcm_gui.theme
 from tcm.states import ScanStage
@@ -110,13 +111,24 @@ class AppEngineMixin:
 
     def _poll_logs(self) -> None:
         self._log.config(state="normal")
-        _on_rec = self._stage_tree.observe if getattr(self, "_stage_tree", None) is not None else None
+        st = getattr(self, "_stage_tree", None)
+        if st is not None and getattr(self.wk, "busy", False):
+            try:
+                from tcm import stage_ctx
+
+                if plan := stage_ctx.stage_plan():
+                    st.set_plan(plan)
+            except Exception:
+                pass
+        _on_rec = st.observe if st is not None else None
         if (
             drain(self.rt.log_queue, self._log, self._allowed_dir(), on_record=_on_rec)
             and self._log_autoscroll
         ):
             self._log.see("end")
         self._log.config(state="disabled")
+        if st is not None and self._stage_tree_shown:
+            self._place_stage_tree()
 
     def _on_copy_rich(self, event: tk.Event) -> str | None:
         """Root-level ``<<Copy>>`` → rich-copy the selection of any text surface.
@@ -183,6 +195,68 @@ class AppEngineMixin:
             foreground=tcm_gui.theme.CELL_DEFAULT_VAL_FG if disabled else tcm_gui.theme.FG_DEFAULT
         )
 
+    # ── search controls: scan/Run lock + scan cursor ───────────────
+    def _set_search_locked(self, locked: bool) -> None:
+        """Prohibit path edits / picks; leave config + metadata editing alone.
+
+        The anchor list remains expandable — :meth:`PathField.set_locked`
+        yields to tksheet's dropdown, and ``NumberedPathDropdown`` mutes only
+        the pick.  The browse overlay hides.  No cursor change here (Run must
+        stay visually non-blocking); the scan phase adds its clock separately.
+        """
+        self._search_locked = locked
+        if (pf := getattr(self, "_path_field", None)) is not None:
+            pf.set_locked(locked)
+        if (dd := getattr(self, "_anchor_dropdown", None)) is not None:
+            with suppress(Exception):
+                dd.set_selectable(not locked)
+        self._sync_path_lbl_cursor()
+
+    def _sync_path_lbl_cursor(self) -> None:
+        """Caption opens the list even while locked — picks are muted, viewing is not."""
+        if (lbl := getattr(self, "_path_lbl", None)) is None:
+            return
+        dd = getattr(self, "_anchor_dropdown", None)
+        hand = dd is not None and dd.has_list
+        with suppress(Exception):
+            lbl.configure(cursor="hand2" if hand else "")
+
+    def _set_busy_cursor(self, on: bool) -> None:
+        """Whole-app clock while scan results are not yet functional.
+
+        Root inheritance covers most widgets; Text/Entry surfaces carry an
+        explicit ``xterm`` from the option database, so the log, status label
+        and PathField are set directly.  ``_path_field.set_busy`` is the
+        single scan-only cursor source — hover never flashes it.
+        """
+        for w in (
+            getattr(self, "root", None),
+            getattr(self, "_log", None),
+            getattr(self, "_status_lbl", None),
+        ):
+            if w is None:
+                continue
+            with suppress(Exception):
+                w.configure(cursor="watch" if on else "")
+        if (pf := getattr(self, "_path_field", None)) is not None:
+            pf.set_busy(on)
+
+    def _begin_scan(self) -> None:
+        """Enter the scan phase: lock search actions + show the clock cursor."""
+        if getattr(self, "_scan_active", False):
+            return
+        self._scan_active = True
+        self._set_search_locked(True)
+        self._set_busy_cursor(True)
+
+    def _end_scan(self) -> None:
+        """Leave the scan phase: scanned configs are functional again."""
+        if not getattr(self, "_scan_active", False):
+            return
+        self._scan_active = False
+        self._set_busy_cursor(False)
+        self._set_search_locked(False)
+
     def _switch_to_full_mode(self) -> None:
         """Force simplified → full mode (no return path by design)."""
         self._full_mode = True
@@ -194,20 +268,30 @@ class AppEngineMixin:
             self._set_cfg_ui_disabled(False)
         except Exception:
             pass
+        try:
+            self._refresh_status_after_mode_switch()
+        except Exception:
+            pass
 
     # Back-compat alias — unconditional force variant of the mode switch.
     _enable_full_mode = _switch_to_full_mode
 
-    def _maybe_switch_to_full_mode(self) -> bool:
-        """Switch to full mode when Ctrl is held; True iff switched now."""
+    def _maybe_switch_to_full_mode(self, held: bool | None = None) -> bool:
+        """Switch to full mode when Ctrl is held; True iff switched now.
+
+        *held* carries the click-time Ctrl state from a browse pick — the
+        native dialog may swallow the key before the user confirms.  ``None``
+        probes the live keyboard state for typed commits.
+        """
         if getattr(self, "_full_mode", False):
             return False
-        try:
-            from .. import _browse_button as _bb
+        if held is None:
+            try:
+                from .. import _browse_button as _bb
 
-            held = bool(_bb._is_ctrl_pressed())
-        except Exception:
-            held = False
+                held = bool(_bb._is_ctrl_pressed())
+            except Exception:
+                held = False
         if not held:
             return False
         self._switch_to_full_mode()

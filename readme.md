@@ -1,45 +1,148 @@
-This repository contains as useful files as bunch of garbage. Mainly the code here is used to convert format of <a href="https://en.wikipedia.org/wiki/CTD_(instrument)">CTD</a> data and <a href="https://jor.ocean.ru/index.php/jor/article/download/369/153">inclinometer</a> data.
+# AB SIO RAS Oceanography Monorepo
 
-## Requirements
-After having many problems with pip/pipenv on windows I use conda for now. [There](env/py3.11h5togrid.yml) is my [Conda environment file](https://docs.conda.io/projects/conda/en/latest/user-guide/tasks/manage-environments.html#id16) `env/py3.11h5togrid.yml`. To install environment with Python 11 with latest versions of all needed packages use:
-```cmd
-conda env create --file py3.11h5togrid.yml
-```
+Monorepo for oceanographic data processing at AB SIO RAS. Source packages are
+grouped into three catalogs:
 
-## Workflow to calculate grids from CTD data
-*Examples of workflow can be found in ``scripts`` directory*. They usually includs steps:
+- [`oceano/`](oceano/) — domain pipelines for instruments and datasets.
+- [`shared/`](shared/) — libraries reused by those pipelines.
+- [`third_party/`](third_party/) — vendored external code kept locally.
 
- - ``csv2h5``: convert all tabular data to PyTables HDF5 Store which is used by [pandas](https://pandas.pydata.org) library and can be loaded in [Veusz](https://github.com/veusz/veusz).
- - ``h5_to_gpx``: extract navigation data at time station starts to GPX waypoints
- - create new GPX-sections file (using Garmin MapSource or other GPX waypoints editor) that contains or:
-    - routes over stations waypoints (method allows adjust direction of each section) or
-    - same waypoints but breaks (i.e. starts) of sections and excluded stations marked by special symbols
- - ``gpx2h5``: save GPX-sections to sections table in PyTables HDF5 Store
- - prepare Veusz pattern for extract useful data on section
- and preferably control display
- - ``grid2d_vsz``: create similar Views files based on sections table and their data
- output to create [Surfer](https://www.goldensoftware.com/products/surfer) grids, also creates edges blank files for depth and
- top an bot edges, log useful info (including section titles) to &grid2d_vsz.log
+Each package below has its own `readme.md`; those readmes are the entry points
+for package-specific documentation.
 
+## `oceano/` — domain pipelines
 
-Other utilities:
- - ``viewsPropagate`` - change data for Views pattern and export images
- - ``viewsPProc_CTDends`` - load filtered CTD data from Veusz sections, add nav.
-from Veusz data source store, query specified data and save to csv.
- - ``grid3d_vsz`` - create 2D grids in xy-planes
- - ``h5_copyto`` - open, modify and save all taables in Pandas HDF5 Store (see also h5reconfig)
+### [TCM Data Processing](oceano/tcm/readme.md)
 
- - ``CTD_calc`` - calculate CTD parameters based on input CTD parameters in hdf5 format.
+Converts raw AB SIO RAS tilt-current-meter files to text and NetCDF products in
+physical units, with filtering/averaging, calibration, CLI pipeline
+(`tcm_proc`), GUI with live progress (`tcm_gui`), frozen distributions, and the
+full user/methodology/reference documentation set.
 
+### [CTD Data Processing](oceano/ctd/readme.md)
 
-### Notes:
-Almost all programs can be executed in shell or as imported python functions with same arguments. Programs has named command line arguments that start with '--' (eg. ``--path C:\data.txt``) that can also be set in a config file. Programs has also first optional positional argument of path of configuration file (ini or yaml) where parameters has same names as arguments, but also section (group of arguments). If an argument is specified in more than one place, then command line values override config file values which override defaults. A description of all the parameters can be obtained by calling programs from the command line with the --help switch (instead of the path to the parameter file).
+Cruise-level CTD workflows for Sea&Sun, SAIV, Hydro-Bios MWS, Idronaut, and
+Castaway probes, plus CTD-to-ODV conversion. It orchestrates CSV/HDF5 ingest,
+run extraction, navigation attachment, gridding, and Veusz export.
 
+### [ADCP Data Processing](oceano/adcp/readme.md)
 
-If input navigation format is not GPX then you can use my csv2h5.py or nmea2h5.py (depending on format) or at first convert it to GPX using [GPSBabel](https://www.gpsbabel.org/).
+Device-specific loaders and converters for TRDI ADCP, Nortek Signature, and
+Aanderaa RDCP data: vendor-tool automation, text/binary loading, timing and
+magnetic corrections, gridded datasets, and Veusz station plots.
 
+### [GPS Tracker Data Processing](oceano/gps_tracker/readme.md)
 
+Collects SPOT and Autofon tracker coordinates from mail, Excel, API, and GPX
+sources, then produces GPX tracks, HDF5 stores, and resampled/averaged
+navigation products for cruise processing.
 
-I usually use this directions for calculate distance in sections:
- - Gdansk Deep at right in Baltic
- - Nord always at left
+### [Dataset Downloading](oceano/get_datasets/readme.md)
+
+Hydra-configured downloads of Copernicus Marine Service, NCEP, and ECMWF ERA5
+data for points and regions, with NetCDF/CSV outputs and JSONL download
+history.
+
+### [Meta Finder](oceano/meta_finder/readme.md)
+
+Discovers cruise/device metadata in existing data directories for inclinometers,
+wave gauges, and combined devices. It is also the metadata/discovery layer
+reused by TCM processing.
+
+### [Instant-Feedback Workbench (`mult`)](oceano/mult/readme.md)
+
+Browser workbench for the TCM pipeline: scan a data directory, inspect/edit the
+composed configuration, fit calibration, preview results, then run the same
+pipeline `tcm_proc` uses.
+
+## `shared/` — shared libraries
+
+### [Data Layout](shared/data_layout/readme.md)
+
+Canonical directory roles, dated-directory parsing, cruise/device resolution,
+and device-ID normalization shared by metadata search, TCM, CTD, and Veusz
+code. Stdlib-only; other packages should import it instead of duplicating path
+rules.
+
+### [HDF5 / Pandas Storage Helpers](shared/hdf5_pandas/readme.md)
+
+Tabular-storage layer for CSV/GPX/binary ingest into pandas HDF5 stores, HDF5
+log/table management, CTD calculations, dive run extraction, and navigation
+attachment.
+
+### [HDF5 Alternative (VAEX)](shared/hdf5_alt/readme.md)
+
+Experimental VAEX-based storage exploration and older converter variants. Not
+used by current pipelines; retained for reference.
+
+### [Utilities](shared/utils/readme.md)
+
+Shared logging setup, time handling and correction, filtering, paths, GPX/HDF5
+conversion, gridding, Surfer helpers, and plotting utilities used across
+scripts and packages.
+
+### [Veusz Helpers](shared/veusz_helpers/readme.md)
+
+Turns tiny `.vsz` stubs into complete Veusz plots: file/folder-name parsing,
+data discovery, slice loading, shared drawing patterns, and pattern
+propagation.
+
+## `third_party/` — vendored code
+
+These are frozen working copies for existing scripts, not new development
+targets.
+
+### [Descartes](third_party/descartes/readme.md)
+
+Vendored adapter for rendering Shapely/GeoJSON polygons with matplotlib.
+
+### [Veusz](third_party/veusz/readme.md)
+
+Vendored Veusz embedding module for programmatically building and controlling
+Veusz figures.
+
+### [MNE-Python](third_party/mne/readme.md)
+
+Vendored MNE subset retained for existing signal-analysis scripts.
+
+### [WAFO](third_party/wafo/readme.md)
+
+Vendored WAFO subset retained for existing wave-statistics scripts.
+
+## Environment
+
+The monorepo uses Pixi; environments and features are defined in
+[`pyproject.toml`](pyproject.toml). A legacy Conda environment file is available
+under [`env/`](env/). Most commands run from the repository root, for example
+`pixi run -e default python ...`.
+
+## Repository layout and tests
+
+Package source lives under `oceano/`, `shared/`, and `third_party/`. Tests and
+fixtures are not yet fully package-local:
+
+- Root [`tests/`](tests/) is included in `pytest.ini` `testpaths`. It currently
+  holds legacy/integration tests for shared packages and their data under
+  [`tests/data/`](tests/data/).
+- Root [`test_data/`](test_data/) is generated by `meta_finder` tests through
+  cwd-relative paths (`test_data/test_common_setup`, `test_data/meta_temp`). It
+  is an untracked duplicate of
+  [`oceano/meta_finder/test_data/`](oceano/meta_finder/test_data/).
+
+### Organization plan
+
+1. Move `tests/hdf5_pandas/` and `tests/test_ctd_runs_extract_sst48.py` into
+   `shared/hdf5_pandas/tests/`, updating fixture paths.
+2. Move `tests/data/tracker/` into `oceano/gps_tracker/tests/data/` (or a shared
+   fixture location).
+3. Point `meta_finder` test fixtures at `oceano/meta_finder/test_data/` instead
+   of repository-root `test_data/`.
+4. Remove the duplicate root `test_data/` after checking references.
+5. Keep `tests/` for cross-package integration tests only, or remove it once all
+   tests are package-local; update `pytest.ini` accordingly.
+
+## Documentation
+
+Markdown authoring follows the
+[TCM Documentation Authoring Contract](oceano/tcm/docs/project_developer_guide/doc_authoring.md).
+Package-specific documentation is linked from each package readme above.

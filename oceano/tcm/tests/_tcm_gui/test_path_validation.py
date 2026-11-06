@@ -63,6 +63,7 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     cs._nv = 6
     cs._full = False
     cs._cfg = cfg
+    cs._data_time_ranges = list(time_ranges) if time_ranges else None
     cs._config_root = Config
     cs._return_enum = Return
     cs._snap = ({}, {}, "")
@@ -191,8 +192,8 @@ class TestApplyValidations:
         """Entering empty on input.path restores the loaded run-YAML path.
 
         input.path has no schema default (None); its "default" is the value the
-        config was loaded with.  Clearing the cell must restore that value, not
-        leave it empty.
+        config was loaded with.  Pressing Enter on the emptied cell restores that
+        value; click-away keeps it empty (explicit disable).
         """
         data_file = tmp_path / "i_p05.TXT"
         data_file.write_text("dummy")
@@ -201,7 +202,7 @@ class TestApplyValidations:
         in_row = cs._row_map()[in_iid]
 
         mock_sh.reset_mock()
-        cs._apply_edit_value(in_iid, 0, "")
+        cs._apply_edit_value(in_iid, 0, "", restore_default=True)
 
         set_calls = [
             c for c in mock_sh.set_cell_data.call_args_list if c.args[0] == in_row and c.args[1] == 0

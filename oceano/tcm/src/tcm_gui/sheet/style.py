@@ -2,10 +2,11 @@
 
 Mixin for :class:`tcm_gui.sheet.ConfigSheet`.
 
-* :meth:`SheetStylesMixin._apply_styles` — tree-label fg (blue when the node
-  is at default, see :mod:`tcm_gui.sheet.tint`), uniform bg for browse rows,
-  date alignment + blue fg, dropdowns/checkboxes from the field's
-  :class:`tcm_gui._cell_spec.CellSpec`, column-resize zones.
+* :meth:`SheetStylesMixin._apply_styles` — tree-label fg priority (see
+  :mod:`tcm_gui.sheet.tint`), uniform bg for browse rows, raw
+  numeric/date formatters (storage vs display), date alignment + blue fg,
+  dropdowns/checkboxes from the field's :class:`tcm_gui._cell_spec.CellSpec`,
+  column-resize zones.
 * :meth:`SheetStylesMixin._apply_validations` — red fg on rows failing their
   ``check``: ``"exists"`` path rows whose path resolves to nothing,
   ``"sorted"`` date rows (``time_ranges*``) that are unparseable or break
@@ -21,26 +22,32 @@ from __future__ import annotations
 import glob as _glob_mod
 from collections.abc import Mapping
 from contextlib import suppress
-from datetime import datetime
+from datetime import date, datetime, time
 from pathlib import Path
 from tkinter import TclError
 from typing import Any
+
+import numpy as np
+from tksheet import formatter
 
 import tcm_gui.theme
 from tcm import _meta_pairs
 
 from .._cell_spec import (
-    CellSpec,
+    DATE_DISPLAY_MINUTES_FMT,
     NUMBER_SPEC,
     TEXT_SPEC,
+    CellSpec,
     any2str,
     as_bool,
     as_date,
     enum_values,
     iso_secs,
+    parse_float,
     spec_for_path,
 )
 from ..cli_cfg import NO_DEFAULT
+from .tint import _DATE_PH_COL, _values_equal
 
 
 def _path_exists(path_str: str) -> bool:
@@ -63,6 +70,74 @@ def _input_path_matches_config(path_str: str, page_stem: str) -> bool:
         return pcid_key(Path(path_str).stem) == pcid_key(page_stem)
     except Exception:
         return False
+
+
+def _to_number(v: Any, **_: Any) -> int | float | None:
+    """Parse numeric storage; formatter calls this on set/edit, not on display."""
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return v
+    if isinstance(v, np.integer):
+        return int(v)
+    if isinstance(v, np.floating):
+        return float(v)
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        return float(s)
+
+
+def _display_number(v: Any, **_: Any) -> str:
+    """Display contract stays ``:g`` ≈ 6 significant digits; storage is untouched."""
+    return any2str(v)
+
+
+# ``str`` keeps unparseable pasted text visible; ``type(None)`` must be listed
+# explicitly because ``data_to_str`` (display path) validates against the raw
+# tuple, where ``nullable`` alone would show "NaN" for empty cells.
+_NUMBER_FMT = formatter(
+    datatypes=(int, float, str, type(None)),
+    format_function=_to_number,
+    to_str_function=_display_number,
+    nullable=True,
+)
+
+
+def _to_datetime(v: Any, **_: Any) -> datetime | str | None:
+    """Parse date cells; keep unparseable text so validation can paint/block it."""
+    if isinstance(v, datetime):
+        return v
+    if isinstance(v, date):
+        return datetime.combine(v, time.min)
+    if v is None:
+        return None
+    s = str(v).strip()
+    return (as_date(s) or s) if s else None
+
+
+def _datetime_display(v: Any, **_: Any) -> str:
+    """Screen spelling: minutes only; storage keeps the seconds."""
+    if isinstance(v, datetime):
+        return v.strftime(DATE_DISPLAY_MINUTES_FMT)
+    return "" if v is None else str(v)
+
+
+def _date_clipboard(v: Any, **_: Any) -> str:
+    """Copy/export keeps ISO-T seconds (display is minutes only)."""
+    return (
+        v.isoformat(sep="T", timespec="seconds") if isinstance(v, datetime) else ("" if v is None else str(v))
+    )
+
+
+_DATE_FMT_OPTS = formatter(
+    datatypes=(datetime, str, type(None)),
+    format_function=_to_datetime,
+    to_str_function=_datetime_display,
+    clipboard_function=_date_clipboard,
+    nullable=True,
+)
 
 
 class SheetStylesMixin:
@@ -111,7 +186,7 @@ class SheetStylesMixin:
         for iid, m in self._meta.items():
             if not m.get("is_metadata_root"):
                 continue
-            if (r := self._row_map().get(iid)) is None:
+            if iid not in self._row_map():
                 continue
             dirty = getattr(self, "is_metadata_dirty", False) and self.is_metadata_dirty()
             label = "metadata*" if dirty else "metadata"
@@ -158,6 +233,7 @@ class SheetStylesMixin:
             is_input = m.get("type") == "input"
             is_browse = is_input or m.get("browse")
             is_meta = iid in meta_descendants
+            max_col = int(m.get("max_col") or 0)
 
             # ── 1) node label — treeview column = "index" canvas ──
             # Input row: button-face bg + normal black fg; other rows: blue/black fg.
@@ -169,19 +245,7 @@ class SheetStylesMixin:
                 column=0,
                 canvas="index",
                 bg=meta_bg if is_meta else config_bg,
-                fg=(
-                    tcm_gui.theme.INVALID_FG
-                    if self._node_has_error(iid)
-                    else (
-                        tcm_gui.theme.FG_DEFAULT
-                        if is_input
-                        else (
-                            tcm_gui.theme.NODE_DEFAULT_VALS_FG
-                            if self._node_at_default(iid)
-                            else self._fg_default
-                        )
-                    )
-                ),
+                fg=self._node_label_fg(iid),
                 redraw=False,
             )
 
@@ -199,7 +263,17 @@ class SheetStylesMixin:
                 for col in range(first_data_col, last_tk + 1):
                     sh.highlight_cells(row=r, column=col, bg=bg, redraw=False)
 
-            # ── 3) date alignment + blue fg ─────────────────────────
+            # ── 3) date cells: formatter, alignment + blue fg ─────────
+            # Format by row type, not ``date_cols`` (loaded-empty rows may not
+            # advertise date columns yet). Display shows minutes; storage keeps
+            # datetime seconds; invalid text stays a string for red validation.
+            date_cells = set()
+            if m.get("has_date"):
+                date_cells.add(_DATE_PH_COL)  # coef date cells (0-based col 1)
+            if m.get("check") == "sorted":
+                date_cells.update(range(max_col))  # time_ranges / time_range
+            for col in date_cells:
+                sh.format_cell(r, col, formatter_options=_DATE_FMT_OPTS, redraw=False)
             # Left-align so allow_cell_overflow extends to next empty cell
             # (right-aligned dates are clipped on the left when narrow, ghost
             # placeholders are left-aligned and overflow — make real dates match).
@@ -215,8 +289,6 @@ class SheetStylesMixin:
                             highlight_fg=tcm_gui.theme.NODE_DEFAULT_VALS_FG,
                             redraw=False,
                         )
-
-            max_col = int(m.get("max_col") or 0)
 
             # ── 4) build resize cells: non-browse data cells only ──
             # Browse rows use overflow — no column boundaries needed.
@@ -258,8 +330,22 @@ class SheetStylesMixin:
                     # The floated overlay PathField shows the right-aligned end.
                     sh.align_cells(r, col, align="w", redraw=False)
 
-                else:
-                    # number / date — right-align
+                elif spec.kind == "number":
+                    raw = sh.get_cell_data(r, col)
+                    numeric = (
+                        raw is None
+                        or (isinstance(raw, (int, float, np.number)) and not isinstance(raw, bool))
+                        or (isinstance(raw, str) and parse_float(raw) is not None)
+                    )
+                    if numeric:  # skip string scalars such as calc_version
+                        sh.format_cell(r, col, formatter_options=_NUMBER_FMT, redraw=False)
+                    sh.align_cells(r, col, align="e", redraw=False)
+
+                elif spec.kind == "date":
+                    sh.format_cell(r, col, formatter_options=_DATE_FMT_OPTS, redraw=False)
+                    sh.align_cells(r, col, align="w", redraw=False)
+
+                else:  # unknown kinds keep the historical right-align
                     sh.align_cells(r, col, align="e", redraw=False)
 
         self._col_resize.set_resize_cells(resize_cells)
@@ -297,7 +383,7 @@ class SheetStylesMixin:
                 if _path_exists(path_str):
                     # Restore normal fg: gray if value matches config default, else default fg.
                     dv = self._default_for_cell(iid, m, 0)
-                    if dv is not NO_DEFAULT and any2str(path_str) == any2str(dv):
+                    if dv is not NO_DEFAULT and _values_equal(path_str, dv):
                         restore_fg = tcm_gui.theme.CELL_DEFAULT_VAL_FG
                     elif m.get("type") == "input" and _input_path_matches_config(
                         path_str, getattr(self, "_page_stem", "")
@@ -346,12 +432,14 @@ class SheetStylesMixin:
         if not parsed:
             return
 
-        # input.time_ranges — keep the broader-window warning tint on sorted cells
-        broader = (
-            not m.get("is_metadata")
-            and m.get("label") == "time_ranges"
-            and self._time_ranges_relation()[0] == "broader"
+        # input.time_ranges — broader start/end endpoints warn independently;
+        # warning wins over the default-blue tint, but invalid dates win over both.
+        start_broader, end_broader = (
+            self._time_ranges_broader_ends()
+            if not m.get("is_metadata") and m.get("label") == "time_ranges"
+            else (False, False)
         )
+        last_col = max((c for c in range(self._own_cols(m)) if self._cell_str(iid, c)), default=None)
 
         for i, (c, s, dt) in enumerate(parsed):
             is_unsorted = (i > 0 and dt < parsed[i - 1][2]) or (i < len(parsed) - 1 and dt > parsed[i + 1][2])
@@ -359,10 +447,11 @@ class SheetStylesMixin:
                 sh.highlight_cells(row=r, column=c, fg=tcm_gui.theme.INVALID_FG, redraw=False)
             else:
                 dv = self._default_for_cell(iid, m, c)
-                if dv is not NO_DEFAULT and (iso_secs(s) or s) == (iso_secs(str(dv)) or str(dv)):
-                    fg = tcm_gui.theme.CELL_DEFAULT_VAL_FG
-                elif broader:
+                endpoint_broader = (c == 0 and start_broader) or (c == last_col and end_broader)
+                if endpoint_broader:
                     fg = tcm_gui.theme.TAG_COLORS["warning"]
+                elif dv is not NO_DEFAULT and (iso_secs(s) or s) == (iso_secs(str(dv)) or str(dv)):
+                    fg = tcm_gui.theme.CELL_DEFAULT_VAL_FG
                 else:
                     fg = self._fg_default
                 sh.highlight_cells(row=r, column=c, fg=fg, redraw=False)

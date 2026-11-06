@@ -28,10 +28,10 @@ class Config:
             Path(p)
             for p in [
                 # r"B:\Cruises\BlackSea"
-                # r"B:\Cruises\BalticSea"
+                r"B:\Cruises\BalticSea"
+                # r"B:\Cruises\BalticSea\_Pregolya,Lagoon",
                 # "F:/WorkData/BalticSea"
                 # "D:/Cruises/BalticSea"
-                r"B:\Cruises\BalticSea\_Pregolya,Lagoon",
                 # "F:/WorkData/BalticSea/_Pregolya,Lagoon",
             ]
         ),
@@ -677,10 +677,9 @@ class Config:
 
     @staticmethod
     def _get_type_annotation(field_type):
-        if hasattr(field_type, "__origin__"):
-            if get_origin(field_type) in (Union, type(None)):
-                args = get_args(field_type)
-                return next(t for t in args if t is not type(None))
+        if hasattr(field_type, "__origin__") and get_origin(field_type) in (Union, type(None)):
+            args = get_args(field_type)
+            return next(t for t in args if t is not type(None))
         return field_type
 
     @staticmethod

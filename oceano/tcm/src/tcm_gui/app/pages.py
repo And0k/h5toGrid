@@ -14,7 +14,7 @@ from pathlib import Path, PurePath
 from tkinter import ttk
 from typing import Any
 from omegaconf import OmegaConf
-from tcm import format, incl_calc, paths, schema, to_omegaconf
+from tcm import _meta_pairs, format, incl_calc, paths, schema, to_omegaconf
 from tcm.states import ScanStage
 from tcm_gui.cli_cfg import ensure_full_cfg
 from . import reload
@@ -105,21 +105,23 @@ class AppPagesMixin:
             pcid = _fmt.to_pcid_from_name(_fmt.stem_to_pcid(stem))
         except Exception:
             pcid = stem
-        if getattr(self, "_stage_tree", None) is not None and getattr(self, "_stage_tree_pcid", None) != pcid:
-            try:
-                self._stage_tree.destroy()
-            except Exception:
-                pass
-            self._stage_tree = None
         self._stage_tree_pcid = pcid
-        # Eagerly create (but keep hidden) so it receives log records for this pcid.
+        # One widget for every tab: create hidden once, then remap the pcid.
         if getattr(self, "_stage_tree", None) is None:
             try:
-                self._stage_tree = StageTree(self.root, pcid=str(pcid), on_pick=self._on_tree_pick)
+                self._stage_tree = StageTree(
+                    self.root,
+                    pcid=str(pcid),
+                    on_pick=self._on_tree_pick,
+                    on_layout=self._place_stage_tree,
+                )
                 self._stage_tree.place_forget()
                 self._bind_stage_tree_hover(self._stage_tree)
+                self._restore_stage_tree()
             except Exception:
                 self._stage_tree = None
+        else:
+            self._remap_stage_tree(pcid)
         # Deferred: fill time_ranges/burst for this row only (scan created stubs without reading files)
         try:
             self._lazy_fill_for_stem(stem)
@@ -189,25 +191,28 @@ class AppPagesMixin:
             self._nb_hovering = False
 
     def _lazy_fill_for_stem(self, stem: str) -> None:
-        """Deferred per-row metadata fill (scan created stubs without file reads).
+        """Deferred per-row edge/burst read (scan created stubs without file reads).
 
-        On first selection of a row whose ``input.time_ranges`` is missing and
-        whose ``info_devices`` metadata lacks time_range/burst, read the file
-        edges + burst in a daemon thread and patch the sheet/YAML.  Empty
-        files are tolerated (no time_ranges, just log).
+        Runs on first selection even when config ``time_ranges`` already holds
+        the info_devices window: the file edges are the GUI default and must be
+        held separately.  Only a completed read (including an empty result)
+        suppresses the next attempt; missing ``time_ranges`` and burst are then
+        patched into the sheet/YAML, while existing values stay untouched.
         """
         cs = self._pages.get(stem)
-        if cs is None:
+        if cs is None or getattr(cs, "_lazy_pending", False):
             return
-        # Already has time_ranges or already scheduled?
+        md = getattr(cs, "_metadata", None)
+        burst_known = (
+            isinstance(md, (list, tuple))
+            and len(md) >= 10
+            and not any(_meta_pairs.is_placeholder(md[i]) for i in (8, 9))
+        )
+        if getattr(cs, "_data_time_ranges", None) is not None and (
+            burst_known or getattr(cs, "_lazy_burst_checked", False)
+        ):
+            return  # both file edges and burst are already known for this path
         cfg = getattr(cs, "_cfg", None) or getattr(cs, "_data", None) or {}
-        tr = (cfg.get("input", {}) or {}).get("time_ranges") if isinstance(cfg, dict) else None
-        if tr and len(tr) >= 2 and tr[0] and tr[1]:
-            # Has time_ranges — still check burst lazy fill via metadata sheet?
-            # Burst is handled via metadata rows; if already present skip
-            return
-        if getattr(cs, "_lazy_pending", False):
-            return
         cs._lazy_pending = True  # type: ignore[attr-defined]
 
         def _work() -> None:
@@ -290,16 +295,17 @@ class AppPagesMixin:
         if cs is None:
             return
         try:
+            # Hold the file-edge window for input.time_ranges defaults — the
+            # live sheet cells may later be emptied by the user.  Empty result
+            # marks the read as done so the tab switch does not retry it.
+            with suppress(Exception):
+                cs._data_time_ranges = [str(v).strip() for v in (time_ranges or []) if str(v).strip()]
             if time_ranges and len(time_ranges) >= 2:
-                # Update in-memory cfg if time_ranges was empty
+                # Update in-memory cfg only when time_ranges was missing
                 if hasattr(cs, "_cfg") and isinstance(cs._cfg, dict):
                     cur = cs._cfg.get("input", {}).get("time_ranges")
                     if not cur or len(cur) < 2 or not cur[0] or not cur[1]:
                         cs._cfg.setdefault("input", {})["time_ranges"] = time_ranges
-                # Hold the scan-found window for input.time_ranges defaults —
-                # the live sheet cells may later be emptied by the user.
-                with suppress(Exception):
-                    cs._default_time_ranges = [str(v).strip() for v in time_ranges if str(v).strip()]
                 # Update YAML file if exists
                 if yp := self._yaml_paths.get(stem):
                     if yp.is_file():
@@ -341,6 +347,7 @@ class AppPagesMixin:
         finally:
             try:
                 cs._lazy_pending = False  # type: ignore[attr-defined]
+                cs._lazy_burst_checked = True  # type: ignore[attr-defined]
             except Exception:
                 pass
 
@@ -360,6 +367,14 @@ class AppPagesMixin:
 
     def _on_path_changed(self, _path: str) -> None:
         """PathField committed a new path — trigger scan with immediate overlay."""
+        if getattr(self, "_scan_active", False) or self.wk.busy:
+            # A late FocusOut commit (e.g. the same click that started Run)
+            # must not start an ignored scan or clear the running log.
+            _lf.info("Search-path change ignored — pipeline busy")
+            self._path_field.set(getattr(self, "_last_scan_path", ""))
+            self._sync_path_lbl_cursor()
+            return
+        self._begin_scan()
         try:
             self._maybe_switch_to_full_mode()
         except Exception:
@@ -380,6 +395,7 @@ class AppPagesMixin:
         self._scan()
 
     def _scan(self) -> None:
+        self._begin_scan()
         path = self._path_field.get().strip()
         if path and "," in path:
             # Shift+browse joins ``askopenfilenames()`` with "," and we support
@@ -409,6 +425,7 @@ class AppPagesMixin:
         # owns the verdict (cli.call_in_raw_dir rejects anchors inside the
         # code project) — the failure surfaces like any other scan error
         # instead of freezing the "Loading…" stage.
+        self._last_scan_path = path
         self.wk.scan(self._original_argv, path)
         # Enable Run as Pause during scan (even with no pages yet) so user can pause long discovery
         try:
@@ -446,6 +463,7 @@ class AppPagesMixin:
             dir_title="",
             on_click=self._hide_progress_widgets,
             on_end=self._unfreeze_status,
+            on_pick=self._maybe_switch_to_full_mode,
         )
         if self._full_mode:
             # The scan merges the schema over the run YAML, so every out path
@@ -471,6 +489,7 @@ class AppPagesMixin:
             metadata=metadata,
             sync_status=sync_status,
             metadata_path=metadata_path,
+            newly_generated=bool(sync_status and sync_status.get("newly_generated")),
         )
         cs._page_stem = stem
         # Visual sync indicator on time_ranges row (broader → warning fg) + hover detail
@@ -482,6 +501,7 @@ class AppPagesMixin:
         cs.on_hover_status = lambda msg, md=False: self._on_cell_status(cs, msg, md)
         cs.on_edit_begin = lambda: (self._hide_tip(), self._hide_progress_widgets())
         cs.on_edit_end = self._unfreeze_status
+        cs.on_browse_pick = self._maybe_switch_to_full_mode
         cs.on_validity_change = self._update_run_btn_state
         cs._empty_area_hint = _S[
             "empty_area.synced"
@@ -557,6 +577,12 @@ class AppPagesMixin:
         except Exception:
             _lf.exception("Failed to load coefficients from {}", coefs_path)
             return
+        # Confirmed coefs path = config change: the commit point for Ctrl-mode
+        # escalation.  Doing this at browse click would also fire on Esc/cancel.
+        try:
+            self._maybe_switch_to_full_mode()
+        except Exception:
+            pass
         # get_coefs returns numpy arrays; cfg models the run YAML (plain lists)
         cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
         cs._cfg["input"]["coefs"].update(to_omegaconf.to_omegaconf_compatible_types(coefs))
@@ -602,7 +628,7 @@ class AppPagesMixin:
             try:
                 self._anchor_dropdown.set_paths([str(a) for a in anchors])
                 # Clickable caption only when a pick list exists (2+ anchors).
-                self._path_lbl.configure(cursor="hand2" if self._anchor_dropdown.has_list else "")
+                self._sync_path_lbl_cursor()
             except Exception:
                 pass
             # Update path_field to the anchor (so subsequent scans/tabs use anchor, not parent)
@@ -612,6 +638,7 @@ class AppPagesMixin:
             except Exception:
                 pass
             # Trigger tab-fill scan for the single anchor (this will call processing.run with eager=False stubs)
+            self._last_scan_path = str(first_anchor)
             self.wk.scan(self._original_argv, str(first_anchor))
             # Re-enable Run→Pause for the upcoming tab-fill scan
             try:
@@ -625,13 +652,15 @@ class AppPagesMixin:
     def _on_anchor_dropdown_select(self, path: str) -> None:
         """Inherent path-cell dropdown commit — rescan the picked anchor for tab-fill."""
         sel = (path or "").strip()
-        if not sel:
+        if not sel or getattr(self, "_scan_active", False) or self.wk.busy:
             return
+        self._begin_scan()
         try:
             self._path_field.set(sel)
             self._anchor_dropdown.refresh(sel)
         except Exception:
             pass
+        self._last_scan_path = sel
         _lf.info("Anchor selected: {}", sel)
         self._overall_lbl.config(text=f"Loading {Path(sel).parent.name}…")
         self._set_status(f"Loading {Path(sel).parent.name}…", raw=True)
@@ -643,31 +672,41 @@ class AppPagesMixin:
             pass
 
     def _on_scan_error(self, exc: BaseException) -> None:
-        self._path_field.set_error(True)  # failed search — red fg on the search path
-        self._surface_error(exc, _S["error.scan"], tip_path="path_field")
-        # Reset state to DEFAULT and clear progress so _poll_progress shows default text.
-        self._cfg_state = ScanStage.DEFAULT
-        self._cfg_detail = ""
-        self.rt.progress_overall.set(0, 0, "")
-        self._overall_lbl.config(text=self._default_stage_text())
-        # No configs from ANY successful scan (placeholder never enters
-        # _yaml_paths) → back to the inert look until a valid path.
-        if not self._full_mode and not self._yaml_paths:
-            self._set_cfg_ui_disabled(True)
-        # Scan failed after we forced Run→Pause for pausing — disable again
-        if getattr(self, "_run_forced_during_scan", False):
-            try:
-                self._run_btn.config(state="disabled", text=_S["run_btn.text"])
-            except Exception:
-                pass
-            self._run_forced_during_scan = False
-        else:
-            try:
-                self._update_run_btn_state()
-            except Exception:
-                pass
+        try:
+            self._path_field.set_error(True)  # failed search — red fg on the search path
+            self._surface_error(exc, _S["error.scan"], tip_path="path_field")
+            # Reset state to DEFAULT and clear progress so _poll_progress shows default text.
+            self._cfg_state = ScanStage.DEFAULT
+            self._cfg_detail = ""
+            self.rt.progress_overall.set(0, 0, "")
+            self._overall_lbl.config(text=self._default_stage_text())
+            # No configs from ANY successful scan (placeholder never enters
+            # _yaml_paths) → back to the inert look until a valid path.
+            if not self._full_mode and not self._yaml_paths:
+                self._set_cfg_ui_disabled(True)
+            # Scan failed after we forced Run→Pause for pausing — disable again
+            if getattr(self, "_run_forced_during_scan", False):
+                try:
+                    self._run_btn.config(state="disabled", text=_S["run_btn.text"])
+                except Exception:
+                    pass
+                self._run_forced_during_scan = False
+            else:
+                try:
+                    self._update_run_btn_state()
+                except Exception:
+                    pass
+        finally:
+            self._end_scan()
 
     def _on_scan_ok(self, result) -> None:
+        """Scan result handler — always leaves the scan phase, even on a malformed result."""
+        try:
+            self._apply_scan_result(result)
+        finally:
+            self._end_scan()
+
+    def _apply_scan_result(self, result) -> None:
         if not result or len(result) < 4:
             return
         # Burst GET is metadata, not input — scan returns it for display only (write on Run)
@@ -716,13 +755,20 @@ class AppPagesMixin:
                 def _is_ph(v: Any) -> bool:
                     return v in ("?", "-", "", None)
 
+                # Only a *real* (non-placeholder) burst value from the scan is
+                # new information worth persisting.  Scan reports continuous
+                # deployments as "-" (itself a placeholder), so filling a "?" /
+                # missing cell with "-" must not flip the metadata dirty flag —
+                # otherwise every trimmed info_devices.yaml (burst fields omitted)
+                # becomes dirty on a plain scan and Run rewrites an identical file.
+                _scan_has_real_burst = not (_is_ph(bdt) and _is_ph(bst))
                 if md is None:
                     md = [[0, [None] * 11]]
                     tr = cfg.get("input", {}).get("time_ranges") or []
                     if len(tr) >= 2:
                         md[0][1][6], md[0][1][7] = tr[0], tr[1]
                     md[0][1][8], md[0][1][9] = bdt, bst
-                    burst_filled = True
+                    burst_filled = _scan_has_real_burst
                 else:
                     arr = md[0][1]
                     if len(arr) < 11:
@@ -730,7 +776,7 @@ class AppPagesMixin:
                         md[0][1] = arr
                     cur_bdt = arr[8] if len(arr) > 8 else None
                     cur_bst = arr[9] if len(arr) > 9 else None
-                    if _is_ph(cur_bdt) or _is_ph(cur_bst):
+                    if _scan_has_real_burst and (_is_ph(cur_bdt) or _is_ph(cur_bst)):
                         if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
                             arr[8], arr[9] = bdt, bst
                             burst_filled = True
@@ -761,10 +807,9 @@ class AppPagesMixin:
             from tcm import journal, paths
 
             data_dir = paths.find_dir_raw_absolute(Path(self._path_field.get()))
-            rd = journal.Reader.open(data_dir)
-            self._reader = rd
-            if rd is not None and self._stage_tree is not None and self._stage_tree_pcid in rd.probes:
-                self._stage_tree.apply_snap(rd.probes[self._stage_tree_pcid], rd.ended)
+            self._reader = journal.Reader.open(data_dir)
+            self._stage_tree_h = 0
+            self._restore_stage_tree()
         except Exception:
             pass
         self._cfg_state = ScanStage.DONE
@@ -783,18 +828,27 @@ class AppPagesMixin:
         self._run_forced_during_scan = False
 
     def _on_run_done(self, result) -> None:
-        self._error_active = False
-        self._hide_tip()
-        self._run_btn.config(text=_S["run_btn.text"])
-        processed, failed = result[0], result[1]
-        n = len(processed) + len(failed)
-        pct = round(100 * len(processed) / n) if n else 100
-        # Collapse the stage progress row — completion shown in overall label
-        self._hide_stage_progress()
-        self.rt.progress_stage.set(0, 0, "")
-        self._cfg_state = ScanStage.DONE
-        self._cfg_detail = fmt_status(_S["overall_lbl.done_detail"], pct=pct, ok=len(processed), n=n)
-        self._overall_lbl.config(text=f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
-        self.rt.progress_overall.set(0, 0, "")
-        rebinds = result[4] if len(result) > 4 and isinstance(result[4], dict) else None
-        reload.reload_tabs_after_run(self, processed or [], rebinds)
+        try:
+            self._error_active = False
+            self._hide_tip()
+            self._run_btn.config(text=_S["run_btn.text"])
+            processed, failed = result[0], result[1]
+            n = len(processed) + len(failed)
+            pct = round(100 * len(processed) / n) if n else 100
+            # Collapse the stage progress row — completion shown in overall label
+            self._hide_stage_progress()
+            self.rt.progress_stage.set(0, 0, "")
+            self._cfg_state = ScanStage.DONE
+            self._cfg_detail = fmt_status(_S["overall_lbl.done_detail"], pct=pct, ok=len(processed), n=n)
+            self._overall_lbl.config(text=f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
+            self.rt.progress_overall.set(0, 0, "")
+            self._reader = None
+            if getattr(self, "_stage_tree", None) is not None:
+                try:
+                    self._stage_tree.finish()
+                except Exception:
+                    pass
+            rebinds = result[4] if len(result) > 4 and isinstance(result[4], dict) else None
+            reload.reload_tabs_after_run(self, processed or [], rebinds)
+        finally:
+            self._set_search_locked(False)

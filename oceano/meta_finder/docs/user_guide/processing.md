@@ -25,7 +25,7 @@ The main processing pipeline follows these stages:
    - Searches `text_output` directories and archives for data files (`.tsv`, `.txt`, `.csv`)
    - Uses fallback mechanism to extract device IDs from subdirectory names when filenames don't contain device information
    - Looks for files in `_raw` directories that match device naming patterns
-    - Includes binary files (proc_noAvg, proc_Avg, proc, raw; NC outranks H5/MAT in a category) if binary extraction is enabled
+    - Includes binary files (proc_noAvg, proc_Avg, proc, raw; NC outranks H5/MAT in a category) if [`extract_hdf5_times`](../reference/config_reference.md#extract_hdf5_times) is enabled
    - Creates a mapping of device IDs to their associated data file paths
 
 5. **Navigation File Discovery**: Search for `.gpx` navigation files in `*navigation*` or `*map*` subdirectories within device directories and cruise directories.
@@ -55,7 +55,7 @@ The main processing pipeline follows these stages:
 The system discovers devices through multiple methods with the following processing approach for text output files, which are prioritized based on several criteria:
 
 1. **Averaging interval priority**: Files with lower averaging intervals (binning seconds) have higher priority (2s files are prioritized over 600s files, which are prioritized over 7200s files)
-2. **Files without averaging information**: Files without averaging information in their names are treated as having the configured default averaging value (typically 2.0001 seconds)
+2. **Files without averaging information**: Files without averaging information in their names are treated as having [`default_text_file_averaging`](../reference/config_reference.md#default_text_file_averaging) (typically 2.0001 seconds)
 3. **Specificity**: Dedicated files (for specific devices) have higher priority than combined files
 4. **Number of devices**: Files with fewer devices mentioned have higher priority
 5. **Number of unmatched devices**: Files with fewer devices not present in the metadata files have higher priority
