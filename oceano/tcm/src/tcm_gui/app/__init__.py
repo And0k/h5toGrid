@@ -6,33 +6,39 @@ Functionality lives in per-concern mixins (:mod:`tcm_gui.app.status`,
 
 from __future__ import annotations
 
+import copy
 import ctypes
 import logging
-from utils import log_init
 import os
 import sys
 import tkinter as tk
 from collections.abc import Sequence
+from datetime import timedelta
+from itertools import chain
 from pathlib import Path
 from tkinter import ttk
+
+from utils import log_init
+
 import tcm_gui.theme
 from tcm import cli
-from tcm.states import ScanStage
-from tcm_gui.cli_cfg import default_cfg, full_default_cfg
+from tcm.states import ScanStage, Stage
+from tcm_gui.cli_cfg import default_cfg, ensure_full_cfg, full_default_cfg
+
+from .. import _browse_button as _bb
 from .._about import AboutDialog, local_readme
 from .._browse_button import SEARCH_FILETYPES
-from .. import _browse_button as _bb
 from .._help import doc_path, help_for_path
 from .._i18n import (
     STRINGS as _S,
-    resolve_lang,
 )  # Chrome with auto-detection of OS locale if LANG=auto
+from .._i18n import (
+    resolve_lang,
+)
 from .._numbered_dropdown import NumberedPathDropdown
 from .._path_field import PathField
 from .._tab_rail import TabRail
 from ..browser import get_documentation_browser, open_md_link
-from ..sheet import ConfigSheet
-from ..stage_tree import StageTree
 from ..const import (
     UIScale,
     configure_ui,
@@ -40,19 +46,54 @@ from ..const import (
     nudge_window,
 )
 from ..keyboard import LayoutIndependentShortcuts
-from ..log_bridge import LogText, install
+from ..log_bridge import LogText, install, split_stage_prefix
+from ..log_index import StageLogIndex
 from ..md_label import MarkdownLabel, bind_link_hover
 from ..runtime import Runtime
+from ..sheet import ConfigSheet
+from ..stage_tree import StageTree
 from ..theme import apply_theme_defaults
 from ..worker import Worker
 from .close import AppCloseMixin
 from .engine import AppEngineMixin
 from .metadata import AppMetadataMixin
-from .pages import AppPagesMixin
+from .pages import (
+    AppPagesMixin,
+    _explicit_out_path_disables,
+    _fill_generated_out_paths,
+)
 from .run import AppRunMixin
 from .status import AppStatusMixin
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _cancel_pending(root: tk.Misc, holder: object, attr: str) -> None:
+    """Cancel one pending ``after`` job stored as *attr* on *holder*."""
+    if (job := getattr(holder, attr, None)) is not None:
+        try:
+            root.after_cancel(job)
+        except Exception:
+            pass
+        setattr(holder, attr, None)
+
+
+def _schedule_pending(root: tk.Misc, holder: object, attr: str, delay: int, callback) -> None:
+    """Replace the pending *attr* job with *callback* after *delay* milliseconds."""
+    _cancel_pending(root, holder, attr)
+    setattr(holder, attr, root.after(delay, callback))
+
+
+# Log context-menu commands backed by the same virtual events as the
+# layout-independent Ctrl+letter shortcuts (Ctrl+F has no handler yet).
+_LOG_MENU_SHORTCUTS = (
+    ("log.menu.select_all", "Select All", "<<SelectAll>>"),
+    ("log.menu.copy", "Copy", "<<Copy>>"),
+    ("log.menu.cut", "Cut", "<<Cut>>"),
+    ("log.menu.paste", "Paste", "<<Paste>>"),
+    ("log.menu.undo", "Undo", "<<Undo>>"),
+    ("log.menu.redo", "Redo", "<<Redo>>"),
+)
 
 if sys.platform == "win32":
     shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -115,6 +156,10 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
     POLL = 300  # ms
 
+    _LOG_DEBUG_HOT_W = 130  # logical px — hover target at the log's top-right
+    _LOG_DEBUG_HOT_H = 30
+    _LOG_DEBUG_PAD = 5
+
     _DWELL_MS = 6000  # dwell tooltip delay — show detailed help after hover
 
     _DWELL_HIDE_MS = 1500  # dwell tooltip auto-close delay after show
@@ -135,8 +180,6 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # here so every widget (Entry, Text, tksheet, dialogs) is covered.
         self._kbd = LayoutIndependentShortcuts(self.root)
         self._theme = apply_theme_defaults(self.root)  # dark/light log colors
-        # Custom label style matching the config tree column tint.
-        ttk.Style().configure("Overall.TLabel", background=tcm_gui.theme.CONFIG_TREE_BG)
         self.root.title(_S.get("window.title", "TCM"))
         # Alt+←/→/↑/↓ shifts the window (Shift = ×10) — a mouse drag can't
         # carry the title bar above the screen top, keyboard nudges can
@@ -187,6 +230,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._scan_active: bool = False  # scan phase owns the clock + search lock
         self._search_locked: bool = False  # path edits/picks prohibited
         self._last_scan_path: str = ""  # restore target for late path commits
+        self._poll_errors: set[tuple[str, str]] = set()  # unique poll-step failures (log once)
         # Store original argv — Worker passes it to call_in_raw_dir which
         # extracts the data path via cli.parse_data_path(sys.argv) internally.
         self._original_argv = list(argv or sys.argv)
@@ -197,15 +241,28 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
         # watch Ctrl globally on root (Windows doesn't send Ctrl to widgets)
         self._full_mode = _bb._is_ctrl_pressed()
-        self.rt.full_mode = self._full_mode  # worker injects simplified-mode `out` defaults per mode
+        self.rt.full_mode = self._full_mode  # Scan writes simplified-mode `out` overrides per mode
         self._chrome_hovering: tk.Widget | None = None  # generic chrome hover guard
         self._browse_hovering: bool = False  # browse button Shift-hint hover guard
         self._browse_status_text: str = ""  # last browse hint (mode-switch repaint)
         self._stage_tree: StageTree | None = None
         self._stage_tree_pcid: str | None = None
+        self._stage_tree_source: str | None = None  # "live" | "restore"
+        self._stage_tree_error_pcid: str | None = None
+        self._stage_tree_show_job: str | None = None
         self._stage_tree_hide_job: str | None = None
         self._stage_tree_h: int = 0  # max fitted height — stable across tabs
-        self._stage_tree_margin: int = 8  # logical px right of the trigger before hiding
+        # Run follow / stage-log navigation state.
+        self._run_active = False  # a processing Run owns the tree follow
+        self._run_followed_cfg: str | None = None  # last config the tree followed
+        self._user_editing = False  # an open cell editor suppresses tab follow
+        self._last_tree_pick: tuple[str, int, str | None] | None = None  # repeated-click cycle
+        self._log_index = StageLogIndex()  # live/restored stage line index
+        self._log_restored = False  # log currently shows a restored historical section
+        self._log_show_debug = False  # DEBUG records stay buffered but elided by default
+        self._log_debug_show_job: str | None = None
+        self._log_debug_hide_job: str | None = None
+        self._journal_error = ""  # last journal-open failure (shown in restore log)
 
         self._build()
         self._status_font_fitted = False  # one-shot flag for _fit_status_font
@@ -313,7 +370,20 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         f0.grid(row=0, column=0, sticky="ew", padx=4, pady=2)
         f0.columnconfigure(1, weight=1)
         self._path_lbl_default = _S["path_lbl.text"]
-        self._path_lbl = ttk.Label(f0, text=self._path_lbl_default)
+        self._path_lbl_font = self.ui.font()
+        self._path_lbl_bold = self.ui.font()
+        self._path_lbl_bold.configure(weight="bold")
+        # Idle caption fits exactly its own text; the busy width (probe/scan)
+        # is reserved only while processing and never widens mid-phase.
+        self._path_lbl_idle_width = len(self._path_lbl_default)
+        self._path_lbl_busy_width = self._path_lbl_idle_width
+        self._path_lbl = ttk.Label(
+            f0,
+            text=self._path_lbl_default,
+            font=self._path_lbl_font,
+            anchor="w",
+            width=self._path_lbl_idle_width,
+        )
         self._path_lbl.grid(row=0, column=0, padx=(0, 4))
         self._allowed_dir_key: str | None = None  # link-root cache key (field value)
         self._allowed_dir_val = ""
@@ -377,14 +447,33 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._status_lbl_f1_anchor: str | None = None  # F1 anchor for what's shown in _status_lbl
         self._stage_hovering = False  # pointer over the stage widgets — keep them hidden
         self._prog_show_job: str | None = None  # after() id for delayed show
-        # Use mode-specific default stage text: full mode is editable, non-full is readonly.
-        self._overall_lbl = ttk.Label(
-            f1, text=self._default_stage_text(), anchor="center", style="Overall.TLabel"
+        # Rich single-line state widget: tags carry the index/denominator blue,
+        # red hierarchy separators, and subscript totals.  Tk Text (not Label)
+        # because only Text supports per-span colors and baseline offsets.
+        self._overall_font = self.ui.font()
+        self._denom_font = self.ui.font(size_diff=-2)
+        self._overall_last: str | None = None
+        self._overall_justify = "center"
+        self._overall_lbl = tk.Text(
+            f1,
+            height=1,
+            wrap="none",
+            borderwidth=0,
+            highlightthickness=0,
+            padx=0,
+            pady=0,
+            state="disabled",
+            takefocus=0,
+            cursor="arrow",
+            font=self._overall_font,
+            background=tcm_gui.theme.CONFIG_TREE_BG,
+            foreground=tcm_gui.theme.FG_DEFAULT,
         )
         self._overall_lbl.grid(row=0, column=0, sticky="ew")
+        self._set_overall_text(self._default_stage_text())
         # §2b Stage progress — never gridded at build; only active stages grid
         # them (see _show_stage_progress), so the row starts collapsed.
-        self._prog_stage = ttk.Progressbar(f1, mode="determinate", length=220)
+        self._prog_stage = ttk.Progressbar(f1, mode="determinate", length=73)
         self._prog_stage_text = ttk.Label(f1, text="", anchor="w", justify="left")
         # Last-seen stage snapshot — a change = progress advanced (see _poll_progress).
         self._stage_last: tuple[int, int, str] = (0, 0, "")
@@ -467,7 +556,31 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._log.bind("<Leave>", self._on_log_leave, add="+")
         for lvl, clr in tcm_gui.theme.TAG_COLORS.items():
             self._log.tag_configure(lvl, foreground=clr)
+        self._log.tag_configure("done", foreground=tcm_gui.theme.DONE_FG)
         self._log.tag_configure("func", foreground=tcm_gui.theme.FUNC_COLOR)
+        # Only the stage-boundary span is recoloured; message bodies keep the
+        # level tag (warning stays orange, error stays red, …).
+        self._log.tag_configure("stage_prefix", foreground=tcm_gui.theme.FUNC_COLOR)
+        self._log.tag_configure("restored_header", foreground=tcm_gui.theme.FUNC_COLOR)
+        self._log.tag_configure("restored_rule", foreground=tcm_gui.theme.TAG_COLORS["debug"])
+        # DEBUG records remain in the text buffer (copy/export and restored
+        # sections stay intact), but Tk elides every span carrying this tag.
+        # The checkbox below flips ``elide`` instantly.
+        self._log.tag_configure("debug", elide=not self._log_show_debug)
+        self._log_debug_var = tk.BooleanVar(self.root, value=self._log_show_debug)
+        self._log_debug_cb = ttk.Checkbutton(
+            self._log,
+            text=_S.get("log.debug.toggle", "Debug"),
+            variable=self._log_debug_var,
+            command=self._on_log_debug_checkbox,
+        )
+        self._log_debug_cb.place_forget()
+        self._log_debug_cb.bind("<Motion>", self._on_log_debug_motion, add="+")
+        self._log_debug_cb.bind("<Leave>", self._on_log_debug_leave, add="+")
+        self._log.bind("<Motion>", self._on_log_debug_motion, add="+")
+        self._log.bind("<Leave>", self._on_log_debug_leave, add="+")
+        self._log_menu = tk.Menu(self.root, tearoff=0)
+        self._log.bind("<Button-3>", self._show_log_menu, add="+")
         # ``<<Copy>>`` is the virtual event Tk synthesises from Ctrl+C /
         # Ctrl+Ins at the C level (``<Control-Key-c>`` → ``<<Copy>>`` via
         # ``event add``).  Binding ``<Control-c>`` on root is dead code: the
@@ -572,7 +685,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             return getattr(self, "_stage_tree_shown_state", False)
 
     def _stage_tree_line_h(self) -> int:
-        """One text row in the log font — the bottom anchor offset."""
+        """One text row in the log font — the minimum tree height."""
         try:
             import tkinter.font as tkfont
 
@@ -581,118 +694,409 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             return max(12, self._log_min_h() - 4)
 
     def _stage_tree_trigger_rect(self) -> tuple[int, int, int, int] | None:
-        """Screen rect: rail progress-column x, log-panel y."""
-        rail, log = getattr(self, "_rail", None), getattr(self, "_log", None)
-        if rail is None or log is None:
+        """Screen rect: the rail's full progress column (no vertical restriction)."""
+        rail = getattr(self, "_rail", None)
+        if rail is None:
             return None
         try:
             from tcm_gui._tab_rail import TabRail as _TR
 
             x0 = rail.winfo_rootx()
-            y0 = log.winfo_rooty()
-            return x0, y0, x0 + tcm_gui.theme.scaled(_TR.PROG_W), y0 + log.winfo_height()
+            y0 = rail.winfo_rooty()
+            return x0, y0, x0 + tcm_gui.theme.scaled(_TR.PROG_W), y0 + rail.winfo_height()
         except Exception:
             return None
 
+    def _stage_tree_trigger_rects(self) -> list[tuple[int, int, int, int]]:
+        """All screen rects that show the tree: rail progress column and Run/Pause."""
+        rects = [r for r in (self._stage_tree_trigger_rect(),) if r is not None]
+        if (btn := getattr(self, "_run_btn", None)) is not None:
+            try:
+                if btn.winfo_ismapped():
+                    x0, y0 = btn.winfo_rootx(), btn.winfo_rooty()
+                    rects.append((x0, y0, x0 + btn.winfo_width(), y0 + btn.winfo_height()))
+            except Exception:
+                pass
+        return rects
+
+    @staticmethod
+    def _in_rect(x_root: int, y_root: int, rect: tuple[int, int, int, int]) -> bool:
+        """True iff the screen point lies inside *rect*."""
+        x0, y0, x1, y1 = rect
+        return x0 <= x_root <= x1 and y0 <= y_root <= y1
+
+    def _pointer_in_rects(self, x_root: int, y_root: int) -> bool:
+        """True iff the screen point lies in any tree trigger rect."""
+        return any(self._in_rect(x_root, y_root, rect) for rect in self._stage_tree_trigger_rects())
+
+    def _pcid_of(self, stem: str | None) -> str:
+        """Canonical probe id for a config stem (stem itself on failure)."""
+        if not stem:
+            return "test"
+        try:
+            from tcm import format as _fmt
+
+            return str(_fmt.to_pcid_from_name(_fmt.stem_to_pcid(stem)))
+        except Exception:
+            return str(stem)
+
+    def _resolved_output_plan(self, stem: str | None):
+        """Resolved ``tcm.plan.OutputPlan`` for a tab, or ``None``.
+
+        The sheet's thin YAML may omit schema defaults the worker resolves
+        (``out.text_path``, generated NC paths).  Backfill a copy exactly like
+        :meth:`_add_page` so the tree plan matches what the pipeline will
+        actually produce instead of greying a live output as "disabled".
+        """
+        try:
+            from tcm import plan as _plan
+
+            if (cs := self._pages.get(stem)) is None:
+                return None
+            cfg = copy.deepcopy(cs._cfg)
+            ensure_full_cfg(cfg)
+            _fill_generated_out_paths(
+                cfg, _explicit_out_path_disables(getattr(self, "_yaml_paths", {}).get(stem))
+            )
+            return _plan.resolve(cfg)
+        except Exception:
+            return None
+
+    def _run_pcids(self) -> set[str]:
+        """Distinct probe ids that a Run would process (muted tabs excluded)."""
+        pages = getattr(self, "_pages", {})
+        disabled = getattr(self, "_disabled_tabs", set())
+        return {self._pcid_of(stem) for stem in pages if stem not in disabled}
+
+    def _stage_plan_for(self, stem: str | None) -> tuple[list[str] | None, list[str] | None]:
+        """Config-derived ``(logical_stages, write_subplan)``; ``(None, None)`` on failure."""
+        if (resolved := self._resolved_output_plan(stem)) is None:
+            return None, None
+        stages, subs = list(resolved.logical_stages), list(resolved.write_subplan)
+        # Combine is a run-level pass over DISTINCT probes; a single-probe Run
+        # never executes it, so do not plan a permanently pending Combine row.
+        if Stage.COMBINE in subs and len(self._run_pcids()) <= 1:
+            subs = [sub for sub in subs if sub != Stage.COMBINE]
+            if not subs and Stage.WRITE in stages:
+                stages = [stage for stage in stages if stage != Stage.WRITE]
+        return stages, subs
+
+    def _proc_plan_for(self, stem: str | None) -> tuple[list[str] | None, timedelta | None]:
+        """Config-derived ``(proc_subs, dt_min_proc)``; ``(None, None)`` on failure."""
+        try:
+            resolved = self._resolved_output_plan(stem)
+        except Exception:
+            return None, None
+        if resolved is None:
+            return None, None
+        return list(resolved.proc_subplan), resolved.dt_min_proc
+
+    def _stage_totals_for(self, stem: str | None) -> dict[str, int]:
+        """Planned denominators for substages that report numbered passes."""
+        if (resolved := self._resolved_output_plan(stem)) is None:
+            return {}
+        totals = {}
+        if Stage.PROC in resolved.logical_stages:
+            totals["binning_raw"] = resolved.n_raw_bins
+            totals["velocity"] = resolved.n_calc_bins
+            totals["pressure"] = resolved.n_calc_bins
+        write_subs = resolved.write_subplan
+        if Stage.NC in write_subs:
+            totals["NC"] = resolved.n_bins
+        if Stage.TSV in write_subs and resolved.n_tsv_bins:
+            totals["TSV"] = resolved.n_tsv_bins
+        return totals
+
+    def _ensure_stage_tree(self, pcid: str) -> StageTree | None:
+        """Create the single hidden tree widget on first use."""
+        if (st := getattr(self, "_stage_tree", None)) is not None:
+            return st
+        try:
+            st = StageTree(
+                self.root,
+                pcid=str(pcid),
+                on_pick=self._on_tree_pick,
+                on_layout=self._place_stage_tree,
+            )
+            st.place_forget()
+            self._stage_tree = st
+            self._bind_stage_tree_hover(st)
+            return st
+        except Exception:
+            self._stage_tree = None
+            return None
+
+    def _point_stage_tree(
+        self,
+        stem: str | None,
+        pcid: str,
+        *,
+        plan: Sequence[str] | None = None,
+        write_subs: Sequence[str] | None = None,
+        sub_totals: dict[str, int] | None = None,
+        fresh: bool = False,
+        restore: bool = True,
+        proc_subs: Sequence[str] | None = None,
+        dt_min_proc: timedelta | None = None,
+    ) -> None:
+        """Point the single tree widget at *pcid*; optionally replay history.
+
+        *fresh* replaces the tree with the current plan only (live Run follow);
+        otherwise each stage retains its restored state colors.  Planned
+        denominators make pending numbered rows render ``0/T``.
+        """
+        self._stage_tree_pcid = str(pcid)
+        totals = self._stage_totals_for(stem) if sub_totals is None else sub_totals
+        proc_fn = getattr(self, "_proc_plan_for", None)
+        derived_proc, derived_dt_min = proc_fn(stem) if callable(proc_fn) else (None, None)
+        proc_subs = proc_subs if proc_subs is not None else derived_proc
+        dt_min_proc = dt_min_proc if dt_min_proc is not None else derived_dt_min
+        if (st := self._ensure_stage_tree(pcid)) is None:
+            return
+        if getattr(st, "pcid", None) != str(pcid):
+            st.set_pcid(str(pcid))
+        st.heading("#0", text=str(stem or pcid))
+        if fresh:
+            st.reset(
+                plan,
+                write_subs,
+                totals,
+                proc_subs=proc_subs,
+                dt_min_proc=dt_min_proc,
+            )
+            self._stage_tree_source = "live"
+            _lf.debug(
+                "Stage tree {}: live plan={} write={} proc={} dt_min={} totals={}",
+                pcid,
+                list(plan or ()),
+                list(write_subs or ()),
+                list(proc_subs or ()),
+                dt_min_proc,
+                totals,
+            )
+        elif plan is not None:
+            st.set_plan(
+                plan,
+                write_subs,
+                totals,
+                proc_subs=proc_subs,
+                dt_min_proc=dt_min_proc,
+            )
+        if restore and not fresh:
+            self._restore_stage_tree(
+                plan,
+                write_subs,
+                sub_totals=totals,
+                proc_subs=proc_subs,
+                dt_min_proc=dt_min_proc,
+            )
+
     def _show_stage_tree(self) -> None:
+        self._cancel_stage_tree_job("_stage_tree_show_job")
+        self._cancel_stage_tree_job("_stage_tree_hide_job")
         if getattr(self, "_stage_tree_shown", False):
             return
         if not getattr(self, "_yaml_paths", {}):
             return
-        pcid = getattr(self, "_stage_tree_pcid", None)
-        if pcid is None:
-            try:
-                from tcm import format as _fmt
-
-                pcid = (
-                    _fmt.to_pcid_from_name(_fmt.stem_to_pcid(self._current))
-                    if getattr(self, "_current", None)
-                    else "test"
-                )
-            except Exception:
-                pcid = "test"
-            self._stage_tree_pcid = str(pcid)
-        if self._stage_tree is None:
-            try:
-                self._stage_tree = StageTree(
-                    self.root,
-                    pcid=str(pcid),
-                    on_pick=self._on_tree_pick,
-                    on_layout=self._place_stage_tree,
-                )
-                self._stage_tree.place_forget()
-                self._bind_stage_tree_hover(self._stage_tree)
-            except Exception:
-                self._stage_tree = None
-                return
+        run_active = bool(getattr(self, "_run_active", False))
+        stem = (
+            getattr(self, "_run_followed_cfg", None) or getattr(self, "_current", None)
+            if run_active
+            else getattr(self, "_current", None)
+        )
+        pcid = (
+            self._pcid_of(stem)
+            if run_active
+            else (getattr(self, "_stage_tree_pcid", None) or self._pcid_of(stem))
+        )
+        if (st := self._ensure_stage_tree(str(pcid))) is None:
+            return
+        plan, subs = self._stage_plan_for(stem)
+        totals = self._stage_totals_for(stem)
+        proc_fn = getattr(self, "_proc_plan_for", None)
+        proc_subs, dt_min_proc = proc_fn(stem) if callable(proc_fn) else (None, None)
+        # A tree already showing this probe's plan keeps its live/restored
+        # state: hide/show must not replay the journal and wipe counters.
+        keep = (
+            str(st.pcid) == str(pcid)
+            and st.plan_matches(
+                plan,
+                subs,
+                totals,
+                proc_subs=proc_subs,
+                dt_min_proc=dt_min_proc,
+            )
+            and getattr(self, "_stage_tree_source", None) in ("live", "restore")
+        )
+        if keep:
+            st.heading("#0", text=str(stem or pcid))
+        elif run_active:
+            # A Run owns the tree: never replay the journal into a config
+            # that is about to be (or is being) reprocessed.
+            self._point_stage_tree(stem, str(pcid), plan=plan, write_subs=subs, sub_totals=totals, fresh=True)
+        else:
+            self._point_stage_tree(
+                stem, str(pcid), plan=plan, write_subs=subs, sub_totals=totals, restore=True
+            )
         self._place_stage_tree(force=True)
         self._stage_tree_shown_state = True
-
-    def _remap_stage_tree(self, pcid: str | None) -> None:
-        """Point the single tree widget at *pcid* and replay its snapshot."""
-        if not pcid:
-            return
-        self._stage_tree_pcid = str(pcid)
-        st = getattr(self, "_stage_tree", None)
-        if st is None:
-            return
-        if getattr(st, "pcid", None) != str(pcid):
-            st.set_pcid(str(pcid))
-            self._restore_stage_tree()
 
     def _reader_for_pick(self):
         """Cached journal Reader; reopen when absent."""
         rd = getattr(self, "_reader", None)
         if rd is None:
             try:
-                from tcm import journal, paths
+                from tcm import paths
+
+                from .. import journal
 
                 data_dir = paths.find_dir_raw_absolute(Path(self._path_field.get()))
                 rd = journal.Reader.open(data_dir)
+                self._journal_error = ""
                 self._reader = rd
-            except Exception:
+            except Exception as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+                if reason != getattr(self, "_journal_error", ""):
+                    _lf.debug("Journal: cannot open reader — {}", reason)
+                self._journal_error = reason
                 rd = None
         return rd
 
-    def _restore_stage_tree(self) -> None:
-        """Rebuild the active tree from the journal (tab switch / scan)."""
+    def _restore_stage_tree(
+        self,
+        plan: Sequence[str] | None = None,
+        write_subs: Sequence[str] | None = None,
+        *,
+        sub_totals: dict[str, int] | None = None,
+        log_level: int = logging.DEBUG,
+        proc_subs: Sequence[str] | None = None,
+        dt_min_proc: timedelta | None = None,
+    ) -> None:
+        """Rebuild the active tree from the journal (tab switch / scan).
+
+        The current plan comes from the tab's config so stages that can no
+        longer be produced stay visible as gray ``disabled`` history rows.
+        *log_level* makes the scan-time restore visible while hover/tab
+        restores stay at DEBUG.
+        """
         st, pcid = getattr(self, "_stage_tree", None), getattr(self, "_stage_tree_pcid", None)
         if st is None or not pcid:
+            _lf.log(log_level, "Stage tree: no widget/probe to restore")
             return
+        self._stage_tree_source = "restore"
         try:
-            from tcm import stage_ctx
-
+            stem = getattr(self, "_current", None)
+            if plan is None:
+                plan, write_subs = self._stage_plan_for(stem)
+            proc_fn = getattr(self, "_proc_plan_for", None)
+            derived_proc, derived_dt_min = proc_fn(stem) if callable(proc_fn) else (None, None)
+            proc_subs = proc_subs if proc_subs is not None else derived_proc
+            dt_min_proc = dt_min_proc if dt_min_proc is not None else derived_dt_min
+            totals = sub_totals
+            if totals is None:
+                totals_fn = getattr(self, "_stage_totals_for", None)
+                totals = totals_fn(stem) if callable(totals_fn) else {}
             busy = bool(getattr(self.wk, "busy", False))
-            plan = stage_ctx.stage_plan() if busy else []
             rd = self._reader_for_pick()
-            if rd is not None and pcid in getattr(rd, "probes", {}):
-                st.apply_snap(
-                    rd.probes[pcid], rd.ended, plan=plan or None, active=bool(getattr(self.wk, "busy", False))
+            plan_text = (
+                f"plan={list(plan or ())} write={list(write_subs or ())} "
+                f"proc={list(proc_subs or ())} dt_min={dt_min_proc} totals={totals}"
+            )
+            if rd is None:
+                if reason := getattr(self, "_journal_error", ""):
+                    _lf.log(log_level, "Stage tree {}: {}; journal unavailable — {}", pcid, plan_text, reason)
+                else:
+                    _lf.log(log_level, "Stage tree {}: {}; no cfg_proc/log journal", pcid, plan_text)
+                st.reset(
+                    plan,
+                    write_subs,
+                    totals,
+                    proc_subs=proc_subs,
+                    dt_min_proc=dt_min_proc,
+                )
+            elif pcid not in getattr(rd, "probes", {}):
+                known = ", ".join(rd.probes) or "none"
+                _lf.log(
+                    log_level,
+                    "Stage tree {}: {}; journal {} has no stage history (probes: {})",
+                    pcid,
+                    plan_text,
+                    rd.latest,
+                    known,
+                )
+                st.reset(
+                    plan,
+                    write_subs,
+                    totals,
+                    proc_subs=proc_subs,
+                    dt_min_proc=dt_min_proc,
                 )
             else:
-                st.reset(plan or None)
+                ps = rd.probes[pcid]
+                st.apply_snap(
+                    ps,
+                    rd.ended,
+                    plan=plan,
+                    write_subs=write_subs,
+                    sub_totals=totals,
+                    active=busy,
+                    proc_subs=proc_subs,
+                    dt_min_proc=dt_min_proc,
+                )
+                _lf.log(
+                    log_level,
+                    "Stage tree {}: {}; restored {} stage(s), {} sublevel(s) from {} (ended={})",
+                    pcid,
+                    plan_text,
+                    len(ps.stages),
+                    sum(map(len, ps.subs.values())),
+                    rd.latest,
+                    rd.ended,
+                )
+            if self._stage_tree_error_pcid == pcid:
+                st.fail()
         except Exception:
-            pass
+            _lf.exception("Stage tree {}: restore failed", pcid)
+
+    def _stage_tree_anchor(self):
+        """The tksheet widget whose top-left corner anchors the stage tree."""
+        stem = getattr(self, "_current", None) or getattr(self, "_run_followed_cfg", None)
+        pages = getattr(self, "_pages", {})
+        page = pages.get(stem) if stem and hasattr(pages, "get") else None
+        for widget in (
+            getattr(page, "sh", None),
+            getattr(page, "sheet", None),
+            page,
+            getattr(self, "_sheet", None),
+        ):
+            if widget is not None and hasattr(widget, "winfo_rootx"):
+                return widget
+        return None
 
     def _place_stage_tree(self, force: bool = False) -> None:
-        """Anchor the tree one text row above the window bottom; height fits rows."""
+        """Anchor the tree to the tksheet top-left; width fits row names."""
         st = getattr(self, "_stage_tree", None)
         if st is None or (not force and not self._stage_tree_shown):
             return
         try:
             root_h = self.root.winfo_height()
             line_h = self._stage_tree_line_h()
-            bottom = root_h - line_h
-            rows = st.visible_rows()
-            content_h = st.row_height() * (rows + 1) + 4  # headings + rows + border
-            avail = max(line_h, bottom)
-            h = min(content_h, avail)
+            anchor = self._stage_tree_anchor()
+            if anchor is not None:
+                x = anchor.winfo_rootx() - self.root.winfo_rootx()
+                y = anchor.winfo_rooty() - self.root.winfo_rooty()
+            else:
+                x = self._rail.winfo_rootx() - self.root.winfo_rootx()
+                y = self._log.winfo_rooty() - self.root.winfo_rooty()
+            tree_space = max(line_h, root_h - y - 4)
+            h = min(st.content_height(), tree_space)
             if self._stage_tree_h:
-                h = min(max(h, self._stage_tree_h), avail)
+                h = min(max(h, self._stage_tree_h), tree_space)
             self._stage_tree_h = h
-            x = self._rail.winfo_rootx() - self.root.winfo_rootx()
-            w = min(tcm_gui.theme.scaled(260), max(tcm_gui.theme.scaled(120), self._log.winfo_width()))
-            st.place(x=x, y=bottom - h, width=w, height=h)
+            max_w = max(tcm_gui.theme.scaled(80), self.root.winfo_width() - x - 4)
+            tree_w = min(st.preferred_width(), max_w)
+            st.column("#0", width=max(40, tree_w - 4), stretch=False)
+            st.place(x=x, y=y, width=tree_w, height=h)
             st.lift()
             if hasattr(self, "_status_lbl"):
                 self._status_lbl.lift()
@@ -707,58 +1111,357 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             except Exception:
                 pass
         self._stage_tree_shown_state = False
-        self._stage_tree_hide_job = None
+        self._cancel_stage_tree_job("_stage_tree_show_job")
+        self._cancel_stage_tree_job("_stage_tree_hide_job")
+
+    def _cancel_stage_tree_job(self, attr: str) -> None:
+        """Cancel one pending show/hide job by attribute name."""
+        _cancel_pending(self.root, self, attr)
 
     def _on_stage_tree_motion(self, event: tk.Event) -> None:
         if not getattr(self, "_yaml_paths", {}):
             return
-        rect = self._stage_tree_trigger_rect()
-        if rect is None:
+        rects = self._stage_tree_trigger_rects()
+        if not rects:
             return
-        x0, y0, x1, y1 = rect
-        if x0 <= event.x_root <= x1 and y0 <= event.y_root <= y1:
-            # Cancel any pending delayed hide — pointer returned to trigger.
-            if self._stage_tree_hide_job is not None:
-                try:
-                    self.root.after_cancel(self._stage_tree_hide_job)
-                except Exception:
-                    pass
-                self._stage_tree_hide_job = None
+        delay = getattr(self, "_log_status_fade_ms", 600)
+        if self._pointer_in_rects(event.x_root, event.y_root):
+            self._cancel_stage_tree_job("_stage_tree_hide_job")
             if not self._stage_tree_shown:
-                self._show_stage_tree()
+                _schedule_pending(
+                    self.root, self, "_stage_tree_show_job", delay, self._show_stage_tree_delayed
+                )
             return
-        if not self._stage_tree_shown or self._stage_tree_hide_job is not None:
+        self._cancel_stage_tree_job("_stage_tree_show_job")
+        if not self._stage_tree_shown:
             return
-        leave_x = x1 + tcm_gui.theme.scaled(self._stage_tree_margin)
-        outside = event.x_root > leave_x or event.x_root < x0 or not (y0 <= event.y_root <= y1)
-        if outside:
-            self._stage_tree_hide_job = self.root.after(
-                getattr(self, "_STATUS_SETTLE_MS", 300),
-                self._hide_stage_tree_delayed,
-            )
+        # Off-region = outside every trigger and outside the tree itself.
+        tree = getattr(self, "_stage_tree", None)
+        if tree is not None:
+            if self._within(self._pointer_widget(), tree):
+                self._cancel_stage_tree_job("_stage_tree_hide_job")
+                return
+            try:
+                x0, y0 = tree.winfo_rootx(), tree.winfo_rooty()
+                tree_rect = (x0, y0, x0 + tree.winfo_width(), y0 + tree.winfo_height())
+                if self._in_rect(event.x_root, event.y_root, tree_rect):
+                    self._cancel_stage_tree_job("_stage_tree_hide_job")
+                    return
+            except Exception:
+                pass
+        _schedule_pending(self.root, self, "_stage_tree_hide_job", delay, self._hide_stage_tree_delayed)
+
+    def _show_stage_tree_delayed(self) -> None:
+        self._stage_tree_show_job = None
+        if not self._stage_tree_shown:
+            self._show_stage_tree()
 
     def _hide_stage_tree_delayed(self) -> None:
         self._stage_tree_hide_job = None
         if getattr(self, "_stage_tree_shown", False):
             self._hide_stage_tree()
 
+    def _log_debug_hot_rect(self) -> tuple[int, int, int, int] | None:
+        """Screen rect of the log's top-right hover target (excludes scrollbars)."""
+        log = getattr(self, "_log", None)
+        if log is None:
+            return None
+        try:
+            x1, y0 = log.winfo_rootx() + log.winfo_width(), log.winfo_rooty()
+            return (
+                x1 - tcm_gui.theme.scaled(self._LOG_DEBUG_HOT_W),
+                y0,
+                x1,
+                y0 + tcm_gui.theme.scaled(self._LOG_DEBUG_HOT_H),
+            )
+        except Exception:
+            return None
+
+    def _pointer_over_log_debug_cb(self) -> bool:
+        """True while the pointer is inside the visible debug checkbox."""
+        cb = getattr(self, "_log_debug_cb", None)
+        if cb is None:
+            return False
+        try:
+            if not cb.winfo_ismapped():
+                return False
+            x0, y0 = cb.winfo_rootx(), cb.winfo_rooty()
+            return self._in_rect(
+                *self.root.winfo_pointerxy(), (x0, y0, x0 + cb.winfo_width(), y0 + cb.winfo_height())
+            )
+        except Exception:
+            return False
+
+    def _pointer_in_log_debug_hot(self) -> bool:
+        """True while the pointer is inside the log's top-right hot corner."""
+        try:
+            rect = self._log_debug_hot_rect()
+            return rect is not None and self._in_rect(*self.root.winfo_pointerxy(), rect)
+        except Exception:
+            return False
+
+    def _on_log_debug_motion(self, event: tk.Event) -> None:
+        """Delayed show/hide for the debug checkbox, confined to its own corner."""
+        if (rect := self._log_debug_hot_rect()) is None:
+            return
+        delay = getattr(self, "_log_status_fade_ms", 600)
+        if self._in_rect(event.x_root, event.y_root, rect) or self._pointer_over_log_debug_cb():
+            _cancel_pending(self.root, self, "_log_debug_hide_job")
+            if not self._log_debug_cb.winfo_ismapped():
+                _schedule_pending(self.root, self, "_log_debug_show_job", delay, self._show_log_debug_cb)
+            return
+        _cancel_pending(self.root, self, "_log_debug_show_job")
+        if self._log_debug_cb.winfo_ismapped():
+            _schedule_pending(self.root, self, "_log_debug_hide_job", delay, self._hide_log_debug_cb)
+
+    def _on_log_debug_leave(self, _event: tk.Event) -> None:
+        """Arm the hide delay when the pointer leaves either hot area."""
+        _cancel_pending(self.root, self, "_log_debug_show_job")
+        if self._log_debug_cb.winfo_ismapped():
+            _schedule_pending(
+                self.root,
+                self,
+                "_log_debug_hide_job",
+                getattr(self, "_log_status_fade_ms", 600),
+                self._hide_log_debug_cb,
+            )
+
+    def _show_log_debug_cb(self) -> None:
+        """Place the checkbox at the log's top-right after the hover delay."""
+        self._log_debug_show_job = None
+        cb = getattr(self, "_log_debug_cb", None)
+        if cb is None:
+            return
+        try:
+            pad = tcm_gui.theme.scaled(self._LOG_DEBUG_PAD)
+            cb.place(relx=1.0, rely=0.0, x=-pad, y=pad, anchor="ne")
+            cb.lift()
+        except Exception:
+            pass
+
+    def _hide_log_debug_cb(self) -> None:
+        """Hide the checkbox after the pointer leaves its corner."""
+        self._log_debug_hide_job = None
+        if self._pointer_over_log_debug_cb() or self._pointer_in_log_debug_hot():
+            return
+        cb = getattr(self, "_log_debug_cb", None)
+        if cb is not None:
+            try:
+                cb.place_forget()
+            except Exception:
+                pass
+
+    def _on_log_debug_checkbox(self) -> None:
+        """Checkbox command — apply the state the user just selected."""
+        self._set_log_debug(self._log_debug_var.get())
+
+    def _toggle_log_debug(self) -> None:
+        """Menu command — flip debug visibility."""
+        self._set_log_debug(not self._log_show_debug)
+
+    def _set_log_debug(self, visible: bool) -> None:
+        """Instantly show/hide DEBUG spans; the buffer itself is never edited."""
+        self._log_show_debug = bool(visible)
+        self._log.tag_configure("debug", elide=not self._log_show_debug)
+        self._log_debug_var.set(self._log_show_debug)
+        if getattr(self, "_log_autoscroll", False):
+            try:
+                self._log.see("end")
+            except Exception:
+                pass
+
+    def _populate_log_menu(self) -> None:
+        """Rebuild the log context menu with the current debug-toggle label."""
+        menu = getattr(self, "_log_menu", None)
+        if menu is None:
+            return
+        menu.delete(0, "end")
+        menu.add_command(
+            label=str(
+                _S.get(
+                    "log.menu.hide_debug" if self._log_show_debug else "log.menu.show_debug",
+                    "Hide debug messages" if self._log_show_debug else "Show debug messages",
+                )
+            ),
+            command=self._toggle_log_debug,
+        )
+        menu.add_separator()
+        for key, fallback, event in _LOG_MENU_SHORTCUTS:
+            menu.add_command(
+                label=str(_S.get(key, fallback)),
+                command=lambda virtual=event: self._log.event_generate(virtual),
+            )
+
+    def _show_log_menu(self, event: tk.Event) -> None:
+        """Right-click menu for the log: debug toggle + working Ctrl shortcuts."""
+        self._populate_log_menu()
+        try:
+            self._log_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._log_menu.grab_release()
+
+    def _fail_stage_tree(self) -> None:
+        """Paint the active tree node red for a surfaced error (also on later hover)."""
+        pcid = getattr(self, "_stage_tree_pcid", None)
+        if not pcid and (cur := getattr(self, "_current", None)):
+            try:
+                from tcm import format as _fmt
+
+                pcid = _fmt.to_pcid_from_name(_fmt.stem_to_pcid(cur))
+            except Exception:
+                pcid = cur
+        self._stage_tree_error_pcid = pcid
+        if (st := getattr(self, "_stage_tree", None)) is not None:
+            try:
+                st.fail()
+            except Exception:
+                pass
+
     def _on_tree_pick(self, pcid, num, sub) -> None:
+        """Stage-tree click: scroll to the item start, repeat-click cycles warnings."""
+        try:
+            name = (st := getattr(self, "_stage_tree", None)) and st.name_at(num) or ""
+            key = (pcid, num, sub)
+            start = self._log_index.start(pcid, name, sub) if name else None
+            if start is None:
+                if getattr(self, "_run_active", False):
+                    return  # live Run never replaces the log
+                if not self._load_restored_section(pcid, num, sub, name):
+                    return
+                first = True
+                start = self._log_index.start(pcid, name, sub)
+            else:
+                first = self._last_tree_pick != key
+            self._last_tree_pick = key
+            self._jump_log(self._target_index(pcid, name, sub, start, first))
+        except Exception:
+            _lf.exception("Stage-tree pick failed: pcid={} stage={}", pcid, num)
         try:
             self._set_status(f"{pcid} stage {num}" + (f" {sub}" if sub else ""), raw=True)
         except Exception:
             pass
-        # Show the selected stage's log segment in the log panel.
+
+    def _target_index(
+        self, pcid: str, name: str, sub: str | None, start: str | None, first: bool
+    ) -> str | None:
+        """First click → item start; repeated → next WARNING+ after the viewport top."""
+        if first or not start or not name:
+            return start
+        warnings = self._log_index.warnings(pcid, name, sub)
+        if not warnings:
+            return start
+        top = self._log.index("@0,0")
+        return next((idx for idx in warnings if self._log.compare(idx, ">", top)), warnings[-1])
+
+    def _jump_log(self, index: str | None) -> None:
+        """Scroll to *index* and pause auto-scroll until the bottom is reached again."""
+        if not index:
+            return
+        self._log_autoscroll = False
+        self._log.yview(index)
+        self.root.after_idle(self._check_log_scroll_position)
+
+    def _load_restored_section(self, pcid: str, num: int, sub: str | None, name: str) -> bool:
+        """Replace the log with the item's journal section; index it while inserting.
+
+        Normal stages/sublevels load the *whole latest probe section* so the
+        clicked row is shown in its run context; ``combine`` loads its
+        occurrences from every probe.  Raw journal fields are re-rendered with
+        the live log's ``time│func│message`` tags; the provenance header above
+        one rule holds the auto-linked source file, and ``End of loaded log``
+        closes the section above the final rule.
+        """
+        rd = self._reader_for_pick()
+        if rd is None:
+            return False
+        combine = str(sub or "").lower() == "combine"
+        if combine:
+            spans = [sseg for probe in rd.probes.values() for sseg in rd.segments(probe.pcid, num, "combine")]
+            lines = chain.from_iterable(rd.lines(span) for span in spans)
+            source = spans[0].file if spans else None
+        else:
+            span = rd.probe_segment(pcid)
+            if span is not None:
+                source = span[0]
+                lines = rd.probe_lines(pcid)
+            else:
+                spans = rd.segments(pcid, num, sub)
+                source = spans[0].file if spans else None
+                lines = chain.from_iterable(rd.lines(s) for s in spans)
+        if source is None:
+            return False
+        self._log.config(state="normal")
+        self._log.delete("1.0", "end")
+        self._log_index.clear()
+        linked = getattr(self._log, "insert_linked", None)
+        root = getattr(self, "_allowed_dir", lambda: "")()
+
+        def insert(text: str, tags) -> None:
+            if linked:
+                linked(text, tags, root)
+            else:
+                self._log.insert("end", text, tags)
+
+        sep = self._restored_separator()
+        # One rule above the provenance header; the closing rule at EOF is
+        # preceded by a footer so the loaded block cannot pass for live output.
+        insert(f"{sep}\n", "restored_rule")
+        insert(self._restored_header(rd, source, pcid, name, sub, combine) + "\n", "restored_header")
+        for raw in lines:
+            idx = self._log.index("end-1c")
+            parts = raw.rstrip("\r\n").split("|", 3)
+            if len(parts) == 4:
+                ts, func, level, msg = parts
+                tag = level.strip().lower()
+                if tag not in {"debug", "info", "warning", "error", "critical"}:
+                    tag = "info"
+                insert(f"{ts}\u2502", tag)
+                insert(f"{func}\u2502", ("func", tag) if tag == "debug" else "func")
+                prefix, body = split_stage_prefix(msg)
+                if prefix:
+                    insert(prefix, ("stage_prefix", tag))
+                    insert(f"{body}\n", tag)
+                else:
+                    insert(f"{msg}\n", tag)
+            else:
+                insert(raw, "info")
+            self._log_index.add(idx, raw, parts[2] if len(parts) > 2 else "")
+        insert(_S.get("stage_tree.log_footer", "End of loaded log") + "\n", "restored_header")
+        insert(f"{sep}\n", "restored_rule")
+        self._log.config(state="disabled")
+        self._log_restored = True
+        return True
+
+    def _restored_separator(self) -> str:
+        """Horizontal rule filling the log row — restored-section boundary."""
         try:
-            rd = self._reader_for_pick()
-            if rd is not None and pcid in getattr(rd, "probes", {}):
-                lines = list(rd.segment(pcid, num, sub))
-                self._log.config(state="normal")
-                self._log.delete("1.0", "end")
-                for line in lines:
-                    self._log.insert("end", line)
-                self._log.config(state="disabled")
+            import tkinter.font as tkfont
+
+            width = max(1, self._log.winfo_width())
+            char_w = max(1, tkfont.Font(self._log, self._log.cget("font")).measure("\u2500"))
+            return "\u2500" * max(20, width // char_w)
         except Exception:
-            pass
+            return "\u2500" * 80
+
+    @staticmethod
+    def _restored_header(rd, source: Path, pcid: str, name: str, sub: str | None, combine: bool) -> str:
+        """``Run #N · file · part`` provenance; *source* is auto-linked by ``LogText``."""
+        from tcm.states import HIER, cap
+
+        from .._i18n import STRINGS as _S, fmt_status
+
+        if combine:
+            part = _S.get("stage_tree.log_part_combine", "Combine (all probes)")
+        elif not name:
+            part = _S.get("stage_tree.log_part_probe", "Probe {pcid}").format(pcid=pcid)
+        else:
+            part = HIER.join(filter(None, (pcid, cap(name), cap(sub) if sub else "")))
+        return fmt_status(
+            _S.get("stage_tree.log_header", "Run #{latest} · {file} · {part}"),
+            latest=getattr(rd, "latest", "") or "?",
+            file=source,
+            part=part,
+        )
 
     def _bind_stage_tree_hover(self, tree) -> None:
         try:
@@ -774,10 +1477,26 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             item = tree.identify("item", event.x, event.y)
             if item:
                 text = tree.item(item, "text")
-                if ":" in item:
-                    status = _S.get("stage_tree.sub_hover", "Sublevel within this stage: {name}").format(
-                        name=text
+                if tree.is_disabled(item):
+                    reason = tree.disabled_reason(item)
+                    status = _S.get(
+                        f"stage_tree.disabled_hover.{reason}",
+                        _S.get(
+                            "stage_tree.disabled_hover",
+                            "Historical stage not produced by the current configuration — click to open its log.",
+                        ),
                     )
+                elif ":" in item:
+                    bare, n, total = tree.count_hint(item)
+                    count_key = f"stage_tree.count_hover.{bare.lower()}"
+                    if count_tmpl := _S.get(count_key):
+                        dt_min = getattr(tree, "dt_min_proc", None)
+                        dt_min_s = f"{int(dt_min.total_seconds())} s" if dt_min else "?"
+                        status = count_tmpl.format(n=n, total=total, dt_min=dt_min_s)
+                    else:
+                        status = _S.get("stage_tree.sub_hover", "Sublevel within this stage: {name}").format(
+                            name=text
+                        )
                 else:
                     status = _S.get("stage_tree.stage_hover", "Processing stage: {name}").format(name=text)
             else:

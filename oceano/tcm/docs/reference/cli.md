@@ -111,9 +111,9 @@ The pipeline logs a summary line at INFO:
 
 | Message | Meaning |
 |---------|---------|
-| `Done — N probes: i90, i67 OK` | All requested probes processed successfully |
-| `Done — N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
-| `Done — N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above |
+| `[# Done] N probes: i90, i67 OK` | All requested probes processed successfully |
+| `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
+| `[# Done] N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above |
 
 ## Environment differences
 

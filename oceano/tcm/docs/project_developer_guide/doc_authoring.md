@@ -123,6 +123,20 @@ sibling `images/` dir) so GitHub and the viewer resolve them identically.
 
 Anything else is not served — link only to these classes.
 
+## Headings and section titles
+
+- A heading names the **theme** of its content, not a generic bucket.  Avoid
+  catch-all titles (`Topics`, `Details`, `Misc`, `Other`, `Notes`) — they
+  signal that the content belongs elsewhere or the page needs restructuring.
+- Do not narrate document history or provenance in headings or lead-ins:
+  drop filler such as `detailed`, `moved out of this page`, `see above/below`,
+  `as described earlier`.  The link itself carries the "more detail" promise;
+  a lead-in states what the section contains, not where it came from.
+- Prefer themed blocks over an undifferentiated list; keep each block's items
+  to one line and group related links under a specific heading.
+- A section with a single vague item should be folded into its parent or
+  split into a dedicated page instead of kept as a catch-all.
+
 ## Self-check
 
 Use markdown rendering software (or tcm_gui: we use `marked.js` in

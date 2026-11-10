@@ -101,6 +101,49 @@ class TestSaveRunYaml:
         assert len(yaml_files) == 1
         assert yaml_files[0].name == "250705_1419@i_01.yaml"
 
+    def test_out_overrides_apply_to_written_yaml(self, tmp_path, mocker):
+        """``out_overrides`` overwrite full defaults only in the generated YAML."""
+        raw_dir = tmp_path / RAW_DIR_NAME
+        raw_dir.mkdir()
+        src_file = raw_dir / "@i_01.txt"
+        src_file.write_text("dummy\n")
+
+        cfg = {
+            "input": {
+                "path": src_file,
+                "tables": ["incl*"],
+                "coefs": {},
+                "corr_time_mode": True,
+            },
+            "filter": {},
+            "out": {
+                "dt_bins": [0, 2, 600, 3600, 7200],
+                "dt_bins_min_save_text": 1,
+                "table": "",
+            },
+        }
+        cfg1 = {
+            "input": {"path": str(src_file), "coefs": {}, "corr_time_mode": True},
+            "out": dict(cfg["out"]),
+            "filter": {},
+        }
+        mocker.patch(
+            "tcm.config_yaml.gen_metadata",
+            return_value=iter([(cfg1, (False, "i_01", None))]),
+        )
+
+        save_config_to_yaml(
+            cfg,
+            [src_file],
+            out_overrides={"dt_bins": [0], "dt_bins_min_save_text": 0},
+        )
+
+        yaml_file = next((raw_dir / "cfg_proc" / "run").glob("*.yaml"))
+        with yaml_file.open(encoding="utf-8") as f:
+            data = _ry(write=False).load(f)
+        assert data["out"]["dt_bins"] == [0], f"binning override lost: {data['out']!r}"
+        assert data["out"]["dt_bins_min_save_text"] == 0, f"min-save override lost: {data['out']!r}"
+
     def test_undated_name_when_no_time_ranges(self, tmp_path, mocker):
         """cfg1 without time_ranges → filename ``@{pcid}.yaml`` (no date prefix)."""
         raw_dir = tmp_path / RAW_DIR_NAME
@@ -436,6 +479,11 @@ class TestSaveRunYaml:
         from pathlib import Path
 
         assert Path(stored["path"]) == new_file, f"stale config must be repointed, got {stored['path']!r}"
+        backups = list(run_dir.glob("251204_1817@i64 - original*.yaml"))
+        assert len(backups) == 1, (
+            f"regeneration must keep the stale config as an original backup: {backups!r}"
+        )
+        assert "D:/nonexistent/old_I064.TXT" in backups[0].read_text(encoding="utf-8")
 
     def test_generated_yaml_keys_sorted(self, tmp_path, mocker):
         """Generated YAML field order is stable and alphabetical."""
@@ -651,7 +699,7 @@ class TestGetExistedCfgs:
         run_dir = tmp_path / "cfg_proc" / "run"
         run_dir.mkdir(parents=True)
         (run_dir / "@i_01.yaml").write_text("input:\n  path: test.txt\n")
-        (run_dir / "@i_01 - backup260908_150251.yaml").write_text("input:\n  path: test.txt\n")
+        (run_dir / "@i_01 - backup260908_1502.yaml").write_text("input:\n  path: test.txt\n")
 
         cfgs = get_existed_cfgs(run_dir)
         stems = [s for ss in cfgs.values() for s in ss]
@@ -708,3 +756,23 @@ class TestGetExistedCfgs:
 
         cfgs = get_existed_cfgs(run_dir)
         assert expected_pcid in cfgs, f"Expected pcid {expected_pcid} from {fname}, got {list(cfgs)}"
+
+
+def test_persist_fs_only_when_unset(tmp_path) -> None:
+    """Determined fs is written once; an existing input.fs is never overwritten."""
+    from tcm.processing import _persist_fs_to_yaml
+
+    yaml_path = tmp_path / "run.yaml"
+    yaml_path.write_text("input:\n  path: probe.txt\n", encoding="utf-8")
+
+    assert _persist_fs_to_yaml({"_yaml_path": str(yaml_path), "input": {}}, 5.0)
+    assert yaml.safe_load(yaml_path.read_text(encoding="utf-8"))["input"]["fs"] == 5.0
+
+    assert not _persist_fs_to_yaml({"_yaml_path": str(yaml_path), "input": {"fs": 5.0}}, 5.01)
+    assert yaml.safe_load(yaml_path.read_text(encoding="utf-8"))["input"]["fs"] == 5.0
+
+
+def test_persist_fs_no_yaml_target() -> None:
+    from tcm.processing import _persist_fs_to_yaml
+
+    assert not _persist_fs_to_yaml({"input": {}}, 5.0)

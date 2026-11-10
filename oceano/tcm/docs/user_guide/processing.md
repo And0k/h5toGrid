@@ -51,11 +51,20 @@ Inside `physical.process()`:
 
 1. **Filter local** — NaN-out above `filter.min`/`max` (rows kept), unlike
    `input.min`/`max` which DROP rows at load.
-2. **Calibration** — apply `Ag`/`Cg`/`Ah`/`Ch`; velocity from inclination (`kVabs`);
+2. **Velocity** — apply `Ag`/`Cg`/`Ah`/`Ch`; velocity from inclination (`kVabs`);
    polar → Cartesian. Order: `Rz` → `fG(Ag,Cg)` → `fInclination` →
    `v_abs_from_incl(kVabs)` → `azimuth_shift_deg` → `polar2dekart`.
-3. **Pressure** — 2-D polynomial (`P_t`) + burst filtering.
+3. **Pressure** — 2-D polynomial (`P_t`) + burst filtering (the nulled-point
+   count is logged).
 4. **Binning** — `resample(time=dt_bin).mean()` with a valid-sample NaN threshold.
+   Bins at/below `input.dt_min_binning_proc` are binned on raw data and advance
+   the **Binning raw** row; larger bins are binned after velocity/pressure and
+   are charged to the **Pressure** pass.  `Velocity`/`Pressure` count every
+   output dataset, including noAvg.
+
+The GUI stage tree nests these operations under the per-probe logical stages
+`load → coefs → proc → write`; the full stage/substage table and progress
+contract are in [CLI Internals §Stage context](../project_developer_guide/CLI.md#stage-context-stage_ctxpy).
 
 ### Fast paths
 
@@ -150,7 +159,7 @@ outside, no reprocess), `"export"` (TSV only). Decision matrix:
   (`Combine skipped — out.db_path not configured` / `… no positive out.dt_bins (noAvg is per-probe only)` /
   `… avg file … not found`), start with the target file (`Combine N probes → …proc.nc`),
   and completion with counts (`Combine complete: N bin group(s) merged, M combined TSV → …proc.nc`);
-  a combine failure is logged (`Combine failed`) but never hides the `Done —` summary.
+  a combine failure is logged (`Combine failed`) but never hides the `[# Done]` terminal boundary.
 - In the GUI, the sheet rows `out.db_path` / `out.avg_db_path` / `out.dt_bins`
   tint with the warning color while their values disable combined output (e.g.
   a full-mode sheet with positive bins but disabled paths) and the reason is

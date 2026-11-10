@@ -23,10 +23,10 @@ except ImportError:
 from utils import log_init
 
 import tcm.calibration.orientation
+from tcm import stage_ctx as _stage_ctx
 from tcm._xr import calc as calc_xr
 from tcm._xr.filters import filter_local
 from tcm.incl_calc import calc
-from tcm import stage_ctx as _stage_ctx
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -240,6 +240,11 @@ def _null_first2_per_period(
             # Null the first 2 of this group
             time_vals = ds["time"].values[start:stop]
             mask = mask.where(~ds["time"].isin(time_vals), other=False)
+    n_nulled = int((~mask).sum())
+    if n_nulled:
+        lf.info("Burst nulling: {} point(s) nulled at the start of each {} period", n_nulled, period)
+    else:
+        lf.debug("Burst nulling: no points nulled for {} period", period)
     ds[var] = ds[var].where(mask)
     return ds
 
@@ -297,7 +302,7 @@ def process(
         }
 
     # 2. Filter
-    _stage_ctx.set_sublevel("filter_local")
+    _stage_ctx.set_sublevel("filter_local", "process-stage NaN filtering")
     ds = filter_local(ds_raw, cfg_filter, ignore_absent={"h_minus_1", "g_minus_1"})
     bad_p_period = cfg_filter.get("bad_p_at_bursts_starts_period", "") if cfg_filter else ""
 
@@ -310,11 +315,12 @@ def process(
     if need_d_out:
         dt_bins_remaining = dt_bins_remaining[1:]
 
-    # 3. Compute velocity on raw (or binned-raw for small bins)
-    velocity_computed = False
-    n_raw = ds.sizes.get("time", 0)
+    # 3. Compute velocity/pressure per output dataset; only raw bins are counted
+    # on ``binning_raw`` (processed-data binning is charged to the pressure pass).
+    velocity_computed = pressure_computed = False
+    n_rows = ds.sizes.get("time", 0)
     # Suppress tqdm for small data — avoids visual blink when each bin < ~1s
-    show_progress = n_raw >= 100_000
+    show_progress = n_rows >= 100_000
     _bar_cls = get_tqdm_class() or tqdm  # GuiTqdm when GUI active, else terminal tqdm
     pbar = _bar_cls(
         dt_bins_remaining,
@@ -323,15 +329,35 @@ def process(
         leave=False,
         disable=not show_progress,
     )
-    _stage_ctx.set_sublevel("binning", "%d bins", len(dt_bins))
-    for i_bin, dt_bin in enumerate(pbar, start=1):
-        _stage_ctx.set_substep(i_bin, len(dt_bins))
+    n_out = len(dt_bins)
+    n_raw = sum(1 for b in dt_bins if timedelta(0) < b <= dt_min_binning_proc)
+    dt_min_s = int(dt_min_binning_proc.total_seconds())
+    raw_i = vel_i = press_i = 0
+    if need_d_out:
+        # noAvg is assembled after the loop but is output pass 1; reserve its
+        # velocity/pressure passes so the live counters stay monotonic.
+        vel_i, press_i = 1, 1
+    if n_raw:
+        _stage_ctx.set_sublevel("binning_raw", "%d raw bin(s) ≤ %d s", n_raw, dt_min_s)
+    for dt_bin in pbar:
         bin_label = f"{int(dt_bin.total_seconds())}s"
         bin_before_physical = dt_bin <= dt_min_binning_proc
         t0 = _time.monotonic()
+        # Every output dataset advances the velocity/pressure pass counters; a
+        # skipped bin still consumes its pass so the tree never reports a gap.
+        vel_i, press_i = vel_i + 1, press_i + 1
 
         if bin_before_physical:
+            raw_i += 1
             pbar.set_postfix_str(f"raw {bin_label}-binning ")
+            _stage_ctx.set_sublevel(
+                "binning_raw",
+                "raw %s ≤ %d s",
+                bin_label,
+                dt_min_s,
+                chunk=raw_i,
+                chunk_total=n_raw,
+            )
             ds_binned = calc_xr.binning(ds, dt_bin, progress=show_progress)
             if ds_binned is None:
                 lf.error("No {} data after {}-binning of raw => Skipping", pcid, dt_bin)
@@ -339,41 +365,62 @@ def process(
                 pbar.set_postfix_str(f"{bin_label}: no data after binning")
                 continue
             pbar.set_postfix_str(f"velocity {bin_label} ({ds_binned.sizes.get('time', 0):} rows)")
-            _stage_ctx.set_sublevel("calc_velocity")
+            _stage_ctx.set_sublevel("velocity", "velocity %s", bin_label, chunk=vel_i, chunk_total=n_out)
             d_avg = calc_velocity(ds_binned, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
-            _stage_ctx.set_sublevel("calc_pressure")
-            d_avg = calc_pressure(d_avg, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
-            d_avgs.append(d_avg)
         else:
-            # Compute velocity once on raw (or first time we need it)
+            # Compute velocity once on raw, then reuse it for every large bin.
             if not velocity_computed:
-                n_raw = ds.sizes.get("time", 0)
-                pbar.set_postfix_str(f"velocity raw ({n_raw:} rows)")
-                lf.debug("Computing velocity on raw data ({} rows)", n_raw)
-                _stage_ctx.set_sublevel("calc_velocity")
+                pbar.set_postfix_str(f"velocity raw ({n_rows:} rows)")
+                lf.debug("Computing velocity on raw data ({} rows)", n_rows)
+                _stage_ctx.set_sublevel("velocity", "velocity %s", bin_label, chunk=vel_i, chunk_total=n_out)
                 d = calc_velocity(ds, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
-                _stage_ctx.set_sublevel("calc_pressure")
-                d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
                 velocity_computed = True
+            else:
+                _stage_ctx.set_sublevel("velocity", "velocity %s", bin_label, chunk=vel_i, chunk_total=n_out)
+            d_avg = d
 
+        _stage_ctx.set_sublevel("pressure", "pressure %s", bin_label, chunk=press_i, chunk_total=n_out)
+        if bin_before_physical:
+            d_avg = calc_pressure(d_avg, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+        else:
+            # Pressure is computed once on raw; the processed-data binning pass
+            # is charged to this output bin's pressure counter.
+            if not pressure_computed:
+                d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+                pressure_computed = True
             pbar.set_postfix_str(f"{bin_label}-binning")
             if (d_avg := calc_xr.binning(d, dt_bin, progress=show_progress)) is None:
                 lf.error("No {} data after {}-binning of processed => Skipping", pcid, dt_bin)
-            d_avgs.append(d_avg)
 
+        d_avgs.append(d_avg)
         dt_s = _time.monotonic() - t0
         pbar.set_postfix_str(f"{bin_label} done ({dt_s:.1f}s)")
+
+    if raw_i < n_raw:
+        _stage_ctx.set_sublevel("binning_raw")
+        lf.error("Raw binning incomplete for {}: {} of {} bin(s)", pcid, raw_i, n_raw)
+    if vel_i < n_out:
+        _stage_ctx.set_sublevel("velocity")
+        lf.error("Velocity passes incomplete for {}: {} of {}", pcid, vel_i, n_out)
+    if press_i < n_out:
+        _stage_ctx.set_sublevel("pressure")
+        lf.error("Pressure passes incomplete for {}: {} of {}", pcid, press_i, n_out)
 
     # 4. Assemble: noAvg (if requested) + binned results
     result: list[xr.Dataset | None] = []
     if need_d_out:
+        _stage_ctx.set_sublevel("velocity", "velocity noAvg", chunk=vel_i, chunk_total=n_out)
         if d is None and not velocity_computed:
             t0 = _time.monotonic()
-            n_raw = ds.sizes.get("time", 0)
-            lf.debug("Computing velocity for noAvg ({} rows)", n_raw)
+            n_rows = ds.sizes.get("time", 0)
+            lf.debug("Computing velocity for noAvg ({} rows)", n_rows)
             d = calc_velocity(ds, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
-            d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+            velocity_computed = True
             lf.debug("noAvg velocity done ({:.1f}s)", _time.monotonic() - t0)
+        _stage_ctx.set_sublevel("pressure", "pressure noAvg", chunk=press_i, chunk_total=n_out)
+        if not pressure_computed:
+            d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+            pressure_computed = True
         result.append(d)
     result.extend(d_avgs)
     pbar.close()

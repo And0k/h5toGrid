@@ -15,6 +15,11 @@ default_page.stem: "Default values"
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Search path"
+path_state.scan: "scan"
+path_state.probe: "Probe {id}"
+path_state.done: "done: {summary}"
+path_state.done_empty: "done"
+
 # path_field=path_lbl status = doc-driven general (`config_reference.md` `path_field`) + STR suffix.
 path_field.tooltip: "Edit by Enter or double-clicking or select using the browse button"
 path_field.placeholder: "D:/data/_raw/*i*.txt"
@@ -45,18 +50,35 @@ run.resume: "Resume processing"
 prog_status.status: "Current processing stage and progress"
 # keep chrome status strings single-paragraph as _fit_status_font() caps the label to one row
 log.status: "Processing log — color-coded by severity ({#debug}debug{/}/{#info}info{/}/{#warning}warning{/}/{#error}error{/})"
+log.debug.toggle: "Debug"
+log.menu.show_debug: "Show debug messages"
+log.menu.hide_debug: "Hide debug messages"
+log.menu.select_all: "Select All"
+log.menu.copy: "Copy"
+log.menu.cut: "Cut"
+log.menu.paste: "Paste"
+log.menu.undo: "Undo"
+log.menu.redo: "Redo"
 prog_stage.status: "Current stage progress within the active configuration"
 tab.status: "Configuration {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Hold `Shift` to select files instead of directory"
 browse_btn.status_files: "Browse files"
-full_mode.ctrl_hint: "{#warning}Ctrl — confirming engages full editing mode (one-way){/}"
-empty_area.synced: >-
+full_mode.ctrl_hint: "{#warning}`Ctrl` — confirming engages full editing mode (one-way){/}"
+empty_area.synced: |-
   Edit the table (changes will be saved on Run).
-  {#sheet_default}■ default{/} · {#sheet_placeholder}■ placeholder{/} · {#sheet_changed}■ changed{/} · {#sheet_invalid}■ invalid{/} · {#sheet_warning}■ warning{/}
-empty_area.unsaved: "Read-only — please specify the path above first (simplified mode is enabled, requiring sequential filling)"
-empty_area.unsaved_full: >-
-  Edit or provide a data search path above to reload.
-  {#sheet_default}■ default{/} · {#sheet_placeholder}■ placeholder{/} · {#sheet_changed}■ changed{/} · {#sheet_invalid}■ invalid{/} · {#sheet_warning}■ warning{/}
+  
+  {#sheet_default}default{/}/{#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/{#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
+empty_area.unsaved: |-
+  **Table of parameters and metadata empty**. Values: {#sheet_default}default{/}/
+  {#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/{#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
+  
+  Please enter the path to the data above to begin: mode requiring sequential filling is on
+  (switching to advanced — hold down `Ctrl` while opening the file browser)
+empty_area.unsaved_full: |-
+  Edit or provide a data search path above to reload parameters.
+  
+  Values: {#sheet_default}default{/}/{#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/
+  {#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
 rail.status: "Configuration rail — click a tab to switch; vertical fill = processing progress (top→down)"
 help_btn.tooltip: "Help / About"
 help_btn.status: "Open About dialog with version info and documentation"
@@ -124,9 +146,6 @@ status.ready: "Loaded"
 status.loading: "Loading\u2026"
 status.starting: "Starting\u2026"
 
-# ── Completion template (format: pct, ok, n) ──────────────────────────────
-overall_lbl.done_detail: " - Done {pct}% ({ok}/{n} OK)"
-
 # ── Error prefixes (log queue) ────────────────────────────────────────────
 error.scan: "Scan: {p}"
 error.run: "Run: {p}"
@@ -162,9 +181,24 @@ scan_stage.done: "Data processing configurations, deployment metadata"
 stage_tree.heading.stage: "Stage"
 stage_tree.heading.status: "Status"
 stage_tree.status: "Stage journal: {pcid}"
-stage_tree.tooltip: "Processing stages for this probe. Click a stage or sublevel to show its log segment."
+stage_tree.tooltip: "Hover the progress rail over the log or the Run/Pause button to open the stage tree. Click a stage or sublevel to scroll to its start; click again to cycle its warnings and errors."
 stage_tree.stage_hover: "Processing stage: {name}"
 stage_tree.sub_hover: "Sublevel within this stage: {name}"
+stage_tree.count_hover.binning_raw: "Raw-data binning: {n}/{total} bins with dt ≤ {dt_min}. Processed-data binning is counted under Velocity/Pressure."
+stage_tree.count_hover.velocity: "Velocity pass: {n}/{total} output bins (noAvg and both binning paths)."
+stage_tree.count_hover.pressure: "Pressure pass: {n}/{total} output bins; processed-data binning is charged to this pass."
+stage_tree.count_hover.nc: "NetCDF write: {n}/{total} bins."
+stage_tree.count_hover.tsv: "Text (TSV) write: {n}/{total} bins."
+stage_tree.disabled_hover: "Historical stage not produced by the current configuration — click to open its log."
+stage_tree.disabled_hover.nc: "Binary (NC) output is off in the current configuration — historical stage only; click to open its log."
+stage_tree.disabled_hover.tsv: "Text (TSV) output is off in the current configuration — historical stage only; click to open its log."
+stage_tree.disabled_hover.combine: "Probe combine is off in the current configuration — historical stage only; click to open its log."
+stage_tree.disabled_hover.write: "This write stage is no longer produced — historical stage only; click to open its log."
+stage_tree.disabled_hover.stage: "Stage not produced by the current configuration — historical only; click to open its log."
+stage_tree.log_header: "Run #{latest} \u00b7 {file} \u00b7 {part}"
+stage_tree.log_footer: "End of loaded log"
+stage_tree.log_part_probe: "Probe {pcid}"
+stage_tree.log_part_combine: "Combine (all probes)"
 stage_tree.pending: "\u2014"
 stage_tree.done: "\u2714"
 stage_tree.running: "\u2026"
@@ -202,3 +236,5 @@ prog_status.tooltip: "Current processing stage"
 rail_ctx.remove: "Remove"
 rail_ctx.disable: "Disable"
 rail_ctx.enable: "Enable"
+
+

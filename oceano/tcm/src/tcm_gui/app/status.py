@@ -4,30 +4,52 @@ Chrome/status engine: chrome help registration + hover, status label with deboun
 """
 
 from __future__ import annotations
-from utils import log_init
+
+import re
 import tkinter as tk
+from contextlib import suppress
+
+from utils import log_init
+
+from tcm.states import HIER, THIN
+
+from .. import theme as _th
 from .._browse_button import _is_ctrl_pressed, _is_shift_pressed
 from .._help import doc_path, help_for_path, help_general_for_path
 from .._i18n import (
     STRINGS as _S,
+)  # Chrome with auto-detection of OS locale if LANG=auto
+from .._i18n import (
     fmt_status,
     resolve_lang,
-)  # Chrome with auto-detection of OS locale if LANG=auto
+)
 from ..browser.browser import link_display
-from ..sheet import ConfigSheet
 from ..const import (
     get_widget_meta,
     set_widget_meta,
     widget_meta,
 )
+from ..sheet import ConfigSheet
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+# One hierarchy item (`1. Load/4`) or chunk counter (`Chunk 2/10`).
+_ITEM_RE = re.compile(r"^(\d+)/(\d+)\.\u2009(.+)$")
+_CHUNK_RE = re.compile(r"^Chunk (\d+)/(\d+)$")
 
 
 def _tip_body(path: str, **kwargs: str) -> str:
     """Return help body text or empty string when the entry / body is absent."""
     e = help_for_path(path, **kwargs)
     return e.body if e and isinstance(e.body, str) and e.body else ""
+
+
+def _justify(app, side: str) -> None:
+    """Align the state line; fall back to Label-style anchor on partial test hosts."""
+    if (setter := getattr(app, "_set_overall_justify", None)) is not None:
+        setter(side)
+    else:
+        app._overall_lbl.configure(anchor={"left": "w", "center": "center"}.get(side, side))
 
 
 # Chrome role → help source: ``path_lbl`` shares the PathField help — one source
@@ -37,6 +59,107 @@ _CHROME_ALIAS: dict[str, str] = {"path_lbl": "path_field"}
 
 class AppStatusMixin:
     """Chrome/status engine: chrome help registration + hover, status label with debounce, error floater, dwell tooltip, link hover, ``_any_hovering`` aggregation."""
+
+    def _set_overall_text(self, text: str, *, justify: str | None = None) -> None:
+        """Render the one formatted state line into the read-only ``tk.Text``.
+
+        Tags: blue index/denominator (denominator subscript), red ``›``,
+        default name colour.  Unknown/plain text (scan captions) is inserted
+        verbatim so i18n messages still work.
+        """
+        w = self._overall_lbl
+        # Hierarchy lines (live stages / chunk) read best flushed left; plain
+        # scan/idle captions stay centered.  Explicit callers can still override.
+        justify = justify or ("left" if HIER in text else "center")
+        current = getattr(self, "_overall_justify", "center")
+        if justify != current:
+            self._overall_justify = justify
+            w.tag_configure("base", justify=justify)
+        if text == getattr(self, "_overall_last", None):
+            return
+        self._overall_last = text
+        w.config(state="normal")
+        w.delete("1.0", "end")
+        if not getattr(self, "_overall_tags_ready", False):
+            w.tag_configure("base", justify=justify)
+            w.tag_configure("idx", foreground=_th.NODE_DEFAULT_VALS_FG)
+            denom_style = {"foreground": _th.NODE_DEFAULT_VALS_FG, "offset": -2}
+            if denom_font := getattr(self, "_denom_font", None):
+                denom_style["font"] = denom_font
+            w.tag_configure("denom", **denom_style)
+            w.tag_configure("sep", foreground=_th.TAG_COLORS["error"])
+            w.tag_configure("name", foreground=_th.FG_DEFAULT)
+            self._overall_tags_ready = True
+        for i, part in enumerate((text or "").split(HIER)):
+            if i:
+                w.insert("end", HIER, ("base", "sep"))
+            if m := _CHUNK_RE.fullmatch(part):
+                w.insert("end", "Chunk ", ("base", "name"))
+                w.insert("end", m[1], ("base", "idx"))
+                w.insert("end", f"/{m[2]}", ("base", "denom"))
+            elif m := _ITEM_RE.fullmatch(part):
+                w.insert("end", m[1], ("base", "idx"))
+                w.insert("end", f"/{m[2]}", ("base", "denom"))
+                w.insert("end", f".{THIN}", ("base", "idx"))
+                w.insert("end", m[3], ("base", "name"))
+            elif part:
+                w.insert("end", part, ("base", "name"))
+        w.config(state="disabled")
+
+    def _set_overall_justify(self, justify: str) -> None:
+        """Switch idle centering ↔ run left alignment of the state line."""
+        self._set_overall_text(getattr(self, "_overall_last", "") or "", justify=justify)
+
+    def _set_path_lbl_progress(
+        self, pct: int, state: str, *, width: int | None = None, fit: bool = False
+    ) -> None:
+        """Put ``{pct}% {state}`` in the search-path caption (bold).
+
+        *state* is already localized and carries **no** index; the final
+        statistics may request a wider label.  Text after ``%`` is never
+        capitalized by this helper.
+        """
+        if (lbl := getattr(self, "_path_lbl", None)) is None:
+            return
+        text = f"{pct}% {state}".strip()
+        busy_w = getattr(self, "_path_lbl_busy_width", getattr(self, "_path_lbl_idle_width", 1))
+        if fit:
+            width = 0  # natural width: exactly the final statistics
+        elif width is None:
+            width = busy_w
+        kw = {"text": text, "width": width}
+        if (font := getattr(self, "_path_lbl_bold", None)) is not None:
+            kw["font"] = font
+        lbl.config(**kw)
+
+    def _refresh_path_busy_width(self) -> None:
+        """Reserve the widest run/scan caption before processing starts."""
+        from tcm import format as _fmt
+
+        ids = []
+        for stem in getattr(self, "_pages", {}):
+            try:
+                ids.append(_fmt.to_pcid_from_name(_fmt.stem_to_pcid(stem)))
+            except Exception:
+                ids.append(str(stem))
+        probe = fmt_status(_S.get("path_state.probe", "Probe {id}"), id="x" * max(map(len, ids), default=0))
+        self._path_lbl_busy_width = 1 + max(
+            len(getattr(self, "_path_lbl_default", "")),
+            len(f"100% {_S.get('path_state.scan', 'scan')}"),
+            len(f"100% {probe}") if ids else 0,
+        )
+
+    def _restore_path_lbl(self) -> None:
+        """Return the caption to its idle ``Search path`` text (normal weight)."""
+        if (lbl := getattr(self, "_path_lbl", None)) is not None:
+            kw = {"text": getattr(self, "_path_lbl_default", "")}
+            if (font := getattr(self, "_path_lbl_font", None)) is not None:
+                kw["font"] = font
+            kw["width"] = 0  # natural width: exactly the idle text
+            lbl.config(**kw)
+            if (dd := getattr(self, "_anchor_dropdown", None)) is not None:
+                with suppress(Exception):
+                    dd.refresh()  # restore the selected/total ordinal after a run
 
     @property
     def _any_hovering(self) -> bool:
@@ -304,7 +427,7 @@ class AppStatusMixin:
             )
         ):
             self._stage_hovering = True
-            self._hide_stage_progress()
+            self._hide_stage_progress(center=False)
 
     @property
     def _stage_shown(self) -> bool:
@@ -320,13 +443,14 @@ class AppStatusMixin:
         self._stage_hovering = False
         self._prog_stage.grid(row=0, column=1, padx=(8, 4))
         self._prog_stage_text.grid(row=0, column=2, sticky="w")
-        self._overall_lbl.configure(anchor="w")
+        _justify(self, "left")
 
-    def _hide_stage_progress(self) -> None:
-        """Collapse the row — overall caption alone, centered across it."""
+    def _hide_stage_progress(self, *, center: bool = True) -> None:
+        """Collapse the row; center only a plain caption, never a live hierarchy."""
         self._prog_stage.grid_remove()
         self._prog_stage_text.grid_remove()
-        self._overall_lbl.configure(anchor="center")
+        if center and HIER not in (getattr(self, "_overall_last", "") or ""):
+            _justify(self, "center")
 
     def _pointer_in_dwell_hierarchy(self) -> bool:
         """True when the pointer is within the dwelling widget's hierarchy.
@@ -421,7 +545,9 @@ class AppStatusMixin:
         short = f"{type(exc).__name__}: {exc}"
         return fmt_status(_S.get("stage.error", 'Error "{msg}".'), msg=short)
 
-    def _set_status(self, text: str, anchor: str | None = None, *, raw: bool = False) -> None:
+    def _set_status(
+        self, text: str, anchor: str | None = None, *, raw: bool = False, link_url: str | None = None
+    ) -> None:
         """Debounced status switch/close — applied by :meth:`_apply_status` after
         :attr:`_STATUS_SETTLE_MS`.
 
@@ -430,11 +556,13 @@ class AppStatusMixin:
         ``_show_tip`` / ``_show_dwell_tip`` write to ``_status_lbl`` directly and
         cancel the pending job, bypassing this debounce.  *anchor* is the F1 anchor
         for the text — applied together at display time so it always matches.
+        *link_url* renders the literal *text* as a single link span to that URL
+        (a hovered log target: display text equals the target, clickable).
         """
         self._cancel_status_job()
         self._status_job = self.root.after(
             self._STATUS_SETTLE_MS,
-            lambda t=text, a=anchor, r=raw: self._apply_status(t, anchor=a, raw=r),
+            lambda t=text, a=anchor, r=raw, u=link_url: self._apply_status(t, anchor=a, raw=r, link_url=u),
         )
 
     def _cancel_status_job(self) -> None:
@@ -443,7 +571,9 @@ class AppStatusMixin:
             self.root.after_cancel(self._status_job)
             self._status_job = None
 
-    def _apply_status(self, text: str, anchor: str | None = None, *, raw: bool = False) -> None:
+    def _apply_status(
+        self, text: str, anchor: str | None = None, *, raw: bool = False, link_url: str | None = None
+    ) -> None:
         """Fire after :attr:`_STATUS_SETTLE_MS` — error tooltip and a reader on
         the status label win.  While a dwell tooltip owns the label, ANY switch
         (row move on the sheet, leave) first waits out the linger window
@@ -461,11 +591,13 @@ class AppStatusMixin:
             self._cancel_status_job()
             self._status_job = self.root.after(
                 self._DWELL_HIDE_MS,
-                lambda t=text, a=anchor, r=raw: self._apply_status(t, anchor=a, raw=r),
+                lambda t=text, a=anchor, r=raw, u=link_url: self._apply_status(
+                    t, anchor=a, raw=r, link_url=u
+                ),
             )
             return
         self._status_last_text = text
-        self._status_lbl.set_text(text, raw=raw, base=doc_path(resolve_lang()))
+        self._status_lbl.set_text(text, raw=raw, base=doc_path(resolve_lang()), link=link_url)
         self._status_lbl_f1_anchor = anchor
 
     def _on_status_enter(self, _event: tk.Event | None = None) -> None:
@@ -473,13 +605,26 @@ class AppStatusMixin:
         self._status_hovering = True
         self._cancel_dwell_hide_job()
 
-    def _show_link_hover(self, url: str) -> None:
+    def _show_link_hover(self, url: str) -> bool:
         """Link hover row — the full target below the status text ('' removes it).
 
-        Files render shrunk to the file name in both widgets, so the hover row
-        is what reveals the full path.
+        Status-label links render shrunk to the file name, so the hover row
+        reveals the full path — itself a link to the target (display text
+        equals the target).  When the hovered link already displays the target
+        in full (e.g. the status text a log hover just revealed), no row is
+        added: it would duplicate the same link on the next line.  Returns
+        True when a row was shown.
         """
-        self._status_lbl.set_hover_line(link_display(url) if url else "")
+        if not url:
+            self._status_lbl.set_hover_line("")
+            return False
+        display = link_display(url)
+        shown = fn(url) if (fn := getattr(self._status_lbl, "link_text_for_url", None)) else None
+        if shown == display:
+            self._status_lbl.set_hover_line("")  # link already displays the full target
+            return False
+        self._status_lbl.set_hover_line(display, url=url)
+        return True
 
     def _on_status_leave(self, _event: tk.Event | None = None) -> None:
         """Pointer left the status text — restart the linger countdown."""

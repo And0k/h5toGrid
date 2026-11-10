@@ -15,7 +15,7 @@ from tcm._xr import io as xr_io
 from tcm._xr.calc import binning
 from tcm._xr.coefs import save_coefs_to_nc
 from tcm._xr.dataset import merge_probes, open_csv, open_nc
-from tcm._xr.physical import add_vabs_vdir, process
+from tcm._xr.physical import _null_first2_per_period, add_vabs_vdir, process
 from tcm.processing import process_inmemory
 
 _VELOCITY_COLS = ("v", "u", "inclination")  # Vabs/Vdir intentionally excluded from NC/in-memory
@@ -337,3 +337,20 @@ class TestProcessInmemory:
                     atol=1e-10,
                     err_msg=f"Roundtrip mismatch for '{var}'",
                 )
+
+
+class TestPressureBurstNulling:
+    """Burst nulling must report how many pressure points it removed."""
+
+    def test_nulling_logs_count_and_period(self, caplog):
+        time = pd.date_range("2024-01-01", periods=6, freq="s")
+        ds = xr.Dataset({"Pressure": ("time", np.arange(6.0))}, coords={"time": time})
+
+        with caplog.at_level("INFO", logger="tcm._xr.physical"):
+            out = _null_first2_per_period(ds, "Pressure", "2s")
+
+        assert out["Pressure"].isnull().sum() == 6, "all first-2 points of each 2 s group must be nulled"
+        assert "Burst nulling: 6 point(s) nulled" in caplog.text, (
+            f"burst nulling count missing from log - {caplog.text!r}"
+        )
+        assert "2s" in caplog.text, f"burst nulling period missing from log - {caplog.text!r}"

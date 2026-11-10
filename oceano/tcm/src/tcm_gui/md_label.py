@@ -15,7 +15,7 @@ import os
 import re
 import tkinter as tk
 import tkinter.font as tkfont
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from itertools import accumulate, chain, zip_longest
 from pathlib import Path
 from typing import TypeAlias
@@ -188,7 +188,7 @@ class MarkdownLabel(tk.Text):
         self._base: Path | None = None  # source-doc dir for relative links
         self._links: list[tuple[str, str, str]] = []  # (start, end, url) spans
         self._hover_line = ""  # link-hover row appended below the rendered text
-        self._autolink = True  # bare paths linkify (False for raw/plain display)
+        self._hover_line_url = ""  # its target ("" = plain row, no link)
 
         self._fonts = self._build_fonts(font)
         self._configure_tags()
@@ -213,24 +213,37 @@ class MarkdownLabel(tk.Text):
 
     # ── public API ───────────────────────────────────────────────────────
 
-    def set_text(self, text: str, /, *, raw: bool = False, base: str | os.PathLike | None = None) -> bool:
+    def set_text(
+        self,
+        text: str,
+        /,
+        *,
+        raw: bool = False,
+        base: str | os.PathLike | None = None,
+        link: str | None = None,
+    ) -> bool:
         """Render *text* as Markdown (default) or as a literal single span (``raw=True``).
 
         ``raw`` bypasses :func:`parse_markdown` — for strings that interpolate
         untrusted content (e.g. filesystem paths in ``STR["tab.status"]``),
         preventing ``_``/``*``/``\\``/`` ` `` in the substitution from being
-        reinterpreted as inline markup.  No-op if parsed blocks are unchanged.
+        reinterpreted as inline markup.  Bare paths still auto-link in raw
+        text (no Markdown reparse), so every status surface showing a path is
+        clickable.  No-op if parsed blocks are unchanged.
 
         ``base`` is the source document directory for relative link targets
         (e.g. ``docs/reference/`` when *text* came from ``config_reference.md``);
-        ``raw=True`` text contains no links, so *base* is ignored.
+        ``raw=True`` text contains no explicit links, so *base* is irrelevant.
+
+        ``link`` renders the literal *text* as a single link span to that URL
+        (e.g. a hovered log target: display text equals the target, clickable,
+        no Markdown parsing and no auto-link re-split of the display).
         """
         self._base = Path(base) if base else None
-        # raw = literal display: no Markdown parse AND no auto-linking — a path
-        # shown because of a hover must not re-link into a hyperlink.
-        self._autolink = not raw
         if not text:
             blocks: tuple[Block, ...] = ()
+        elif link is not None:
+            blocks = (Paragraph(((text, frozenset({link})),)),)
         elif raw:
             blocks = (Paragraph(((text, frozenset()),)),)
         else:
@@ -239,6 +252,7 @@ class MarkdownLabel(tk.Text):
             return False
         self._current = blocks
         self._hover_line = ""  # new status text — drop any stale link-hover row
+        self._hover_line_url = ""
         self._render(blocks)
         return True
 
@@ -254,17 +268,28 @@ class MarkdownLabel(tk.Text):
         self._render(self._current)
         return True
 
-    def set_hover_line(self, text: str) -> None:
+    def set_hover_line(self, text: str, url: str | None = None) -> None:
         """Set/remove (``''``) the link-hover row appended below the rendered text.
 
         Render-level state: the row survives same-content re-renders (font
         rescale) and is cleared whenever :meth:`set_text` renders new content.
         Forces a re-render — the row must appear even when the status text is
         empty or equal to ``self._current`` (no-op guard would skip it).
+
+        A non-empty row is itself a link: *url* is its target, defaulting to
+        the ``file:`` URI of *text* when it is an absolute path — display text
+        equals the target, so hovering a shrunk file link reveals its full path
+        as a clickable row.  The text inserts literally (no Markdown parsing).
         """
-        if text == self._hover_line:
+        if url is None and text:
+            try:
+                url = _allowed_paths.to_uri(text) if Path(text).is_absolute() else None
+            except Exception:
+                url = None
+        if text == self._hover_line and (url or "") == self._hover_line_url:
             return
         self._hover_line = text
+        self._hover_line_url = url or ""
         self._render(self._current or ())  # keep _current for _fit_width; empty → render past
         self._current = self._current  # keep set; _render already ran
 
@@ -337,11 +362,15 @@ class MarkdownLabel(tk.Text):
         if self.compare("end-1c", ">", "1.0") and self.get("end-2c", "end-1c") == "\n":
             self.delete("end-2c", "end-1c")
 
-        if self._hover_line:  # link-hover row — raw span: paths skip Markdown parsing
+        if self._hover_line:  # link-hover row — literal text, no Markdown parsing
             if self.compare("end-1c", ">", "1.0"):
                 self.insert("end", "\n")
-            # plain text — the revealed path must not re-link into a hyperlink
-            self.insert("end", self._hover_line, "normal")
+            if self._hover_line_url:  # the row is itself a link to the revealed target
+                self.insert("end", self._hover_line, ("normal", "link"))
+                end = self.index("insert")
+                self._links.append((f"{end}-{len(self._hover_line)}c", end, self._hover_line_url))
+            else:
+                self.insert("end", self._hover_line, "normal")
 
         self.configure(state="disabled", wrap=self._wrap)
         self.configure(cursor="")  # content swapped → stale hand2 from a link hover
@@ -447,9 +476,7 @@ class MarkdownLabel(tk.Text):
         Link-free spans are first expanded by :func:`_path_spans` — bare
         filesystem paths become clickable file-name links.
         """
-        root = self._allowed_dir() if self._autolink and self._allowed_dir else ""
-        spans_from = (_path_spans(t, tg, root) if self._autolink else ((t, tg),) for t, tg in inline)
-        for text, tags in chain.from_iterable(spans_from):
+        for text, tags in self._rendered_spans(inline):
             if not tags:
                 self.insert("end", text, base_tags)
                 continue
@@ -473,6 +500,10 @@ class MarkdownLabel(tk.Text):
                 self._links.append((f"{end}-{len(text)}c", end, link_url))
             else:
                 self.insert("end", text, tuple(applied))
+
+    def link_text_for_url(self, url: str) -> str | None:
+        """Displayed text of the first link span targeting *url* (``None`` if absent)."""
+        return next((self.get(start, end) for start, end, u in self._links if u == url), None)
 
     def link_url_at(self, index: str) -> str | None:
         """Target URL of the link span containing *index* (``None`` outside links).
@@ -500,9 +531,20 @@ class MarkdownLabel(tk.Text):
 
     # ── table metrics ────────────────────────────────────────────────────
 
+    def _rendered_spans(self, inline: Inline) -> Iterator[Span]:
+        """Spans exactly as :meth:`_insert_inline` renders them — paths shrunk.
+
+        Measurement must use this too, otherwise a status showing a shrunk file
+        name reserves width for the full path and leaves dead space after the text.
+        """
+        root = self._allowed_dir() if self._allowed_dir else ""
+        return chain.from_iterable(_path_spans(text, tags, root) for text, tags in inline)
+
     def _table_widths(self, table: Table) -> tuple[int, ...]:
         def width(cell: Inline) -> int:
-            return self._CELL_PAD + sum(self._span_font(tags, "plain").measure(text) for text, tags in cell)
+            return self._CELL_PAD + sum(
+                self._span_font(tags, "plain").measure(text) for text, tags in self._rendered_spans(cell)
+            )
 
         return tuple(
             max(map(width, column), default=0)
@@ -600,8 +642,8 @@ class MarkdownLabel(tk.Text):
 
         self._sizing_width = True
         try:
-            blocks = self._current
-            if not blocks:
+            blocks = self._current or ()
+            if not blocks and not self._hover_line:
                 self.place_configure(width=1)
                 return
             px_pad = int(self.cget("padx")) * 2
@@ -638,6 +680,8 @@ class MarkdownLabel(tk.Text):
                         mx = max(mx, self._inline_width(item, "plain") + px_pad + 12)  # "• " prefix
                 case Table() as table:
                     mx = max(mx, sum(self._table_widths(table)) + px_pad)
+        if self._hover_line:  # the link-hover row is rendered content too — never clipped
+            mx = max(mx, self._fonts["plain"].measure(self._hover_line) + px_pad)
         return mx
 
     def _span_font(self, tags: frozenset[str], fallback: str) -> tkfont.Font:
@@ -652,8 +696,10 @@ class MarkdownLabel(tk.Text):
         )
 
     def _inline_width(self, inline: Inline, fallback: str) -> int:
-        """Pixel width of one inline span sequence using per-span fonts."""
-        return sum(self._span_font(tags, fallback).measure(text) for text, tags in inline)
+        """Pixel width of one inline span sequence using rendered spans and per-span fonts."""
+        return sum(
+            self._span_font(tags, fallback).measure(text) for text, tags in self._rendered_spans(inline)
+        )
 
     def _fit_height(self) -> None:
         """Set height so all display lines (incl. tag spacing) are visible.

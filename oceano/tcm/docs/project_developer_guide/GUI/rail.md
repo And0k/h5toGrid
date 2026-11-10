@@ -1,5 +1,8 @@
 # Rail: vertical-tabs
 
+Companion pages: [GUI Widgets](widgets.md) · [GUI Architecture](architecture.md) —
+index: [GUI Internals](_index.md).
+
 ## `rail_sizing.py` — vertical-tab sizing policy
 
 Shared by `tcm_gui`'s Tk rail (`_tab_rail.py`) and `mult`'s Panel rail. A vertical rail of
@@ -12,3 +15,32 @@ so each toolkit passes its own `measure` (a font metric, or px-per-character).
   label back at the end
 - `fit_middle(text, measure, max_len)` — middle-ellipsis keeping head **and** tail (config
   stems share a date prefix, so head-only truncation hides the device and tail-only the date)
+
+## GUI TabRail Widget
+
+Vertical tab rail replacing the native ttk.Notebook tab row.  Two columns
+share one vertical extent per config:
+
+```
+[progress column (PROG_W)] [tab column (TAB_W)]
+  thin vertical fill          rotated label (angle=90, reads bottom→up)
+  grows top→down              selection accent on notebook-facing edge
+  color by state              dirty `*` in top-left corner (separate text;
+                              config-only → config bg, meta-only → meta bg,
+                              both → FG), ✔ on done
+```
+
+### Sizing policy
+
+Ideal height = rotated label length + padding.  Three modes:
+- **normal** — height by content;
+- **surplus** — capped proportional grow (`min(GROW_CAP, 35%)`), remainder empty below;
+- **shortage** — selected keeps ideal, inactive waterfill-compress to `MIN_H`;
+- **extreme shortage** (``H < n * MIN_H``) — even split, no floor; selected gets
+  a remainder pixel.  Every tab stays visible regardless of window size.
+
+### Interaction
+
+Tab column click → `_on_select(stem)` → `App._select_tab` → `frame.tkraise()`.
+Progress column is display-only (`e.x >= scaled(PROG_W)` check).  Hover
+highlights cell face; `_on_hover` callback updates status bar.

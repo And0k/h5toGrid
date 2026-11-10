@@ -11,11 +11,12 @@ live in :mod:`tcm_gui.const`.
 """
 
 import ctypes
-from utils import log_init
 import sys
 import tkinter as tk
 from contextlib import suppress
 from tkinter import ttk
+
+from utils import log_init
 
 from tcm_gui.const import COLOR_MODE, UI_SCALE
 
@@ -30,6 +31,7 @@ _TRANSPARENT: str = ""  # Tk ``background=""`` → inherit widget bg
 CELL_DEFAULT_VAL_FG: str = "#0055CC"  # cell value == config default
 NODE_DEFAULT_VALS_FG: str = "#0055CC"  # header text + node label when subtree at default
 LINK_FG: str = "#0066CC"  # markdown links (MarkdownLabel) + doc-tree leaves
+DONE_FG: str = "#2E7D32"  # completed stages — readable green on light bg
 LINK_SEL_FG: str = "#FFFFFF"  # link text during selection (light)
 CODE_FG: str = "#465E5A"  # inline code text (MarkdownLabel)
 CODE_BG: str = _TRANSPARENT  # inline code background — transparent, same as widget
@@ -45,6 +47,7 @@ ENTRY_BG_FALLBACK: str = "#FFFFFF"  # TEntry fieldbackground fallback
 CELL_NON_DATA_BG: str = "#E8E8E8"  # subtle gray for read-only cells
 META_TREE_BG: str = "#ECEBDD"  # metadata tree column tint — greenish-brown (light)
 CONFIG_TREE_BG: str = "#E8E7F0"  # non-metadata config tree column tint — cool lavender (light)
+STAGE_CURRENT_BG: str = "#D3E3FD"  # active stage row — tksheet header_selected_cells_bg (light)
 # Detected theme — set by :func:`apply_theme_defaults`, read by widget modules
 # to choose tksheet theme, configure ttk.Style, etc.
 THEME: str = "light"
@@ -65,6 +68,7 @@ _DARK: dict[str, str] = {
     "CELL_DEFAULT_VAL_FG": "#4DA6FF",  # | old: #808080
     "NODE_DEFAULT_VALS_FG": "#4DA6FF",
     "LINK_FG": "#66AAFF",
+    "DONE_FG": "#81C784",
     "LINK_SEL_FG": "#FFFFFF",
     "CODE_FG": "#6FB3B2",
     "CODE_BG": _TRANSPARENT,
@@ -77,6 +81,7 @@ _DARK: dict[str, str] = {
     "CELL_NON_DATA_BG": "#383838",
     "META_TREE_BG": "#3E3D31",
     "CONFIG_TREE_BG": "#373640",
+    "STAGE_CURRENT_BG": "#4B4B4B",
     "THEME": "dark",
     "debug": "#707070",
     "info": "#D4D4D4",
@@ -89,6 +94,7 @@ _LIGHT: dict[str, str] = {
     "CELL_DEFAULT_VAL_FG": "#0055CC",  # | old: #999999
     "NODE_DEFAULT_VALS_FG": "#0055CC",
     "LINK_FG": "#0066CC",
+    "DONE_FG": "#2E7D32",
     "LINK_SEL_FG": "#FFFFFF",
     "CODE_FG": "#465E5A",
     "CODE_BG": _TRANSPARENT,
@@ -101,6 +107,7 @@ _LIGHT: dict[str, str] = {
     "CELL_NON_DATA_BG": "#E8E8E8",
     "META_TREE_BG": "#ECEBDD",
     "CONFIG_TREE_BG": "#E8E7F0",
+    "STAGE_CURRENT_BG": "#D3E3FD",
     "THEME": "light",
     "debug": "#808080",
     "info": "#1a1a1a",

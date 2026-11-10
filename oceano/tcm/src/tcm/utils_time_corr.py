@@ -1,6 +1,6 @@
 """
 Time-correction pipeline for low-resolution sensor timestamps.
-Recovers monotone increased, grid alined time for 1s precisio input (N identical values per second at ~N Hz).
+Recovers monotone increased, grid alined time for 1s precision input (N identical values per second at ~N Hz).
 
 Anomalies, ordered by RMS impact on snap-to-grid:
   ① Out-of-range data (time_ranges)  elevates HWM → false backward detection  [DiagBit.OUT_OF_RANGE]
@@ -10,7 +10,7 @@ Anomalies, ordered by RMS impact on snap-to-grid:
 
 Pipeline (_correct_time):
   1. Subset to b_in_range  — out-of-range data never enters HWM or bilateral
-  2. _trim_overlong_runs   — prevents parking-scan drift for near-integer freq
+  2. _trim_overlong_runs   — fractional grids absorb surplus; exact-integer grids drop unplaceable samples
   3. _bilateral_check      — isolated spikes (O(n) per iteration)
   4. _hwm_check            — sustained backward sections (O(n))
   5. _find_hole_edges      — segment boundaries on clean subset
@@ -28,19 +28,53 @@ from __future__ import annotations
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import IntFlag
+from functools import partial
 from pathlib import Path
+import statistics
 from typing import Any, Final
 
 import numpy as np
 import pandas as pd
+import utils.log_init
 from numpy.typing import NDArray
 from utils import init
-import utils.log_init
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
 NS = 1_000_000_000  # 1 s in ns (int64)
 NS_F = np.float64(NS)
+
+# Per-chunk burst metadata collected during a probe load; processing.py drains after each probe.
+_BURST_VALUES: list[tuple[float, float]] = []
+
+# Per-chunk frequency estimates collected during a probe load; processing.py drains after each probe
+# and computes the global robust mean (median) written to YAML / metadata / log.
+_FREQ_VALUES: list[float] = []
+
+# Grid frequency actually used for each chunk (locked / configured / estimated); used to warn when
+# the global robust estimate drifts away from the grid written during this run.
+_USED_FREQ_VALUES: list[float] = []
+
+
+def drain_burst_values() -> list[tuple[float, float]]:
+    """Return and clear the (Burst_dt, Bursts_t) pairs collected since the last drain."""
+    values = list(_BURST_VALUES)
+    _BURST_VALUES.clear()
+    return values
+
+
+def drain_freq_values() -> list[float]:
+    """Return and clear the per-chunk frequency estimates collected since the last drain."""
+    values = list(_FREQ_VALUES)
+    _FREQ_VALUES.clear()
+    return values
+
+
+def drain_used_freq_values() -> list[float]:
+    """Return and clear the grid frequencies actually used per chunk since the last drain."""
+    values = list(_USED_FREQ_VALUES)
+    _USED_FREQ_VALUES.clear()
+    return values
 
 
 # Action bitmask: OR-able uint8 per sample, stored sparse (non-zero positions only)
@@ -49,8 +83,9 @@ class DiagBit(IntFlag):
 
     Row 0 (mask 0x0F) — output *properties*, may combine freely per sample:
         HOLE:  gap > dt_hole boundary; set on first sample after silence
-        ALARM:        |t_corrected−t_obs| > (N−1)·dt_step for THIS sample, point-wise; N=round(freq)
-                      is the largest offset any non-drifting run can produce (see _correct_time)
+        ALARM:        |t_corrected−t_obs| > threshold for THIS sample, point-wise: (N−1)·dt_step for integer
+                      freq, 1 s + dt_step/2 for fractional freq = largest offset a non-drifting grid
+                      can produce (see _correct_time)
                       — deliberately not an RMS-based statistic, which for small N sits below
                       this ceiling and would falsely flag every run's last-in-run point
         OUT_OF_RANGE: excluded by time_ranges; t_out = t_obs unchanged, b_ok = False
@@ -59,7 +94,7 @@ class DiagBit(IntFlag):
     Row 1 (mask 0x70) — sample *fate*, mutually exclusive by pipeline construction, resulted in linear
     interpolated `t_out` values from neighbours.
     (trim precedes bilateral/HWM on the same subset ⟹ ≤1 removal reason per sample):
-        TRIM      overlong-run sample dropped;
+        TRIM      unplaceable sample dropped (parking scan > 1 s after floored label);
         SPIKE     bilateral outlier dropped;
         BACKWARD  HWM backward section dropped;
 
@@ -268,7 +303,7 @@ def to_utc(
             return np.asarray(t, dtype="M8[ns]")
 
 
-def first_time_str(   # First-sample label — shared by TSV/NPZ export paths in processing.py
+def first_time_str(  # First-sample label — shared by TSV/NPZ export paths in processing.py
     time_val: TimeLike,
     fmt: str = "%y%m%d_%H%M",
     *,
@@ -282,107 +317,217 @@ def first_time_str(   # First-sample label — shared by TSV/NPZ export paths in
     return pd.Timestamp(arr[0]).strftime(fmt)
 
 
-def _ceil_to_decimals_or_to_fractions(freq: float, round_snapping: float) -> float:
-    """Round_snapping: >1 → decimal-place ceiling; else → ceil to next multiple of round_snapping Hz."""
-    scale = 10**round_snapping if round_snapping > 1 else 1 / round_snapping
-    return (np.ceil(freq * scale) / scale).item()
+def _ceil_to_precision(freq: float, rounding: float | None, sigma: float = 0.0) -> float:
+    """Ceil freq to the next allowed grid variant at the configured precision.
+
+    rounding > 1 → decimal places (100 = effectively exact); 0 < rounding ≤ 1 → Hz step; 0/None → exact.
+    Ceiling (higher grid rate) leaves more nodes per label window, so fewer surplus samples become
+    unplaceable; fractional grids (e.g. 5.001 Hz) are allowed and avoid forcing integer N.
+    The 3σ lower confidence bound is used before ceiling: a noisy estimate 5.00012±1e-4 must not jump
+    a 1 Hz standard grid to 6 Hz. `-1e-9` steps guards float error at exact multiples (k/step).
+    """
+    if rounding is None or rounding <= 0:
+        return freq
+    step = 10.0**-rounding if rounding > 1 else float(rounding)
+    if step < 1e-12:  # below ns-grid / float64 useful resolution
+        return freq
+    return float(np.ceil((freq - 3.0 * sigma) / step - 1e-9) * step)
 
 
-def _estimate_freq_np(t_ns: NDArray[np.int64]) -> float:
-    """Robust frequency estimation; two regimes auto-detected:
+def robust_freq(values: Sequence[float], rounding: float | None) -> tuple[float | None, float, float]:
+    """Global robust frequency from per-chunk estimates.
+
+    Median is used instead of the mean (one bad chunk must not move the grid); σ is a robust scale
+    (1.4826·MAD/√n), so a single outlying chunk cannot inflate the 3σ guard and drag the grid down.
+    The same ceil((f−3σ)/step) rule as a single chunk is applied. Returns
+    ``(freq, median, sigma)``; ``freq`` is None for an empty input.
+    """
+    vals = [float(v) for v in values]
+    if not vals:
+        return None, 0.0, 0.0
+    med = statistics.median(vals)
+    n = len(vals)
+    mad = statistics.median([abs(v - med) for v in vals]) if n > 1 else 0.0
+    sigma = 1.4826 * mad / n**0.5
+    return _ceil_to_precision(med, rounding, sigma), med, sigma
+
+
+def _exact_int_grid(freq: float, dt_ns: int) -> int | None:
+    """Return N when freq's integer dt forms an exact N Hz grid, else None.
+
+    ns rounding of dt = round(1e9/N) leaves |dt·N − 1 s| ≤ N ns at integer N (e.g. N=3: 1 ns,
+    N=6: 2 ns, N=7: 1 ns). Comparing against 0 would misclassify those standard grids as fractional.
+    """
+    n = round(freq)
+    return n if n >= 1 and abs(dt_ns * n - NS) <= n else None
+
+
+def _freq_from_runs(t_ns: NDArray[np.int64]) -> tuple[float, str]:
+    """Run-length histogram estimate (floored 1 s): (freq, log note). Fallback/cross-check of _freq_from_ols.
+
+    Runs outside the chosen pair {N_base, N_base+1} are discarded ⇒ biased by up to ±1 % when swaps/hiccups
+    shuffle samples across second labels (i66 chunk 5), hence not the primary estimator.
+    """
+    bounds = np.flatnonzero(np.ediff1d(t_ns, to_begin=1) != 0)  # second-boundary positions
+    runs = np.ediff1d(bounds, to_end=t_ns.size - bounds[-1])  # samples/second for every second
+    total = runs.size  # total seconds in recording
+
+    vals, cnts = np.unique(runs, return_counts=True)  # sorted run-lengths + occurrence counts
+    i_mode = np.argmax(cnts).item()
+    N_mode = vals[i_mode].item()  # most common samples/second
+    frac_mode = (cnts[i_mode] / total).item()  # its fraction of all seconds
+
+    # i_lo = index of (N_mode−1) in vals if present; reused below for whichever
+    i_lo = np.searchsorted(vals, N_mode - 1)
+    has_lo = i_lo < vals.size and vals[i_lo] == N_mode - 1
+    frac_lo = (cnts[i_lo] / total).item() if has_lo else 0.0
+
+    # (N_mode+1)-runs: only a {N_mode,N_mode+1} pair can contain them
+    i_hi = np.searchsorted(vals, N_mode + 1)
+    frac_hi = (cnts[i_hi] / total).item() if (i_hi < vals.size and vals[i_hi] == N_mode + 1) else 0.0
+
+    # Determine N_base = floor(true_freq):
+    #   5.3 Hz: 70% of seconds have 5 samples (mode=5=floor)         → N_base = N_mode
+    #   5.8 Hz: 80% of seconds have 6 samples (mode=6=ceil!)         → N_base = N_mode−1
+    # 80%-gate: {mode−1, mode} together ≥80% of seconds ⟹ genuine {floor,ceil} pair.
+    # Below 80%: sub-mode values are burst-boundary artifacts, not a valid floor.
+    # Gate alone is ambiguous: a constant rate N−1<f<N gives runs {N−1,N} ONLY, so substantial N+1 runs
+    # (> 20 % of the N−1 ones) prove {N,N+1} (f≥N) polluted by dropped/late samples (N−1 runs):
+    # i66 chunk 5: 4smp 5.2 %, 6smp 1.7 % → gate chose 4.946 instead of 5.019 Hz → grid drift ≈1 s/burst.
+    b_polluted = frac_hi > 0.2 * frac_lo
+    if frac_lo > 0.05 and frac_mode + frac_lo >= 0.80 and not b_polluted:
+        N_base, frac_N_base, frac_N_base_p1 = N_mode - 1, frac_lo, frac_mode
+        gate_note = f"  [mode={N_mode} is ceil; {frac_lo + frac_mode:.0%} in 80%-gate]"
+    else:
+        N_base, frac_N_base, frac_N_base_p1 = N_mode, frac_mode, frac_hi
+        gate_note = (
+            f"  [{N_mode - 1}-runs {frac_lo:.1%} rejected: "
+            f"{N_mode + 1}-runs {frac_hi:.1%} ⇒ swapped/late samples]"
+            if frac_lo > 0.05 and frac_mode + frac_lo >= 0.80
+            else ""
+        )
+
+    # freq = frac_N_base·N_base + frac_N_base_p1·(N_base+1) = mean of the two valid run-lengths
+    kept = runs[(runs == N_base) | (runs == N_base + 1)]
+    freq = kept.mean().item() if kept.size >= 2 else float(N_base or N_mode)
+    note = f"{N_base}smp/s at {frac_N_base:.1%} + {N_base + 1}smp/s at {frac_N_base_p1:.1%}{gate_note}"
+    return freq, f"{total} floored 1s-runs: {note}"
+
+
+def _freq_from_ols(t_ns: NDArray[np.int64]) -> tuple[float, float] | None:
+    """Pooled OLS rate (floored 1 s): (freq, σ_freq) or None if < 2 s of contiguous data.
+
+    Model  t_label = t0_seg + i / f + floor-error  within every contiguous segment (label step ≤ 1 s;
+    holes, spikes, backward jumps split segments). Floor error ~ U(0,1) lies in the response, hence slope
+    1/f is unbiased (regressing i on t_label would be attenuated by 1/(1+1/(12·Var t)) ≈ 0.03 %).
+    Per-segment intercepts (centering) ⇒ burst phases/gaps drop out; segments pooled by Σ of centered
+    moments ⇒ no run-length gate, swaps of ±1 sample across labels only add zero-mean noise.
+    σ is the iid-residual standard error (sawtooth floor error is autocorrelated ⇒ used only with a floor).
+    O(n)
+    """
+    dt = np.ediff1d(t_ns)
+    i_start = np.r_[0, np.flatnonzero((dt > NS) | (dt < 0)) + 1]  # segment first indices
+    n_seg = np.ediff1d(i_start, to_end=t_ns.size - i_start[-1]).astype(np.float64)
+    seg_id = np.repeat(np.arange(i_start.size), n_seg.astype(np.int64))
+    i_loc = np.arange(t_ns.size) - i_start[seg_id]  # sample index inside its segment
+    t_loc = (t_ns - t_ns[i_start][seg_id]) / NS_F  # label seconds from segment start (precision)
+
+    # centered moments per segment: Σ(i−ī)², Σ(i−ī)(t−t̄), Σ(t−t̄)²
+    def mom(x: NDArray[np.float64], y: NDArray[np.float64]) -> NDArray[np.float64]:
+        sum_by_seg = partial(np.bincount, seg_id)
+        return sum_by_seg(weights=x * y) - sum_by_seg(weights=x) * sum_by_seg(weights=y) / n_seg
+
+    s_ii, s_it, s_tt = mom(i_loc, i_loc), mom(i_loc, t_loc), mom(t_loc, t_loc)
+    b_use = (n_seg >= 3) & (s_it > 0)  # needs ≥ 2 distinct labels inside the segment
+    if (n_used := n_seg[b_use].sum().item()) < 3:
+        return None
+    n_segs_used = b_use.sum().item()
+    sii, sit, stt = s_ii[b_use].sum().item(), s_it[b_use].sum().item(), s_tt[b_use].sum().item()
+    slope = sit / sii  # s/sample = 1/f
+    s2 = max(stt - sit**2 / sii, 0.0) / max(n_used - 2 * n_segs_used, 1)
+    return 1 / slope, (s2 / sii) ** 0.5 / slope**2
+
+
+def _estimate_freq_np_with_sigma(t_ns: NDArray[np.int64]) -> tuple[float, float]:
+    """Robust frequency estimation; returns (freq, σ_freq). Two regimes auto-detected:
 
     B – floored 1 s (min_pos_diff ≥ 0.5 s ∧ n_zeros ≥ n_pos):
-        Run-lengths of consecutive equal values → {N_base, N_base+1}.
+        Primary: pooled OLS of label on sample index over contiguous segments (_freq_from_ols); raw
+        fractional estimate kept — precision limiting is applied by _resolve_freq (§fs_rounding), so
+        fractional grids are allowed. σ is passed to the precision rounding so noise cannot bump a
+        standard grid up a whole step. The run-histogram below is the fallback (σ > 2 % of f or
+        < 3 usable samples) and a logged cross-check (flags Δ > 0.5 %); σ = 0 for that fallback.
+        Histogram (_freq_from_runs): run-lengths of consecutive equal values → {N_base, N_base+1}.
         N_base = mode(runs); adjusted to mode−1 iff {mode−1, mode} jointly ≥ 80 % of runs
         (gate separates genuine fractional Hz from burst-boundary scatter).
+        {N−1,N} is rejected as a pair if (N+1)-runs exceed 20 % of the (N−1)-runs (dropped-sample pollution).
         mean({N_base, N_base+1}) gives exact fractional freq:
             5.3 Hz ⟺ 70 %×{5} + 30 %×{6} → 5.30.
 
     A – sub-second or mixed:
         freq_j = di_inc_j / dt_f_j · 1e9 per interval between consecutive increases.
         di_inc/dt_f is burst-structure-independent; 3 σ filter removes inter-burst outliers.
-        
+        σ is the standard error of the kept mean.
+
     O(n log n)
     """
     if t_ns.size < 2:
-        return 0.0
+        return 0.0, 0.0
     dt = np.ediff1d(t_ns)
     pos = dt[dt > 0]
     if not pos.size:
-        return 0.0
+        return 0.0, 0.0
     n_zero = int((dt == 0).sum())
 
     # ── Regime B: floored 1s ─────────────────────────────────────────────────────────────
     if pos.min().item() >= 5e8 and n_zero >= pos.size:
-        # Each group of identical consecutive timestamps = one second of data.
-        # Run-length of group m = number of samples recorded in second m.
-        bounds = np.flatnonzero(np.ediff1d(t_ns, to_begin=1) != 0)  # second-boundary positions
-        runs = np.ediff1d(bounds, to_end=t_ns.size - bounds[-1])  # samples/second for every second
-        total = runs.size  # total seconds in recording
-
-        vals, cnts = np.unique(runs, return_counts=True)  # sorted run-lengths + occurrence counts
-        i_mode = np.argmax(cnts).item()
-        N_mode = vals[i_mode].item()  # most common samples/second
-        frac_mode = (cnts[i_mode] / total).item()  # its fraction of all seconds
-
-        # i_lo = index of (N_mode−1) in vals if present; reused below for whichever
-        i_lo = np.searchsorted(vals, N_mode - 1)
-        has_lo = i_lo < vals.size and vals[i_lo] == N_mode - 1
-        frac_lo = (cnts[i_lo] / total).item() if has_lo else 0.0
-
-        # Determine N_base = floor(true_freq):
-        #   5.3 Hz: 70% of seconds have 5 samples (mode=5=floor)         → N_base = N_mode
-        #   5.8 Hz: 80% of seconds have 6 samples (mode=6=ceil!)         → N_base = N_mode−1
-        # 80%-gate: {mode−1, mode} together ≥80% of seconds ⟹ genuine {floor,ceil} pair.
-        # Below 80%: sub-mode values are burst-boundary artifacts, not a valid floor.
-        if frac_lo > 0.05 and frac_mode + frac_lo >= 0.80:
-            N_base, frac_N_base, frac_N_base_p1 = N_mode - 1, frac_lo, frac_mode
-            gate_note = f"  [mode={N_mode} is ceil; {frac_lo + frac_mode:.0%} in 80%-gate]"
-        else:
-            N_base, frac_N_base, gate_note = N_mode, frac_mode, ""
-            # ceil fraction not yet known — reuses vals/cnts already computed above,
-            # no new searchsorted vs N_base since N_base+1 = N_mode+1 here
-            i_hi = np.searchsorted(vals, N_mode + 1)
-            frac_N_base_p1 = (
-                (cnts[i_hi] / total).item() if (i_hi < vals.size and vals[i_hi] == N_mode + 1) else 0.0
-            )
-
-        # freq = frac_N_base·N_base + frac_N_base_p1·(N_base+1) = mean of the two valid run-lengths
-        kept = runs[(runs == N_base) | (runs == N_base + 1)]
-        freq = kept.mean().item() if kept.size >= 2 else float(N_base or N_mode)
-
+        f_runs, runs_note = _freq_from_runs(t_ns)
+        if (res := _freq_from_ols(t_ns)) is None or res[1] > 0.02 * res[0]:  # too short ⇒ σ useless
+            lf.info("freq={:.6g}Hz found from {}", f_runs, runs_note)
+            return f_runs, 0.0
+        f_ols, sigma = res  # raw fractional estimate; _resolve_freq applies the allowed precision
         lf.info(
-            "freq={:.6g}Hz found from {} floored 1s-runs: {}smp/s at {:.1%} + {}smp/s at {:.1%}{}",
-            freq,
-            total,
-            N_base,
-            frac_N_base,
-            N_base + 1,
-            frac_N_base_p1,
-            gate_note,
+            "freq={:.6g}Hz found by pooled OLS (σ={:.2g}Hz); run-histogram: {:.6g}Hz{}",
+            f_ols,
+            sigma,
+            f_runs,
+            f"  [Δ={f_runs / f_ols - 1:+.2%} biased by swaps ⇒ {runs_note}]"
+            if abs(f_runs / f_ols - 1) > 5e-3
+            else "",
         )
-        return freq
+        return f_ols, sigma
 
     # ── Regime A: sub-second or mixed ─────────────────────────────────────────────────────────────
     i_inc = np.flatnonzero(dt > 0)
     if i_inc.size < 2:
-        return 0.0
+        return 0.0, 0.0
     di_inc = np.ediff1d(i_inc)
     dt_f = dt[i_inc[:-1]].astype(np.float64)
     if dt_f.size < 2:
-        return 0.0
+        return 0.0, 0.0
     freqs = NS_F * di_inc / dt_f
     med, std = np.median(freqs).item(), freqs.std().item()
     b_good = (np.abs(freqs - med) <= 3 * std) if std > 0 else np.ones(len(freqs), bool)
-    freq = float(freqs[b_good].mean()) if (n_good := b_good.sum().item()) >= 2 else med
+    if (n_good := b_good.sum().item()) >= 2:
+        kept = freqs[b_good]
+        freq = float(kept.mean())
+        sigma = float(kept.std(ddof=1) / np.sqrt(n_good))
+    else:
+        freq, sigma = med, 0.0
     lf.info(
-        "freq={:.4f}Hz found as mean over kept {}/{} intervals in 3σ from median={:.4f}",
+        "freq={:.4f}Hz found as mean over kept {}/{} intervals in 3σ from median={:.4f} (σ={:.2g}Hz)",
         freq,
         freqs.size,
         n_good,
         med,
+        sigma,
     )
-    return freq
+    return freq, sigma
+
+
+def _estimate_freq_np(t_ns: NDArray[np.int64]) -> float:
+    """Backward-compatible float-only wrapper around :func:`_estimate_freq_np_with_sigma`."""
+    return _estimate_freq_np_with_sigma(t_ns)[0]
 
 
 # Minimum time step (ns) resolvable by the CF float64-seconds encoding.
@@ -392,20 +537,57 @@ def _estimate_freq_np(t_ns: NDArray[np.int64]) -> float:
 # - utils_time_corr._resolve_freq: frequency floor (freq ≤ NS / DT_CF_NS)
 DT_CF_NS: int = 200
 
+# Common grid origin (ns since epoch, a round start) for ALL segments/chunks/probes: nodes k·dt_step are
+# identical wherever the same (locked) freq is used. Per-chunk origins t_good[0] would give fractional
+# grids different phases and break cross-chunk alignment. Floored labels sit ~0.5 s below true time — a
+# constant shift irrelevant for grid alignment.
+GRID_ORIGIN_NS: int = 0
+
 
 def _resolve_freq(t_ns: NDArray[np.int64], cfg_in: MutableMapping[str, Any]) -> float:
     """
-    _estimate_freq_np + cfg fallback chain + optional ceil rounding.
-    Updates cfg_in['fs_last'] with raw estimate. Logs once with final freq.
-    Caps at NS / DT_CF_NS to prevent snap_to_grid producing timestamps that
-    collapse under the CF float64-seconds encoding (see storage.DT_CF_NS).
+    _estimate_freq_np + cfg fallback chain + ceil to the allowed frequency precision (fs_rounding).
+    Fractional grids are kept. Every chunk's raw estimate is collected for the global robust mean,
+    even when the grid frequency is already locked or overridden by ``input.fs``.
+    Updates cfg_in['fs_last'] with the raw estimate. Caps at NS / DT_CF_NS to prevent snap_to_grid
+    producing timestamps that collapse under the CF float64-seconds encoding (see storage.DT_CF_NS).
     """
     freq_max = NS_F / DT_CF_NS
-    if (freq_raw := _estimate_freq_np(t_ns)) > 0:
+    freq_raw, sigma = _estimate_freq_np_with_sigma(t_ns)
+    if freq_raw > 0:
+        _FREQ_VALUES.append(freq_raw)  # per-chunk estimate for the global robust mean
         cfg_in["fs_last"] = freq_raw
-        freq = _ceil_to_decimals_or_to_fractions(freq_raw, cfg_in.get("fs_rounding", 100))
-        if freq != freq_raw:
-            lf.debug("freq={:.6g}Hz after fs_rounding={} applied", freq, cfg_in.get("fs_rounding"))
+
+    grid_state = cfg_in.get("_grid_state")
+    align_chunks = bool(grid_state and grid_state.get("align_chunks"))
+    rounding = cfg_in.get("fs_rounding", 2)
+    configured_fs = cfg_in.get("fs")
+    if align_chunks and (locked := grid_state.get("grid_freq")) is not None:
+        freq = float(min(locked, freq_max))
+        lf.debug("grid freq locked for probe: {:.9g}Hz", freq)
+        _USED_FREQ_VALUES.append(freq)
+        return freq
+
+    if configured_fs is not None:
+        if freq_raw > 0:
+            tol = max(3.0 * sigma, 0.01 * freq_raw)
+            if abs(float(configured_fs) - freq_raw) > tol and not (
+                grid_state and grid_state.get("fs_warned")
+            ):
+                lf.warning(
+                    "input.fs={:.6g}Hz differs from determined {:.6g}±{:.2g}Hz by {:.3g}Hz (>{:.3g}); "
+                    "using input.fs",
+                    configured_fs,
+                    freq_raw,
+                    sigma,
+                    abs(float(configured_fs) - freq_raw),
+                    tol,
+                )
+                if grid_state:
+                    grid_state["fs_warned"] = True
+        freq = float(configured_fs)
+    elif freq_raw > 0:
+        freq = _ceil_to_precision(freq_raw, rounding, sigma)
     else:
         for key, label in (("fs_last", "last-file"), ("fs", "configured"), ("fs_old_method", "old-method")):
             if v := cfg_in.get(key):
@@ -418,6 +600,13 @@ def _resolve_freq(t_ns: NDArray[np.int64], cfg_in: MutableMapping[str, Any]) -> 
     if freq > freq_max:
         lf.warning("freq={:.6g}Hz capped to {:.6g}Hz (CF float64 resolution floor)", freq, freq_max)
         freq = freq_max
+    if freq_raw > 0:
+        if align_chunks:  # same (capped) grid for every chunk/file of this probe
+            grid_state["grid_freq"] = freq
+            lf.info("grid freq locked for all chunks: {:.9g}Hz (raw {:.9g}±{:.2g}Hz)", freq, freq_raw, sigma)
+        elif freq != freq_raw:
+            lf.info("freq={:.9g}Hz → {:.9g}Hz (ceil to allowed precision {})", freq_raw, freq, rounding)
+    _USED_FREQ_VALUES.append(freq)
     return freq
 
 
@@ -428,23 +617,40 @@ def _resolve_freq(t_ns: NDArray[np.int64], cfg_in: MutableMapping[str, Any]) -> 
 
 def _trim_overlong_runs(t_ns: NDArray[np.int64], freq: float) -> NDArray[np.bool_]:
     """
-    Cap each equal-value run at N = round(freq) samples to prevent parking-scan drift.
+    Keep-mask: drop only samples the parking scan cannot place within 1 s of their floored label.
 
-    Root cause: N+1-sample second → snap parking scan shifts all subsequent seconds
-    by +dt permanently → cumulative drift O(n_extra·dt) over whole file.
+    Input is 1 s-discretised (N identical values per second at ~N Hz), so a surplus sample is data,
+    not an error: the snap parking scan places it on the next free node. Surplus is therefore spread
+    forward over the next seconds (no deletion); only when the accumulated shift makes k_i (earliest
+    free node) exceed hi_i = node(label + 1 s) is that sample unplaceable and dropped. This keeps
+    max |t_grid − t_label| ≤ 1 s by construction while preserving every placeable sample.
 
-    Activated only when freq is within 1e-3 of an integer (near-exact N Hz device).
-    For genuine fractional rates (e.g. 5.3 Hz), snap's ±dt/2 rounding handles
-    5/6-sample seconds correctly without trimming — verified by test_snap_fractional_hz.
+    k_i = i + max_accum(lo_j − j) is exactly the snap parking scan (lo = nearest node of the label,
+    hi = nearest node of label + 1 s). Dropping one sample moves every later k one node back, so the
+    earliest violator is dropped first, then k is recomputed; repeated until no moderate violator is
+    left. excess > N is a spike's high-water mark (≫ 1 s), left to the outlier step.
 
-    Algorithm O(n): pos_in_run[i] = i − max_accum(where(is_new, i, 0)).
+    Activated only when the snap grid is exactly N Hz (dt_ns·N = 1 s). Fractional grids (e.g. 5.001 Hz)
+    match the data's average rate and absorb N/N+1 run patterns without accumulated drift, so they are
+    left to the snap parking scan — no deletion.
+    O(n·iterations); iterations = number of unplaceable samples (small on real data).
     """
-    N = int(round(freq))
-    if N < 1 or (freq - int(freq)) >= 1e-3:  # genuine fractional → snap handles it
-        return np.ones(t_ns.size, dtype=bool)
-    idx = np.arange(t_ns.size, dtype=np.int64)
-    run_start = np.maximum.accumulate(np.where(np.ediff1d(t_ns, to_begin=1) != 0, idx, np.int64(0)))
-    return (idx - run_start) < N
+    keep = np.ones(t_ns.size, dtype=bool)
+    dt_ns = np.int64(round(NS_F / freq))  # same dt as _snap_to_grid
+    if (freq_int := _exact_int_grid(freq, dt_ns)) is None:  # fractional grid → snap absorbs surplus
+        return keep
+    lo = (t_ns + dt_ns // 2) // dt_ns  # nearest node of the label; global grid, labels are whole seconds
+    hi = (t_ns + NS + dt_ns // 2) // dt_ns  # ... of label + 1 s: latest acceptable node
+    while True:
+        idx = np.flatnonzero(keep)
+        pos = np.arange(idx.size, dtype=np.int64)
+        excess = pos + np.maximum.accumulate(lo[idx] - pos) - hi[idx]  # earliest free node − latest, nodes
+        b_viol = (excess > 0) & (
+            excess <= freq_int
+        )  # > 1 s beyond: shifted by an upstream spike → outlier step
+        if not b_viol.any():
+            return keep
+        keep[idx[np.argmax(b_viol)]] = False  # earliest violator; one drop moves all later k one node back
 
 
 # =============================================================================
@@ -457,6 +663,52 @@ def _find_hole_edges(t_ns: NDArray[np.int64], dt_hole_ns: int) -> NDArray[np.int
     return np.r_[np.int64(0), np.flatnonzero(np.ediff1d(t_ns) > dt_hole_ns) + 1, np.int64(t_ns.size)]
 
 
+def _detect_bursts(
+    t_ns: NDArray[np.int64],
+    dt_hole_ns: int,
+    *,
+    min_bursts: int = 5,
+    duty_max: float = 0.5,
+    rel_tol: float = 0.1,
+) -> dict[str, float] | None:
+    """
+    Nearly periodic burst mode: bursts of ≈Burst_dt s every ≈Bursts_t s, separated by holes. O(n).
+
+    Burst = segment between holes (gap > dt_hole_ns); first/last segment skipped (may be cut by chunk edge).
+    Accepted iff ≥min_bursts bursts have span within ±max(rel_tol·median, 2 s) of the median (2 s = floor
+    quantisation of both ends), ≥90 % of consecutive start gaps are whole multiples m·T₀ (T₀ = median gap;
+    m>1 ⇒ missing bursts) within one burst span — period may drift or step — and duty < duty_max.
+        Burst_dt = median(span) + 1   [s] distinct floored 1 s labels a burst occupies (:00…:58 → 59)
+        Bursts_t = (last start − first start) / Σm   [s] mean period; stays valid under drift/steps
+    Returns {"Burst_dt", "Bursts_t", "n_bursts"} or None (reason at DEBUG).
+    freq is deliberately NOT estimated here: with starts aligned to whole seconds the floor error of
+    span is the same in every burst (no averaging) → Σspan-based rate was biased ≈1 % (4.98 vs 5.03 Hz).
+    """
+    ec = _find_hole_edges(t_ns, dt_hole_ns)  # [0, h₁, …, n]
+    if ec.size < min_bursts + 3:  # min_bursts interior + 2 edge segments
+        lf.debug("burst mode rejected: {} segments", ec.size - 1)
+        return None
+    i0, i1 = ec[1:-2], ec[2:-1] - 1  # first/last sample of every interior burst
+    span = (t_ns[i1] - t_ns[i0]) / NS_F
+    if (med := np.median(span).item()) <= 0:
+        return None
+    b_full = np.abs(span - med) <= max(rel_tol * med, 2.0)  # drops truncated/split bursts
+    if b_full.sum() < min_bursts:
+        lf.debug("burst mode rejected: only {}/{} bursts of span {:.1f}s", b_full.sum(), span.size, med)
+        return None
+    start = (t_ns[i0[b_full]] - t_ns[i0[b_full][0]]) / NS_F  # relative start [s]; float64-safe
+    gap = np.ediff1d(start)
+    per0 = np.median(gap).item()
+    m = np.rint(gap / per0)  # bursts between neighbours (>1 ⇒ missing ones); per-gap ⇒ no drift build-up
+    if (b_reg := (m >= 1) & (np.abs(gap - m * per0) <= max(med, 2.0))).mean() < 0.9:
+        lf.debug("burst mode rejected: starts irregular ({:.0%} of gaps fit T₀={:.1f}s)", b_reg.mean(), per0)
+        return None
+    if (period := start[-1] / m.sum().item()) * duty_max <= med:
+        lf.debug("burst mode rejected: duty {:.0%}", med / period)
+        return None
+    return {"Burst_dt": med + 1.0, "Bursts_t": period.item(), "n_bursts": int(b_full.sum())}
+
+
 # =============================================================================
 # Step 5 – Outlier removal
 # =============================================================================
@@ -467,11 +719,16 @@ def _bilateral_check(
     dt_step_ns: int,
     threshold_ns: int,
     max_iter: int = 3,
+    *,
+    hole_edges: NDArray[np.int64] | None = None,
 ) -> NDArray[np.bool_]:
     """
     Isolated spike i: |Δfwd[i]−dt|>thresh ∧ |Δbwd[i]−dt|>thresh. O(n)/iter.
     Real gap: one side anomalous, other side normal → NOT flagged (see module docstring §table).
     Sustained backward: all internal diffs = +dt → NOT detected here; use _hwm_check.
+    hole_edges: indices h of samples that start after a hole (t[h]−t[h−1] > dt_hole). The hole side is
+        then taken as normal: a burst-edge sample whose floored second holds a single sample has 1 s on
+        its inner side and a hole on the outer one — both "anomalous", yet it is valid data.
     """
     b_ok = np.ones(t_ns.size, dtype=bool)
     for _ in range(max_iter):
@@ -483,6 +740,9 @@ def _bilateral_check(
             ).astype(np.int64)
         dt_f = np.ediff1d(t_cur, to_begin=dt_step_ns)
         dt_b = np.ediff1d(t_cur, to_end=dt_step_ns)
+        if hole_edges is not None:
+            dt_f[hole_edges] = dt_step_ns  # hole side ≙ normal step (see docstring)
+            dt_b[hole_edges - 1] = dt_step_ns
         b_bad = (np.abs(dt_f - dt_step_ns) > threshold_ns) & (np.abs(dt_b - dt_step_ns) > threshold_ns)
         if not b_bad.any() or (b_bad == ~b_ok).all():
             break
@@ -511,12 +771,14 @@ def _remove_outliers_combined(
     t_ns: NDArray[np.int64],
     dt_step_ns: int,
     threshold_ns: int,
+    *,
+    hole_edges: NDArray[np.int64] | None = None,
 ) -> tuple[NDArray[np.bool_], NDArray[np.bool_], NDArray[np.bool_], dict[str, int]]:
     """
     Bilateral (spikes) + HWM (backward sections).  Details at DEBUG; summary in caller.
-    Returns (b_ok, b_bilateral, b_hwm, {"n_spikes", "n_backward"}).
+    Returns (b_ok, b_bilateral, b_hwm, {"n_spikes", "n_backward"}). hole_edges: see _bilateral_check.
     """
-    b_bilateral = _bilateral_check(t_ns, dt_step_ns, threshold_ns)
+    b_bilateral = _bilateral_check(t_ns, dt_step_ns, threshold_ns, hole_edges=hole_edges)
     b_hwm = _hwm_check(t_ns, b_bilateral, threshold_ns)
     n_spikes, n_back = (~b_bilateral).sum().item(), (~b_hwm).sum().item()
     if n_spikes:
@@ -557,7 +819,8 @@ def _snap_segment_np(
         excl_cum = prefix_sum(run_lens, exclusive)
         run_k_adj = max_accum(run_k − excl_cum) + excl_cum
     Reconstruct: repeat(run_k_adj, run_lens) + within_run_pos
-    After _trim_overlong_runs: ∀ runs len ≤ N → no overflow, all diffs = dt_step.
+    After _trim_overlong_runs: every kept sample is within 1 s of its floored label; surplus may
+    overflow to following nodes, but only unplaceable samples were dropped.
     """
     k = (t_seg - seg_origin + dt_step_ns // 2) // dt_step_ns
     k = np.maximum.accumulate(k)
@@ -575,10 +838,17 @@ def _snap_segment_np(
 
 
 def _snap_to_grid(
-    t_ns: NDArray[np.int64], b_ok: NDArray[np.bool_], freq: float, seg_edges: NDArray[np.int64]
+    t_ns: NDArray[np.int64],
+    b_ok: NDArray[np.bool_],
+    freq: float,
+    seg_edges: NDArray[np.int64],
+    *,
+    origin_ns: int | None = None,
 ) -> tuple[NDArray[np.int64], NDArray[np.bool_], dict]:
     """
-    Snap per segment; origin = t_good[0] (1 s anchor, robust to variable rate).
+    Snap per segment; origin = t_good[0] unless origin_ns is given. _correct_time passes
+    GRID_ORIGIN_NS (epoch) for every segment, so all chunks/probes with the same locked freq lie on ONE
+    lattice origin_ns + k·dt_step. Per-chunk origins would give fractional grids different phases.
     Returns (t_corrected_ns, b_monotone, snap_stats).
 
     snap_stats keys: rms_max rms_mean rms_theory n_segs seg_rms — aggregate quality only.
@@ -596,7 +866,8 @@ def _snap_to_grid(
         t_good = t_ns[i0:i1][seg_mask]
         if t_good.size < 2:
             continue
-        t_snapped = _snap_segment_np(t_good, np.int64(t_good[0]), dt_step_ns)
+        origin = np.int64(t_good[0] if origin_ns is None else origin_ns)  # per-segment 1 s anchor | common
+        t_snapped = _snap_segment_np(t_good, origin, dt_step_ns)
         rms_s = (np.sqrt(np.mean((t_good - t_snapped).astype(float) ** 2)) / NS_F).item()
         seg_rms.append(rms_s)
         if i_s < 3:
@@ -615,7 +886,6 @@ def _snap_to_grid(
         if (bad_idx := np.flatnonzero(~seg_mask)).size and good_idx.size >= 2:
             # Snap interpolated values to the grid — they're estimates anyway,
             # and landing on-grid guarantees minimum spacing = dt_step (>> float64 resolution).
-            origin = t_snapped[0]
             t_out[i0 + bad_idx] = (
                 origin
                 + np.rint(
@@ -678,7 +948,7 @@ def _null_snap_stats(freq: float, n_segs: int) -> dict:
 
 def _correct_time(
     t_ns: NDArray[np.int64],
-    cfg_in: Mapping[str, Any],
+    cfg_in: MutableMapping[str, Any],
     process: bool | str | None,
     b_in_range: NDArray[np.bool_] | None = None,
 ) -> tuple[NDArray[np.int64], NDArray[np.bool_], dict, NDArray[np.uint8]]:
@@ -689,8 +959,12 @@ def _correct_time(
     out-of-range data (time_ranges config) can never elevate the HWM or set drift.
     None → all True (process whole array).
 
+    Returns:
     action: uint8[n] bitmask per sample (DiagBit members); stored sparse by caller.
-    stats keys: n_total n_trim n_spikes n_backward n_holes freq + snap_stats keys.
+    stats keys:
+    - n_total n_trim n_spikes n_backward n_holes freq;
+    - Burst_dt, Bursts_t: burst parameters, s (None if not a burst-mode probe);
+    - snap_stats keys.
     """
     if t_ns.size < 2:
         return t_ns.copy(), np.ones(t_ns.size, bool), {}, np.zeros(t_ns.size, np.uint8)
@@ -702,6 +976,10 @@ def _correct_time(
 
     freq = _resolve_freq(t_sub, cfg_in)
     dt_step_ns = np.int64(round(NS_F / freq))
+    # The snap grid is exactly N Hz iff its integer dt divides 1 s into N equal steps. Fractional grids
+    # (e.g. 5.001 Hz) absorb N/N+1 run patterns and must neither trim genuine surplus samples nor use the
+    # exact-N alarm bound.
+    b_exact_int = _exact_int_grid(freq, dt_step_ns) is not None
     thresh_s = float(cfg_in.get("corr_time_outlier_threshold_s", 0.6))
     min_hole = cfg_in.get("dt_interp_between", timedelta(seconds=1.5))
     dt_hole_ns = np.int64(
@@ -711,6 +989,20 @@ def _correct_time(
         )
         * NS_F
     )
+    if burst := _detect_bursts(t_sub, int(dt_hole_ns)):
+        # metadata (as fs_last)
+        burst_dt, bursts_t = cfg_in["Burst_dt"], cfg_in["Bursts_t"] = burst["Burst_dt"], burst["Bursts_t"]
+        # Collect per-chunk burst params for a robust (median) metadata update after the probe load.
+        _BURST_VALUES.append((burst_dt, bursts_t))
+        lf.info(
+            "Bursts ({}) found with dt={:.2f}s every T={:.3f}s ",
+            burst["n_bursts"],
+            burst_dt,
+            bursts_t,
+            # burst_dt / bursts_t,  # (duty {:.1%})
+        )
+    else:  # not a burst-mode probe
+        burst_dt = bursts_t = None
     lf.debug(
         "n={} in-range={} freq={:.6g}Hz dt_step={:.3f}s dt_hole={:.2f}s thresh={}s",
         t_ns.size,
@@ -721,19 +1013,22 @@ def _correct_time(
         thresh_s,
     )
 
-    # Trim anomalous overlong runs (near-integer freq only; see _trim_overlong_runs)
-    b_trim_s = _trim_overlong_runs(t_sub, freq)
+    # Trim unplaceable surplus on exact-integer grids (fractional grids absorb it; see _trim_overlong_runs)
+    # burst probes: extra sample of a second = label swap at burst edge, no drift (each burst re-anchors)
+    b_trim_s = _trim_overlong_runs(t_sub, freq) if b_exact_int and not burst else np.ones(t_sub.size, bool)
     if n_trim := (~b_trim_s).sum().item():
         lf.warning(
-            "Trimmed {} overlong-run sample(s): prevented ≈{:.1f}s drift (rate > {:.6g}Hz)",
+            "Trimmed {} unplaceable sample(s) (shift > 1 s at {:.6g}Hz): prevented ≈{:.1f}s drift",
             n_trim,
-            n_trim * float(dt_step_ns) / NS_F,
             freq,
+            n_trim * float(dt_step_ns) / NS_F,
         )
 
     # Outlier removal (HWM never sees out-of-range data → HWM safe)
+    # Burst mode: samples next to a hole are burst edges, not spikes (see _bilateral_check)
+    hole_edges_s = np.flatnonzero(np.ediff1d(t_sub) > dt_hole_ns) + 1 if burst else None
     b_ok_s, b_bil_s, b_hwm_s, out_stats = _remove_outliers_combined(
-        t_sub, int(dt_step_ns), int(thresh_s * NS_F)
+        t_sub, int(dt_step_ns), int(thresh_s * NS_F), hole_edges=hole_edges_s
     )
     b_ok_s &= b_trim_s
     if n_total := in_idx.size - b_ok_s.sum().item():  # unique removed (overlap not double-counted)
@@ -764,7 +1059,11 @@ def _correct_time(
 
     # Snap → delete_inversions → mask-only + warns if `process` is unknown
     if process in (True, "increase", "True") or (process is None and cfg_in.get("corr_time_mode")):
-        t_sub_out, b_mono_s, snap_stats = _snap_to_grid(t_sub, b_ok_s, freq, seg_edges_s)
+        # One lattice for every chunk/segment (see GRID_ORIGIN_NS); per-chunk origins would give
+        # fractional grids different phases and break cross-chunk alignment.
+        t_sub_out, b_mono_s, snap_stats = _snap_to_grid(
+            t_sub, b_ok_s, freq, seg_edges_s, origin_ns=GRID_ORIGIN_NS
+        )
     else:
         t_sub_out = t_sub.copy()
         b_mono_s = (np.ediff1d(t_sub_out, to_begin=1) > 0) & b_ok_s
@@ -783,12 +1082,15 @@ def _correct_time(
                 lf.warning("unknown process={!r} — falling back to mask-only", process)
 
             lf.info("process={}: mask-only, timestamps unchanged", process)
-    b_one_fail = True
-    t_sub_tst = t_sub_out.copy()
-    while not (b_mono_tst := (np.ediff1d(t_sub_tst := t_sub_tst[b_mono_s], to_begin=b_one_fail) > 0)).all():
-        lf.warning(f"Monotonicity violated in {(~b_mono_tst).sum().item()} samples => del. each at right")
-        b_mono_s[b_mono_s] = b_mono_tst
-        b_one_fail = False  # the correction is fully failed, del 1st too to definitely get out of the loop
+    # Final strict-monotonicity guard on kept points: single-pass high-water-mark filter (same technique as
+    # _hwm_check) ≡ iterative "drop violators, recheck", but O(n) and b_mono_s keeps its full t_sub length
+    idx_mono_s = np.flatnonzero(b_mono_s)
+    t_mono_s = t_sub_out[idx_mono_s]
+    b_incr = np.ones(t_mono_s.size, bool)  # 1st kept point is the reference → never a violator
+    b_incr[1:] = t_mono_s[1:] > np.maximum.accumulate(t_mono_s)[:-1]
+    if n_viol := (~b_incr).sum().item():
+        lf.warning("Monotonicity violated in {} samples => del. each at right", n_viol)
+        b_mono_s[idx_mono_s] = b_incr
 
     # Map results back to full-length arrays
     t_out = t_ns.copy()
@@ -799,11 +1101,18 @@ def _correct_time(
 
     # Point-wise correction magnitude for DiagBit.ALARM (and the log below)
     # mono_full_idx aligns 1:1 with dc: full-array positions of the monotone t_sub subset.
-    # Threshold = (N−1)·dt_step: the largest offset ANY non-drifting N-sample run can produce
-    # (k∈[0,N−1] within-run position × dt_step)
+    # Threshold = largest offset a NON-drifting grid can produce vs floored input:
+    #   integer Hz: 1 s (_trim_overlong_runs places every kept sample ≤ 1 s after its floored label);
+    #   fractional Hz: runs of N and N+1 samples start at varying phase → offset within the floored second
+    #   is <1 s, plus nearest-node rounding ±dt/2 ⇒ 1 s + dt/2 (5.03 Hz: 6th sample of a second → ≈1.1 s)
     mono_full_idx = in_idx[b_mono_s]
     dt_corr = (t_sub_out[b_mono_s].astype(float) - t_sub[b_mono_s].astype(float)) / NS_F
-    alarm_thr = (round(freq) - 1) * (float(dt_step_ns) / NS_F) + 1e-9
+    dt_step_s = float(dt_step_ns) / NS_F
+    alarm_thr = (
+        1.0
+        if not burst and b_exact_int  # bursts: floored labels ⇒ 1 s + dt/2 even at N Hz
+        else 1.0 + dt_step_s / 2
+    ) + 1e-9
     alarm_mask = np.abs(dt_corr) > alarm_thr
     # Build action array — every algorithmic decision recorded here for display on two rows
     action = np.zeros(t_ns.size, np.uint8)
@@ -818,33 +1127,25 @@ def _correct_time(
 
     n_alarm = alarm_mask.sum().item()
     n_mono = b_monotone.sum().item()
+    n_not_mono = t_ns.size - n_mono
     dt_min = dt_corr.min().item() if dt_corr.size else 0.0
     dt_max = dt_corr.max().item() if dt_corr.size else 0.0
-    pct_removed = 100 * n_total / max(in_idx.size, 1)
-    if n_alarm or (t_ns.size - n_mono) > in_idx.size * 0.001:
-        lf.warning(
-            "time correction: {}/{} monotone (in-range={}); {:.1f}% removed "
-            "(spikes={}, backward={}); correction [{:.3f}, {:.3f}]s; {} pts > alarm {:.2f}s",
-            n_mono,
-            t_ns.size,
-            b_in_range.sum().item(),
-            pct_removed,
-            out_stats["n_spikes"],
-            out_stats["n_backward"],
-            dt_min,
-            dt_max,
-            n_alarm,
-            alarm_thr,
+    msgs = [f"removed: {pct_removed:.1f}% " if (pct_removed := 100 * n_total / max(in_idx.size, 1)) else ""]
+    msgs_corr = ["correction [{dt_min:.3f}, {dt_max:.3f}]s"]
+    if n_alarm or n_not_mono > in_idx.size * 0.001:
+        n_in_range = b_in_range.sum().item()
+        msgs += [f"not monotone: {n_not_mono}/{n_in_range},"] if n_not_mono else []
+        msgs += (
+            [f"out of range: {n_not_in_range}/{b_in_range.sum().item()},"]
+            if (n_not_in_range := (t_ns.size - n_in_range))
+            else []
         )
+        msgs += [f"{out_stats['n_spikes']}, backward={out_stats['n_backward']};"]
+        msgs += [f"{n_alarm} pts > alarm {alarm_thr:.2f}s:"] if n_alarm else []
+        lf.warning(" ".join(msgs + msgs_corr))
     else:
-        lf.info(
-            "time correction: {}/{} monotone; {:.1f}% removed; correction [{:.3f}, {:.3f}]s",
-            n_mono,
-            t_ns.size,
-            pct_removed,
-            dt_min,
-            dt_max,
-        )
+        msgs += [f"not monotone: {n_not_mono}/{t_ns.size};"] if n_not_mono else []
+        lf.info(" ".join(msgs + msgs_corr))
 
     return (
         t_out,
@@ -855,6 +1156,8 @@ def _correct_time(
             **out_stats,
             "n_holes": n_holes,
             "freq": freq,
+            "Burst_dt": burst_dt,
+            "Bursts_t": bursts_t,
             **snap_stats,
         },
         action,
@@ -868,7 +1171,7 @@ def _correct_time(
 
 def time_corr(
     date: pd.Series | pd.Index | np.ndarray,
-    cfg_in: Mapping[str, Any],
+    cfg_in: MutableMapping[str, Any],
     process: str | bool | None = None,
     path_save_image: str = "diagnostics",
     *,
@@ -879,8 +1182,11 @@ def time_corr(
     cfg_in keys:
         dt_from_utc           timedelta    UTC offset to subtract
         time_ranges           Sequence     flat [s1,e1,s2,e2,…] of Timestamp/None (NaT=open)
-        fs / fs_last          float        frequency fallback
-        fs_rounding           int|float    ceil-snap (100=6 decimal default; <1 or ≥100=decimals; else Hz step)
+        fs                    float        locked frequency (Hz); overrides the estimate
+        fs_last               float        last-file raw estimate (fallback)
+        fs_rounding           float        allowed freq precision: >1 decimals, 0<x≤1 Hz step, 0/None exact;
+                                          ceil((f−3σ)/step) up (higher grid rate ⇒ fewer drops); chunked
+                                          loads lock the first estimate for all chunks of the probe
         corr_time_mode        str          as process when process is None
         b_keep_not_a_time     bool         preserve NaT positions in output
         dt_interp_between     timedelta    min gap = real hole (default 1.5 s)
@@ -1096,7 +1402,7 @@ def save_time_corr_diagnostics(
         )
         # Per-flag event counts via direct DiagBit iteration — names double as legend labels
         counts = {bit.name: ((new_action & bit) != 0).sum().item() for bit in DiagBit}
-        lf.info(
+        lf.debug(
             "diagnostics {} saved ({} events): {}",
             p,
             len(new_index),

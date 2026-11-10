@@ -38,12 +38,16 @@ class Worker:
     # ── internals ───────────────────────────────────────────────────
 
     def _out_overrides(self) -> dict:
-        """Simplified-mode ``out`` binning defaults unless the command line overrides them.
+        """Simplified-mode ``out`` binning overrides for generated YAMLs (Scan only).
 
-        Scan composes run YAMLs from this; Run re-applies it over YAMLs that
-        carry no override.  CLI ``sys.argv`` (still holding the user's overrides
-        after :meth:`_setup`) wins — the guard skips injection then.  Full mode
-        keeps schema defaults untouched.
+        Scan stores these in :attr:`Runtime.config_gen_out`; ``save_config_to_yaml``
+        applies them **only to newly written run YAMLs**, explicitly overwriting
+        the full-mode schema defaults with full-resolution averaging
+        (``out.dt_bins=[0]``, ``dt_bins_min_save_text=0``).  The base config and
+        existing YAMLs keep the full-mode structured defaults for omitted keys,
+        and Run never applies the overrides.  CLI ``sys.argv`` (still holding the
+        user's overrides after :meth:`_setup`) wins — the guard skips injection
+        then.  Full mode keeps schema defaults untouched.
         """
         if self.rt.full_mode or any("dt_bins" in a for a in sys.argv[1:]):
             return {}
@@ -72,6 +76,7 @@ class Worker:
         GlobalHydra.instance().clear()
         _, remaining = parse_data_path(list(original_argv))
         sys.argv = remaining
+        self.rt.config_gen_out = {}  # generation overrides are set per Scan below
         set_runtime(self.rt)
         set_tqdm_class(GuiTqdm)
 
@@ -126,7 +131,9 @@ class Worker:
         try:
             p = Path(str(data_path)).expanduser()
             p_resolved = p.absolute() if p.is_absolute() else (Path.cwd() / p).absolute()
-            _lf.info("Worker scan input={} abspath={}", data_path, p_resolved)
+            # Absolute selections already identify themselves — append the
+            # resolved path only when it adds information (relative input).
+            _lf.info("Worker scan input={}{}", data_path, "" if p == p_resolved else f" abspath={p_resolved}")
         except Exception:
             p_resolved = Path(str(data_path))
             _lf.info("Worker scan input={} (abspath resolve failed)", data_path)
@@ -143,9 +150,17 @@ class Worker:
             # shallow first, then filtered recursive only on miss.
             from tcm import csv_load as _cl
 
+            # A YAML trigger is a run-config selection, not a data path: processing.run
+            # resolves it via its yaml_path branch.  Probing it as data would search for
+            # a file named like the config (e.g. ``*.yaml``) and fail before that branch.
+            if is_yaml_trigger := (p_resolved_probe.suffix.lower() == ".yaml"):
+                _lf.debug("Worker scan: YAML trigger {} — CSV discovery skipped", data_path)
+
             # Use input path for logging traceability
             try:
-                discovered = _cl.search_csv_files(p_resolved_probe, trigger=data_path)
+                discovered = (
+                    {} if is_yaml_trigger else _cl.search_csv_files(p_resolved_probe, trigger=data_path)
+                )
             except FileNotFoundError as exc:
                 # No files at all → surface as scan_error with input path in message
                 _lf.info("Worker scan: no files for input={} → {}", data_path, exc)
@@ -216,6 +231,10 @@ class Worker:
 
         # Single-anchor or file scan — full tab-fill via processing
         self.rt.progress_overall.set(0, 0, "")
+        # Generation-only overrides: simplified Scan writes these into new
+        # YAMLs while the base config keeps the full-mode structured defaults
+        # for existing YAMLs whose keys are omitted.
+        self.rt.config_gen_out = self._out_overrides().get("out", {})
         try:
             res = cli.call_in_raw_dir(
                 self._wrap(processing.run),
@@ -224,7 +243,6 @@ class Worker:
                 program={"return_": "<cfg_from_args>"},
                 exit_on_error=False,
                 enable_file_logging=False,
-                **self._out_overrides(),
             )
             self.rt.result_queue.put(("scan_ok", res))
         except SystemExit as exc:
@@ -240,13 +258,14 @@ class Worker:
         from tcm import _constants, cli, paths, processing
 
         # Minimal argv: no original CLI overrides.  YAML files (edited by user)
-        # are the sole config source, plus simplified-mode ``out`` defaults
-        # (:meth:`_out_overrides`) when the GUI runs in simplified mode.  Data
-        # path passed via overrides.
+        # are the sole config source — averaging parameters follow the YAML (or
+        # the full-mode schema defaults when absent), never a mode override.
+        # Data path passed via overrides.
         self._setup(["__main__"])
         # Show a sliver on overall bar immediately (non-zero total → bar visible)
         self.rt.progress_overall.set(0, 1, _S["status.starting"])
         self.rt.progress_stage.set(0, 0, "")
+        self.rt.progress_chunk.set(0, 0, "")
         # Filter by config stems: construct ``cfg_proc/run/(stems).yaml`` path
         # so processing.run auto-detects the .yaml suffix and filters by stem.
         # Stems are joined verbatim (no re.escape — backslashes are path
@@ -261,7 +280,6 @@ class Worker:
                 config_name="config",
                 input={"path": stem_path},
                 exit_on_error=False,
-                **self._out_overrides(),
             )
             self.rt.result_queue.put(("run_ok", res))
         except SystemExit as exc:

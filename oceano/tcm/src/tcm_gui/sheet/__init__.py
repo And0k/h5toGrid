@@ -135,7 +135,7 @@ class ConfigSheet(
 
         self._meta: dict[Any, dict] = {}
         self._ph = CellPlaceholder()  # dim ISO-format hint for empty date cells
-        self._nv = 6
+        self._nv = 5
         self._full = False
         self._cfg: dict = {}
         self._readonly = False  # blocks editing until scan finds configs (non-full mode)
@@ -277,12 +277,18 @@ class ConfigSheet(
         # default; info_devices overlays only the shown endpoints (not the default).
         old_path = str((self._cfg.get("input", {}) or {}).get("path") or "")
         new_path = str((cfg.get("input", {}) or {}).get("path") or "")
+        same_path = old_path == new_path
         # Same-path reloads before Run (coefs, lazy fill) must keep the overlay.
-        pending_overlay = bool(getattr(self, "_newly_generated_overlay", False)) and old_path == new_path
+        pending_overlay = bool(getattr(self, "_newly_generated_overlay", False)) and same_path
         newly = (
             newly_generated
             or bool(isinstance(sync_status, dict) and sync_status.get("newly_generated"))
             or pending_overlay
+        )
+        # Backup naming: a Scan-generated config backs up as ``- original``
+        # until the first Run write persists it (then it is pre-existing).
+        self._newly_generated_config = bool(newly) or (
+            same_path and getattr(self, "_newly_generated_config", False)
         )
         stored_overlay = getattr(self, "_time_ranges_overlay", None) if pending_overlay else None
         data_default: list[str] | None = None
@@ -739,7 +745,7 @@ class ConfigSheet(
                 self._mgr.detach()
 
     def _calc_nv(self, cfg: dict, full: bool) -> int:
-        nv = 6
+        nv = 5
 
         for v in cfg.get("input", {}).get("coefs", {}).values():
             if isinstance(v, (list, np.ndarray)) and len(v):

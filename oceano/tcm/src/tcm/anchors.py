@@ -21,13 +21,12 @@ def _anchors_via_meta_finder(root: Path) -> list[Path] | None:
 
     Uses ``find_device_dirs`` (1-level ``iterdir`` filtered by
     ``ptn_dir_exclude`` + ``ptn_device_dir_search`` + ``is_valid_device_dir``).
-    No file reads. Returns ``None`` when no device dirs found.
+    No file reads. Non-directory triggers (a source file, a glob) cannot hold
+    device dirs: return ``None`` silently so callers fall back to the single
+    ``_raw`` anchor — an expected branch, not a warning.
     """
     root = Path(root)
     if not root.is_dir():
-        # File/glob triggers (e.g. ``@i_66.TXT``) cannot hold device dirs;
-        # return before importing/calling meta_finder discovery.
-        lf.debug("anchors_via_meta_finder: {} is not a directory", root)
         return None
     from meta_finder.file_finder import find_device_dirs, is_valid_device_dir
 

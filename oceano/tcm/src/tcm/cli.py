@@ -15,14 +15,14 @@ import os
 import re
 import sys
 from collections.abc import Callable, Mapping
-from functools import wraps
+from functools import partial, wraps
 from io import StringIO
 from pathlib import Path, PurePath
 from types import FrameType, ModuleType
 from typing import Any, NamedTuple
 from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
 
-from tcm import format, policy, schema
+from tcm import format, policy, recovery, schema
 from tcm.utils_time_corr import drop_inverted_pairs
 from utils.log_init import LoggingStyleAdapter
 from utils.logging_config import SafeStringFormatter, upgrade_loggers
@@ -791,7 +791,11 @@ def process_loading_yaml(
             bank = getattr(_pb.get_runtime(), "progress_bank", None) if _pb else None
             ok = False
             try:
-                result = process_fun(cfg_dc)
+                result = recovery.retry_recoverable(
+                    partial(process_fun, cfg_dc),
+                    label=f"[{stem_idx}/{n_cfgs}] {pcid}",
+                    log=lf,
+                )
                 processed_pcids.append(pcid)
                 last_cfg = cfg_dc
                 ok = True

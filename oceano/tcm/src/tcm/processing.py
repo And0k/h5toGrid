@@ -30,7 +30,9 @@ from tcm import (
     config_yaml,
     format,
     paths,
+    plan,
     policy,
+    recovery,
     schema,
     stage_ctx,
     utils_time_corr,
@@ -61,6 +63,27 @@ except ImportError:
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
+# Collected (Burst_dt, Bursts_t) pairs from time correction during a run — consumed
+# by ``run()`` to compute a robust (median) metadata update for the GUI.
+_BURST_VALUES_COLLECTED: list[tuple[Any, Any]] = []
+# Robust (median) burst parameters from the most recent run — consumed by the GUI.
+_LAST_BURST_MEAN: tuple[Any, Any] | None = None
+_LAST_FREQ_MEAN: float | None = None
+_LAST_FREQ_BY_PCID: dict[str, float] = {}
+
+
+def _persist_fs_to_yaml(cfg: Mapping[str, Any], fs: float) -> bool:
+    """Write ``input.fs`` to the active run YAML only when it is not already set."""
+    _inp = cfg.get("input") or {}
+    if _inp.get("fs") is not None or not (yaml_path := cfg.get("_yaml_path")):
+        return False
+    from tcm import config_yaml
+
+    config_yaml.update_run_yaml(Path(yaml_path), {"input": {"fs": fs}})
+    lf.info("Wrote determined fs={:.6g}Hz to {}", fs, Path(yaml_path).name)
+    return True
+
+
 # Extensions that carry their own coefs (no text-file config discovery).
 _EXT_BINARY = _constants.EXT_BINARY
 
@@ -81,33 +104,6 @@ _CALIB_REBINDS: ContextVar[dict[str, str] | None] = ContextVar("tcm_calib_rebind
 # ---------------------------------------------------------------------------
 # Config helpers — deduplicate repeated cfg.out access patterns
 # ---------------------------------------------------------------------------
-
-
-def _dt_bins(cfg_out) -> list[timedelta]:
-    """``cfg.out.dt_bins`` normalised to ``list[timedelta]``, default ``[0]``.
-
-    After :func:`tcm.cli.main_init`, ``dt_bins`` elements are already
-    ``timedelta`` (``type_fix`` converts the ``dt_*`` prefix).  This helper
-    guarantees ``timedelta`` regardless of source (int, float, or timedelta).
-    """
-    bins = cfg_out.get("dt_bins") or [0]
-    return [b if isinstance(b, timedelta) else timedelta(seconds=int(b)) for b in bins]
-
-
-def _dt_min_save(cfg_out) -> timedelta:
-    """``cfg.out.dt_bins_min_save_text`` as timedelta, default 1 s.
-
-    After ``main_init`` the value is already ``timedelta``; this helper
-    handles both ``timedelta`` and raw ``int`` inputs.  Missing → 1 s
-    (contract: schema default + config_reference/io_formats docs);
-    explicit ``0``/``None`` → ``timedelta(0)`` (no-avg TSV enabled —
-    the GUI writes this explicitly, see cli_cfg.SIMPLE_OUT_DEFAULTS).
-    """
-    val = cfg_out.get("dt_bins_min_save_text", 1)
-    if isinstance(val, timedelta):
-        return val
-    # explicit None/0 → timedelta(0) (no-avg TSV enabled); missing → 1 s
-    return timedelta(seconds=int(val or 0)) if val is not None else timedelta(0)
 
 
 def _output_nc_paths(cfg_out) -> tuple[Path | None, Path | None, Path | None]:
@@ -308,7 +304,7 @@ def _trim_all_nc(cfg: dict, pcid: str, time_ranges: list) -> None:
 
     # proc NC (all bins)
     if avg_path:
-        for dt_bin in _dt_bins(cfg_out):
+        for dt_bin in plan.dt_bins(cfg_out):
             bin_s = int(dt_bin.total_seconds())
             if bin_s > 0:
                 storage.trim_group_to_range(avg_path, f"{pcid}bin{bin_s}s", tr_start, tr_end)
@@ -326,10 +322,10 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
         return
     text_columns = cfg_out.get("text_columns") or []
     split_period = cfg_out.get("split_period") or None
-    dt_min_save = _dt_min_save(cfg_out)
+    dt_min_save = plan.dt_min_save(cfg_out)
     noavg_path, avg_path, _ = _output_nc_paths(cfg_out)
 
-    for dt_bin in _dt_bins(cfg_out):
+    for dt_bin in plan.dt_bins(cfg_out):
         bin_s = int(dt_bin.total_seconds())
         if dt_bin < dt_min_save:
             continue
@@ -410,11 +406,17 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         raise ValueError("cfg.input.path must be provided")
     path_in = Path(path_in).absolute()
 
+    # Generation-only ``out`` overrides (GUI simplified Scan); empty for Run,
+    # CLI and full mode, so omitted YAML keys keep the structured defaults.
+    # ``Mapping`` guard also covers the no-GUI ``DumbChain`` fallback.
+    _gen_out_raw = getattr(progress_bridge.get_runtime(), "config_gen_out", None)
+    _gen_out = dict(_gen_out_raw) if isinstance(_gen_out_raw, Mapping) else {}
+
     # Binary: NC/HDF5 carry their own coefs — direct dispatch, but still create
     # one discoverable config per table probe so a later Scan finds them.
     if path_in.suffix.lower() in _EXT_BINARY:
         try:
-            config_yaml.save_config_to_yaml(cfg, [path_in])
+            config_yaml.save_config_to_yaml(cfg, [path_in], out_overrides=_gen_out)
         except Exception:
             lf.warning("Config generation for {} failed — continuing", path_in, exc_info=True)
         # One probe per table group (a single NC/HDF5 may hold several);
@@ -423,12 +425,11 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         for tbl in tables or [""]:
             cfg_pc = OmegaConf.merge(cfg, OmegaConf.create({"input": {"tables": [tbl]}})) if tables else cfg
             run_processing(cfg_pc)
-        lf.info(
-            "Done — processed {} table{} from {}",
-            len(tables),
-            "" if len(tables) == 1 else "s",
-            path_in.name,
-        )
+        summary = f"processed {len(tables)} table{'' if len(tables) == 1 else 's'} from {path_in.name}"
+        if _rt := progress_bridge.get_runtime():
+            _rt.run_summary = summary
+        stage_ctx.finish(summary)
+        stage_ctx.clear()
         return
 
     # YAML config: skip data discovery, filter to this stem.
@@ -461,8 +462,8 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
 
     # Scan progress — update progress_stage so the GUI overlay shows activity.
-    _rt = progress_bridge.get_runtime()
-    if _rt:
+
+    if _rt := progress_bridge.get_runtime():
         _rt.progress_overall.set(0, 1, ScanStage.SCAN)
 
     # ── Config generation (skipped when yaml_path derived from .yaml suffix) ──
@@ -498,7 +499,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             )
             lf.info("Config generation: {}", reason)
             stems_before = {stem for stems in cfgs_existed.values() for stem in stems}
-            config_yaml.save_config_to_yaml(cfg, [path_in], discovered=discovered)
+            config_yaml.save_config_to_yaml(cfg, [path_in], discovered=discovered, out_overrides=_gen_out)
             # Refresh after generation (single anchor — picks up newly written run dir).
             cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
             _newly_generated = {stem for stems in cfgs_existed.values() for stem in stems} - stems_before
@@ -618,6 +619,23 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 _pat_ok = _pat_parent.is_dir()
             except OSError:
                 _pat_ok = False
+
+            from tcm import format_loaded as _fl
+
+            def _filename_variants(name: str) -> set[str]:
+                """Stored filename plus its corrected/raw counterpart spellings.
+
+                A config can point to the raw source (``I_070.TXT``) while the
+                user selects the corrected ``@i_70.TXT`` file, or vice versa.
+                Comparison is done on both spellings so a composite selection
+                keeps configurations backed by either form.
+                """
+                variants = {name}
+                for prefix in ("", "@"):
+                    with contextlib.suppress(Exception):
+                        variants.add(_fl.mod_name(name, add_prefix=prefix)[1].name)
+                return variants
+
             filtered = {}
             for pcid, stems in cfgs_to_run.items():
                 matched = []
@@ -627,7 +645,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                         ip = (y or {}).get("input", {}).get("path", "")
                         if (
                             ip
-                            and _ip_re.fullmatch(Path(ip).name)
+                            and any(_ip_re.fullmatch(v) for v in _filename_variants(Path(ip).name))
                             and (not _pat_ok or _under(ip, _pat_parent))
                         ):
                             matched.append(s)
@@ -642,30 +660,28 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 )
                 cfgs_to_run = filtered
 
-    # Persist missing burst metadata BEFORE data compute so a cancelled or
-    # failed run still saves autofilled deployment params (burst_dt/bursts_t)
-    # and they're visible earlier. Scan (CFG_FROM_ARGS) is read-only.  A failure
-    # here is logged and swallowed — it must never block the required processing.
-    if OmegaConf.select(cfg, "program.return_") != schema.Return.CFG_FROM_ARGS:
-        try:
-            burst_collected = []
-            for stems in cfgs_to_run.values():
-                for stem in stems:
-                    yp = dir_cfgs / f"{stem}.yaml"
-                    try:
-                        burst_collected.append((stem, str(yp), OmegaConf.load(yp)))
-                    except Exception:
-                        continue
-            bursts.fill_missing_bursts(dir_raw, burst_collected)
-        except Exception:
-            lf.exception("Burst WRITE failed")
-
+    # Burst metadata is no longer written to info_devices.yaml automatically here:
+    # time-correction collects per-chunk Burst_dt/Bursts_t during the run and the
+    # GUI updates the tksheet metadata (marking it dirty when values differ) so the
+    # YAML is persisted only on user confirmation or the next Run.  Scan
+    # (CFG_FROM_ARGS) stays read-only.
     # Step 3: process each config; early-exit (CFG_FROM_ARGS) returns before data load.
     n_cfgs_total = sum(len(s) for s in cfgs_to_run.values())
     if _rt:
         _rt.progress_stage.set(0, max(n_cfgs_total, 1), "stage.composing")
     _rebinds: dict[str, str] = {}
     _token = _CALIB_REBINDS.set(_rebinds)
+    # Reset burst/frequency collection for this run.  Frequency state is cleared for scans too,
+    # so a stale value can never be appended to metadata by a scan-triggered _on_run_done.
+    global _LAST_BURST_MEAN, _LAST_FREQ_MEAN
+    _LAST_FREQ_MEAN = None
+    _LAST_FREQ_BY_PCID.clear()
+    utils_time_corr.drain_freq_values()
+    utils_time_corr.drain_used_freq_values()
+    if OmegaConf.select(cfg, "program.return_") != schema.Return.CFG_FROM_ARGS:
+        _BURST_VALUES_COLLECTED.clear()
+        utils_time_corr.drain_burst_values()  # drop leftovers from an aborted/previous run
+        _LAST_BURST_MEAN = None
     try:
         processed_pcids, failed_pcids, last_cfg, collected = cli.process_loading_yaml(
             run_processing,
@@ -682,6 +698,18 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     if _rt:
         _rt.progress_overall.set(1, 1, ScanStage.DONE)
     if OmegaConf.select(cfg, "program.return_") == schema.Return.CFG_FROM_ARGS:
+        # One distinct terminal line for a completed scan: green when clean,
+        # red when any config failed (log_bridge classifies it).
+        scan_failed = sorted(set(failed_pcids) - set(processed_pcids))
+        scan_skipped = (
+            sorted(pcids_requested - set(cfgs_existed)) if pcids_requested != {format.PROBE_WILDCARD} else []
+        )
+        scan_parts = [
+            *([f"{len(collected)} config(s) collected"] if collected else []),
+            *([f"{len(scan_skipped)} skipped ({', '.join(scan_skipped)})"] if scan_skipped else []),
+            *([f"{len(scan_failed)} failed ({', '.join(scan_failed)})"] if scan_failed else []),
+        ]
+        lf.info("Scan done — {}", " | ".join(scan_parts) or "nothing collected")
         # Burst for display is lazy-filled on row-select (scan creates stubs without file reads).
         burst_map: dict[str, tuple[Any, Any]] = {}
         # Attach sync_result as 5th element and bursts as 6th for GUI scan
@@ -711,7 +739,14 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             # Run-level phase: detach per-config attribution so its stage_desc /
             # GuiTqdm ticks don't re-run the last config's finished bank cell.
             progress_bridge.set_cfg(None)
-            stage_ctx.set_stage(0, Stage.COMBINE, "Combining %d probes", len(distinct_pcids))
+            if not stage_ctx.probe_id():
+                # Combine is run-level; keep a probe identity so the journal
+                # records its Write›Combine boundary (the tree reads it).
+                stage_ctx.set_probe(distinct_pcids[-1], 1, 1, len(distinct_pcids), len(distinct_pcids))
+            stage_ctx.set_stage(0, Stage.WRITE, "Combining %d probes", len(distinct_pcids))
+            # Emit the combine sublevel immediately; a lazy mark would be
+            # overwritten by the later terminal [# Done] boundary.
+            stage_ctx.set_sublevel("combine", "Merging probe groups")
             # Logged + swallowed (burst-write precedent): a combine crash must
             # not erase the run summary — per-probe data is already persisted.
             try:
@@ -731,9 +766,9 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     # Final progress: last probe's tick should have reached frac=100.
     # Log the computed value so mismatches are visible without GUI.
     if last_cfg:
-        _fb = _dt_bins(last_cfg["out"])
+        _fb = plan.dt_bins(last_cfg["out"])
         _has_tsv_f = bool(last_cfg["out"].get("text_path"))
-        _n_tsv_f = sum(1 for b in _fb if b >= _dt_min_save(last_cfg["out"])) if _has_tsv_f else 0
+        _n_tsv_f = sum(1 for b in _fb if b >= plan.dt_min_save(last_cfg["out"])) if _has_tsv_f else 0
         _n_nc_f = 3 + len(_fb) + _n_tsv_f  # LOAD+COEFS+PROC + NC_bins + TSV_bins
         lf.debug("Final progress plan: n_active={}, tsv_bins={}", _n_nc_f, _n_tsv_f)
     # A probe failed on one YAML but succeeded on another = success (config, not data, failed).
@@ -779,8 +814,24 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 )
         except (OSError, ValueError):
             lf.exception("vsz stub generation failed")
-    lf.info("Done — {}", " | ".join(parts) if parts else "nothing processed")
+    summary = " | ".join(parts) if parts else "nothing processed"
+    if _rt := progress_bridge.get_runtime():
+        _rt.run_summary = summary
+    # Run-level terminal edge, after combine and summary: [# Done] {summary}
+    # is the last record; the journal uses it to close the final stage.
+    stage_ctx.finish(summary)
     stage_ctx.clear()
+    # Non-scan runs append the calibration rebind map as the 5th element and the
+    # robust (median) burst parameters as the 6th; the scan path above keeps its
+    # sync/bursts shapes for GUI tab-fill.
+    burst_mean = None
+    try:
+        from tcm import bursts as _bursts_mod
+
+        burst_mean = _bursts_mod.robust_mean(_BURST_VALUES_COLLECTED)
+    except Exception:
+        lf.debug("Burst mean computation failed", exc_info=True)
+    _LAST_BURST_MEAN = burst_mean
     # Non-scan runs append the calibration rebind map as the 5th element; the
     # scan path above keeps its sync/bursts shapes for GUI tab-fill.
     return processed_pcids, failed_pcids, last_cfg, collected, _rebinds
@@ -827,6 +878,7 @@ def _retire_calibration(
                 dates=date_payload,
                 date=date,
                 consume_calib=False,
+                newly_generated=created,
             )
         # One-shot triggers are consumed only after the normal config is safely written.
         if not created:
@@ -890,8 +942,10 @@ def run_processing(cfg: DictConfig):
     lf.debug("Loading {} data for processing...", pcid)
     # Set per-config progress base (injected by process_loading_yaml).
     # Extract early for logging context — before main_init for minimal latency.
-    if (si := cfg.get("_stem_idx")) and (nc := cfg.get("_n_cfgs")):
-        stage_ctx.set_probe(pcid, stem_idx=si, n_cfgs_total=nc)
+    _stem_idx = cfg.get("_stem_idx") or 0
+    _n_cfgs = cfg.get("_n_cfgs") or 0
+    if _stem_idx and _n_cfgs:
+        stage_ctx.set_probe(pcid, stem_idx=_stem_idx, n_cfgs_total=_n_cfgs)
     cfg = cli.main_init(cfg)
     # Early-exit: main_init returns DictConfig before ini2dict; propagate upstream.
     if not isinstance(cfg, dict):
@@ -902,15 +956,13 @@ def run_processing(cfg: DictConfig):
     # Each active stage gets an equal slice of the 100-unit per-probe scale.
     # NC ticks fire for every bin (incl. noAvg); TSV only for bins ≥ dt_min_save
     # (noAvg at dt_bin=0 is skipped when dt_min_save=1s) — count matches actual ticks.
-    _dt_bins_list = _dt_bins(cfg["out"])
-    _n_bins = len(_dt_bins_list)
-    _has_nc = bool(policy.io())
-    _has_tsv = bool(cfg["out"].get("text_path"))
-    _min_save_ts = _dt_min_save(cfg["out"])
-    _n_tsv_bins = sum(1 for b in _dt_bins_list if b >= _min_save_ts) if _has_tsv else 0
-    _stages = [Stage.LOAD, Stage.COEFS, Stage.PROC]
-    _stages += [Stage.NC] * _n_bins if _has_nc else []
-    _stages += [Stage.TSV] * _n_tsv_bins if _has_tsv else []
+    _plan = plan.resolve(cfg)
+    _n_bins = _plan.n_bins
+    _has_nc = _plan.has_nc
+    _has_tsv = _plan.has_tsv
+    _min_save_ts = _plan.min_save
+    _n_tsv_bins = _plan.n_tsv_bins
+    _stages = list(_plan.tick_stages)
     _n_active = len(_stages)
     stage_ctx.set_stage_plan(_n_active, _stages)
     lf.debug(
@@ -937,26 +989,80 @@ def run_processing(cfg: DictConfig):
             _n_load_chunks = estimate_n_chunks(src_path, _bs, _sk)
         stage_ctx.set_work(_n_load_chunks)
 
-    # Batch mode (cfg.files exists): iterate and concatenate
-    _loaded_from_raw_nc = False  # track fast-path for Phase 4 skip
-    if cfg.get("files"):
-        ds_raw, coefs_from_file = _load_batch(cfg, pcid)
-    else:
-        # Single-file mode — try raw NC fast-path first for text sources:
-        # if *.raw.nc already covers time_ranges, skip text parsing entirely.
-        _fast_path: tuple | None = None
-        if src_path.suffix.lower() not in _EXT_BINARY and (raw_nc := cfg["out"].get("raw_db_path")):
-            _fast_path = _load_raw_nc_if_covered(raw_nc, tbl, cfg_in, source_path=src_path)
-        if _fast_path is not None:
-            ds_raw, coefs_from_file = _fast_path
-            _loaded_from_raw_nc = True
-        else:
-            ds_raw, coefs_from_file = xr_io.load_raw(
-                tbl=tbl,
-                text_type=pcid[:1] if pcid else "i",
-                cfg_in=cfg_in,
-            )
+    # Batch mode (cfg.files exists): iterate and concatenate.
+    # Single-file mode: try the raw NC fast-path first for text sources; if
+    # *.raw.nc already covers time_ranges, skip text parsing entirely.
+    def _load() -> tuple[xr.Dataset | None, dict[str, Any] | None, bool]:
+        """Load raw data; the flag marks the raw-NC fast-path for Phase 4 skip."""
+        if cfg.get("files"):
+            return (*_load_batch(cfg, pcid), False)
+        if (
+            src_path.suffix.lower() not in _EXT_BINARY
+            and (raw_nc := cfg["out"].get("raw_db_path"))
+            and (fast_path := _load_raw_nc_if_covered(raw_nc, tbl, cfg_in, source_path=src_path)) is not None
+        ):
+            return (*fast_path, True)
+        return (*xr_io.load_raw(tbl=tbl, text_type=pcid[:1] if pcid else "i", cfg_in=cfg_in), False)
+
+    ds_raw, coefs_from_file, _loaded_from_raw_nc = recovery.retry_recoverable(
+        _load,
+        label=f"Loading {pcid}",
+        log=lf,
+        before_retry=lambda: stage_ctx.set_work(_n_load_chunks),
+    )
+    stage_ctx.finalize_work()  # estimated chunk count → actual
     stage_ctx.tick()  # load done
+    # Collect per-chunk burst params gathered during time correction for a robust
+    # metadata update after the run (GUI).  Binary inputs never run time_corr.
+    _BURST_VALUES_COLLECTED.extend(utils_time_corr.drain_burst_values())
+
+    # Global (pooled) frequency estimate: robust mean of per-chunk raw estimates, rounded
+    # with the same precision rules as a single chunk.  Used for logging, YAML and
+    # tksheet metadata; the per-chunk grid stays locked to the first estimate.
+    global _LAST_FREQ_MEAN
+    _freq_vals = utils_time_corr.drain_freq_values()
+    _used_vals = utils_time_corr.drain_used_freq_values()
+    if _freq_vals:
+        import statistics
+
+        _inp = cfg.get("input") or {}
+        _rounding = _inp.get("fs_rounding")
+        _rounding = 2 if _rounding is None else float(_rounding)
+        _n = len(_freq_vals)
+        _determined, _robust, _sigma = utils_time_corr.robust_freq(_freq_vals, _rounding)
+        _LAST_FREQ_MEAN = _determined
+        _LAST_FREQ_BY_PCID[pcid] = _determined
+        _tol = max(3.0 * _sigma, 0.01 * _determined)
+        _used_grid = statistics.median(_used_vals) if _used_vals else None
+        if _used_grid is not None and abs(_used_grid - _determined) > _tol:
+            lf.warning(
+                "Determined fs={:.6g}Hz differs from the grid used in this run {:.6g}Hz by {:.3g}Hz; "
+                "press Run again to re-snap with the determined fs (input.fs is written to YAML)",
+                _determined,
+                _used_grid,
+                abs(_used_grid - _determined),
+            )
+        _configured = _inp.get("fs")
+        if _configured is not None and abs(float(_configured) - _determined) > _tol:
+            lf.warning(
+                "input.fs={:.6g}Hz differs from determined {:.6g}Hz by {:.3g}Hz; "
+                "this run used input.fs — update it and press Run again to re-snap",
+                _configured,
+                _determined,
+                abs(float(_configured) - _determined),
+            )
+        lf.info(
+            "Determined fs={:.6g}Hz from {} chunk(s) (robust mean {:.6g}±{:.2g}Hz)",
+            _determined,
+            _n,
+            _robust,
+            _sigma,
+        )
+        # Persist to the run YAML when input.fs is not already set.
+        try:
+            _persist_fs_to_yaml(cfg, _determined)
+        except Exception:
+            lf.warning("Could not write determined fs to YAML", exc_info=True)
 
     # Inverted-ranges fallback report: main_init dropped start > end pairs and
     # loaded the full file — surface actual data bounds next to the bad filter.
@@ -1217,24 +1323,39 @@ def run_processing(cfg: DictConfig):
 
     # overwrite_db == "splice" or None → fall through to _process_and_persist
 
-    # ── tick adapter for _process_and_persist (PROC, NC×n_bins, TSV×n_bins)
-    def _tick(stage: Stage, _bin_i: int = 0, _n_bin: int = 1) -> None:
-        stage_ctx.tick(stage)
+    # ── tick adapter for _process_and_persist (PROC, NC×n_bins, TSV×n_bins).
+    # Chunks are 1-based pass numbers supplied by the caller (not bin indexes).
+    def _tick(stage: Stage, chunk: int | None = None, chunk_total: int | None = None) -> None:
+        stage_ctx.tick(stage, chunk=chunk, chunk_total=chunk_total)
+
+    def _reset_proc_progress() -> None:
+        """Restart tick progress before reprocessing after an IO retry."""
+        stage_ctx.reset_progress()
+        stage_ctx.set_stage_plan(_n_active, _stages)
+        stage_ctx.set_stage(3, Stage.PROC)
+
+    def _process() -> None:
+        _process_and_persist(
+            ds_raw,
+            coefs_merged,
+            cfg,
+            pcid,
+            coef_zeroing_matrix=coef_zeroing_matrix,
+            tick=_tick,
+            has_nc=_has_nc,
+            has_tsv=_has_tsv,
+            run_params_text=run_params_text,
+            overwrite_db=overwrite_db,
+        )
 
     # Processing begins — start decoration at DEBUG (result INFO from _process_and_persist follows)
     stage_ctx.set_stage(3, Stage.PROC)
     lf.debug("Processing {:s} ({:d} bins)...", pcid, _n_bins)
-    _process_and_persist(
-        ds_raw,
-        coefs_merged,
-        cfg,
-        pcid,
-        coef_zeroing_matrix=coef_zeroing_matrix,
-        tick=_tick,
-        has_nc=_has_nc,
-        has_tsv=_has_tsv,
-        run_params_text=run_params_text,
-        overwrite_db=overwrite_db,
+    recovery.retry_recoverable(
+        _process,
+        label=f"Processing {pcid}",
+        log=lf,
+        before_retry=_reset_proc_progress,
     )
 
 
@@ -1301,7 +1422,7 @@ def _process_and_persist(
     cfg_in = cfg["input"]
     cfg_out = cfg["out"]
     cfg_filter = cfg.get("filter") or {}
-    dt_bins = _dt_bins(cfg_out)
+    dt_bins = plan.dt_bins(cfg_out)
 
     # M shorthand → Mx/My/Mz expansion in process-stage NaN-out dicts (shared helper)
     if cfg_filter:
@@ -1328,13 +1449,20 @@ def _process_and_persist(
         tick(Stage.PROC)  # process done
 
     text_path = cfg_out.get("text_path")
-    dt_min_save = _dt_min_save(cfg_out)
+    dt_min_save = plan.dt_min_save(cfg_out)
     split_period = cfg_out.get("split_period") or None
     text_columns = cfg_out.get("text_columns") or []
 
     # Resolve shared output files once
     noavg_path, avg_path, _combined_path = _output_nc_paths(cfg_out)
     return_ = cfg["program"]["return_"]
+
+    # Persistence pass numbers are 1-based and counted per output kind: NC runs
+    # once per bin, TSV only for bins at/above the text threshold.  Denominators
+    # therefore match the actual pass count instead of the raw bin count.
+    n_bins = len(dt_bins)
+    n_tsv_bins = sum(1 for b in dt_bins if b >= dt_min_save) if text_path else 0
+    nc_i = tsv_i = 0
 
     for _bin_i, (ds_out, dt_bin) in enumerate(zip(results, dt_bins)):
         if ds_out is None:
@@ -1348,7 +1476,8 @@ def _process_and_persist(
         _is_dask = any(ds_out[v].chunks is not None for v in ds_out.data_vars)
         _nc_label = f"bin{bin_s}s" if bin_s else "noAvg"
         if tick and has_nc:
-            tick(Stage.NC, _bin_i, len(dt_bins))  # NC stage start for this bin
+            nc_i += 1
+            tick(Stage.NC, nc_i, n_bins)  # NC stage start for this bin
         with (
             TqdmCallback(
                 desc=f"[{pcid}] {_nc_label} NC write",
@@ -1388,6 +1517,12 @@ def _process_and_persist(
 
             # --- CSV/TSV export ---
             if text_path and dt_bin >= dt_min_save:
+                # The pass starts before the overwrite check: an existing file
+                # still satisfies this bin's TSV output and keeps the counter
+                # aligned with the planned denominator.
+                if tick and has_tsv:
+                    tsv_i += 1
+                    tick(Stage.TSV, tsv_i, n_tsv_bins)
                 # Shorten date format for integer-second bins (strip .%f)
                 fmt = _text_date_fmt(cfg_out, bin_s)
 
@@ -1412,8 +1547,6 @@ def _process_and_persist(
                 if not cfg_out.get("b_overwrite_text", True) and csv_out.exists():
                     lf.info("TSV exists, b_overwrite_text=False — skipping {}", csv_out.name)
                 else:
-                    if tick and has_tsv:
-                        tick(Stage.TSV, _bin_i, len(dt_bins))  # TSV stage start for this bin
                     xr_io.ds_to_csv(
                         physical.add_vabs_vdir(ds_tsv),
                         csv_out,
@@ -1424,6 +1557,17 @@ def _process_and_persist(
                     lf.info("Saved TSV {} to {}", pcid, csv_out.name)
                     if ds_tsv is not ds_out:
                         ds_tsv.close()
+
+    # A finished pass must reach its denominator; surface a missing bin in the
+    # probe log (the stage tree paints the corresponding Write child red).
+    if tick and has_nc and nc_i < n_bins:
+        stage_ctx.set_stage(4, Stage.WRITE)
+        stage_ctx.set_sublevel(Stage.NC)
+        lf.error("NC save incomplete for {}: {} of {} bins", pcid, nc_i, n_bins)
+    if tick and has_tsv and tsv_i < n_tsv_bins:
+        stage_ctx.set_stage(4, Stage.WRITE)
+        stage_ctx.set_sublevel(Stage.TSV)
+        lf.error("TSV save incomplete for {}: {} of {} bins", pcid, tsv_i, n_tsv_bins)
 
     # Phase-stopping: return after all NC writes (before combined output)
     if return_ == schema.Return.SAVED_ALL:
@@ -1454,7 +1598,7 @@ def _combine_probes(pcids: list[str], cfg: dict) -> None:
         lf.info("Combine skipped — out.db_path not configured")
         return
     # noAvg (bin 0) is per-probe only — combine needs ≥1 positive bin
-    if not (dt_bins := [dt for dt in _dt_bins(cfg_out) if dt > timedelta(0)]):
+    if not (dt_bins := [dt for dt in plan.dt_bins(cfg_out) if dt > timedelta(0)]):
         lf.info("Combine skipped — no positive out.dt_bins (noAvg is per-probe only)")
         return
     if not (avg_path and avg_path.exists()):
@@ -1490,7 +1634,7 @@ def _combine_probes(pcids: list[str], cfg: dict) -> None:
     # Combined TSV (for each binned result only — no noAvg combined TSV)
     n_tsv = 0
     if text_path:
-        dt_min_save = _dt_min_save(cfg_out)
+        dt_min_save = plan.dt_min_save(cfg_out)
         for dt_bin in dt_bins:
             if dt_bin < dt_min_save:
                 continue

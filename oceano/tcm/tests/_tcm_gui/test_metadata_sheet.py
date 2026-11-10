@@ -920,3 +920,11 @@ def test_write_metadata_dedup_by_values(_session_tk_root, tmp_path):
     finally:
         sh_a.sh.destroy()
         sh_b.sh.destroy()
+
+
+def test_append_calculated_fs_idempotent() -> None:
+    from tcm_gui.sheet.metadata_node import append_calculated_fs
+
+    assert append_calculated_fs(None, 5.0) == "calculated fs=5.0"
+    assert append_calculated_fs("note", 5.0) == "note, calculated fs=5.0"
+    assert append_calculated_fs("note, calculated fs=5.0", 5.01) == "note, calculated fs=5.0"

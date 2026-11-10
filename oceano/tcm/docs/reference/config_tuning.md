@@ -2,7 +2,9 @@
 
 Decision tables, behavior tuning, and YAML examples for the processing pipeline.
 Field definitions are in [Configuration Schema and Device Metadata Reference](config_reference.md); implementation
-internals are in [CLI Internals](../project_developer_guide/CLI.md).
+internals are in [CLI Internals](../project_developer_guide/CLI.md); the stage
+sequence these options branch is in
+[Processing Guide §Pipeline flow](../user_guide/processing.md#pipeline-flow-per-config-run_processing).
 
 ## Phase-stopping
 
@@ -36,9 +38,23 @@ For example, `program.return_='<saved_raw>'` to verify raw data ingestion.
 
 | Value | Behavior |
 |-------|----------|
-| `True` (default) | **Snap-to-grid**: detects sampling frequency from data, assigns regular sub-second timestamps (e.g. 100 ms at 10 Hz). Backward jumps, spikes, and overlong runs removed first (outlier + trim steps), then the clean subset is snapped. |
+| `True` (default) | **Snap-to-grid**: detects sampling frequency from data, assigns regular sub-second timestamps (e.g. 100 ms at 10 Hz). Backward jumps and spikes are removed first; surplus samples are spread forward on the grid, and only samples that cannot be placed within 1 s of their floored label are dropped (trim + outlier steps), then the clean subset is snapped. Fractional grid rates (e.g. 5.001 Hz) are allowed and usually eliminate drops; `fs_rounding` limits the allowed frequency variants. |
 | `None` / `False` | **Mask-only**: removes backward/spike samples via `b_ok` mask but does NOT snap. For integer-second N Hz data, N-1 samples per second are removed → collapses to 1 Hz. |
 | `"delete_inversions"` | Runs full outlier pipeline (trim + spike + backward removal) but timestamps unchanged. Non-monotone positions masked. |
+
+**Cross-chunk grid.** During chunked load the first successfully estimated frequency is locked for the
+whole probe, and every chunk/segment snaps to `GRID_ORIGIN_NS` (epoch), so their grid nodes coincide.
+`fs_rounding` controls the standard-vs-precise compromise: `1` Hz with the 3σ lower confidence bound
+gives a common standard integer grid for instrument comparison; `0.001` (or `3`, decimal places) keeps
+a precise fractional grid. Without locking, per-chunk estimates would give different fractional-grid
+phases and ALARM batches. A new probe re-estimates; edge scans never lock.
+
+**Determined frequency persistence.** After a probe load the per-chunk estimates are collected and a
+robust median is rounded with `fs_rounding`. It is written to `input.fs` in the active run YAML when
+that key is unset, logged (`Determined fs=…`), and appended to the tksheet metadata comment as
+`calculated fs=…` (idempotent). If the determined value differs from the grid used in the run, or from
+an explicitly set `input.fs`, a warning asks to update it and press Run again; a re-run then loads
+`input.fs` and snaps on that grid without re-estimating.
 
 **Config fields affecting time correction** (from `input`):
 
@@ -47,6 +63,8 @@ For example, `program.return_='<saved_raw>'` to verify raw data ingestion.
 | `corr_time_mode` | `True` | Snap-to-grid vs mask-only vs delete_inversions |
 | `dt_interp_between` | `1.5s` | Minimum gap to detect a real hole (vs jitter within a segment) |
 | `corr_time_outlier_threshold_s` | `0.6s` | Spike/backward detection threshold |
+| `fs_rounding` | `2` | Allowed frequency precision; estimate ceils up. `>1`=decimal places, `0<v≤1`=Hz step, `0`/`None`=exact. Fractional grids are kept. |
+| `fs` | `null` | Locked frequency (Hz); overrides the estimate. Written automatically after a run when unset. |
 
 See [§Time correction](../project_developer_guide/CLI.md#time-correction) for the correction pipeline internals,
 diagnostics bitmask, and edge-row detection behavior.
@@ -61,6 +79,8 @@ empty), so keeping it would silently filter 100% of the data out. Behavior:
 | Scan finds inverted extraction pair (non-monotonic file) | **Warning** (`Inverted time edges [...] — repaired to parsed-rows span [...] (min at line N, max at line M)`) + YAML stores min/max over timestamp-parseable rows from the extractor's full scan (loose + archive members), not what Run will load after correction |
 | Scan finds inverted pair with no readable file (metadata sync, unreadable file) | **Warning/error**, pair kept verbatim — `main_init` strips it at Run so the probe degrades to a full load |
 | Inverted pair still reaches load (e.g. hand-edited YAML) | **Warning** (`Inverted time_ranges ... ignored ... — full-file load`) + pair dropped; actual file min/max logged after load |
+| One CSV chunk entirely outside `time_ranges` (chunked load, `input.blocksize`) | **Info** (`Skipping empty chunk (all outside time range): ...`) + chunk skipped; later chunks continue normally |
+| Every CSV chunk outside `time_ranges` | **Error** (`No time selected: all N points outside input.time_ranges[...] while file times start ...`) raised after the last chunk — the refusal is kept for a genuinely misconfigured window |
 | Full load still yields no data (`None` or 0 rows) | **Error** (`No data loaded for {pcid} — processing aborted`) → probe marked **failed**, never `ok` |
 
 Open bounds (`None`/`NaT`) are never inverted and pass through unchanged.

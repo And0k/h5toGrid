@@ -61,6 +61,16 @@ EXT_DATA_AVAILABLE = EXT_CSV | EXT_HDF5_AVAILABLE | EXT_NC_AVAILABLE
 """All data extensions that can actually be processed in this environment."""
 
 # ---------------------------------------------------------------------------
+# IO recovery policy (shared by tcm.recovery and tcm_gui.runtime)
+# ---------------------------------------------------------------------------
+
+RECOVERY_DELAYS_S = (300.0, 600.0, 1200.0, 2400.0)
+"""Backoff between retries: 5, 10, 20, 40 minutes; the last value repeats."""
+
+RECENT_RESUME_WINDOW_S = 60.0
+"""A resume younger than this means the user just intervened; do not re-pause immediately."""
+
+# ---------------------------------------------------------------------------
 # Project root paths
 # ---------------------------------------------------------------------------
 

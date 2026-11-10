@@ -123,7 +123,11 @@ def _build_status_ns(root):
     ns._DWELL_MS = 0
     ns._DWELL_HIDE_MS = 0
     ns._labels: list[str] = []
-    ns._status_lbl = type("L", (), {"set_text": lambda self, t, raw=False, base=None: ns._labels.append(t)})()
+    ns._status_lbl = type(
+        "L",
+        (),
+        {"set_text": lambda self, t, raw=False, base=None, link=None: ns._labels.append(t)},
+    )()
 
     ns._cancel_status_job = App._cancel_status_job.__get__(ns)
     ns._cancel_dwell_job = App._cancel_dwell_job.__get__(ns)
@@ -445,7 +449,7 @@ def _build_app_minimal(root):
     ns.rt = _FakeRT()
     ns.wk = _FakeWorker()
     ns._any_hovering = False
-    ns._status_lbl = type("S", (), {"set_text": lambda self, t, raw=False: None})()
+    ns._status_lbl = type("S", (), {"set_text": lambda self, t, raw=False, link=None: None})()
     ns.ui = _FakeUI()
 
     # Bind methods from App
@@ -501,7 +505,7 @@ class TestHoverHide:
     """The row collapses under its own widgets only; only advance restores."""
 
     def test_motion_over_text_collapses_row(self):
-        """Pointer over the stage description collapses the row + re-centers overall."""
+        """Pointer over the stage description collapses the row; alignment stays left."""
         ns = _build_app_minimal(_mod._root)
         assert _is_gridded(ns._prog_stage), "premise: bar starts gridded"
         assert _is_gridded(ns._prog_stage_text), "premise: text starts gridded"
@@ -509,7 +513,7 @@ class TestHoverHide:
         assert ns._stage_hovering is True
         assert not _is_gridded(ns._prog_stage), "bar should be grid-removed"
         assert not _is_gridded(ns._prog_stage_text), "text should be grid-removed"
-        assert _anchor(ns) == "center", "overall caption must re-center when collapsed"
+        assert _anchor(ns) == "w", "hover-hide must keep the live line left-aligned"
 
     def test_motion_over_bar_collapses_row(self):
         """Pointer over the bar collapses the row too — one group, one flag."""
@@ -517,7 +521,7 @@ class TestHoverHide:
         _fire_motion_over(ns, ns._prog_stage)
         assert ns._stage_hovering is True
         assert not _is_gridded(ns._prog_stage) and not _is_gridded(ns._prog_stage_text)
-        assert _anchor(ns) == "center"
+        assert _anchor(ns) == "w", "hover-hide must keep the live line left-aligned"
 
     def test_motion_elsewhere_keeps_row(self):
         """<Motion> anywhere NOT over the stage widgets leaves the row shown."""
@@ -526,6 +530,13 @@ class TestHoverHide:
         assert ns._stage_hovering is False, "motion elsewhere must not set hovering"
         assert _is_gridded(ns._prog_stage) and _is_gridded(ns._prog_stage_text)
         assert _anchor(ns) == "w"
+
+    def test_hide_keeps_live_hierarchy_left(self):
+        """Progress ending between stages must not center a live hierarchy."""
+        ns = _build_app_minimal(_mod._root)
+        ns._overall_last = "2/4.\u2009Coefs\u203a2/2.\u2009Save"
+        ns._hide_stage_progress()
+        assert _anchor(ns) == "w", "an active stage message must stay left-aligned"
 
     def test_motion_outside_keeps_hidden(self):
         """Pointer leave does NOT restore — hidden state persists until advance."""
@@ -549,7 +560,7 @@ class TestHoverHide:
         ns._hide_progress_widgets()
         assert ns._stage_hovering is True and ns._status_hovering is True
         assert not _is_gridded(ns._prog_stage) and not _is_gridded(ns._prog_stage_text)
-        assert _anchor(ns) == "center"
+        assert _anchor(ns) == "center", "edit collapse still centers the idle caption"
 
     def test_error_hides_and_restores_only_on_advance(self):
         """Error row: hides on hover, stays hidden on leave, restores on new stage."""

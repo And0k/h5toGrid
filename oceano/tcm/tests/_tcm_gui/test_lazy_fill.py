@@ -72,6 +72,10 @@ class TestFmtMulti:
     def test_multi_condensed(self):
         assert AppPagesMixin._fmt_multi(("d/a.txt", "d/b.txt")) == "d/(a[.]txt|b[.]txt)"
 
+    def test_multi_yaml_canonical(self):
+        """YAML suffix outside the alternation so processing.run sees the filter."""
+        assert AppPagesMixin._fmt_multi(("d/a.yaml", "d/b.yaml")) == "d/(a|b).yaml"
+
 
 class TestLazyFillGuards:
     def test_unknown_stem_noop(self, monkeypatch):

@@ -40,15 +40,24 @@ from tcm.plot_time_corr_diagnostics import build_diag_cmap, build_show_diag
 # _spec.loader.exec_module(_m)                      # type: ignore[union-attr]
 from tcm.utils_time_corr import (
     _ROW_MASKS,
+    GRID_ORIGIN_NS,
     NS,
     DiagBit,
     _bilateral_check,
+    _ceil_to_precision,
     _correct_time,
     _estimate_freq_np,
+    _exact_int_grid,
     _hwm_check,
+    _resolve_freq,
     _snap_segment_np,
+    _snap_to_grid,
     _trim_overlong_runs,
+    drain_burst_values,
+    drain_freq_values,
+    drain_used_freq_values,
     make_range_mask,
+    robust_freq,
     rms_quantization_theory,
     save_time_corr_diagnostics,
 )
@@ -250,6 +259,92 @@ class TestEstimateFreq:
         )
         assert abs(_estimate_freq_np(t) - 5.0) < 0.02
 
+    def test_resolve_freq_keeps_fractional_by_default(self) -> None:
+        """Default precision (2) keeps a fractional grid: 5.0005 -> 5.01, not an integer snap."""
+        t = np.array([m * NS for m in range(2000) for _ in range(6 if m == 1000 else 5)], np.int64)
+        cfg: dict = {}
+        f = _resolve_freq(t, cfg)
+        assert abs(f - 5.01) < 5e-3
+        assert abs(cfg["fs_last"] - 5.0005) < 5e-3  # raw estimate stored, not the rounded grid
+
+    def test_resolve_freq_ceils_to_allowed_precision(self) -> None:
+        """Allowed precision limits grid variants; ceiling to a higher rate reduces drops."""
+        t = np.array([m * NS for m in range(2000) for _ in range(6 if m == 1000 else 5)], np.int64)
+        assert _resolve_freq(t, {"fs_rounding": 0.001}) == pytest.approx(5.001)  # Hz step
+        assert _resolve_freq(t, {"fs_rounding": 3}) == pytest.approx(5.001)  # decimal places
+
+    def test_resolve_freq_zero_precision_is_exact(self) -> None:
+        t = _fractional(5.0005, 2000)
+        assert _resolve_freq(t, {"fs_rounding": 0}) == _estimate_freq_np(t)
+
+    @pytest.mark.parametrize("rounding", [2, 3, 4])
+    def test_ceil_to_precision_exact_multiples_not_bumped(self, rounding: int) -> None:
+        """Float error must not push exact k/10^r multiples up one whole step."""
+        step = 10.0**-rounding
+        bad = [k for k in range(1, 2286) if abs(_ceil_to_precision(k * step, rounding) - k * step) > 1e-12]
+        assert not bad, f"{len(bad)} exact multiples bumped, e.g. {bad[:5]}"
+
+    def test_ceil_to_precision_sigma_guard(self) -> None:
+        """Noisy 5.00012±1e-4 must ceil to 5.0 at 1 Hz, not jump to 6.0."""
+        assert _ceil_to_precision(5.00012, 1, 1e-4) == 5.0
+        assert _ceil_to_precision(5.00012, 1) == 6.0  # without the guard
+
+    def test_fs_rounding_2_policy(self) -> None:
+        """The requested policy: 4.997->5.00 (standard), 5.029 stays 5.03 (not 5.00)."""
+        assert _ceil_to_precision(4.99704, 2) == pytest.approx(5.00)
+        assert _ceil_to_precision(5.02945, 2) == pytest.approx(5.03)
+
+    def test_robust_freq_uses_median_and_same_rounding(self) -> None:
+        f, med, sigma = robust_freq([4.9970, 4.9971, 4.9972], 2)
+        assert f == pytest.approx(5.00)
+        assert 4.9970 <= med <= 4.9972
+        assert sigma >= 0
+        f2, _, _ = robust_freq([5.028, 5.029, 5.030], 2)
+        assert f2 == pytest.approx(5.03)  # not forced to 5.00
+        # One outlying 5.029 chunk must not inflate the robust scale and drag 4.997 below 5.0
+        f3, _, _ = robust_freq([4.997, 5.029, 4.997], 2)
+        assert f3 == pytest.approx(5.00)
+        assert robust_freq([], 2)[0] is None
+
+    def test_freq_collectors_keep_raw_estimates_when_locked(self) -> None:
+        """Locked grid frequency must not suppress per-chunk raw estimates for the global mean."""
+        drain_freq_values()
+        drain_used_freq_values()
+        cfg = {"_grid_state": {"align_chunks": True}}
+        f1 = _resolve_freq(_fractional(5.0, 1000), cfg)
+        f2 = _resolve_freq(_fractional(5.2, 1000), cfg)
+        assert f2 == f1  # grid locked
+        raw = drain_freq_values()
+        used = drain_used_freq_values()
+        assert len(raw) == 2 and abs(raw[1] - 5.2) < 0.1
+        assert used == pytest.approx([f1, f1])
+
+    def test_input_fs_overrides_estimate_and_warns(self, caplog) -> None:
+        drain_freq_values()
+        drain_used_freq_values()
+        f = _resolve_freq(_fractional(5.2, 1000), {"fs": 4.997})
+        assert f == pytest.approx(4.997)
+        assert any("input.fs" in r.message for r in caplog.records)
+
+    @pytest.mark.parametrize("n", [3, 5, 6, 7, 10, 16])
+    def test_exact_int_grid_tolerates_ns_rounding(self, n: int) -> None:
+        """N=3/6/7: round(1e9/N)·N differs from 1 s by 1–2 ns, still an exact integer grid."""
+        assert _exact_int_grid(float(n), int(round(NS / n))) == n
+
+    def test_exact_int_grid_rejects_fractional(self) -> None:
+        assert _exact_int_grid(5.001, int(round(NS / 5.001))) is None
+
+    def test_resolve_freq_uses_sigma_for_integer_step(self, monkeypatch) -> None:
+        monkeypatch.setattr("tcm.utils_time_corr._estimate_freq_np_with_sigma", lambda t: (5.00012, 1e-4))
+        assert _resolve_freq(np.zeros(2, np.int64), {"fs_rounding": 1}) == 5.0
+
+    def test_resolve_freq_locks_first_estimate_per_probe(self) -> None:
+        cfg = {"_grid_state": {"align_chunks": True}}
+        f1 = _resolve_freq(_fractional(5.0, 1000), cfg)
+        f2 = _resolve_freq(_fractional(5.2, 1000), cfg)
+        assert f1 == pytest.approx(5.0)
+        assert f2 == f1  # locked; a later chunk's different estimate is ignored
+
     def test_empty_returns_zero(self) -> None:
         assert _estimate_freq_np(np.array([], np.int64)) == 0.0
 
@@ -264,33 +359,62 @@ class TestTrimOverlong:
     def test_clean_5hz_untouched(self) -> None:
         assert _trim_overlong_runs(_seq(5.0, 200), 5.0).all()
 
-    def test_near_integer_trims_6th_sample(self) -> None:
-        """freq=5.0 (frac=0 < 1e-3): 6th sample in overlong seconds is trimmed."""
-        # Inject 20 six-sample seconds into otherwise clean 5 Hz data
-        rng = np.random.default_rng(1)
-        n = 2000
-        extra = set(rng.choice(n, 20, replace=False))
-        t = np.array([m * NS for m in range(n) for _ in range(6 if m in extra else 5)], np.int64)
-        b = _trim_overlong_runs(t, 5.0)  # freq is integer → trim gate fires
-        assert not b.all()
-        assert (~b).sum().item() == 20  # exactly one extra per 6-sample second
+    def test_single_surplus_sample_kept(self) -> None:
+        """A 6-sample second is placeable: the extra sample lands on the next second's first node."""
+        t = np.array([m * NS for m in range(2000) for _ in range(6 if m == 1000 else 5)], np.int64)
+        assert _trim_overlong_runs(t, 5.0).all()
+
+    def test_trims_only_unplaceable_surplus(self) -> None:
+        """3 consecutive 6-sample seconds: only the 2 samples pushed past label+1s are dropped."""
+        extra = {1000, 1001, 1002}
+        t = np.array([m * NS for m in range(2000) for _ in range(6 if m in extra else 5)], np.int64)
+        b = _trim_overlong_runs(t, 5.0)
+        assert (~b).sum().item() == 2
+
+    def test_short_second_absorbs_surplus(self) -> None:
+        """A 4-sample second re-anchors the parking scan, so a later surplus sample stays placeable."""
+        extras = {1000, 1001, 2000}
+
+        def make(short: set[int]) -> np.ndarray:
+            return np.array(
+                [m * NS for m in range(3000) for _ in range(4 if m in short else 6 if m in extras else 5)],
+                np.int64,
+            )
+
+        assert (~_trim_overlong_runs(make(set()), 5.0)).sum().item() == 2
+        assert (~_trim_overlong_runs(make({1500}), 5.0)).sum().item() == 1
 
     def test_genuine_fractional_untouched(self) -> None:
-        """5.3 Hz: frac=0.3 ≥ 1e-3 → snap handles 5/6-sample seconds via ±dt/2; no trim."""
+        """5.3 Hz: fractional grid handles 5/6-sample seconds; no trim."""
         assert _trim_overlong_runs(_fractional(5.3, 500), 5.3).all()
 
-    def test_prevents_parking_scan_drift(self) -> None:
-        """After trim, RMS of snap should equal RMS_q; without trim it would be >> 1 s."""
+    def test_near_integer_fractional_untouched(self) -> None:
+        """5.0005 Hz is a fractional grid (not 5 Hz N+1 runs); surplus is absorbed, not dropped."""
+        t = np.array([m * NS for m in range(2000) for _ in range(6 if m == 1000 else 5)], np.int64)
+        assert _trim_overlong_runs(t, 5.0005).all()
+
+    @pytest.mark.parametrize("n", [3, 6, 7])
+    def test_integer_grid_tolerates_ns_rounding(self, n: int) -> None:
+        """N=3/6/7 grids are exact within N ns; trim must still drop the 2 unplaceable samples."""
+        extra = {1000, 1001, 1002}
+        t = np.array([m * NS for m in range(2000) for _ in range(n + 1 if m in extra else n)], np.int64)
+        assert (~_trim_overlong_runs(t, float(n))).sum().item() == 2
+
+    def test_trim_bounds_parking_scan_offset(self) -> None:
+        """Trim keeps every sample within 1 s of its label; untrimmed drift exceeds that bound."""
         rng = np.random.default_rng(42)
         n = 5_000
         extra = set(rng.choice(n, 30, replace=False))
         t = np.array([m * NS for m in range(n) for _ in range(6 if m in extra else 5)], np.int64)
-        t2 = t[_trim_overlong_runs(t, 5.0)]
         dt = np.int64(NS // 5)
-        rms = (
-            np.sqrt(np.mean((t2 - _snap_segment_np(t2, np.int64(t2[0]), dt)).astype(float) ** 2)) / NS
-        ).item()
-        assert rms < rms_quantization_theory(5.0) * 1.1, f"RMS {rms:.3f}s >> theory after trim"
+
+        def max_off(tt: np.ndarray) -> float:
+            snapped = _snap_segment_np(tt, np.int64(tt[0]), dt)
+            return (np.abs((snapped - tt).astype(float)) / NS).max()
+
+        t2 = t[_trim_overlong_runs(t, 5.0)]
+        assert max_off(t2) <= 1.0 + 1e-9
+        assert max_off(t) > 1.0  # without trim, accumulated shift drifts past the window
 
 
 # ===========================================================================
@@ -370,6 +494,22 @@ class TestSnapSegment:
     def test_strictly_monotone(self) -> None:
         assert (np.diff(_snap_segment_np(_seq(5.0, 500), np.int64(0), np.int64(NS // 5))) > 0).all()
 
+    def test_common_origin_aligns_fractional_chunks(self) -> None:
+        """Two chunks starting at different whole seconds share one fractional node lattice."""
+        freq = 5.3
+        dt = np.int64(round(NS / freq))
+        for offset_s in (0, 100):
+            t = _fractional(freq, 50) + offset_s * NS
+            out, b_mono, _ = _snap_to_grid(
+                t,
+                np.ones(t.size, bool),
+                freq,
+                np.array([0, t.size]),
+                origin_ns=GRID_ORIGIN_NS,
+            )
+            assert (out % dt == 0).all(), "nodes must lie on the common epoch lattice"
+            assert b_mono.all()
+
 
 # ===========================================================================
 class TestCorrectTime:
@@ -444,12 +584,26 @@ class TestCorrectTime:
         _, _, stats, _ = _correct_time(_seq(5.0, 1000), dict(_CFG), True)
         assert abs(stats["rms_max"] - rms_quantization_theory(5.0)) < 0.01
 
-    def test_trim_count_in_stats(self) -> None:
-        # 1 extra out of 2000 secs → frac = 0.0005 < 1e-3 → trim gate activates
-        extra = {1000}
-        t = np.array([m * NS for m in range(2000) for _ in range(6 if m in extra else 5)], np.int64)
+    def test_trim_count_zero_for_placeable_surplus(self) -> None:
+        # 1 extra in 2000 s: placeable on the next node → no deletion
+        t = np.array([m * NS for m in range(2000) for _ in range(6 if m == 1000 else 5)], np.int64)
         _, _, stats, _ = _correct_time(t, dict(_CFG), True)
-        assert stats["n_trim"] == 1
+        assert stats["n_trim"] == 0
+
+    def test_fractional_grid_prevents_trim(self) -> None:
+        # 5.003 Hz: fractional grid (ceiled to 5.01) absorbs the 5/6-sample pattern; no samples dropped
+        t = _fractional(5.003, 3000)
+        _, _, stats, _ = _correct_time(t, dict(_CFG), True)
+        assert stats["n_trim"] == 0
+        assert abs(stats["freq"] - 5.01) < 5e-3
+
+    def test_burst_values_collected_and_drained(self) -> None:
+        """Burst metadata travels via the module collector, not through the saved config."""
+        drain_burst_values()
+        _, _, stats, _ = _correct_time(_burst(5.0), dict(_CFG), True)
+        assert stats["Burst_dt"] is not None
+        assert drain_burst_values() == [(stats["Burst_dt"], stats["Bursts_t"])]
+        assert drain_burst_values() == []
 
     def test_holes_segmented_and_flagged(self) -> None:
         dt5 = int(1e9 / 5)

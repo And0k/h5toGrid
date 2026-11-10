@@ -1,22 +1,37 @@
 """Context-var driven state tracking: log context, boundary marks, progress.
 
-Three hierarchical scopes — probe / stage / sublevel.  The setters are the
-single state entry point: each updates contextvars, arms a boundary mark,
-and — when given details — emits the boundary record itself, so a state
-transition is logged and GUI-visible from the call alone::
+Three hierarchical scopes — probe / stage / sublevel — rendered as one
+formatted line::
+
+    1/4. Load›1/3. Read›Chunk 2/3    (path caption: 42% Probe i90)
+
+The setters are the single state entry point: each updates contextvars,
+arms a boundary mark, and — when given details — emits the boundary record
+itself, so a state transition is logged and GUI-visible from the call alone::
 
     set_stage(1, "load", "Loading %s", path.name)
-    # INFO:  [## probe i90 stage 1 load] Loading @i90.TXT
+    # INFO:  [## Probe i90›Load] Loading @i90.TXT
 
     set_sublevel("read", "chunk %d/%d", k, n)
-    # DEBUG: [### probe i90 stage 1 load / read] chunk 2/3
+    # DEBUG: [### Probe i90›Load›Read] chunk 2/3
 
     tick()   # advance stage counter + progress bar (no log — pure state)
 
-Progress bar positioning is also centralised here: ``set_probe(stem_idx=…,
-n_cfgs_total=…)`` computes the per-probe base offset; ``set_stage_plan(n)``
-records how many active stages exist; ``tick()`` auto-increments the counter
-and updates ``progress_overall`` via an optional ``progress_bridge`` import.
+    finish(summary)
+    # INFO:  [# Done] 2 probes: i90, i67 ok | 0 failed ()
+
+The terminal boundary is level 1, not a stage: it starts a fresh probe scope
+that is never processed and closes the last stage in the journal.
+
+Progress bar positioning is centralised here: ``set_probe(stem_idx=…,
+n_cfgs_total=…)`` computes the per-probe base offset; ``set_stage_plan()``
+records the unique logical stages and the per-canonical-stage tick counts;
+``tick()`` auto-increments the tick counter and updates both progress sinks.
+
+The full hierarchy is published immediately on every boundary (not only via
+the next log record): the GUI line owns ``progress_overall.desc`` and the
+bottom bar owns ``progress_stage``.  ``NC``/``TSV``/``combine`` collapse into
+the logical ``write`` stage; their bin counters travel as ``Chunk n/N``.
 """
 
 from __future__ import annotations
@@ -24,10 +39,23 @@ from __future__ import annotations
 import contextvars
 import logging
 
+from tcm.states import (
+    DONE_MARK,
+    HIER,
+    display_name,
+    fmt_item,
+    logical_plan,
+    logical_stage,
+    sub_index,
+    sub_plan,
+)
+
 # Optional GUI bridge — no-op when GUI is not installed.
 try:
     from tcm_gui import progress_bridge as _pb
-    from tcm_gui.progress_bank import WEIGHTS as _WEIGHTS, _ORDER as _ORDER, canon_stage as _canon_stage
+    from tcm_gui.progress_bank import _ORDER as _ORDER
+    from tcm_gui.progress_bank import WEIGHTS as _WEIGHTS
+    from tcm_gui.progress_bank import canon_stage as _canon_stage
 except ImportError:
     _pb = None  # type: ignore[assignment]
     _WEIGHTS = _ORDER = _canon_stage = None  # type: ignore[assignment]
@@ -39,12 +67,16 @@ _cv_probe_idx = contextvars.ContextVar("probe_idx", default=0)  # 1-based
 _cv_cfg_idx = contextvars.ContextVar("cfg_idx", default=0)  # 1-based within probe
 _cv_n_probes = contextvars.ContextVar("n_probes", default=0)
 _cv_n_cfgs = contextvars.ContextVar("n_cfgs", default=0)
-_cv_stage_num = contextvars.ContextVar("stage_num", default=0)
+_cv_stage_num = contextvars.ContextVar("stage_num", default=0)  # logical 1-based
 _cv_stage_name = contextvars.ContextVar("stage_name", default="")
 _cv_sub = contextvars.ContextVar("sublevel", default="")
+_cv_sub_idx = contextvars.ContextVar("sub_idx", default=0)
+_cv_sub_total = contextvars.ContextVar("sub_total", default=0)
 # Boundary mark armed by the setters: 1 probe / 2 stage / 3 sublevel;
 # consumed by StageContextFilter on the first record that passes it.
 _cv_fresh = contextvars.ContextVar("fresh", default=0)
+# Run terminal marker: ``_build_prefix`` renders it as plain ``Done`` (no probe).
+_cv_terminal = contextvars.ContextVar("terminal", default=False)
 # Progress positioning — set once per config by set_probe / set_stage_plan.
 _cv_probe_base = contextvars.ContextVar("probe_base", default=0)
 _cv_probe_total = contextvars.ContextVar("probe_total", default=0)
@@ -58,6 +90,12 @@ _cv_canon_last = contextvars.ContextVar("canon_last", default="")
 # Intra-stage sub-step progress — set by set_work, advanced by advance().
 _cv_work_total = contextvars.ContextVar("work_total", default=0)
 _cv_work_done = contextvars.ContextVar("work_done", default=0)
+# Chunk counter shown after the hierarchy (read/NC/TSV/binning).
+_cv_chunk_done = contextvars.ContextVar("chunk_done", default=0)
+_cv_chunk_total = contextvars.ContextVar("chunk_total", default=0)
+# Sublevel that owns the chunk counter; it keeps the bar/tree row current while
+# nested sublevels (velocity/pressure) run inside the owning loop.
+_cv_chunk_leaf = contextvars.ContextVar("chunk_leaf", default="")
 
 _ALL_CVS = (
     (_cv_probe_id, ""),
@@ -68,7 +106,10 @@ _ALL_CVS = (
     (_cv_stage_num, 0),
     (_cv_stage_name, ""),
     (_cv_sub, ""),
+    (_cv_sub_idx, 0),
+    (_cv_sub_total, 0),
     (_cv_fresh, 0),
+    (_cv_terminal, False),
     (_cv_probe_base, 0),
     (_cv_probe_total, 0),
     (_cv_n_active, 0),
@@ -78,6 +119,9 @@ _ALL_CVS = (
     (_cv_canon_last, ""),
     (_cv_work_total, 0),
     (_cv_work_done, 0),
+    (_cv_chunk_done, 0),
+    (_cv_chunk_total, 0),
+    (_cv_chunk_leaf, ""),
 )
 
 # Boundaries carry name=tcm.stage_ctx (framework event) and funcName of the
@@ -89,9 +133,51 @@ _lf = logging.getLogger(__name__)
 # in the same worker thread.
 _canon_counts: dict[str, int] = {}
 
-# Stage names in execution order — read by the GUI stage tree to pre-create
-# the hierarchy.  Kept after clear(): the last plan still describes the tab.
+# Unique logical stage names in execution order — read by the GUI stage tree
+# to pre-create the hierarchy.  Kept after clear(): the last plan still
+# describes the tab.
 _stage_plan: list[str] = []
+
+
+# ── Publish helpers ───────────────────────────────────────────────────────
+
+
+def _runtime():
+    return _pb.get_runtime() if _pb else None
+
+
+def _publish_overall() -> None:
+    """Publish the current hierarchy line without changing progress fraction."""
+    if not (rt := _runtime()):
+        return
+    snap = getattr(rt.progress_overall, "snapshot", None)
+    cur, tot = snap()[:2] if callable(snap) else (0, 0)
+    rt.progress_overall.set(cur, tot, _build_display())
+
+
+def _publish_stage(leaf: str, done: int, total: int) -> None:
+    """Publish the bottom bar / stage-tree leaf (``0/0`` clears the row).
+
+    ``progress_stage`` also receives task-level tqdm updates, so the stage tree
+    reads the dedicated ``progress_chunk`` channel to keep the owning sublevel
+    (Binning/NC/TSV) count stable during those bars.
+    """
+    if rt := _runtime():
+        rt.progress_stage.set(done, total, leaf)
+        if (chunk := getattr(rt, "progress_chunk", None)) is not None:
+            chunk.set(done, total, leaf)
+
+
+def _chunk(done: int | None = None, total: int | None = None) -> str:
+    """Render ``Chunk done/total``; empty when no count is known."""
+    d = _cv_chunk_done.get() if done is None else done
+    t = _cv_chunk_total.get() if total is None else total
+    return f"Chunk {d}/{t}" if t > 0 else ""
+
+
+def _chunk_now() -> tuple[int, int]:
+    """Current chunk counter pair (fallback to the stage work counter)."""
+    return _cv_chunk_done.get(), _cv_chunk_total.get()
 
 
 # ── Setters ─────────────────────────────────────────────────────────────
@@ -123,24 +209,52 @@ def set_probe(
     _cv_stage_num.set(0)
     _cv_stage_name.set("")
     _cv_sub.set("")
+    _cv_sub_idx.set(0)
+    _cv_sub_total.set(0)
     _cv_fresh.set(1)
     _cv_tick_idx.set(0)
+    _cv_chunk_done.set(0)
+    _cv_chunk_total.set(0)
+    _cv_chunk_leaf.set("")
     _cv_probe_base.set((stem_idx - 1) * 100 if stem_idx else 0)
     _cv_probe_total.set(n_cfgs_total * 100 if n_cfgs_total else 0)
+    if rt := _runtime():
+        rt.probe_id = probe_id
+        rt.progress_overall.set(_cv_probe_base.get(), _cv_probe_total.get(), _build_display())
+    _publish_stage("", 0, 0)
+
+
+def finish(summary: str) -> None:
+    """Emit ``[# Done] {summary}`` as the run's terminal boundary.
+
+    Behaves like the start of a fresh probe scope that is never processed:
+    resets stage/sub/tick/chunk context and progress, but opens no stage.  Call
+    after run-level combine and after publishing ``Runtime.run_summary``.
+    """
+    set_probe("")
+    _cv_terminal.set(True)
+    _cv_fresh.set(1)
+    try:
+        _lf.info("%s", summary, stacklevel=2)
+    finally:
+        # The boundary mark is consumed synchronously by the filter; never
+        # leave a stale fresh/terminal state for the next record.
+        _cv_terminal.set(False)
+        _cv_fresh.set(0)
 
 
 def set_stage_plan(n_active: int, stages: list | None = None) -> None:
-    """Record how many stages are active in this config (for ``tick()`` fraction).
+    """Record the active tick count and the unique logical stage plan.
 
-    When *stages* (list of pipeline Stage values) is given **and** the GUI
-    bank is available, pre-compute per-canonical-stage tick counts so that
-    ``bank.inner()`` tracks intra-stage progress correctly — critical when
-    multiple pipeline stages map to the same bank stage (NC+TSV→Save).
+    *stages* is the full tick list (``load, coefs, proc, NC×bins, TSV×bins``);
+    ``_stage_plan`` keeps one entry per logical stage for display.  The
+    per-canonical tick counts keep ``bank.inner()`` smooth when several
+    pipeline stages map to one bank stage (NC+TSV→Save).
     """
     _cv_n_active.set(n_active)
     global _canon_counts, _stage_plan
     _canon_counts = {}
-    _stage_plan = [str(s) for s in stages] if stages else []
+    _stage_plan = logical_plan(stages) if stages else []
     if stages and _canon_stage is not None:
         for s in stages:
             c = _canon_stage(str(s))
@@ -149,40 +263,85 @@ def set_stage_plan(n_active: int, stages: list | None = None) -> None:
 
 
 def stage_plan() -> list[str]:
-    """Stage names in execution order for the current/last probe plan."""
+    """Unique logical stage names in execution order for the current/last probe."""
     return list(_stage_plan)
+
+
+def probe_id() -> str:
+    """Current probe id (empty outside a probe scope)."""
+    return _cv_probe_id.get()
+
+
+def _logical_num(stage_num: int, stage_name: str) -> int:
+    """Map a stage name to its 1-based position in the logical plan."""
+    logical = logical_stage(stage_name)
+    return _stage_plan.index(logical) + 1 if _stage_plan and logical in _stage_plan else stage_num
 
 
 def set_stage(stage_num: int, stage_name: str, details: str = "", *args) -> None:
     """Set stage-level context — call at each processing phase boundary.
 
     With *details* (printf fmt + args) the boundary record is emitted here
-    at INFO: ``[## probe … stage N name] <rendered>``.  Without — the mark
-    rides on the stage's next natural log record.  Clears the sublevel scope.
-    Also feeds :func:`progress_bridge.stage_desc` so the GUI bank tracks the
-    current stage for per-config progress fills.
+    at INFO: ``[## …›N. Name/T] <rendered>``.  Without — the mark rides on
+    the stage's next natural log record.  Clears the sublevel and chunk
+    scopes.  :func:`progress_bridge.stage_desc` only updates the bank; the
+    full state line is published here from the context.
     """
-    _cv_stage_num.set(stage_num)
-    _cv_stage_name.set(stage_name)
+    logical = logical_stage(stage_name)
+    _cv_stage_num.set(_logical_num(stage_num, logical))
+    _cv_stage_name.set(logical)
     _cv_sub.set("")
+    _cv_sub_idx.set(0)
+    _cv_sub_total.set(0)
+    _cv_chunk_done.set(0)
+    _cv_chunk_total.set(0)
+    _cv_chunk_leaf.set("")
     _cv_fresh.set(2)
     if details:
         _lf.info(details, *args, stacklevel=2)
     if _pb:
-        _pb.stage_desc(stage_name)
+        _pb.stage_desc(logical)
+    _publish_stage("", 0, 0)
+    _publish_overall()
 
 
-def set_sublevel(name: str, details: str = "", *args) -> None:
+def set_sublevel(
+    name: str,
+    details: str = "",
+    *args,
+    chunk: int | None = None,
+    chunk_total: int | None = None,
+) -> None:
     """Set sublevel context — a sub-stage within a stage (chunk pass, kernel).
 
-    With *details* the boundary record is emitted here at DEBUG:
-    ``[### … / name] <rendered>``.  Without — the mark rides on the
-    sublevel's next record (fine for unimportant sublevels).
+    Publishes the new leaf immediately to both progress sinks so the GUI line
+    and bottom bar advance with the log record, not on the next record.
+    *chunk* / *chunk_total* claim the counter for *name* when the caller owns
+    an explicit loop; otherwise the counter stays on its owner (stage work or
+    an outer pass), so nested ``velocity``/``pressure`` runs keep
+    reporting the binning index on the ``Binning`` row.
+
+    A new sublevel always emits its own DEBUG boundary when the caller gives no
+    details: without it a tiny step (``filter_local``/``velocity``) can be
+    entirely absent from the journal when the next setter overwrites the mark.
     """
+    prev = _cv_sub.get()
     _cv_sub.set(name)
+    stage = _cv_stage_name.get()
+    _cv_sub_idx.set(sub_index(stage, name))
+    _cv_sub_total.set(len(sub_plan(stage)))
+    if chunk_total is not None:
+        _cv_chunk_done.set(chunk or 0)
+        _cv_chunk_total.set(chunk_total)
+        _cv_chunk_leaf.set(name)
     _cv_fresh.set(3)
+    done, total = _chunk_now()
+    _publish_stage(_cv_chunk_leaf.get() or name, done, total)
+    _publish_overall()
     if details:
         _lf.debug(details, *args, stacklevel=2)
+    elif name != prev:
+        _lf.debug("%s", display_name(name), stacklevel=2)  # boundary record for a detail-less step
 
 
 def set_work(n: int) -> None:
@@ -190,32 +349,40 @@ def set_work(n: int) -> None:
 
     Call after ``set_stage()`` once the step count is known (e.g. chunk
     estimate for Load, bin count for Proc).  Resets the done counter.
-    Zero or negative → no-op (no sub-steps).
+    Zero or negative → no chunk counter.
     """
-    _cv_work_total.set(max(n, 0))
+    total = max(n, 0)
+    _cv_work_total.set(total)
     _cv_work_done.set(0)
+    _cv_chunk_done.set(0)
+    _cv_chunk_total.set(total)
+    _cv_chunk_leaf.set("")
+    _publish_stage(_cv_sub.get() or _cv_stage_name.get(), 0, total)
+    _publish_overall()
 
 
 def advance() -> None:
     """Advance one sub-step within the current stage.
 
-    No-op when ``_cv_work_total`` is 0 or ``_pb`` is None.
+    No-op when the work total is 0 or the GUI bridge is unavailable.
     Updates ``progress_overall`` (fractional within the stage's allocation),
-    ``progress_stage`` (bottom bar), and ``progress_bank.inner`` (per-config
-    tab fill).
+    ``progress_stage`` (bottom bar), and ``progress_bank.inner``.
 
     Formula::
 
         overall = probe_base + tick_idx × stage_frac + done × stage_frac / work_total
-
-    For Load (tick_idx=0) this is identical to the old ``tick_load_chunk``.
-    For later stages ``tick_idx × stage_frac`` shifts the base correctly.
     """
     work_total = _cv_work_total.get()
     if not work_total or not _pb:
         return
     done = _cv_work_done.get() + 1
     _cv_work_done.set(done)
+    if done > work_total:
+        # Chunk count is an estimate; never let the index outrun the denominator.
+        work_total = done
+        _cv_work_total.set(work_total)
+    _cv_chunk_done.set(done)
+    _cv_chunk_total.set(work_total)
     n_active = _cv_n_active.get()
     if not n_active:
         return
@@ -224,59 +391,85 @@ def advance() -> None:
     sub_frac = round(done * stage_frac / work_total)
     base = _cv_probe_base.get()
     total = _cv_probe_total.get()
-    if rt := _pb.get_runtime():
-        rt.progress_overall.set(base + tick_base + sub_frac, total, _build_prefix())
-        rt.progress_stage.set(done, work_total, _cv_sub.get() or _cv_stage_name.get() or "Loading")
+    if rt := _runtime():
+        rt.progress_overall.set(base + tick_base + sub_frac, total, _build_display())
+        leaf = _cv_sub.get() or _cv_stage_name.get() or "Loading"
+        _cv_chunk_leaf.set(leaf)
+        _publish_stage(leaf, done, work_total)
         if cfg_name := _pb.get_cfg():
             rt.progress_bank.inner(cfg_name, done, work_total)
+
+
+def finalize_work() -> None:
+    """Clamp the work denominator to the completed count.
+
+    Load chunk counts are estimated from a file sample; the actual count can
+    be lower (a short file, a skipped source) or higher (``advance`` grows the
+    denominator).  Finalising keeps a finished ``Read`` row complete without a
+    false "index < denominator" error.
+    """
+    done, total = _cv_work_done.get(), _cv_work_total.get()
+    if not done or not total or total == done:
+        return
+    _cv_work_total.set(done)
+    _cv_chunk_total.set(done)
+    leaf = _cv_chunk_leaf.get() or _cv_sub.get() or _cv_stage_name.get()
+    _publish_stage(leaf, done, done)
 
 
 def set_substep(done: int, total: int) -> None:
     """Publish a numbered substep without advancing overall progress.
 
     For loops whose parent stage already owns its overall slice (binning,
-    save loops): the GUI updates the live substage text to ``name done/total``.
+    persistence passes): the GUI shows ``Chunk done/total`` on the state line
+    and the live substage.
     """
     if not total or not _pb:
         return
-    if rt := _pb.get_runtime():
-        rt.progress_stage.set(done, total, _cv_sub.get() or _cv_stage_name.get() or "Loading")
+    _cv_chunk_done.set(done)
+    _cv_chunk_total.set(total)
+    leaf = _cv_sub.get() or _cv_stage_name.get() or "Loading"
+    _cv_chunk_leaf.set(leaf)
+    _publish_stage(leaf, done, total)
+    _publish_overall()
 
 
-def tick(stage_name: str = "") -> None:
-    """Advance stage counter and update the overall progress bar.
+def tick(stage_name: str = "", chunk: int | None = None, chunk_total: int | None = None) -> None:
+    """Advance the tick counter and publish the overall progress fraction.
 
-    Optionally set stage context when *stage_name* is given (useful for
-    the ``_tick`` callback inside ``_process_and_persist`` which combines
-    stage change + progress in one call).  No log record is emitted —
-    pure state transition.  Also feeds :func:`progress_bridge.stage_desc`
-    when a new stage name is given so the bank tracks stage boundaries.
-
-    When multiple pipeline stages map to the same canonical bank stage
-    (NC+TSV→Save), ``bank.inner()`` is updated with the intra-canonical
-    tick fraction so the per-config tab fill advances smoothly to 100%.
+    *stage_name* may be a logical stage or a persistence pass (``NC``/``TSV``);
+    the latter is rendered as ``Write›N. NC/3`` and the sublevel scope is set
+    automatically.  *chunk*/*chunk_total* carry the per-bin counter without a
+    separate ``set_sublevel`` call.  No log record is emitted — pure state.
     """
     idx = _cv_tick_idx.get() + 1
     _cv_tick_idx.set(idx)
     if stage_name:
-        _cv_stage_num.set(idx)
-        _cv_stage_name.set(stage_name)
-        _cv_sub.set("")
-        _cv_fresh.set(2)
+        logical = logical_stage(stage_name)
+        _cv_stage_num.set(_logical_num(0, logical))
+        _cv_stage_name.set(logical)
+        _cv_sub.set(stage_name if logical != stage_name else "")
+        _cv_sub_idx.set(sub_index(logical, stage_name))
+        _cv_sub_total.set(len(sub_plan(logical)))
+        _cv_chunk_done.set(chunk or 0)
+        _cv_chunk_total.set(chunk_total or 0)
+        leaf = _cv_sub.get() or stage_name
+        _cv_chunk_leaf.set(leaf)
+        _cv_fresh.set(3 if logical != stage_name else 2)
         if _pb:
             _pb.stage_desc(stage_name)
-            # Track intra-canonical-stage tick for bank.inner() sync.
             if _canon_stage is not None:
                 cs = _canon_stage(str(stage_name))
                 if cs != _cv_canon_last.get():
                     _cv_canon_last.set(cs)
                     _cv_canon_tick.set(0)
+        _publish_stage(leaf, chunk or 0, chunk_total or 0)
     if _pb and (n_active := _cv_n_active.get()):
         frac = round(idx * 100 / n_active)
         base = _cv_probe_base.get()
         total = _cv_probe_total.get()
-        if rt := _pb.get_runtime():
-            rt.progress_overall.set(base + frac, total, _build_prefix())
+        if rt := _runtime():
+            rt.progress_overall.set(base + frac, total, _build_display())
             # Feed intra-canonical-stage fraction to bank so repeated stages
             # (NC+TSV→Save) advance the per-config fill instead of stalling.
             if _canon_stage is not None:
@@ -295,12 +488,33 @@ def tick(stage_name: str = "") -> None:
                 total,
                 base + frac,
             )
+    elif stage_name:
+        _publish_overall()
+
+
+def reset_progress() -> None:
+    """Reset tick and sub-step counters after an operation retry.
+
+    Keeps probe/stage identity and the stage plan intact; call before
+    re-running a stage that already advanced the progress counters.
+    """
+    _cv_tick_idx.set(0)
+    _cv_canon_tick.set(0)
+    _cv_canon_last.set("")
+    _cv_canon_total.set(0)
+    _cv_chunk_done.set(0)
+    _cv_chunk_total.set(0)
+    _cv_chunk_leaf.set("")
+    _cv_work_done.set(0)
+    _cv_work_total.set(0)
 
 
 def clear() -> None:
     """Reset all context vars to defaults (call after processing completes)."""
     for cv, default in _ALL_CVS:
         cv.set(default)
+    if rt := _runtime():
+        rt.probe_id = ""
 
 
 def snapshot() -> tuple[str, int, int, int, int, int, str, str]:
@@ -320,30 +534,48 @@ def snapshot() -> tuple[str, int, int, int, int, int, str, str]:
 # ── Logging filter ──────────────────────────────────────────────────────
 
 
-def _build_prefix() -> str:
-    """Human-readable prefix from current context vars.
+def _stage_items(*, indexed: bool = True) -> list[str]:
+    """Rendered stage + sublevel items (empty when no stage context).
 
-    Format: ``probe {id} [{idx}] [stage {n}/{total} {name}] [/ {sublevel}]`` —
-    sub-indexes only when the corresponding count > 1.
-    Stage shows ``tick_idx/n_active`` (finished/needed) when both are set.
+    ``indexed=False`` is the log form: names only, no predefined numbers or
+    totals.  The GUI line opts into ``N/T. Name`` through *indexed*.
     """
+    sn, sname = _cv_stage_num.get(), _cv_stage_name.get()
+    if indexed:
+        parts = [fmt_item(sn, sname, len(_stage_plan)) if sn else display_name(sname)] if sname else []
+        if sub := _cv_sub.get():
+            si, stotal = _cv_sub_idx.get(), _cv_sub_total.get()
+            parts.append(fmt_item(si, sub, stotal) if si else display_name(sub))
+        return parts
+    parts = [display_name(sname)] if sname else []
+    if sub := _cv_sub.get():
+        parts.append(display_name(sub))
+    return parts
+
+
+def _build_prefix() -> str:
+    """Index-free hierarchy prefix for log records.
+
+    Format: ``Probe {id}›Stage›Sub``; the run terminal is plain ``Done``.
+    Logs carry identity only; indexes and totals are exclusive to the GUI
+    ``_overall_lbl`` line.
+    """
+    if _cv_terminal.get():
+        return DONE_MARK
     pid = _cv_probe_id.get()
     if not pid:
         return ""
-    parts = [f"probe {pid}"]
-    pi, ci = _cv_probe_idx.get(), _cv_cfg_idx.get()
-    np_, nc = _cv_n_probes.get(), _cv_n_cfgs.get()
-    if np_ > 1:
-        parts.append(f"{pi}.{ci}/{np_}.{nc}" if nc > 1 else f"{pi}/{np_}")
-    sn, sname = _cv_stage_num.get(), _cv_stage_name.get()
-    if sname:
-        if sn:
-            parts.append(f"stage {sn} {sname}")
-        else:
-            parts.append(sname)
-    if sub := _cv_sub.get():
-        parts.append(f"/ {sub}")
-    return " ".join(parts)
+    return HIER.join([f"Probe {pid}", *_stage_items(indexed=False)])
+
+
+def _build_display() -> str:
+    """GUI line: stage hierarchy plus the optional chunk counter.
+
+    The probe identity lives in the search-path caption, so the overall line
+    starts at the stage level (run-level combine still renders its stage).
+    """
+    chunk = _chunk()
+    return HIER.join(filter(None, (*_stage_items(), chunk)))
 
 
 class StageContextFilter(logging.Filter):

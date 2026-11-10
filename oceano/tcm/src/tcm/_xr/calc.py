@@ -22,7 +22,9 @@ def _time_values_to_int64(time_coord: xr.DataArray) -> np.ndarray:
     """
     try:
         if time_coord.dtype.tz is not None:
-            return pd.DatetimeIndex(time_coord.values).to_numpy(dtype="datetime64[ns]").astype(np.int64)
+            # .data is a DatetimeArray (no pandas DatetimeIndex.values deprecation);
+            # pd.DatetimeIndex(...).to_numpy() gives UTC datetime64[ns] without dropping tz implicitly
+            return pd.DatetimeIndex(time_coord.data).to_numpy(dtype="datetime64[ns]").astype(np.int64)
     except (TypeError, AttributeError):
         pass
     return time_coord.values.astype("datetime64[ns]").astype(np.int64)

@@ -446,7 +446,7 @@ class TestNewlyGeneratedMetadataOverlay:
         written: list[dict] = []
         mocker.patch(
             "tcm_gui.app.run.config_yaml.update_run_yaml",
-            side_effect=lambda _p, patch: written.append(patch),
+            side_effect=lambda _p, patch, **_: written.append(patch),
         )
         AppRunMixin._write_coefs(app, "s", sheet)
         assert written == [{"input": {"time_ranges": ["2026-07-11T12:24:52", "2026-07-20T13:27:27"]}}], (

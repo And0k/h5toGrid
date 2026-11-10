@@ -141,7 +141,11 @@ class TestF1StatusLabel:
         ns._dwell_job = None
         ns._dwell_hide_job = None
         ns._labels = []
-        ns._status_lbl = type("L", (), {"set_text": lambda self, t, raw=False, base=None: ns._labels.append(t)})()
+        ns._status_lbl = type(
+            "L",
+            (),
+            {"set_text": lambda self, t, raw=False, base=None, link=None: ns._labels.append(t)},
+        )()
         ns._cancel_dwell_job = App._cancel_dwell_job.__get__(ns)
         ns._cancel_dwell_hide_job = App._cancel_dwell_hide_job.__get__(ns)
         ns._hide_tip = App._hide_tip.__get__(ns)
@@ -162,7 +166,11 @@ class TestF1StatusLabel:
         ns._dwell_job = None
         ns._dwell_hide_job = None
         ns._labels = []
-        ns._status_lbl = type("L", (), {"set_text": lambda self, t, raw=False, base=None: ns._labels.append(t)})()
+        ns._status_lbl = type(
+            "L",
+            (),
+            {"set_text": lambda self, t, raw=False, base=None, link=None: ns._labels.append(t)},
+        )()
         ns._cancel_dwell_job = App._cancel_dwell_job.__get__(ns)
         ns._cancel_dwell_hide_job = App._cancel_dwell_hide_job.__get__(ns)
         ns._clear_dwell_now = App._clear_dwell_now.__get__(ns)

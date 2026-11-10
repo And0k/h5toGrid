@@ -1,0 +1,65 @@
+# GUI Dark / Light Theme
+
+Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.md).
+
+Three layers cooperate to render the entire GUI in a consistent dark or light
+palette.  `theme.apply_theme_defaults(root)` runs once at startup (before any
+widget is created) and orchestrates all three.
+
+Startup flow:
+```
+App.__init__
+  → UIScale(root)                 # tk scaling = platform × UI_SCALE + named font scaling
+  → configure_ui(root)            # ttk theme selection (native/clam)
+  → apply_theme_defaults(root)    # detect theme → mutate globals → ttk.Style → root.bg
+  → _build()                      # widgets created with correct const values
+    → PathField(sheet uses ENTRY_BG_FALLBACK at construction)
+    → ConfigSheet created on scan
+      → __init__: change_theme("dark") if THEME == "dark"
+```
+
+### UI_SCALE / FONT_SCALE — independent settings
+
+`UI_SCALE` and `FONT_SCALE` are independent user-facing multipliers,
+both defaulting to `1.0` (no change from platform defaults).
+
+`UI_SCALE` scales **all** Tk geometry by setting `tk scaling` to
+`platform_scaling × UI_SCALE`.  This affects every widget, padding, font,
+and measurement uniformly — no per-widget configuration needed.
+
+`FONT_SCALE` is an additional multiplier on named fonts only
+(`TkDefaultFont`, `TkTextFont`, `TkMenuFont`, `TkHeadingFont`).
+`FONT_SCALE=1.0` is a no-op.
+
+| Setting | Effect |
+|---------|--------|
+| `UI_SCALE = 1.0` | all Tk geometry unchanged |
+| `UI_SCALE = 1.5` | all Tk geometry × 1.5 (widgets, padding, fonts, measurements) |
+| `FONT_SCALE = 1.0` | named font sizes unchanged |
+| `FONT_SCALE = 1.2` | named font sizes × 1.2 (on top of UI_SCALE) |
+
+Tk measurements returned by `dlineinfo`, `bbox`, `count ypixels` etc.
+are already in the scaled coordinate system — no multiplier needed.
+
+| Layer | What it styles | Mechanism |
+|---|---|---|
+| **theme globals** | Log tags, per-cell highlights, log ``tk.Text`` bg/fg, `MarkdownLabel` bg/fg, `tk.Frame`/`tk.Label` bg/fg | `_DARK` / `_LIGHT` palettes → `setattr` on theme module globals (`FUNC_COLOR`, `CELL_DEFAULT_VAL_FG`, `NODE_DEFAULT_VALS_FG`, `LINK_FG`, `LINK_SEL_FG`, `CODE_FG`, `CODE_BG`, `CODE_SEL_FG`, `CODE_SEL_BG`, `FG_DEFAULT`, `FRAME_BG_FALLBACK`, `ENTRY_BG_FALLBACK`, `CELL_NON_DATA_BG`, `THEME`) + `TAG_COLORS.update()` |
+| **ttk.Style** | All `ttk.Frame`, `ttk.Label`, `ttk.Button`, `ttk.Entry`, `ttk.Notebook`, `ttk.Progressbar` | `theme._apply_ttk_dark(root)` → switches to ``clam`` theme (native themes ``vista``/``xpnative`` ignore ``Style().configure()`` for rendering), then ``ttk.Style().configure()`` with bg/fg from theme globals + ``style.map()`` for active/selected states; root window ``bg`` set directly |
+| **tksheet** | Sheet canvas (table, header, index, scrollbars, selection) | `ConfigSheet.__init__` calls `self.sh.change_theme("dark")` when `theme.THEME == "dark"` + `scrollbar_theme_inheritance="default"` so tksheet's canvas scrollbars inherit the same ttk theme as `App.Vertical.TScrollbar`; `PathField` uses explicit `table_bg`/`table_fg` from theme at construction (no `change_theme` needed — headers/index/scrollbars hidden) |
+
+### Widget-specific notes
+
+| Widget | bg/fg source |
+|---|---|
+| `tk.Text` + `ttk.Scrollbar` (log) | `bg=theme.ENTRY_BG_FALLBACK`, `fg=theme.FG_DEFAULT`, `insertbackground=theme.FG_DEFAULT`; manual container replaces `ScrolledText` to get a real `ttk.Scrollbar` |
+| Log scrollbar | `ttk.Scrollbar` with `style="App.Vertical.TScrollbar"` — matches tksheet via shared theme inheritance (`scrollbar_theme_inheritance="default"`) |
+| `MarkdownLabel` (status) | `background=theme.FRAME_BG_FALLBACK`, `foreground=theme.FG_DEFAULT` |
+| `ttk.Label` + `ttk.Progressbar` (§2 status row) | inherits from `ttk.Style` (TLabel/TProgressbar) — no explicit colors |
+| `ConfigSheet` (tksheet) | `change_theme("dark")` + `scrollbar_theme_inheritance="default"` in `__init__`; `_apply_styles` uses `theme.resolved_frame_bg()` + `theme.FG_DEFAULT` |
+| `PathField` (1×1 tksheet) | `table_bg=theme.ENTRY_BG_FALLBACK`, `table_fg=theme.FG_DEFAULT` — set at construction |
+| `ttk.Entry` (PathField editor) | inherits from `ttk.Style("TEntry")` dark configuration |
+| Root window + title bar | `root.configure(bg=...)` + `GetAncestor(winfo_id(), GA_ROOT)` to get real toplevel HWND (Tk's `winfo_id()` returns a child widget, not the DWM-controlled frame) + `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE=TRUE)` via `ctypes.WinDLL("dwmapi")` (Win32 only, Win11 22000+) |
+| `ttk.Notebook` + tabs | `style.configure("TNotebook.Tab", ...)` + `style.map` for selected state |
+| `ttk.Button` (Run) | `style.configure("TButton", ...)` + `style.map` for active/pressed |
+| **Scrollbars** | Log `ttk.Scrollbar` + tksheet internal scrollbars | `App.Vertical.TScrollbar` ttk style configured in `_apply_ttk_dark` (dark) / default theme (light); tksheet uses `scrollbar_theme_inheritance="default"` so its canvas scrollbars inherit the same ttk theme as the App; log uses manual `ttk.Frame` + `tk.Text` + `ttk.Scrollbar` instead of `ScrolledText` (which uses an unstyled classic `tk.Scrollbar`) |
+

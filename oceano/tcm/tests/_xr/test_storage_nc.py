@@ -623,7 +623,7 @@ class TestStripTzDatetime:
         # Values should be the same epoch nanoseconds — use pd.DatetimeIndex
         # to get int64 from tz-aware source (numpy .astype(int64) fails on
         # tz-aware object arrays)
-        expected_ns = pd.DatetimeIndex(ds["time"].values).to_numpy(dtype="datetime64[ns]").astype(np.int64)
+        expected_ns = pd.DatetimeIndex(ds["time"].data).to_numpy(dtype="datetime64[ns]").astype(np.int64)
         np.testing.assert_array_equal(
             result["time"].values.astype(np.int64),
             expected_ns,

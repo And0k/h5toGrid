@@ -183,17 +183,18 @@ class SheetTintMixin:
         backs the default, so deleting the row and pressing Enter restores the
         found window instead of staying blank.
         """
-        data_tr = [str(v).strip() for v in (getattr(self, "_data_time_ranges", None) or []) if str(v).strip()]
+        data_tr = [str(v).strip() for v in (getattr(self, "_data_time_ranges", None) or []) if v is not None and str(v).strip()]
         fallback: list[str] = []
         if not data_tr and isinstance(md := getattr(self, "_metadata", None), (list, tuple)) and len(md) >= 8:
             with suppress(Exception):
-                vals = [str(md[6]).strip(), str(md[7]).strip()]
-                if all(vals) and not any(_meta_pairs.is_placeholder(v) for v in vals):
+                raw = (md[6], md[7])
+                vals = [str(v).strip() if v is not None else "" for v in raw]
+                if all(vals) and not any(_meta_pairs.is_placeholder(v) for v in raw):
                     fallback = vals
         if not (data_tr or fallback):
             # Binary/legacy configs may be the only carrier of the data window.
             cfg_tr = (getattr(self, "_cfg", {}).get("input", {}) or {}).get("time_ranges") or []
-            fallback = [str(v).strip() for v in cfg_tr if str(v).strip()]
+            fallback = [str(v).strip() for v in cfg_tr if v is not None and str(v).strip()]
         # Defaults feed the editor directly — keep the same display spelling as cells.
         return [display_date(value) or value for value in (data_tr or fallback)]
 

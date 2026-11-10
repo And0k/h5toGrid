@@ -55,7 +55,8 @@ All fields are defined in [`tcm/schema.py`](../../src/tcm/schema.py) via the `Co
 | `corr_time_outlier_threshold_s` = `0.6` | Spike detection sensitivity (seconds). Lower = stricter. Samples deviating more than this from neighbors are flagged. |
 | `dt_interp_between` = `1.5` | Minimum gap (seconds) to distinguish a real data hole from jitter within a burst. |
 | `dt_hole_warning` = `600` | Alert threshold for data gaps (seconds). Gaps larger than this trigger a warning. `None` disables. |
-| `fs_rounding` = `100` | Round estimated sampling frequency to the nearest multiple of this value. 0 = exact estimation. |
+| `fs` = `null` | Locked sampling frequency (Hz). When set, overrides the estimate. Written automatically after a run when unset. |
+| `fs_rounding` = `2` | Allowed sampling-frequency precision: the estimate is ceiled **up** to it (higher grid rate ⇒ fewer unplaceable samples). `>1` = decimal places, `0<v≤1` = Hz step, `0`/`None` = exact. Fractional grids are kept. |
 | `tables_log` = `['{}/logFiles']` | NC log group name template (`{}` → table name). |
 
 Only `coefs` is non-optional — all other fields fall back to their defaults.
@@ -96,7 +97,7 @@ Pairwise list `[start, end]`: (`[n1, k1, n2, k2, ...]`) of disjoint intervals in
 
 - The interval end is processed inclusively. If the end of the pair is not specified, everything up to the end is taken.
 
-- In the GUI, a data-derived window is the default window (blue) when it exists; `info_devices` metadata is the fallback when no data window is known. Deleting values and pressing **Enter** (or double-clicking an empty cell) restores the default; deleting and clicking away keeps the cells empty.
+- In the GUI, a data-derived window is the default window (blue) when it exists; `info_devices` metadata is the fallback when no data window is known. Deleting values and pressing `Enter` (or double-clicking an empty cell) restores the default; deleting and clicking away keeps the cells empty.
 
 - When working with NetCDF, when there is already data (re-run), only new data will be appended:
 a changed processing parameter inside an already-written window raises unless you
@@ -128,6 +129,15 @@ input:
 
 ### `input.max`
 Upper mirror of `min` — same load-stage **DROP** and `M` expansion.
+
+### `input.dt_min_binning_proc`
+Threshold (seconds, default `2`) that splits the binning path.  Positive bins
+at/below it are binned on raw data and advance the **Binning raw** stage-tree
+row; larger bins are binned after velocity/pressure and are charged to the
+**Pressure** pass.  The stage-tree `proc` subplan omits **Binning raw** when no
+positive bin falls at/below this threshold — stage order and both binning paths:
+[Processing Guide §Pipeline stages](../user_guide/processing.md#pipeline-stages).
+
 ## `input.coefs` — Calibration coefficients
 ### Detailed
 When generating the configuration, they are copied to it from the coefficients file (the source is written to `input.path': by default, from the program directory)
@@ -331,7 +341,8 @@ Full contract (append positions, log-based dedup) —
 `filter` is **process-stage**: values exceeding thresholds become NaN (rows
 **kept**, not dropped).  Contrast with `input.min`/`max` — **load-stage DROP**
 that removes entire rows.  Same key names may appear in both namespaces with
-different semantics.
+different semantics; where each threshold runs in the process sequence:
+[Processing Guide §Pipeline stages](../user_guide/processing.md#pipeline-stages).
 
 | Field = Default | Purpose |
 |-----------------|---------|

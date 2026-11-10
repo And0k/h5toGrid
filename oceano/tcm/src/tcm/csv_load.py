@@ -28,6 +28,15 @@ from tcm.format_loaded import (
 )
 
 
+class NoTimeSelectedError(ValueError):
+    """Every timestamp in a CSV chunk falls outside ``input.time_ranges``.
+
+    Raised per chunk by :func:`csv_process`; :func:`csv_read_gen` treats it as an
+    empty chunk (skip) and only :func:`load_from_csv_gen` re-raises when the whole
+    input yields no in-range data.
+    """
+
+
 def _compress_times(times: Iterable[Any], limit: int = 20, fmt="%Y-%m-%d %H:%M:%S") -> str:
     """RLE consecutive duplicates, cap output groups, suffix tz once."""
     _NS = 1_000_000_000
@@ -342,6 +351,9 @@ def csv_process(
     :return: new (df, t_prev):
     - df: input df after filtering and concatenation
     - t_prev: last part of filtered df.Time that can be used to prepend next call df.Time
+    :raises NoTimeSelectedError: when every timestamp in *df* is outside
+        ``input.time_ranges`` and *first_last_row* is false.  Callers that process
+        the file in chunks (:func:`csv_read_gen`) treat this as an empty chunk.
     """
     # Empty/file-too-short — edge mode should not abort scan (defer to row-select or Run)
     if df is None or getattr(df, "empty", False) or len(df) == 0:
@@ -372,7 +384,7 @@ def csv_process(
 
     if b_overlap:
         date = pd.concat([t_prev, date])
-    stage_ctx.set_sublevel("time_corr")
+    stage_ctx.set_sublevel("time_correction", "correcting timestamps")
     # Pass overlap size so diagnostics skip the duplicated t_prev region
     time_cor, b_ok = utils_time_corr.time_corr(
         date,
@@ -385,24 +397,33 @@ def csv_process(
         time_cor = time_cor[_:]
         b_ok = b_ok[_:]
 
-    if nbad_time := b_ok.size - b_ok.sum().item():
-        bad_times = time_cor[~(b_ok | np.isnat(time_cor))]
+    # Filtering in time_corr() has several reasons; report the time_ranges one only, and only
+    # when it actually occurred (spikes/backward/trim/non-monotone are logged by time_corr itself).
+    time_arr = np.asarray(time_cor, dtype="datetime64[ns]")
+    b_filtered = ~np.asarray(b_ok, dtype=bool) & ~np.isnat(time_arr)
+    out_of_range = np.zeros(time_arr.size, dtype=bool)
+    if b_filtered.any() and (time_ranges := cfg_in.get("time_ranges")):
+        out_of_range[b_filtered] = ~utils_time_corr.make_range_mask(
+            time_arr.view(np.int64)[b_filtered], time_ranges
+        )
+    bad_times = time_cor[out_of_range]
+    if n_out := int(out_of_range.sum()):
         lf.info(
             "outside time range {:.1%} filtered out: {:s}",
-            nbad_time / b_ok.size,
+            n_out / b_ok.size,
             _compress_times(bad_times, limit=10),
         )
-        if not first_last_row and not b_ok.any() and bad_times.size:
-            # time_ranges select nothing — refuse processing instead of proceeding to a
-            # misleading "no data / stale config, delete YAML" abort downstream.
-            # (first_last_row = config-generation edges — full-file stubs, no refusal.)
-            t_start = pd.Timestamp(bad_times.min())
-            raise ValueError(
-                f"No time selected: all {b_ok.size} points outside input.time_ranges"
-                f"={list(cfg_in.get('time_ranges') or [])} "
-                f"while file times start {t_start:%Y-%m-%d %H:%M:%S} (UTC). "
-                "Fix time_ranges in cfg_proc/run YAML or metadata."
-            )
+    if not first_last_row and not b_ok.any() and bad_times.size:
+        # time_ranges select nothing — refuse processing instead of proceeding to a
+        # misleading "no data / stale config, delete YAML" abort downstream.
+        # (first_last_row = config-generation edges — full-file stubs, no refusal.)
+        t_start = pd.Timestamp(bad_times.min())
+        raise NoTimeSelectedError(
+            f"No time selected: all {b_ok.size} points outside input.time_ranges"
+            f"={list(cfg_in.get('time_ranges') or [])} "
+            f"while file times start {t_start:%Y-%m-%d %H:%M:%S} (UTC). "
+            "Fix time_ranges in cfg_proc/run YAML or metadata."
+        )
 
     t_prev = df.loc[df.index[-n_overlap:], "Time"]
     # Removing rows with bad time
@@ -522,8 +543,8 @@ def csv_read_gen(
     [Union[pd.DataFrame, np.array], Mapping[str, Any], Optional[Mapping[str, Any]]],
     Union[pd.DataFrame, pd.DatetimeIndex]]
 
-    See also `time_corr()` for used fields
-
+    See also `time_corr()` for used fields.  Non-edge calls set `_grid_state.align_chunks`, so the first
+    estimated frequency is locked for every chunk of this call and all chunks share `GRID_ORIGIN_NS`.
 
     :yield: tuple (i1_path, i_chunk, path, df_filt) where
     - i1_path: 1-based counter of yielded data,
@@ -563,6 +584,10 @@ def csv_read_gen(
             pass
 
     t_prev = None  #  not corrected part of previous time chunk for time_corr() filtering in csv_process()
+    if not first_last_row:
+        # Cross-chunk alignment: first estimated frequency is locked for the probe; every
+        # chunk/segment snaps to GRID_ORIGIN_NS.  The probe loop owns/reset this state per probe.
+        cfg_in.setdefault("_grid_state", {}).setdefault("align_chunks", True)
     for i1_path, path in enumerate(files, start=1):
         _pause_point()
         # Save params that are needed below to extract date in `csv_process()`
@@ -588,8 +613,28 @@ def csv_read_gen(
                         pd.read_csv(path, **read_csv_args, index_col=False), start=1
                     ):
                         _pause_point()
-                        df_filt, t_prev = csv_process(df, cfg_in, t_prev)
+                        try:
+                            df_filt, t_prev = csv_process(df, cfg_in, t_prev)
+                        except ValueError as exc:
+                            # A chunk whose *entire* payload falls outside input.time_ranges
+                            # is not fatal for the whole file — skip it (empty chunk) and
+                            # remember the cause so the loader still raises when *no* chunk
+                            # yielded in-range data (genuinely misconfigured range).
+                            # (The message fallback keeps monkeypatched/legacy callers working.)
+                            if not isinstance(exc, NoTimeSelectedError) and "No time selected" not in str(
+                                exc
+                            ):
+                                raise
+                            lf.info("Skipping empty chunk (all outside time range): {}", exc)
+                            cfg_in.setdefault("_state", {})["no_time_exc"] = exc
+                            cfg_in["n_rows"] += len(df)  # keep row offset for later chunks
+                            # Keep t_prev: it also drives diag_first (overlap exclusion);
+                            # dropping it would make the next chunk clear the accumulated
+                            # diagnostics NPZ as if it were the first chunk.
+                            continue
                         cfg_in["n_rows"] += len(df)
+                        # Processed without an all-outside refusal → clear the marker.
+                        cfg_in.setdefault("_state", {})["no_time_exc"] = None
                         if df_filt is None:
                             continue
                         yield i1_path, i1_chunk, path, df_filt
@@ -1220,6 +1265,11 @@ def load_from_csv_gen(
         - ``i1_pid``: 1-based probe index in ``csv_files_dict`` iteration order.
         - ``pid``:  probe identifier string (e.g. ``"i_R_01"``).
         - ``path_csv``: ``Path`` of the loaded (corrected) CSV file.
+
+    Chunks whose every timestamp falls outside ``input.time_ranges`` are skipped
+    (see :func:`csv_read_gen`); the per-chunk ``NoTimeSelectedError`` is
+    re-raised only when **no** chunk in the whole input yields in-range data
+    (and not in ``first_last_row`` mode, which never refuses).
     """
     if (n_probes := len(csv_files_dict)) == 0:
         lf.warning("No raw files {:s} found!", str(cfg_in["path"]))
@@ -1294,6 +1344,8 @@ def load_from_csv_gen(
         "" if n_probes == 1 else "s",
         f" by chunks of {b} counts" if (b := cfg_in.get("blocksize")) else "",
     )
+    _any_yielded = False  # True once any real (non-empty) chunk reaches the caller
+    _no_time_exc: ValueError | None = None  # last "No time selected" chunk-level refusal
     for i1_pid, ((text_type, number), paths_csv) in enumerate(csv_files_dict.items(), start=1):
         pid = format.pcid_from_parts(model=text_type, number=number)  # probe_type = "i"
         if skip_for_meta:
@@ -1343,6 +1395,8 @@ def load_from_csv_gen(
         # Different files in the same probe group may have different column
         # counts (e.g. older 15-col vs newer 16-col pressure probes).
         n_paths = len(paths_csv)
+        # Probe-scoped grid state: same locked frequency for every file/chunk of this probe.
+        grid_state: dict[str, Any] = {"align_chunks": not first_last_row}
         for i1_path, path_csv in enumerate(paths_csv, start=1):
             file_params = config_text_params(text_type, path_csv)
             cfg_text_specific = init_input_cols(
@@ -1351,7 +1405,16 @@ def load_from_csv_gen(
                     **{k: v for k, v in file_params.items() if k in ("header", "dtype", "skiprows")},
                 }
             )
-            cfg_in_file = {**cfg_in_base, **cfg_text_specific, "files": [path_csv]}
+            # Shared mutable state: ``csv_read_gen`` receives a **kwargs copy, so
+            # a chunk-level all-outside verdict must travel through a nested dict.
+            file_state: dict[str, Any] = {}
+            cfg_in_file = {
+                **cfg_in_base,
+                **cfg_text_specific,
+                "files": [path_csv],
+                "_state": file_state,
+                "_grid_state": grid_state,
+            }
 
             for _, i1_chunk, chunk_path, df in csv_read_gen(**cfg_in_file, first_last_row=first_last_row):
                 if not first_last_row:
@@ -1366,7 +1429,17 @@ def load_from_csv_gen(
                     if i1_chunk == 1:
                         lf.warning("Not processed (empty) {}", path_csv.name)
                     continue
+                _any_yielded = _any_yielded or bool(len(df))
                 yield df, (i1_pid, pid, path_csv)
+            # Remember a per-file all-outside verdict; a later successful chunk
+            # clears it (csv_read_gen resets the marker after every processed chunk).
+            if (exc := file_state.get("no_time_exc")) is not None:
+                _no_time_exc = exc
+
+    # Only when the *whole* input produced no in-range chunk do we keep the
+    # time_ranges refusal; individual empty chunks were already skipped above.
+    if not first_last_row and not _any_yielded and _no_time_exc is not None:
+        raise _no_time_exc
 
 
 # Per-pcid discovered file pair: raw (original) and corrected (@-prefixed).

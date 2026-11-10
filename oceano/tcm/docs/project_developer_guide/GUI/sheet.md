@@ -40,5 +40,24 @@ Wires the tksheet widget (root `__init__`, incl. the `CellBoundaryColumnResize` 
 
 ### `sheet/style.py` — alignment/widgets, node fg, cell validation
 
-`SheetStylesMixin`: `_apply_open`, `_cell_spec_for` (numeric metadata via `_meta_pairs.NUMERIC_IDXS`), `_apply_styles` (tree fg via `_node_label_fg` — error>warning>input-normal>default>normal — browse bg, date align; `_NUMBER_FMT` keeps raw float64 and displays `any2str` ≈6 significant digits, `_DATE_FMT_OPTS` stores `datetime` with seconds and displays `YYYY-MM-DD HH:MM` while unparseable text stays a string for red validation), `_apply_validations` (red `check:"exists"` via `_cell_str` — ghost skipped, sentinel-aware; `check:"sorted"` date rows via `_validate_dates` — red on unparseable (`_cell_spec.as_date`) or order-breaking cells, valid cells restore default/warning/normal), `_path_exists` (``~`` + glob).
+`SheetStylesMixin`: `_apply_open`, `_cell_spec_for` (numeric metadata via `_meta_pairs.NUMERIC_IDXS`), `_apply_styles` (tree fg via `_node_label_fg` — error>warning>input-normal>default>normal — browse bg, date align; `_NUMBER_FMT` keeps raw float64 and displays `any2str` ≈6 significant digits, `_DATE_FMT_OPTS` stores `datetime` with seconds and displays `YYYY-MM-DD HH:MM` while unparseable text stays a string for red validation), `_apply_validations` (red `check:"exists"` via `_cell_str` — ghost skipped, sentinel-aware; `check:"sorted"` date rows via `_validate_dates` — red on unparseable (`_cell_spec.as_date`) or order-breaking cells, valid cells restore default/warning/normal), `_path_exists` (``~`` + glob).  Metadata rows share the node bg from column 0
+through the last `meta_date_cols` entry.
 
+## Type-aware cell rendering
+
+`ConfigSheet.load()` always receives the full `Config` dataclass as
+`config_root` (both modes).  Each cell's type is resolved via
+`_cell_spec.spec_for_path(config_root, path, Return)`:
+
+| CellSpec.kind | Rendering | Example fields |
+|---|---|---|
+| `"bool"` | tksheet checkbox | `program.b_interact` |
+| `"enum"` | tksheet dropdown | `program.return_` (7 `Return` values) |
+| `"text"` | left-aligned | `input.path`, `out.text_path`, `program.log` |
+| `"number"` | right-aligned (default) | `input.calib.azimuth_add`, coefs matrices |
+| `"date"` | right-aligned | `datetime` fields |
+
+The `path` stored in `_meta[iid]["path"]` is the dotted Hydra path (e.g.
+`"program.return_"`, `"out.dt_bins"`).  Resolution walks the dataclass
+tree using `dataclasses.fields` + `get_type_hints(include_extras=True)`.
+`Annotated`, `Optional`, and `Union` are unwrapped by `_cell_spec._unwrap`.

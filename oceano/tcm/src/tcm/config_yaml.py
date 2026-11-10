@@ -150,7 +150,9 @@ def _dump_run_yaml(data: Any) -> str:
     return _YAML_HEADER + body.lstrip("\n")
 
 
-def _write_run_yaml(path: Path, data: Any, *, backup: bool = True) -> bool:
+def _write_run_yaml(
+    path: Path, data: Any, *, backup: bool | str = True, newly_generated: bool = False
+) -> bool:
     """Write *data* to *path* only when the serialized text actually changes.
 
     Serialization happens first so comment/format-only differences also count as
@@ -158,6 +160,10 @@ def _write_run_yaml(path: Path, data: Any, *, backup: bool = True) -> bool:
     Otherwise the pre-write text is backed up (see :func:`_backup_before_write`)
     and the new text is written atomically through a same-directory temp file.
 
+    :param backup: ``True`` → ``- backup`` suffix; ``False`` → no backup; a
+        string overrides the suffix word (``"original"`` for generated configs).
+    :param newly_generated: Newly generated configs back up as ``- original``
+        unless *backup* explicitly names another suffix.
     :returns: True when the file was written, False for a no-op.
     """
     path = Path(path)
@@ -167,7 +173,12 @@ def _write_run_yaml(path: Path, data: Any, *, backup: bool = True) -> bool:
         lf.debug("No change in {} — write skipped", path.name)
         return False
     if backup and current is not None:
-        _backup_before_write(path, current)
+        _backup_before_write(
+            path,
+            current,
+            newly_generated=newly_generated,
+            backup_name=backup if isinstance(backup, str) else None,
+        )
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
     try:
@@ -198,16 +209,20 @@ def _write_run_yaml(path: Path, data: Any, *, backup: bool = True) -> bool:
     return True
 
 
-def _backup_before_write(path: Path, current_text: str) -> Path:
+def _backup_before_write(
+    path: Path, current_text: str, *, newly_generated: bool = False, backup_name: str | None = None
+) -> Path:
     """Back up the current text of *path* unless the latest backup already has it.
 
-    Backup names keep the load-bearing `` - backup`` whitespace so discovery
-    ignores them.  The latest existing backup is reused when it equals the
-    pre-write text; otherwise a new microsecond-stamped backup is created, so
-    two distinct pre-write states yield two backups and a repeated state does
-    not add another.
+    *backup_name* (or ``"original"`` when *newly_generated*) selects the
+    backup stem word: ``backup`` for pre-existing configs, ``original`` for
+    newly generated ones.  Backup names keep the load-bearing whitespace so
+    discovery ignores them.  The timestamp is minute-precision
+    (``yymmdd_HHMM``); the latest existing backup is reused when it equals
+    the pre-write text.
     """
-    backups = sorted(path.parent.glob(f"{path.stem} - backup*.yaml"))
+    label = backup_name or ("original" if newly_generated else "backup")
+    backups = sorted(path.parent.glob(f"{path.stem} - {label}*.yaml"))
     if backups:
         latest = backups[-1]
         try:
@@ -216,12 +231,12 @@ def _backup_before_write(path: Path, current_text: str) -> Path:
                 return latest
         except OSError:
             pass
-    ts = datetime.now().strftime("%y%m%d_%H%M%S_%f")
-    backup = path.with_stem(f"{path.stem} - backup{ts}")
+    ts = datetime.now().strftime("%y%m%d_%H%M")
+    backup = path.with_stem(f"{path.stem} - {label}{ts}")
     for _n in range(1, 100):
         if not backup.exists():
             break
-        backup = path.with_stem(f"{path.stem} - backup{ts}_{_n}")
+        backup = path.with_stem(f"{path.stem} - {label}{ts}_{_n}")
     backup.write_text(current_text, encoding="utf-8", newline="")
     lf.info("Backup created: {}", backup.name)
     return backup
@@ -1173,6 +1188,7 @@ def save_config_to_yaml(
     input_paths: Sequence[Path],
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
+    out_overrides: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Save per-file YAML configs from gen_metadata() to ``cfg_proc/run/``.
 
@@ -1216,6 +1232,9 @@ def save_config_to_yaml(
     :param input_paths: resolved list of input paths (from :func:`init_file_names`).
     :param discovered: precomputed :func:`csv_load.search_csv_files` mapping
         from the caller's new-source check; reused by :func:`gen_metadata`.
+    :param out_overrides: optional ``out`` section values applied **only** to
+        the YAMLs written here (GUI simplified Scan writes full-resolution
+        binning); the base config and existing YAMLs keep structured defaults.
     :return: mapping of ``{input_path_str: cfg1_dict}``.
     """
     out_dicts: dict[str, dict[str, Any]] = {}
@@ -1360,6 +1379,10 @@ def save_config_to_yaml(
         # Default-valued / P_t-zero coefficients are semantically unset.
         if isinstance(cfg1["input"].get("coefs"), Mapping):
             cfg1["input"]["coefs"] = filter_default_coefs(cfg1["input"]["coefs"])
+        # Generation-only ``out`` overrides (GUI simplified Scan) affect the
+        # written document only; existing YAMLs above never reach this point.
+        if out_overrides:
+            cfg1["out"] = {**dict(cfg1["out"]), **out_overrides}
         conf_, ignored_keys = to_omegaconf.to_omegaconf_merge_compatible(cfg1, schema.Config)
         conf_ = _sorted_mapping(conf_)
         lf.debug("Saving {} config: {} to {}", pcid, file_name, dir_cfg_proc)
@@ -1370,7 +1393,7 @@ def save_config_to_yaml(
         from tcm.cli import safe_cfg_dir
 
         safe_cfg_dir(dir_cfg_proc)
-        _write_run_yaml(dir_cfg_proc / file_name, conf_)
+        _write_run_yaml(dir_cfg_proc / file_name, conf_, newly_generated=True)
     return out_dicts
 
 
@@ -1533,7 +1556,13 @@ def filter_default_coefs(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
     return result
 
 
-def update_run_yaml(yaml_path: Path, patch: dict[str, object], *, backup: bool = True) -> bool:
+def update_run_yaml(
+    yaml_path: Path,
+    patch: dict[str, object],
+    *,
+    backup: bool | str = True,
+    newly_generated: bool = False,
+) -> bool:
     """Deep-merge *patch* into the run YAML at *yaml_path* (round-trip safe).
 
     Single write path for all GUI/pipeline edits: reads the YAML, merges only
@@ -1543,7 +1572,10 @@ def update_run_yaml(yaml_path: Path, patch: dict[str, object], *, backup: bool =
 
     :param yaml_path: Path to existing run YAML (created if missing).
     :param patch: Nested mapping, e.g. ``{"input": {"coefs": {...}}, "out": {...}}``.
-    :param backup: Whether to back up the pre-write state on an actual change.
+    :param backup: Whether to back up the pre-write state on an actual change;
+        a string selects the backup suffix word (see :func:`_write_run_yaml`).
+    :param newly_generated: Newly generated configs use the ``- original``
+        backup suffix by default.
     :returns: True when the file was written, False for a no-op.
     """
     ry = _ry(write=False)
@@ -1561,7 +1593,7 @@ def update_run_yaml(yaml_path: Path, patch: dict[str, object], *, backup: bool =
         patch["input"]["coefs"] = filter_default_coefs(patch["input"]["coefs"])
     _deep_merge(existing, _compat_with_reset(patch))
 
-    written = _write_run_yaml(yaml_path, existing, backup=backup)
+    written = _write_run_yaml(yaml_path, existing, backup=backup, newly_generated=newly_generated)
     if written:
         lf.info("Updated {} in {}", sorted(patch), yaml_path.name)
     return written
@@ -1586,6 +1618,8 @@ def update_coefs_in_run_yaml(
     date: str | None = None,
     *,
     consume_calib: bool = True,
+    backup: bool | str = True,
+    newly_generated: bool = False,
 ) -> bool:
     """Merge changed coefficients into run YAML and consume one-shot calib.
 
@@ -1606,6 +1640,9 @@ def update_coefs_in_run_yaml(
     :param dates: Optional per-coefficient date markers; ``True`` becomes now.
     :param date: Optional overall calibration timestamp.
     :param consume_calib: Drop ``input.calib`` after the write (default True).
+    :param backup: Backup policy or suffix word (see :func:`_write_run_yaml`).
+    :param newly_generated: Newly generated configs use the ``- original``
+        backup suffix by default.
     :returns: True when the file was written, False for a no-op.
     """
     merged_coefs = dict(coefs_changed or {})
@@ -1638,7 +1675,7 @@ def update_coefs_in_run_yaml(
     )
     if not merged_coefs and not consumed:
         return False
-    written = _write_run_yaml(yaml_path, existing)
+    written = _write_run_yaml(yaml_path, existing, backup=backup, newly_generated=newly_generated)
     if consumed:
         lf.info("Consumed input.calib in {}", yaml_path.name)
     if written:

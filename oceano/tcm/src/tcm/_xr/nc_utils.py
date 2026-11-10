@@ -81,7 +81,7 @@ def strip_tz_datetime(ds: xr.Dataset) -> xr.Dataset:
                 continue
         except (TypeError, AttributeError):
             continue
-        naive = pd.DatetimeIndex(coord.values).tz_localize(None).to_numpy(dtype="datetime64[ns]")
+        naive = pd.DatetimeIndex(coord.data).tz_localize(None).to_numpy(dtype="datetime64[ns]")
         ds = ds.assign_coords({coord_name: naive})
 
     # Fix tz-aware data variables (uncommon but defensive)
@@ -92,7 +92,7 @@ def strip_tz_datetime(ds: xr.Dataset) -> xr.Dataset:
                 continue
         except (TypeError, AttributeError):
             continue
-        naive = pd.DatetimeIndex(var.values).tz_localize(None).to_numpy(dtype="datetime64[ns]")
+        naive = pd.DatetimeIndex(var.data).tz_localize(None).to_numpy(dtype="datetime64[ns]")
         ds[var_name] = naive
 
     return ds

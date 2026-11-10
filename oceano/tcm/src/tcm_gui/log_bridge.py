@@ -32,6 +32,7 @@ when the widget provides it — bare filesystem paths under the allowed dir
 from __future__ import annotations
 
 import logging
+import re
 import time
 import tkinter as tk
 import traceback
@@ -39,12 +40,30 @@ from pathlib import Path
 from queue import Empty, Queue
 
 from tcm.stage_ctx import StageContextFilter
+from tcm.states import DONE_MARK
 
-from . import _allowed_paths, const, theme
+from . import _allowed_paths, const, progress_bridge, theme
 from .browser.browser import open_md_link
 
 # Re-export for ``install()`` callers.
-__all__ = ["QueueHandler", "install", "drain"]
+__all__ = ["QueueHandler", "install", "drain", "split_stage_prefix"]
+
+# Browser mark injected by StageContextFilter: ``[# Done]``, ``[# Probe i90]``,
+# ``[## …Load]``, ``[### …Read]``.  Only this leading span gets the hierarchy
+# colour; the rest of the record keeps its severity tag.
+_STAGE_PREFIX_RE = re.compile(r"^(\[#+ [^\]]*\])")
+
+
+def split_stage_prefix(msg: str) -> tuple[str, str]:
+    """Split a leading stage boundary mark from the message body.
+
+    Returns ``("", msg)`` for ordinary records.  The prefix keeps its own tag
+    (hierarchy colour) while the body keeps the record's level tag, so a
+    WARNING/ERROR body stays red/orange instead of inheriting the prefix
+    colour.
+    """
+    m = _STAGE_PREFIX_RE.match(msg or "")
+    return (m[1], msg[m.end() :]) if m else ("", msg or "")
 
 
 class QueueHandler(logging.Handler):
@@ -69,6 +88,9 @@ class QueueHandler(logging.Handler):
 
     def emit(self, rec: logging.LogRecord) -> None:
         self.gate.wait()
+        # Attribute the record to the config active at emit time: the queue may
+        # be drained after the worker moved on to the next config.
+        rec.cfg = progress_bridge.get_cfg()  # type: ignore[attr-defined]
         # Render once with live fmt/args, then freeze the result so later
         # drain-time getMessage() returns the same text — not whatever the
         # caller's reused Message object was last mutated to.
@@ -102,7 +124,7 @@ def install(q: Queue, gate, level: int = logging.DEBUG) -> QueueHandler:
     return h
 
 
-def drain(q: Queue, w, root: str = "", on_record=None) -> int:
+def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
     """Drain queue → Text.  Returns count of appended records.
 
     Boundary marks (``stage_fresh > 0``) are already baked into
@@ -110,6 +132,10 @@ def drain(q: Queue, w, root: str = "", on_record=None) -> int:
     Message and traceback chunks go through ``w.insert_linked(text, tags,
     root)`` when the widget provides it (path auto-linking under the *root*
     allowed dir); plain widgets fall back to a plain insert.
+
+    *on_line* receives ``(rec, line)`` with the widget index the record's first
+    chunk will occupy, immediately before insertion — the hook for a live
+    stage log index.
     """
     linked = getattr(w, "insert_linked", None)
 
@@ -130,12 +156,25 @@ def drain(q: Queue, w, root: str = "", on_record=None) -> int:
                 on_record(rec)
             except Exception:
                 pass
+        if on_line is not None:
+            try:
+                on_line(rec, w.index("end-1c"))
+            except Exception:
+                pass
         n += 1
         ts = time.strftime("%H:%M:%S", time.localtime(rec.created))
-        tag = rec.levelname.lower()
+        msg = rec.getMessage()
+        # Terminal summaries are distinct; failures make them red, not green.
+        summary = f"[# {DONE_MARK}]" in msg or "Scan done — " in msg
+        tag = "error" if summary and " failed (" in msg else "done" if summary else rec.levelname.lower()
         w.insert("end", f"{ts}│", tag)
-        w.insert("end", f"{rec.funcName}│", "func")
-        insert(f"{rec.getMessage()}\n", tag)
+        w.insert("end", f"{rec.funcName}│", ("func", tag) if tag == "debug" else "func")
+        prefix, body = split_stage_prefix(msg)
+        if prefix:
+            insert(prefix, ("stage_prefix", tag))
+            insert(f"{body}\n", tag)
+        else:
+            insert(f"{msg}\n", tag)
         if rec.exc_info:  # exception records: full traceback — exact error location
             insert("".join(traceback.format_exception(*rec.exc_info)), tag)
     return n
@@ -163,16 +202,25 @@ class LogText(tk.Text):
         self.tag_bind("loglink", "<Leave>", lambda _e: self.configure(cursor=""))
 
     def insert_linked(self, text: str, base_tags, root: str = "") -> None:
-        """Insert *text*; linkable paths under the *root* allowed dir become links."""
+        """Insert *text*; linkable paths under the *root* allowed dir become links.
+
+        A match containing ``//`` links only its part before the first ``//``
+        (e.g. ``path//comment`` — the tail breaks linkability and stays plain);
+        the linked part displays compactly like any other link.
+        """
+        tags = (base_tags,) if isinstance(base_tags, str) else tuple(base_tags)
         pos = 0
         for m in _allowed_paths.allowed_path_re(root).finditer(text):
-            if not (kind := _allowed_paths.path_kind(p := m[0])):
+            p = m[0]
+            if "//" in p:  # `path//comment` — link only the part before `//`
+                p = p.split("//", 1)[0].rstrip("/\\")
+            if not p or not (kind := _allowed_paths.path_kind(p)):
                 continue  # odd extension / nonexistent dir → stays plain
-            self.insert("end", text[pos : m.start()], base_tags)
+            self.insert("end", text[pos : m.start()], tags)
             display = Path(p).name if kind == "file" else p
-            self.insert("end", display, (*base_tags, "loglink", f"link:{_allowed_paths.to_uri(p)}"))
-            pos = m.end()
-        self.insert("end", text[pos:], base_tags)
+            self.insert("end", display, (*tags, "loglink", f"link:{_allowed_paths.to_uri(p)}"))
+            pos = m.start() + len(p)
+        self.insert("end", text[pos:], tags)
 
     def link_url_at(self, index: str) -> str | None:
         """``file:`` URI of the link span at *index* (``None`` outside links)."""
@@ -180,6 +228,17 @@ class LogText(tk.Text):
             (t.removeprefix("link:") for t in self.tag_names(index) if t.startswith("link:")),
             None,
         )
+
+    def link_text_at(self, index: str) -> str | None:
+        """Visible text of the link span at *index* (``None`` outside links)."""
+        idx = self.index(index)
+        for tag in self.tag_names(idx):
+            if tag.startswith("link:"):
+                ranges = self.tag_ranges(tag)
+                for a, b in zip(ranges[::2], ranges[1::2]):
+                    if self.compare(a, "<=", idx) and self.compare(idx, "<", b):
+                        return self.get(a, b)
+        return None
 
     def link_at(self, x: int, y: int) -> str | None:
         """Target URL of the link span at widget coordinates ``(x, y)``."""

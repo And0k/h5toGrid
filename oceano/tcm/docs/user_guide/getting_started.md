@@ -54,6 +54,9 @@ the correct calibration values, then re-run.
 └─────────────────────────────────────────────────────────────┘
 ```
 
+Each box is a per-config stage; the exact stage order and branch points are in
+[Processing Guide §Pipeline flow](processing.md#pipeline-flow-per-config-run_processing).
+
 ## What you get
 
 ```text

@@ -1,12 +1,19 @@
 """Recover processing state from boundary marks in the file log.
 
 Boundaries are the first records after set_probe / set_stage / set_sublevel,
-marked by StageContextFilter: [# probe …], [## … stage …], [### … / sub].
-Segments are line spans between consecutive boundaries of a probe; sublevel
-segments nest within the stage active at their boundary.  Within-context
-[prefix] marks (WARNING+) carry identity but do not affect segmentation.
-Run outcome is best-effort from the documented terminal line "Done — …"
+marked by StageContextFilter: ``[# Probe i90]``, ``[## Probe i90›Load]``,
+``[### Probe i90›Load›Read]``.  Segments are line spans between consecutive boundaries
+of a probe; sublevel segments nest within the stage they name.  A sublevel mark
+whose parent stage changed opens that stage first (``tick(Stage.NC)`` arms
+``Write›NC`` without emitting a separate ``## Write`` record).
+Within-context ``[prefix]`` marks (WARNING+) carry identity but do not affect
+segmentation.  Run completion is the level-1 terminal boundary ``[# Done]``;
+it sets :attr:`Reader.ended` and stores its summary tail for the GUI
+``100% done: …`` caption.  A missing boundary leaves the last stage unfinished
 (docs/project_developer_guide/CLI.md §processing.run).
+
+Only the current hierarchy format is parsed — no legacy ``stage N name``
+compatibility (old logs may render partial history).
 
 Usage::
 
@@ -24,32 +31,55 @@ from itertools import islice
 from pathlib import Path
 from typing import Final, Iterator
 
+from utils import log_init
+
+from tcm.states import DONE_MARK, HIER, canonical_name, stage_number
+
 LOG_SUBDIR: Final = Path("cfg_proc") / "log"  # hydra.run.dir convention
 
-_PREFIX_BODY: Final = (
-    r"probe (?P<pcid>\S+)(?: (?P<idx>[\d./]+))?"
-    r"(?: stage (?P<num>\d+) (?P<name>\S+))?"
-    r"(?: / (?P<sub>.+?))?"
-)
-_MARK_RE: Final = re.compile(rf"\[(?P<marks>#+)? ?{_PREFIX_BODY}\]")
-_DONE_RE: Final = re.compile(r"Done — \d+ probes: (?P<ok>[\w,]*) ok.*failed \((?P<fail>[\w,]*)\)")
+_lf = log_init.LoggingStyleAdapter(__name__)
+
+_PROBE_RE: Final = re.compile(r"Probe (?P<pcid>\S+)")
+_MARK_RE: Final = re.compile(rf"\[(?P<marks>#+)? ?(?P<prefix>{re.escape(DONE_MARK)}|Probe [^\]]+)\]")
+_DONE_RE: Final = re.compile(r"\d+ probes: (?P<ok>[\w,]*) ok.*failed \((?P<fail>[\w,]*)\)")
+_TERMINAL_RE: Final = re.compile(rf"\[# {re.escape(DONE_MARK)}\]\s*(?P<summary>.*)")
+
+
+def _canon_name(name: str) -> str:
+    """Map a log label to its transport key, keeping acronyms (``NC``/``TSV``)."""
+    return name if name.isupper() else canonical_name(name)
 
 
 def parse_prefix(s: str) -> dict[str, str] | None:
-    """Bare prefix (record.stage_prefix) → identity dict; None when unmatched."""
-    m = re.fullmatch(_PREFIX_BODY, s)
-    return {k: v for k, v in m.groupdict().items() if v} if m else None
+    """Index-free hierarchy ``Probe {id}›Stage›Sub`` → identity.
+
+    Logs carry names only; stage numbers are recovered from the canonical
+    stage order by the caller.  ``Done`` is the run-level terminal marker and
+    is returned as a terminal identity, never as a probe.  Returns ``None``
+    when no probe starts it.
+    """
+    if s == DONE_MARK:
+        return {"terminal": DONE_MARK}
+    parts = s.split(HIER)
+    if not parts or (m := _PROBE_RE.fullmatch(parts[0])) is None:
+        return None
+    out = {"pcid": m["pcid"]}
+    for part in parts[1:]:
+        if not (name := part.strip()):
+            continue
+        name = _canon_name(name)
+        if "name" in out:
+            out["sub"] = name
+        else:
+            out["name"] = name
+    return out
 
 
 def parse_mark(line: str) -> tuple[int, dict[str, str]] | None:
-    """First mark in a log line → (level, identity); level 0 = [prefix] without #."""
-    m = _MARK_RE.search(line)
-    if not m:
+    """First boundary mark in a log line → (level, identity); 0 = no ``#``."""
+    if (m := _MARK_RE.search(line)) is None or (pf := parse_prefix(m["prefix"])) is None:
         return None
-    return (
-        len(m["marks"]) if m["marks"] else 0,
-        {k: v for k, v in m.groupdict().items() if v and k != "marks"},
-    )
+    return len(m["marks"]) if m["marks"] else 0, pf
 
 
 @dataclass(slots=True)
@@ -78,6 +108,7 @@ class ProbeState:
     idx: str = ""
     stages: dict[int, StageSeg] = field(default_factory=dict)
     subs: dict[int, list[SubSeg]] = field(default_factory=dict)  # stage num → occurrences
+    probe: StageSeg | None = None  # full level-1 probe span (latest occurrence)
     last: int = 0
     ok: bool | None = None  # None — no Done line named this probe
 
@@ -94,11 +125,29 @@ class Reader:
     def __init__(self, log_root: Path) -> None:
         self.probes: dict[str, ProbeState] = {}
         self.ended = False
+        self.summary = ""  # tail of the latest processing run's terminal boundary
         dirs = sorted(d for d in log_root.iterdir() if d.is_dir())[-self.WINDOW :]
         self.latest = dirs[-1].name if dirs else ""
+        last_stage_summary: str | None = None
         for d in dirs:
+            saw_stage = False
+            dir_summary: str | None = None
             for f in sorted(d.glob("*.log")):
-                self._fold(f)
+                stages, terminal = self._fold(f)
+                saw_stage |= stages
+                if terminal is not None:
+                    dir_summary = terminal
+            # A scan-only dir has no stages and no terminal: keep the latest
+            # processing run's outcome instead of treating the scan as a run.
+            if saw_stage or dir_summary is not None:
+                last_stage_summary = dir_summary
+        self.ended = last_stage_summary is not None
+        self.summary = last_stage_summary or ""
+        if not self.ended and any(p.stages for p in self.probes.values()):
+            _lf.warning(
+                f"Journal {self.latest}: no [# {DONE_MARK}] — last stage unfinished "
+                f"(probes={len(self.probes)})"
+            )
 
     @staticmethod
     def open(data_dir: Path) -> Reader | None:
@@ -108,42 +157,87 @@ class Reader:
 
     def segment(self, pcid: str, num: int, sub: str | None = None) -> Iterator[str]:
         """Lines of a stage; of all occurrences of a sublevel when *sub* is given."""
-        if not (p := self.probes.get(pcid)):
-            return
-        segs = (
-            [p.stages[num]]
-            if sub is None and num in p.stages
-            else [s for s in p.subs.get(num, []) if s.name == sub]
-            if sub
-            else []
-        )
-        for seg in segs:
-            with open(seg.file, encoding="utf-8", errors="replace") as fh:
-                yield from islice(fh, seg.a, seg.b)
+        for seg in self.segments(pcid, num, sub):
+            yield from self.lines(seg)
 
-    def _fold(self, path: Path) -> None:
+    @staticmethod
+    def lines(seg: StageSeg | SubSeg) -> Iterator[str]:
+        """Physical lines covered by one span."""
+        with open(seg.file, encoding="utf-8", errors="replace") as fh:
+            yield from islice(fh, seg.a, seg.b)
+
+    def probe_lines(self, pcid: str) -> Iterator[str]:
+        """Every line of *pcid*'s latest level-1 probe span."""
+        if not (p := self.probes.get(pcid)) or p.probe is None:
+            return
+        yield from self.lines(p.probe)
+
+    def segments(self, pcid: str, num: int, sub: str | None = None) -> tuple[StageSeg | SubSeg, ...]:
+        """Concrete stage/sublevel spans for *pcid* (file + line range)."""
+        if not (p := self.probes.get(pcid)):
+            return ()
+        if sub is None:
+            return (p.stages[num],) if num in p.stages else ()
+        return tuple(sseg for sseg in p.subs.get(num, []) if sseg.name == sub)
+
+    def probe_segment(self, pcid: str) -> tuple[Path, int, int] | None:
+        """Latest level-1 span of *pcid* as ``(file, start, end)``."""
+        if not (p := self.probes.get(pcid)) or p.probe is None:
+            return None
+        seg = p.probe
+        return seg.file, seg.a, seg.b if seg.b is not None else seg.a
+
+    def _fold(self, path: Path) -> tuple[bool, str | None]:
+        """Fold one log file; return (saw_stage, terminal_summary)."""
         cur_stage: dict[str, StageSeg] = {}  # pcid → open stage seg in this file
         cur_sub: dict[str, SubSeg] = {}  # pcid → open sublevel seg
         cur_num: dict[str, int] = {}  # pcid → open stage num
+        cur_probe: dict[str, StageSeg] = {}  # pcid → open level-1 probe span
+        saw_stage = False
+        terminal: str | None = None
         n = 0
         with open(path, encoding="utf-8", errors="replace") as fh:
             for n, line in enumerate(fh):
-                if "Done —" in line:
-                    self._done(line)
                 if (mk := parse_mark(line)) is None:
                     continue
                 level, pf = mk
+                if pf.get("terminal"):
+                    # Terminal edge closes the open stage/sublevel/probe at this
+                    # line without creating a probe or stage entry.
+                    for seg in (*cur_stage.values(), *cur_sub.values(), *cur_probe.values()):
+                        seg.b = n
+                    cur_stage.clear()
+                    cur_sub.clear()
+                    cur_num.clear()
+                    cur_probe.clear()
+                    terminal = self._done(line)
+                    continue
                 pcid = pf["pcid"]
                 p = self.probes.setdefault(pcid, ProbeState(pcid=pcid))
-                p.idx = pf.get("idx", p.idx)
-                # Stage boundary — or a sublevel whose stage mark was overridden
-                # (set_stage without details immediately followed by set_sublevel).
-                if level >= 2 and "num" in pf and (level == 2 or pcid not in cur_num):
+                # Level-1 probe registration: a full span used to reload the
+                # whole probe section on a restored tree click.  Probes run
+                # sequentially, so any open span of the previous probe closes here.
+                if level == 1 and "name" not in pf:
+                    for seg in (*cur_stage.values(), *cur_sub.values(), *cur_probe.values()):
+                        seg.b = n
+                    cur_stage.clear()
+                    cur_sub.clear()
+                    cur_num.clear()
+                    cur_probe.clear()
+                    p.probe = StageSeg(file=path, a=n, name=pcid)
+                    cur_probe[pcid] = p.probe
+                # Stage boundary — or a sublevel whose parent stage differs from
+                # the open one (tick(Stage.NC) arms Write›NC with no `## Write`):
+                # open that stage first so NC/TSV never attach to Proc.
+                cur = cur_stage.get(pcid)
+                stage_changed = "name" in pf and cur is not None and cur.name != pf["name"]
+                if level >= 2 and "name" in pf and (level == 2 or pcid not in cur_num or stage_changed):
+                    saw_stage = True
                     if prev := cur_stage.get(pcid):
                         prev.b = n
                     if sprev := cur_sub.pop(pcid, None):
                         sprev.b = n
-                    num = int(pf["num"])
+                    num = stage_number(pf["name"]) or (max(p.stages, default=0) + 1)
                     p.stages[num] = StageSeg(file=path, a=n, name=pf["name"])
                     p.last = num
                     cur_stage[pcid] = p.stages[num]
@@ -155,16 +249,21 @@ class Reader:
                     p.subs.setdefault(num, []).append(sseg)
                     cur_sub[pcid] = sseg
                 # level 0/1: identity only (WARNING / probe registration)
-        for seg in (*cur_stage.values(), *cur_sub.values()):
-            seg.b = n + 1  # EOF closes both
+        for seg in (*cur_stage.values(), *cur_sub.values(), *cur_probe.values()):
+            seg.b = n + 1  # EOF closes every span
+        return saw_stage, terminal
 
-    def _done(self, line: str) -> None:
-        self.ended = True
-        if not (m := _DONE_RE.search(line)):
-            return
+    def _done(self, line: str) -> str:
+        """Apply terminal outcome; return the summary tail ('' when absent)."""
+        if (m := _TERMINAL_RE.search(line)) is None:
+            return ""
+        summary = m["summary"].strip()
+        if not (m := _DONE_RE.search(summary)):
+            return summary
         for pcid in m["ok"].split(","):
             if pcid and (p := self.probes.get(pcid)):
                 p.ok = True
         for pcid in m["fail"].split(","):
             if pcid and (p := self.probes.get(pcid)):
                 p.ok = False
+        return summary

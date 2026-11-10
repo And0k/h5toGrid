@@ -334,3 +334,138 @@ class TestQueueHandlerPersistsAcrossTasks:
         # With reset: the second record is enqueued → 2 records total.
         n_with_reset = _emit_boundary(Queue(), PauseGate(), reset=True)
         assert n_with_reset == 2, f"after reset_dedup the boundary record must enqueue; got {n_with_reset}"
+
+
+class _TagText:
+    """Minimal Text stand-in capturing the tag of each inserted chunk."""
+
+    def __init__(self) -> None:
+        self.tags: list[str] = []
+
+    def insert(self, _end: str, _text: str, tag: str | None = None) -> None:
+        if tag:
+            self.tags.append(tag)
+
+
+def test_completion_summary_is_green_only_without_failures():
+    from tcm_gui.log_bridge import QueueHandler, drain
+    from tcm_gui.runtime import PauseGate
+
+    def _tag_for(message: str) -> list[str]:
+        q: Queue = Queue()
+        h = QueueHandler(q, PauseGate())
+        h.emit(logging.LogRecord("test", logging.INFO, "", 0, message, (), None, "run"))
+        w = _TagText()
+        drain(q, w)
+        return w.tags
+
+    assert "done" in _tag_for("[# Done] 1 probes: i66 ok"), "clean run summary must be green"
+    assert "error" in _tag_for("[# Done] 1 probes: i66 ok | 3 failed (i70, i72, i75)"), (
+        "failed run summary must be red"
+    )
+    assert "done" in _tag_for("Scan done — 1 config(s) collected"), "clean scan summary must be green"
+
+
+def test_emit_freezes_current_cfg_per_record():
+    """Each record carries the config active at emit time, even if drained later."""
+    from tcm_gui import progress_bridge
+    from tcm_gui.log_bridge import QueueHandler
+    from tcm_gui.runtime import PauseGate
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    try:
+        progress_bridge.set_cfg("i90")
+        h.emit(logging.LogRecord("test", logging.INFO, "", 0, "first", (), None, "run"))
+        progress_bridge.set_cfg("i67")
+        h.emit(logging.LogRecord("test", logging.INFO, "", 0, "second", (), None, "run"))
+    finally:
+        progress_bridge.set_cfg(None)
+
+    assert [rec.cfg for rec in (q.get_nowait(), q.get_nowait())] == ["i90", "i67"], (
+        "config attribution must be frozen at emit time, not drain time"
+    )
+
+
+def test_drain_on_line_receives_pre_insert_index():
+    """``on_line`` arrives before insertion with the index the record will occupy."""
+    from tcm_gui.log_bridge import QueueHandler, drain
+    from tcm_gui.runtime import PauseGate
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    h.emit(logging.LogRecord("test", logging.INFO, "", 0, "hello", (), None, "run"))
+
+    events: list[tuple] = []
+
+    class _Text:
+        def index(self, idx: str) -> str:
+            assert idx == "end-1c", f"unexpected index probe: {idx}"
+            return "7.0"
+
+        def insert(self, _end: str, text: str, _tag: str | None = None) -> None:
+            events.append(("insert", text))
+
+    w = _Text()
+    drain(
+        q,
+        w,
+        on_record=lambda rec: events.append(("record", rec.getMessage())),
+        on_line=lambda rec, line: events.append(("line", line)),
+    )
+
+    kinds = [event[0] for event in events]
+    assert kinds[:2] == ["record", "line"], f"on_line must run after on_record - {kinds!r}"
+    assert kinds.index("line") < kinds.index("insert"), "on_line must precede insertion"
+    assert ("line", "7.0") in events, f"line index mismatch - {events!r}"
+
+
+def test_only_stage_prefix_is_recoloured():
+    """Stage boundary span gets the hierarchy tag; the body keeps its level tag."""
+    from tcm_gui.log_bridge import QueueHandler, drain, split_stage_prefix
+    from tcm_gui.runtime import PauseGate
+
+    prefix, body = split_stage_prefix("[### Probe i90\u203aProc\u203aFilter local] Filter local")
+    assert prefix == "[### Probe i90\u203aProc\u203aFilter local]", f"prefix split wrong: {prefix!r}"
+    assert body == " Filter local", f"body split wrong: {body!r}"
+    assert split_stage_prefix("plain body") == ("", "plain body"), "ordinary records must not split"
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    h.emit(logging.LogRecord("test", logging.WARNING, "", 0, f"{prefix}{body}", (), None, "run"))
+    chunks: list[tuple[str, object]] = []
+
+    class W:
+        def insert(self, _end: str, text: str, tag=None) -> None:
+            chunks.append((text, tag))
+
+    drain(q, W())
+
+    assert any(
+        text == prefix and isinstance(tag, tuple) and "stage_prefix" in tag and "warning" in tag
+        for text, tag in chunks
+    ), f"stage prefix must carry its own tag plus the level tag - {chunks!r}"
+    assert any(text == f"{body}\n" and tag == "warning" for text, tag in chunks), (
+        f"body must keep the severity tag, not become uncolored - {chunks!r}"
+    )
+
+
+def test_debug_record_marks_every_chunk_for_elide():
+    """A DEBUG record's timestamp, function, and message all carry the `debug` tag.
+
+    Eliding only the message would leave the timestamp/function columns visible;
+    the App's default filter requires every chunk of the row to collapse.
+    """
+    from tcm_gui.log_bridge import QueueHandler, drain
+    from tcm_gui.runtime import PauseGate
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    h.emit(logging.LogRecord("test", logging.DEBUG, "", 0, "hidden detail", (), None, "run"))
+    w = _TagText()
+    drain(q, w)
+
+    assert len(w.tags) == 3, f"expected timestamp/function/message chunks - {w.tags!r}"
+    assert all(tag == "debug" or (isinstance(tag, tuple) and "debug" in tag) for tag in w.tags), (
+        f"every debug chunk must be elidable - {w.tags!r}"
+    )

@@ -94,7 +94,9 @@ for magnetic declination correction.
 ## Filter expansion (M shorthand)
 
 `input.min`/`max` (load-stage DROP) and `filter.min`/`max` (process-stage NaN-out)
-both support `M` as a shorthand that expands to `Mx`, `My`, `Mz`:
+both support `M` as a shorthand that expands to `Mx`, `My`, `Mz`
+(the stage at which each threshold runs is in
+[Processing Guide §Pipeline stages](processing.md#pipeline-stages)):
 
 ```yaml
 input:
@@ -199,9 +201,10 @@ top of the stored shift every run).
 
 `-calib` configs are explicit-only for discovery. To hide a config from a Scan,
 rename it with a `-calib` comment; rename it back to restore it. Backups use the
-`<stem> - backup<timestamp>.yaml` whitespace form and are never treated as
-configs. A write whose serialized text is unchanged produces neither a file
-change nor a backup.
+whitespace form `<stem> - backup<yymmdd_HHMM>.yaml` for pre-existing configs and
+`<stem> - original<yymmdd_HHMM>.yaml` for newly generated ones, and are never
+treated as configs. A write whose serialized text is unchanged produces neither
+a file change nor a backup.
 
 Where updated coefs are persisted depends on the input source and environment. Successful
 pipeline YAML writes also stamp the changed entries in `input.coefs.dates` and set
@@ -228,7 +231,7 @@ Coefs saved to ...//incl01: 12 datasets (2 overwritten)
 A successful YAML write logs a timestamped backup, trigger consumption, and the
 update itself:
 ```
-Backup created: @i_01 - backup260909_012101.yaml
+Backup created: @i_01 - backup260909_0121.yaml
 Consumed input.calib in @i_01.yaml
 Updated ['input'] in @i_01.yaml
 ```
@@ -238,7 +241,8 @@ behind `no zeroing/azimuth adjustments`.
 
 If `input.calib` is still in the YAML after a run, check: (1) the inspected file
 is the processed stem (the log names it: `probe … (from "….yaml")`); (2) a
-` - backup…` sibling exists next to it; (3) the log has the three lines above.
+` - backup…` / ` - original…` sibling exists next to it; (3) the log has the
+three lines above.
 A leftover trigger re-applies on the next run — `azimuth_add` / `coordinates`
 accumulate on top of the stored shift every run they survive.
 

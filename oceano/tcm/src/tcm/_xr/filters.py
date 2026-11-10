@@ -12,7 +12,6 @@ from datetime import timedelta
 from typing import Any
 
 import numpy as np
-import pandas as pd
 import xarray as xr
 from utils import log_init
 
@@ -199,13 +198,7 @@ def apply_load_time_ranges(
     if not time_ranges:
         return ds
 
-    # Coerce time coord to int64 ns view for alignment with _make_range_mask
-    t_val = ds["time"].values
-    t_ns = (
-        t_val.astype("M8[ns]", copy=False).view(np.int64)
-        if np.issubdtype(t_val.dtype, np.datetime64)
-        else pd.to_datetime(t_val, utc=True).as_unit("ns").view(np.int64)
-    )
+    t_ns = _time_values_to_int64(ds["time"])  # tz-aware safe; int64 ns for make_range_mask
 
     if (mask := utils_time_corr.make_range_mask(t_ns, time_ranges)).all():
         lf.debug("subset already valid -> no-op")

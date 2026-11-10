@@ -263,8 +263,8 @@ def pcid_key(core: str) -> tuple[str, str]:
     """(canonical pcid, normalized comment) compare key for config ↔ input.path matching.
 
     Permissive on pcid formatting (``i90`` ≡ ``i_90`` ≡ ``i_1`` → ``i01``),
-    strict on the comment suffix so backup copies (``i_90-backup….yaml``)
-    stay distinguishable. Comment separators (``-``/``_``) and case are
+    strict on the comment suffix so backup copies (``i_90-backup….yaml`` /
+    ``i_90-original….yaml``) stay distinguishable. Comment separators (``-``/``_``) and case are
     normalized (``parse_name`` lowercases): ``260624_1255@i_p05-маг`` matches
     source file ``INKL_P05_маг.TXT``. Unparseable cores compare as-is.
 

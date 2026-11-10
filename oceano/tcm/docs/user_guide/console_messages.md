@@ -17,9 +17,15 @@ The pipeline logs a summary line at INFO on completion:
 
 | Message | Meaning |
 |---------|---------|
-| `Done — N probes: i90, i67 OK` | All requested probes processed successfully |
-| `Done — N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
-| `Done — N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above |
+| `[# Done] N probes: i90, i67 OK` | All requested probes processed successfully |
+| `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
+| `[# Done] N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above |
+
+`[# Done]` is the run-level terminal boundary.  If it is absent, the run did
+not finish: the GUI marks the last restored stage `interrupted`, and
+`journal.Reader` logs `last stage unfinished`.  The stage transitions summarized
+here follow the sequence in
+[Processing Guide §Pipeline flow](processing.md#pipeline-flow-per-config-run_processing).
 
 ## Log levels
 
@@ -35,6 +41,21 @@ the file is named `processing-{sanitized}.log`.
 
 Full log includes DEBUG-level detail. Set `program.verbose` to control the
 console output level.
+
+## IO retry messages
+
+A transient disk/IO error is retried instead of skipping the probe:
+
+| Message pattern | Meaning |
+|----------------|---------|
+| `{label} failed; retrying until success` | First failure — the full traceback follows |
+| `{label} retry N after: {error}` | Later failure — one line per retry |
+| `{label} recovered after N retry/retries` | The operation succeeded after retrying |
+
+Retries pause the worker and back off for 5, 10, 20, then 40 minutes (the last
+delay repeats). In the GUI, press **Resume** to retry immediately; a recent
+Resume skips the first re-pause. Missing source files and deterministic
+config errors are not retried — they keep the usual skip/fail behavior.
 
 ## Coefficient messages
 
@@ -72,7 +93,7 @@ At INFO level:
 | `N source(s) share identity ... and are skipped (...)` | **Warning**: several discovered files map to one probe; the best source (NC > H5 > text, then shortest path) is configured. Add a comment to a data filename to keep another source |
 | `Calibration config <old> retired as <new>; coefs written to <normal>` | **Info**: one-shot `input.calib` was applied, coefficients were written to the normal config, and the trigger config became explicit-only `-calib` |
 | `Calibration retirement failed for ... — keeping input.calib for retry` | **Warning**: normal-YAML write failed; data processing continues and the calibration config/triggers stay for the next run |
-| `Backup created: <stem> - backup<timestamp>.yaml` | **Info**: distinct pre-write state backed up. A no-op write logs `No change in <file> — write skipped` at DEBUG instead |
+| `Backup created: <stem> - backup<yymmdd_HHMM>.yaml` / `<stem> - original<yymmdd_HHMM>.yaml` | **Info**: distinct pre-write state backed up — `original` for a newly generated config, `backup` for a pre-existing one. A no-op write logs `No change in <file> — write skipped` at DEBUG instead |
 
 ## Time correction messages
 
@@ -100,7 +121,8 @@ At WARNING level only when anomalies exceed thresholds:
 | `Inverted extracted time_ranges [...] — keeping pair ...` | **Error**: inverted pair with no readable file (metadata sync, unreadable file) — kept so `main_init` strips it at Run into a full load | Fix the run YAML `time_ranges` or the source; full file is loaded instead |
 | `Inverted time_ranges {...} ignored for {...} — full-file load to determine min/max` | **Warning**: inverted pair reached load (e.g. hand-edited YAML) — filter dropped | Fix the run YAML `time_ranges`; full file is loaded instead and its range logged |
 | `No data loaded for {pcid} — processing aborted` | **Error**: all rows filtered out (or file empty) — the probe is marked **failed**, never `ok` | Inspect `time_ranges` vs file range, `min`/`max` DROP bounds, and diagnostics |
-| `No time selected: all N points outside input.time_ranges[...] while file times start YYYY-MM-DD HH:MM:SS (UTC)` | **Error**: the window excludes every row (e.g. a wrongly extracted/degenerate range) — data work is **refused before starting**, `Fix time_ranges in cfg_proc/run YAML or metadata` | Fix `time_ranges` in the run YAML (or metadata step) so it overlaps the file times |
+| `No time selected: all N points outside input.time_ranges[...] while file times start YYYY-MM-DD HH:MM:SS (UTC)` | **Error**: the window excludes **every row of the whole input** (e.g. a wrongly extracted/degenerate range) — data work is **refused**, `Fix time_ranges in cfg_proc/run YAML or metadata`. A single chunk fully outside the window is only skipped (see `Skipping empty chunk` below) | Fix `time_ranges` in the run YAML (or metadata step) so it overlaps the file times |
+| `Skipping empty chunk (all outside time range): No time selected: ...` | **Info**: with `input.blocksize` chunking, this chunk contains no in-range rows — it is skipped and later chunks continue; the `No time selected` error above appears only when **no** chunk yields data | Usually no action; if all chunks are skipped, fix `time_ranges` |
 
 
 ## meta_finder log origins (tcm-visible)

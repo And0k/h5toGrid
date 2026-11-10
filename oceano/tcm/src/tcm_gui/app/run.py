@@ -4,9 +4,13 @@ Run/Pause/Resume driver + pre-Run writes (coefs YAML, instant-apply triggers).
 """
 
 from __future__ import annotations
-from utils import log_init
+
 from contextlib import suppress
+
+from utils import log_init
+
 from tcm import config_yaml
+
 from .._i18n import (
     STRINGS as _S,
 )  # Chrome with auto-detection of OS locale if LANG=auto
@@ -37,6 +41,8 @@ class AppRunMixin:
         """
         with suppress(Exception):
             self._run_btn.lift()
+        with suppress(Exception):
+            self._log_debug_cb.lift()
         try:
             mt = self._path_field.sh.MT
             if mt.dropdown.open and mt.dropdown.window is not None:
@@ -65,19 +71,28 @@ class AppRunMixin:
         except Exception as exc:
             _lf.exception("Run pre-write failed")
             self._surface_error(exc, _S.get("error.run", "Run: {p}"))
+            self._fail_stage_tree()
             return
         self._clear_log()  # resets _error_active + hides tip
         self._reader = None  # reopen the journal for this run
         self._stage_tree_h = 0
+        self._run_active = True
+        self._run_followed_cfg = None
+        if (chunk := getattr(self.rt, "progress_chunk", None)) is not None:
+            chunk.set(0, 0, "")  # no stale count from the previous run
         if getattr(self, "_stage_tree", None) is not None:
             try:
-                self._stage_tree.reset()
+                stem = getattr(self, "_current", None)
+                plan, subs = self._stage_plan_for(stem)
+                self._point_stage_tree(stem, self._pcid_of(stem), plan=plan, write_subs=subs, fresh=True)
             except Exception:
                 pass
         self._cfg_detail = ""
         self._run_btn.config(text=_S["run_btn.pause"])
         self.rt.progress_bank.run_start(stems)
-        self._overall_lbl.config(text=_S["status.starting"])
+        self._set_overall_text(_S["status.starting"])
+        self._set_path_lbl_progress(0, "")
+        self.rt.run_summary = ""
         # Search stays visible but cannot start a second (ignored) pipeline:
         # the drop-down list remains expandable, picks are muted.  No cursor
         # change — Run keeps the UI inspectable and metadata editable.
@@ -85,6 +100,7 @@ class AppRunMixin:
         try:
             self.wk.run(self._path_field.get(), stems)
         except BaseException:
+            self._run_active = False
             self._set_search_locked(False)
             raise
 
@@ -99,6 +115,7 @@ class AppRunMixin:
         merged by :func:`config_yaml.update_run_yaml`.
         """
         overlay_pending = bool(getattr(cs, "_newly_generated_overlay", False))
+        newly_generated = bool(getattr(cs, "_newly_generated_config", False))
         if not cs.is_dirty and not overlay_pending:
             return
         if not (yp := self._yaml_paths.get(stem)):
@@ -127,11 +144,16 @@ class AppRunMixin:
         if not patch:
             cs.mark_clean()
             cs._newly_generated_overlay = False
+            cs._newly_generated_config = False
             cs._time_ranges_overlay = None
             return
-        config_yaml.update_run_yaml(yp, patch)
+        if newly_generated:
+            config_yaml.update_run_yaml(yp, patch, newly_generated=True)
+        else:
+            config_yaml.update_run_yaml(yp, patch)
         cs.mark_clean()
         cs._newly_generated_overlay = False
+        cs._newly_generated_config = False
         cs._time_ranges_overlay = None
 
     def _on_instant_apply(self, stem: str, kind: str) -> None:
@@ -177,7 +199,12 @@ class AppRunMixin:
 
     def _on_run_error(self, exc: BaseException) -> None:
         try:
+            self._run_active = False
             self._run_btn.config(text=_S["run_btn.text"])
             self._surface_error(exc, _S["error.run"])
+            self._fail_stage_tree()
+            self._reader = None
+            if (chunk := getattr(self.rt, "progress_chunk", None)) is not None:
+                chunk.set(0, 0, "")
         finally:
             self._set_search_locked(False)

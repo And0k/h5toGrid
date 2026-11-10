@@ -92,7 +92,8 @@ identity core → `test_format.py`; anchors → `test_anchors.py`;
 bursts → `test_bursts.py`; config gen/stale → `test_run_yaml.py`,
 `test_stale_cfgs.py`, `test_integration.py`; calibration retirement →
 `test_calibration_retirement.py`; device sync → `test_config_sync.py`;
-policy → `test_policy.py`; coefs → `test_coefs.py`; orchestrator →
+policy → `test_policy.py`; IO recovery → `test_recovery.py`,
+`test_cli_recovery.py`; coefs → `test_coefs.py`; orchestrator →
 `test_run_pipeline.py`;
 batch → `test_processing.py::TestLoadBatchReal`;
 fast paths → `test_raw_nc_fastpath.py`, `test_overwrite_db.py`;
@@ -108,7 +109,7 @@ process/physics → `test_physical_io.py`, `test_comparison_velocity.py`,
 tcm_gui ([GUI Internals](GUI/_index.md)): startup/placement →
 `test_window_placement.py`, `test_full_mode.py`, `test_entry_streams.py`;
 scan→run→reload → `test_gui_scan_run.py`, `test_reload.py`; pause/log →
-`test_log_bridge.py`, `test_progress_bridge.py`; sheet →
+`test_log_bridge.py`, `test_progress_bridge.py`, `test_pause_gate.py`; sheet →
 `test_sheet.py`, `test_sheet_defaults.py`, `test_dirty_revision.py`,
 `test_sheet_patch.py`, `test_sheet_resize.py`;
 validations → `test_path_validation.py`; instant-apply →
@@ -124,8 +125,11 @@ path field → `test_numbered_dropdown_expand.py`; dates →
 `test_documentation_browser.py`; links → `test_allowed_paths.py`;
 clipboard → `test_rtf_clipboard.py`; keyboard →
 `test_layout_independent_copy.py`; lazy fill → `test_lazy_fill.py`;
-rail → `test_tab_rail_disable.py`.
+rail → `test_tab_rail_disable.py`; stage tree → `test_stage_tree_contract.py`
+(widget contract, plan union, disabled rows, repeated mouse pick),
+`test_stage_tree_trigger.py` (rail ∪ Run/Pause hover), `test_stage_tree_follow.py`
+(`rec.cfg` follow + editing guard), `test_stage_log_nav.py` (live scroll,
+warning cycling, restored replacement), `test_journal.py` (probe spans and
+concrete segment ranges); processing plan → `tests/test_plan.py`.
 
-Deliberately untested: `tcm_gui/journal.py` + `stage_tree.py` (WIP stage
-journal, see `todo/plan_journal.py` — `stage_tree` imports were repaired
-but nothing wires it yet); `tcm/utils_time.py` legacy helpers.
+Deliberately untested: `tcm/utils_time.py` legacy helpers.

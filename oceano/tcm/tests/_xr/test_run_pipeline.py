@@ -370,6 +370,41 @@ class TestRunPipeline:
             f"{filter_kind}={pattern!r}: expected {expected} calls, got {mock_proc.call_count}"
         )
 
+    def test_composite_selection_keeps_raw_counterpart(self, project_dir, mocker):
+        """Composite ``(@i_66[.]TXT|@i_70[.]TXT)`` keeps a YAML backed by raw ``I_70.TXT``.
+
+        Regression: the GUI joins two corrected file names into one composite
+        path.  A pre-existing config for the second probe may still point to the
+        raw source; a literal filename full-match dropped it, so only one tab
+        was produced despite both files being selected.
+        """
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        corrected = ("@i_66.TXT", "@i_70.TXT")
+        (run_dir / "@i_66.yaml").write_text(f"input:\n  path: {raw_dir / corrected[0]}\n", encoding="utf-8")
+        (run_dir / "@i_70.yaml").write_text(f"input:\n  path: {raw_dir / 'I_70.TXT'}\n", encoding="utf-8")
+        _mock_config_yaml(mocker, existed={"i66": ["@i_66"], "i70": ["@i_70"]})
+        # Same normalization the GUI applies to a multi-file Browse.
+        composite = f"({'|'.join(name.replace('.', '[.]') for name in corrected)})"
+
+        cfg = DictConfig(
+            {
+                "input": {"path": str(raw_dir / composite), "ids": None},
+                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
+                "filter": {},
+                "program": {"return_": Return.CFG_FROM_ARGS, "verbose": "INFO"},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        processing.run(cfg)
+
+        assert mock_proc.call_count == 2, (
+            "composite selection must keep corrected config and raw counterpart; "
+            f"expected 2 calls, got {mock_proc.call_count}"
+        )
+
     def test_yaml_path_composite_with_regex_specials(self, project_dir, mocker):
         """Composite ``(s1|s2).yaml`` keeps stems with literal regex specials.
 

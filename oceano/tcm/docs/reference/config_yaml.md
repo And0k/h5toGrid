@@ -14,8 +14,9 @@ config, a GUI edit and a calibration promotion differ only in the patch they pas
 
 ## Single write layer {#single-write-layer}
 
-`_write_run_yaml(path, data, *, backup=True)` serializes first and compares the result with the
-current file text:
+`_write_run_yaml(path, data, *, backup=True, newly_generated=False)` serializes first and compares
+the result with the current file text. `backup` accepts `True`/`False` or a suffix word
+(`"original"` for generated configs):
 
 | Case | Behavior |
 |---|---|
@@ -27,7 +28,7 @@ current file text:
 | Header | Exactly one leading `# @package _global_` line; comments already attached to a round-trip document are preserved |
 | Generated configs | Recursively sorted keys; updated configs keep their existing order |
 
-## `update_run_yaml(yaml_path, patch, *, backup=True)` {#update-run-yaml}
+## `update_run_yaml(yaml_path, patch, *, backup=True, newly_generated=False)` {#update-run-yaml}
 
 Deep-merges `patch` into the run YAML and writes through the single layer. The single write path for
 every non-calibration edit.
@@ -38,9 +39,10 @@ every non-calibration edit.
 | Unreadable file | `WARNING` `Could not read … — creating fresh`; the backup holds the unparsable content |
 | Delete | A `RESET` patch value removes the key; an absent key is a no-op |
 | No-op | A patch that leaves the serialized text unchanged does not rewrite and does not back up |
+| Backup label | `newly_generated=True` → ` - original…`; default ` - backup…`; a string `backup` overrides the word |
 | Log | `INFO` `Updated [<patch keys>] in <file>` on an actual change |
 
-## `update_coefs_in_run_yaml(yaml_path, coefs_changed, dates=None, date=None, *, consume_calib=True)` {#update-coefs-in-run-yaml}
+## `update_coefs_in_run_yaml(yaml_path, coefs_changed, dates=None, date=None, *, consume_calib=True, backup=True, newly_generated=False)` {#update-coefs-in-run-yaml}
 
 The coefficient variant and the only writer that can **consume a trigger**. It wraps the patch as
 `{"input": {"coefs": …}}`, filters default-valued coefficients, and optionally drops `input.calib`.
@@ -53,6 +55,7 @@ The coefficient variant and the only writer that can **consume a trigger**. It w
 | `date` | Sets `input.coefs.date`, the overall calibration timestamp |
 | Defaults | `dates` empty/`None`, `date` `None`, `P_t` all-zero and schema-default coefs are omitted; date markers of dropped coefs are dropped with them |
 | Unchanged coefficients | Keep their existing entries and dates — only the supplied patch is merged |
+| Backup label | `newly_generated=True` (calibration retirement's freshly created normal config) → ` - original…`; otherwise ` - backup…` |
 
 ## `_deep_merge(target, patch)` {#deep-merge}
 
@@ -87,15 +90,19 @@ processing is never aborted by a YAML failure. `-calib` configs are explicit-onl
 ## Backups
 
 Before writing an existing file, the pre-write text is compared with the latest
-`<stem> - backup*.yaml`:
+`<stem> - backup*.yaml` / `<stem> - original*.yaml`:
 
 | Case | Behavior |
 |---|---|
+| Pre-existing config | `<stem> - backup<yymmdd_HHMM>.yaml` |
+| Newly generated config (Scan generation, newly created calibration target) | `<stem> - original<yymmdd_HHMM>.yaml` |
 | Latest backup equals the pre-write text | Reused (`DEBUG`), no extra copy |
-| Different, or no backup | New `<stem> - backup<yymmdd_HHMMSS_ffffff>.yaml`, collision-safe; `INFO` `Backup created: …` |
+| Different, or no backup | New minute-stamped, collision-safe backup; `INFO` `Backup created: …` |
 
 Two distinct pre-write states therefore produce two backups, while rewriting the same state adds
-none. The space before `- backup` is load-bearing: [§Config-file matching](io_formats.md#config-file-matching-to-the-normalized-raw-data-file-name)
+none. A generated config's filename date prefix comes from its new `input.time_ranges[0]`, so the
+`- original` backup carries the same updated prefix. The space before `-` is load-bearing:
+[§Config-file matching](io_formats.md#config-file-matching-to-the-normalized-raw-data-file-name)
 excludes whitespace-named stems from discovery, so a backup is never counted as a config, never
 processed and never deleted.
 

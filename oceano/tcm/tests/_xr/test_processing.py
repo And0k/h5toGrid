@@ -8,10 +8,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import xarray as xr
 from omegaconf import DictConfig
 
 import tcm.cli as _cli
 import tcm.processing as _processing
+import tcm.recovery as _recovery
 from tcm import format as _format
 from tcm.incl_calc import coefs as _coefs
 from tcm.schema import ConfigInCoefs_InclProc, Return
@@ -158,30 +160,32 @@ class TestCoefsPTsupersession:
 class TestRunProcessingDispatch:
     """run_processing dispatches to the correct code path."""
 
-    def test_dispatches_to_batch(self, mocker, tmp_path: Path):
-        """run_processing with cfg.files → _load_batch; empty batch fails fast (never ok)."""
-        out_dir = str(tmp_path / "out")
-        cfg = DictConfig(
+    @staticmethod
+    def _cfg(tmp_path: Path) -> DictConfig:
+        return DictConfig(
             {
                 "input": {"path": "/dummy.txt"},
-                "out": {"dt_bins": [0], "dir": out_dir},
+                "out": {"dt_bins": [0], "dir": str(tmp_path / "out")},
                 "filter": {},
                 "program": {"return_": Return.END, "verbose": "INFO"},
                 "files": [{"path": "/f1.txt", "coefs": {}}, {"path": "/f2.txt", "coefs": {}}],
             }
         )
 
-        mocker.patch.object(
-            _cli,
-            "main_init",
-            return_value={
-                "input": {"path": Path("/dummy.txt"), "tables": ["incl*"]},
-                "out": {"dt_bins": [timedelta(0)], "dir": out_dir},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
-                "files": [{"path": Path("/f1.txt")}, {"path": Path("/f2.txt")}],
-            },
-        )
+    @staticmethod
+    def _main_init_cfg(tmp_path: Path) -> dict:
+        return {
+            "input": {"path": Path("/dummy.txt"), "tables": ["incl*"]},
+            "out": {"dt_bins": [timedelta(0)], "dir": str(tmp_path / "out")},
+            "filter": {},
+            "program": {"return_": Return.END, "verbose": "INFO"},
+            "files": [{"path": Path("/f1.txt")}, {"path": Path("/f2.txt")}],
+        }
+
+    def test_dispatches_to_batch(self, mocker, tmp_path: Path):
+        """run_processing with cfg.files → _load_batch; empty batch fails fast (never ok)."""
+        cfg = self._cfg(tmp_path)
+        mocker.patch.object(_cli, "main_init", return_value=self._main_init_cfg(tmp_path))
         mocker.patch.object(_format, "to_pcid_from_name", return_value="i_01")
         mocker.patch.object(_processing, "get_coefs_from_cfg", return_value={})
         mock_batch = mocker.patch.object(_processing, "_load_batch", return_value=(None, None))
@@ -190,6 +194,50 @@ class TestRunProcessingDispatch:
             _processing.run_processing(cfg)
 
         mock_batch.assert_called_once()
+
+    def test_retries_load_io_error(self, mocker, tmp_path: Path):
+        """A transient load OSError restarts the load operation before failing fast."""
+        cfg = self._cfg(tmp_path)
+        mocker.patch.object(_cli, "main_init", return_value=self._main_init_cfg(tmp_path))
+        mocker.patch.object(_format, "to_pcid_from_name", return_value="i_01")
+        mocker.patch.object(_processing, "get_coefs_from_cfg", return_value={})
+        mock_batch = mocker.patch.object(
+            _processing,
+            "_load_batch",
+            side_effect=[OSError(22, "Invalid argument"), (None, None)],
+        )
+        mocker.patch.object(_recovery.time, "sleep")
+        mocker.patch.object(_recovery, "get_pause_gate", return_value=None)
+
+        with pytest.raises(FileNotFoundError, match="No data loaded"):
+            _processing.run_processing(cfg)
+
+        assert mock_batch.call_count == 2, (
+            "a transient load OSError must restart the load operation, not skip the probe"
+        )
+
+    def test_retries_process_io_error(self, mocker, tmp_path: Path):
+        """A transient persist OSError restarts processing without reloading."""
+        cfg = self._cfg(tmp_path)
+        ds_raw = xr.Dataset({"time": ("time", [0, 1])})
+        mocker.patch.object(_cli, "main_init", return_value=self._main_init_cfg(tmp_path))
+        mocker.patch.object(_format, "to_pcid_from_name", return_value="i_01")
+        mocker.patch.object(_processing, "get_coefs_from_cfg", return_value={})
+        mocker.patch.object(_processing, "_load_batch", return_value=(ds_raw, None))
+        mocker.patch.object(_processing.xr_coefs, "prepare_coefs", return_value=({}, None, {}, "ok"))
+        mock_process = mocker.patch.object(
+            _processing,
+            "_process_and_persist",
+            side_effect=[OSError(22, "Invalid argument"), None],
+        )
+        mocker.patch.object(_recovery.time, "sleep")
+        mocker.patch.object(_recovery, "get_pause_gate", return_value=None)
+
+        _processing.run_processing(cfg)
+
+        assert mock_process.call_count == 2, (
+            "a transient persist OSError must restart processing, not skip the probe"
+        )
 
 
 class TestBuildFilterParamsText:

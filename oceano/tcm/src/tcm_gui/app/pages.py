@@ -4,31 +4,37 @@ Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run
 """
 
 from __future__ import annotations
+
 import copy
-from utils import log_init
+import logging
 import re
+import tkinter as tk
 from collections.abc import Mapping
 from contextlib import suppress
-import tkinter as tk
 from pathlib import Path, PurePath
 from tkinter import ttk
 from typing import Any
+
 from omegaconf import OmegaConf
+from utils import log_init
+
 from tcm import _meta_pairs, format, incl_calc, paths, schema, to_omegaconf
 from tcm.states import ScanStage
 from tcm_gui.cli_cfg import ensure_full_cfg
-from . import reload
+
 from .._browse_button import DATA_FILETYPES, BrowseButtonManager
 from .._i18n import (
     STRINGS as _S,
-    fmt_status,
 )  # Chrome with auto-detection of OS locale if LANG=auto
-from ..sheet import ConfigSheet
-from ..stage_tree import StageTree
+from .._i18n import (
+    fmt_status,
+)
 from ..const import (
     get_widget_meta,
     set_widget_meta,
 )
+from ..sheet import ConfigSheet
+from . import reload
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -87,46 +93,54 @@ class AppPagesMixin:
 
     _nb_hovering: bool = False  # set by _on_rail_hover, read by _any_hovering
 
-    def _select_tab(self, stem: str) -> None:
+    def _select_tab(self, stem: str, lazy: bool = True, point: bool = True) -> None:
         """Switch to *stem* page (rail click or programmatic).
 
         No events, no guards — the rail is the sole selection owner;
         tkraise() is the entire mechanism.  All pages stay mapped, so
         ConfigSheets keep their state across switches.
+
+        *point* remaps the stage tree to this tab and replays its journal
+        snapshot; Run follow passes ``point=False`` to install a fresh plan
+        itself.  *lazy=False* skips the per-row YAML fill (background follow
+        must never write files during a Run).
         """
         if (frame := self._tab_of.get(stem)) is None:
             return
         frame.tkraise()
         self._current = stem
         self._rail.set_selected(stem)
-        try:
-            from tcm import format as _fmt
-
-            pcid = _fmt.to_pcid_from_name(_fmt.stem_to_pcid(stem))
-        except Exception:
-            pcid = stem
-        self._stage_tree_pcid = pcid
-        # One widget for every tab: create hidden once, then remap the pcid.
-        if getattr(self, "_stage_tree", None) is None:
-            try:
-                self._stage_tree = StageTree(
-                    self.root,
-                    pcid=str(pcid),
-                    on_pick=self._on_tree_pick,
-                    on_layout=self._place_stage_tree,
+        pcid = self._pcid_of(stem)
+        if point and not getattr(self, "_run_active", False):
+            plan, subs = self._stage_plan_for(stem)
+            totals = self._stage_totals_for(stem)
+            proc_fn = getattr(self, "_proc_plan_for", None)
+            proc_subs, dt_min_proc = proc_fn(stem) if callable(proc_fn) else (None, None)
+            st = getattr(self, "_stage_tree", None)
+            keep = (
+                st is not None
+                and str(st.pcid) == str(pcid)
+                and st.plan_matches(
+                    plan,
+                    subs,
+                    totals,
+                    proc_subs=proc_subs,
+                    dt_min_proc=dt_min_proc,
                 )
-                self._stage_tree.place_forget()
-                self._bind_stage_tree_hover(self._stage_tree)
-                self._restore_stage_tree()
-            except Exception:
-                self._stage_tree = None
-        else:
-            self._remap_stage_tree(pcid)
+                and getattr(self, "_stage_tree_source", None) in ("live", "restore")
+            )
+            if not keep:
+                self._point_stage_tree(
+                    stem, pcid, plan=plan, write_subs=subs, sub_totals=totals, restore=True
+                )
+        # During Run the tree follows rec.cfg (`_follow_run_record`) and must
+        # not replay journal colors into a config awaiting reprocessing.
         # Deferred: fill time_ranges/burst for this row only (scan created stubs without reading files)
-        try:
-            self._lazy_fill_for_stem(stem)
-        except Exception:
-            pass
+        if lazy:
+            try:
+                self._lazy_fill_for_stem(stem)
+            except Exception:
+                pass
 
     def _on_rail_context(self, stem: str, x_root: int, y_root: int) -> None:
         """Right-click menu on rail tab: Remove (drop now) / Disable↔Enable (mute)."""
@@ -267,6 +281,7 @@ class AppPagesMixin:
                 from pathlib import PurePosixPath as _PP
 
                 from meta_finder.data_proc_funcs import extract_time_info_from_text_file as _eti
+
                 from tcm.search import is_archive_composite, split_archive_path
 
                 avg = cfg_in.get("averaging_interval") or 2
@@ -353,11 +368,20 @@ class AppPagesMixin:
 
     @staticmethod
     def _fmt_multi(paths: tuple[str, ...]) -> str:
-        """1 file → as-is;  N files → parent/(n1[.]ext|n2[.]ext)."""
+        """1 file → as-is;  N files → parent/(n1[.]ext|n2[.]ext).
+
+        Multiple YAML configs use the pipeline's canonical
+        ``(stem1|stem2).yaml`` form: ``processing.run`` detects the ``.yaml``
+        suffix (outside the alternation) and filters by the stems.
+        """
         if len(paths) == 1:
             return paths[0]
 
         parent = PurePath(paths[0]).parent
+        if all(PurePath(p).suffix.lower() == ".yaml" for p in paths):
+            stems = (PurePath(p).stem for p in paths)
+            return f"{parent.as_posix()}/({'|'.join(stems)}).yaml"
+
         names = []
         for p in paths:
             name = PurePath(p).name
@@ -375,6 +399,14 @@ class AppPagesMixin:
             self._sync_path_lbl_cursor()
             return
         self._begin_scan()
+        try:
+            self._apply_path_change()
+        except Exception as exc:
+            _lf.exception("Path commit handling failed")
+            self._abort_scan(exc)
+
+    def _apply_path_change(self) -> None:
+        """Path-commit UI update + scan launch (the phase is already open)."""
         try:
             self._maybe_switch_to_full_mode()
         except Exception:
@@ -395,7 +427,15 @@ class AppPagesMixin:
         self._scan()
 
     def _scan(self) -> None:
+        """Start a scan; a synchronous launch error ends the phase instead of stranding it."""
         self._begin_scan()
+        try:
+            self._scan_impl()
+        except Exception as exc:
+            _lf.exception("Scan start failed")
+            self._abort_scan(exc)
+
+    def _scan_impl(self) -> None:
         path = self._path_field.get().strip()
         if path and "," in path:
             # Shift+browse joins ``askopenfilenames()`` with "," and we support
@@ -499,8 +539,8 @@ class AppPagesMixin:
             except Exception:
                 pass
         cs.on_hover_status = lambda msg, md=False: self._on_cell_status(cs, msg, md)
-        cs.on_edit_begin = lambda: (self._hide_tip(), self._hide_progress_widgets())
-        cs.on_edit_end = self._unfreeze_status
+        cs.on_edit_begin = self._on_edit_begin
+        cs.on_edit_end = self._on_edit_end
         cs.on_browse_pick = self._maybe_switch_to_full_mode
         cs.on_validity_change = self._update_run_btn_state
         cs._empty_area_hint = _S[
@@ -618,7 +658,7 @@ class AppPagesMixin:
                 len(anchors),
                 ", ".join(str(a) for a in anchors[:5]) + (" …" if len(anchors) > 5 else ""),
             )
-            self._overall_lbl.config(text=f"Found {len(anchors)} anchors — loading first…")
+            self._set_overall_text(f"Found {len(anchors)} anchors — loading first…")
             self._set_status(f"Found {len(anchors)} anchors, loading {anchors[0].parent.name}…", raw=True)
             # Auto-select first anchor for tab-fill (no meta_finder device dirs discovery)
             first_anchor = anchors[0]
@@ -656,30 +696,35 @@ class AppPagesMixin:
             return
         self._begin_scan()
         try:
-            self._path_field.set(sel)
-            self._anchor_dropdown.refresh(sel)
-        except Exception:
-            pass
-        self._last_scan_path = sel
-        _lf.info("Anchor selected: {}", sel)
-        self._overall_lbl.config(text=f"Loading {Path(sel).parent.name}…")
-        self._set_status(f"Loading {Path(sel).parent.name}…", raw=True)
-        self.wk.scan(self._original_argv, sel)
-        try:
-            self._run_btn.config(state="normal", text=_S["run_btn.pause"])
-            self._run_forced_during_scan = True
-        except Exception:
-            pass
+            try:
+                self._path_field.set(sel)
+                self._anchor_dropdown.refresh(sel)
+            except Exception:
+                pass
+            self._last_scan_path = sel
+            _lf.info("Anchor selected: {}", sel)
+            self._set_overall_text(f"Loading {Path(sel).parent.name}…")
+            self._set_status(f"Loading {Path(sel).parent.name}…", raw=True)
+            self.wk.scan(self._original_argv, sel)
+            try:
+                self._run_btn.config(state="normal", text=_S["run_btn.pause"])
+                self._run_forced_during_scan = True
+            except Exception:
+                pass
+        except Exception as exc:
+            _lf.exception("Anchor rescan start failed")
+            self._abort_scan(exc)
 
     def _on_scan_error(self, exc: BaseException) -> None:
         try:
             self._path_field.set_error(True)  # failed search — red fg on the search path
             self._surface_error(exc, _S["error.scan"], tip_path="path_field")
+            self._fail_stage_tree()
             # Reset state to DEFAULT and clear progress so _poll_progress shows default text.
             self._cfg_state = ScanStage.DEFAULT
             self._cfg_detail = ""
             self.rt.progress_overall.set(0, 0, "")
-            self._overall_lbl.config(text=self._default_stage_text())
+            self._set_overall_text(self._default_stage_text())
             # No configs from ANY successful scan (placeholder never enters
             # _yaml_paths) → back to the inert look until a valid path.
             if not self._full_mode and not self._yaml_paths:
@@ -802,24 +847,51 @@ class AppPagesMixin:
                     self._rail.set_dirty(stem, False, True)
         if self._tab_of:  # top tab gets rail indicator + the raised (visible) page
             self._select_tab(next(iter(self._tab_of)))
-        # Restore stage tree from the last run's journal (if present).
+        # Restore stage tree from the last run's journal (if present).  The
+        # outcome is logged at INFO so a fresh user can tell whether the log
+        # panel/tree can show history and why not.
+        reader = self._reader = None
         try:
-            from tcm import journal, paths
+            from tcm import paths
+
+            from .. import journal
 
             data_dir = paths.find_dir_raw_absolute(Path(self._path_field.get()))
-            self._reader = journal.Reader.open(data_dir)
+            log_dir = data_dir / journal.LOG_SUBDIR
+            reader = self._reader = journal.Reader.open(data_dir)
+            self._journal_error = ""
+            if reader is None:
+                _lf.info("Journal: no log directory at {} — stage tree history unavailable", log_dir)
+            else:
+                _lf.info(
+                    "Journal: latest run {}, {} probe(s), ended={}",
+                    reader.latest,
+                    len(reader.probes),
+                    reader.ended,
+                )
             self._stage_tree_h = 0
-            self._restore_stage_tree()
+            self._restore_stage_tree(log_level=logging.INFO)
         except Exception:
-            pass
+            _lf.exception("Journal: scan-time restore failed")
         self._cfg_state = ScanStage.DONE
         self._cfg_detail = ""
         self._initial_scan = False
         # Clear scan progress so the stage row collapses on next poll.
         self.rt.progress_stage.set(0, 0, "")
+        if (chunk := getattr(self.rt, "progress_chunk", None)) is not None:
+            chunk.set(0, 0, "")
+        # A scan must not inherit the last run's hierarchy text (e.g. the final
+        # Time_corr leaf): the overall snapshot otherwise outranks _cfg_state
+        # inside _poll_progress and replaces the i18n scan caption.
+        if (overall := getattr(self.rt, "progress_overall", None)) is not None:
+            overall.set(0, 0, "")
         # Scan done — show "Ready" now.
         self._set_status(_S["status.ready"], raw=True)
-        self._overall_lbl.config(text=self._translate_scan_stage(self._cfg_state))
+        self._set_overall_text(self._translate_scan_stage(self._cfg_state))
+        if reader is not None and reader.ended:
+            self._set_done_path_caption(reader.summary)
+        else:
+            self._restore_path_lbl()
         try:
             self._run_btn.config(text=_S["run_btn.text"])
         except Exception:
@@ -827,28 +899,84 @@ class AppPagesMixin:
         self._update_run_btn_state()
         self._run_forced_during_scan = False
 
+    def _set_done_path_caption(self, summary: str) -> None:
+        """Show the terminal ``100% done: …`` caption from a live or journal summary."""
+        done_text = (
+            fmt_status(_S.get("path_state.done", "done: {summary}"), summary=summary)
+            if summary
+            else _S.get("path_state.done_empty", "done")
+        )
+        self._set_path_lbl_progress(100, done_text, fit=True)
+
     def _on_run_done(self, result) -> None:
         try:
+            self._run_active = False
             self._error_active = False
             self._hide_tip()
             self._run_btn.config(text=_S["run_btn.text"])
             processed, failed = result[0], result[1]
-            n = len(processed) + len(failed)
-            pct = round(100 * len(processed) / n) if n else 100
-            # Collapse the stage progress row — completion shown in overall label
+            # Collapse the stage progress row; the final summary lives in the
+            # distinct Done log line, the path caption shows the terminal state.
             self._hide_stage_progress()
             self.rt.progress_stage.set(0, 0, "")
+            if (chunk := getattr(self.rt, "progress_chunk", None)) is not None:
+                chunk.set(0, 0, "")
             self._cfg_state = ScanStage.DONE
-            self._cfg_detail = fmt_status(_S["overall_lbl.done_detail"], pct=pct, ok=len(processed), n=n)
-            self._overall_lbl.config(text=f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
+            self._cfg_detail = ""
+            self._set_overall_text(self._translate_scan_stage(self._cfg_state))
+            self._set_done_path_caption(getattr(self.rt, "run_summary", "") or "")
             self.rt.progress_overall.set(0, 0, "")
             self._reader = None
-            if getattr(self, "_stage_tree", None) is not None:
+            failed_active = getattr(self, "_stage_tree_pcid", None) in (failed or [])
+            if failed_active:
+                self._stage_tree_error_pcid = self._stage_tree_pcid
+            if (st := getattr(self, "_stage_tree", None)) is not None:
                 try:
-                    self._stage_tree.finish()
+                    if failed_active:
+                        st.fail()
+                    else:
+                        st.finish()
                 except Exception:
                     pass
             rebinds = result[4] if len(result) > 4 and isinstance(result[4], dict) else None
             reload.reload_tabs_after_run(self, processed or [], rebinds)
+            # Update tksheet metadata Burst_dt/t with the robust (median) mean of
+            # the values collected during the run.  Do NOT write info_devices.yaml
+            # here — mark the metadata dirty when it differs so the user is asked
+            # to save on close (or Run persists it as usual).
+            try:
+                from tcm import processing as _proc_mod
+
+                burst_mean = getattr(_proc_mod, "_LAST_BURST_MEAN", None)
+            except Exception:
+                burst_mean = None
+            if isinstance(burst_mean, (tuple, list)) and len(burst_mean) == 2:
+                bdt, bst = burst_mean
+                if bdt is not None or bst is not None:
+                    for stem, cs in list(self._pages.items()):
+                        try:
+                            if hasattr(cs, "update_burst_values") and cs.update_burst_values(
+                                bdt, bst, force=True
+                            ):
+                                self._rail.set_dirty(stem, bool(cs.is_dirty), True)
+                        except Exception:
+                            pass
+            # Append the determined sampling frequency to the metadata comment (once).
+            try:
+                from tcm import processing as _proc_mod
+
+                fs_by_pcid = getattr(_proc_mod, "_LAST_FREQ_BY_PCID", {}) or {}
+                fs_mean = getattr(_proc_mod, "_LAST_FREQ_MEAN", None)
+            except Exception:
+                fs_by_pcid, fs_mean = {}, None
+            for stem, cs in list(self._pages.items()):
+                fs_val = fs_by_pcid.get(stem, fs_mean)
+                if fs_val is None:
+                    continue
+                try:
+                    if hasattr(cs, "update_fs_comment") and cs.update_fs_comment(fs_val, force=True):
+                        self._rail.set_dirty(stem, bool(cs.is_dirty), True)
+                except Exception:
+                    pass
         finally:
             self._set_search_locked(False)

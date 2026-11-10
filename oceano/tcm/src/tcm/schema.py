@@ -119,7 +119,8 @@ class ConfigIn_InclProc:
     )
     corr_time_outlier_threshold_s: float | None = 0.6  # moved from filter; _s = seconds convention
     dt_interp_between: float | None = 1.5  # gap threshold for interpolation between bursts
-    fs_rounding: int | None = 100  # frequency estimation rounding (0=disabled)
+    fs: float | None = None  # locked sampling frequency (Hz); overrides the estimate when set
+    fs_rounding: float | None = 2  # allowed freq precision: >1 decimals, 0<x≤1 Hz step, 0/None exact
     dt_hole_warning: int | None = 600  # warn if max data gap > this seconds; None=skip
 
     # ── process-stage coefs ──
@@ -161,7 +162,9 @@ class ConfigOut_InclProc:
     dt_bins_min_save_text: int | None = 1
 
     # ── Veusz entry-points (stub *.vsz names auto-generation) ──
-    vsz_targets: list[str] | None = field(default_factory=list)  # e.g. ["raw","proc","diagnostics"]; []=disabled
+    vsz_targets: list[str] | None = field(
+        default_factory=list
+    )  # e.g. ["raw","proc","diagnostics"]; []=disabled
 
     # ── text output ──
     split_period: str = ""

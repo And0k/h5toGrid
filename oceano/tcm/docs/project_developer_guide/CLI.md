@@ -139,8 +139,8 @@ Regression guard: `test_path_resolution.py::TestPathLayoutFallback`,
 call `anchors.collect_anchors(path_in, dir_raw)` — filtered via
 `meta_finder.file_finder.find_device_dirs` + `is_valid_device_dir`, no
 unfiltered `rglob`, no file reads. File/glob triggers are rejected before
-`find_device_dirs`, so a source file is never reported as a non-directory
-cruise root. The GUI worker probes
+`find_device_dirs` and without logging (non-directory is an expected branch),
+so a source file is never reported as a non-directory cruise root. The GUI worker probes
 `csv_load.search_csv_files` shallow-first, emits `scan_list` for N anchors
 (parent trigger logged at every layer via `trigger=`), auto-selects the
 first anchor for tab-fill, and exposes all anchors in the path field's
@@ -306,57 +306,97 @@ would otherwise live inline in ``processing.py`` (``_probe_base``, ``_probe_tota
 cli.py:   set_probe("i90", stem_idx=1, n_cfgs_total=2, …)
           → probe_base=0, probe_total=200, context armed
 
-processing.py:  set_stage_plan(5)
+processing.py:  set_stage_plan(6, [load, coefs, proc, NC, TSV])
                 set_stage(1, "load", "Loading %s", path.name)
-                # INFO:  [## probe i90 stage 1 load] Loading @i90.TXT
+                # INFO:  [## Probe i90›Load] Loading @i90.TXT
                 n_chunks = estimate_n_chunks(path, blocksize, skiprows)  # cheap 1 MB sample
-                set_work(n_chunks)  # seed sub-step count for this stage
+                set_work(n_chunks)  # seed Chunk 0/N for this stage
                 …
                 # per CSV chunk (in load_raw / _load_batch):
-                advance()  # advances overall fractionally within current stage
+                advance()  # advances overall fractionally + Chunk k/N
                 …
-                tick()  # counter→1, frac=20%, progress_overall=20/200
+                tick()  # counter→1, frac=17%, progress_overall=17/200
                 set_stage(2, "coefs")
                 …
-                tick()  # counter→2, frac=40%, progress_overall=40/200
+                tick()  # counter→2, frac=33%, progress_overall=33/200
 ```
+
+Every publish writes two sinks: `progress_stage` (bottom bar; tqdm/dask task
+bars may overwrite it) and `progress_chunk` (stage tree; stage-owned only).
+The chunk leaf belongs to the pass that set the counter — `Binning raw` counts
+only bins binned from raw data, `Velocity`/`Pressure` own one pass per output
+dataset, and each `NC`/`TSV` tick owns its save chunk.
+
+Chunk numbers are 1-based pass numbers: `NC` runs `1..n_bins`, `TSV`
+`1..n_tsv_bins` (only bins at/above `dt_bins_min_save_text`), `Binning raw`
+counts positive bins at/below `input.dt_min_binning_proc`, and
+`Velocity`/`Pressure` count every output dataset including noAvg.  Load chunk
+counts are an estimate: `advance()` grows the denominator when the actual count
+is higher, and `finalize_work()` clamps it to the completed count after loading.
+A finished exact pass that does not reach its denominator logs `ERROR` in the
+probe context (`NC`/`TSV`/`Binning raw`/`Velocity`/`Pressure incomplete ...`),
+so its tree node cannot stay green.
+
+`set_sublevel` always emits a boundary record: with details that DEBUG line is
+the record; without details a generic `Name` DEBUG line is emitted when the
+sublevel changes.  A short detail-less step therefore cannot disappear from the
+journal when the next setter overwrites the armed mark (`Filter local`,
+`Velocity`).
 
 **Boundary marks** in the file log (consumed by `StageContextFilter`, one per state change):
 
 | Mark | Level | After |
 |------|-------|-------|
-| `[# probe …]` | — | `set_probe` (rare — first `set_stage` usually carries identity) |
-| `[## … stage N name]` | INFO | `set_stage` — always logged |
-| `[### … / sub]` | DEBUG | `set_sublevel` with details |
+| `[# Probe …]` | — | `set_probe` (rare — first `set_stage` usually carries identity) |
+| `[## …›Stage]` | INFO | `set_stage` — always logged |
+| `[### …›Sub]` | DEBUG | `set_sublevel` with details |
+| `[# Done]` | INFO | `stage_ctx.finish(summary)` — last record, after combine |
 | `[prefix]` | WARNING+ | any record within a scope, no mark |
 
 ```
-14:15:03|tcm.stage_ctx|INFO|[## probe i90 stage 1 load] Loading @i90.TXT
-14:15:04|tcm.stage_ctx|DEBUG|[### probe i90 stage 1 load / read] chunk 1/3
-14:15:06|tcm.stage_ctx|DEBUG|[### probe i90 stage 1 load / time_corr] chunk 1/3
+14:15:03|tcm.stage_ctx|INFO|[## Probe i90›Load] Loading @i90.TXT
+14:15:04|tcm.stage_ctx|DEBUG|[### Probe i90›Load›Read] chunk 1/3
+14:15:06|tcm.stage_ctx|DEBUG|[### Probe i90›Load›Time_corr] chunk 1/3
 14:15:06|tcm.utils_time_corr|DEBUG|freq 5.02 Hz, rms 0.003
-14:15:10|tcm.utils_time_corr|WARNING|[probe i90 stage 1 load / time_corr] non-monotone: 12 pts
+14:15:10|tcm.utils_time_corr|WARNING|[Probe i90›Load›Time correction] non-monotone: 12 pts
 ```
 
-**Prefix format**: `probe {id} [{pi}.{ci}/{np}.{nc}] [stage {sn} {name}] [/ {sub}]` —
-sub-indexes only when count > 1; sublevel only when set:
+**Log prefix format**: `Probe {id}›Stage›Sub` — names only, no indexes or
+totals.  The GUI `_overall_lbl` is the only indexed surface:
+`N/T. Name` (e.g. `1/4. Load`), with `Chunk {k}/{N}` appended for chunked
+work; a single sibling collapses to just its name.  Probe identity lives in
+the search-path caption (`{pct}% Probe {id}`), never in the state line.
 
 | Scenario | Prefix |
 |----------|--------|
-| 1 probe, 1 config | `probe i90 stage 1 load` |
-| 2 probes, 1 config each | `probe i90 1/2 stage 1 load` |
-| 2 probes, 3 configs for probe 1 | `probe i90 1.1/2.3 stage 1 load` |
-| with sublevel | `probe i90 stage 1 load / read` |
+| any probe count | `Probe i90›Load` |
+| with sublevel | `Probe i90›Load›Read` |
+| persistence pass | `Probe i90›Write›NC` |
+| GUI state line (chunk) | `1/4. Load›1/3. Read›Chunk 2/10` |
 
-**Stages** (per-probe, sequential):
+**Stages** (per-probe, sequential; unique logical stages 1–4):
 
-| # | Name | Description |
-|---|------|-------------|
-| 1 | `load` | CSV chunked load + time correction |
-| 2 | `coefs` | prepare_coefs + save |
-| 3 | `proc` | physical.process (velocity + binning) |
-| 4+ | `NC`/`TSV` | per-bin write (repeated for each dt_bin) |
-| — | `combine` | _combine_probes (post-loop, not per-probe) |
+`[# Done]` is **not** a fifth stage: it is a run-level level-1 terminal
+boundary emitted by `stage_ctx.finish(summary)` after the post-loop combine.
+`journal.Reader` closes the last open stage/sublevel at that line, never
+creates a `Done` probe or stage, and warns when the boundary is absent —
+the restored last stage is then `interrupted`.
+
+| # | Name | Substages | Description |
+|---|------|-----------|-------------|
+| 1 | `load` | `read`, `time_correction`, `merge` | CSV chunked load + time correction |
+| 2 | `coefs` | `prepare`, `save` | prepare_coefs + save |
+| 3 | `proc` | `filter_local`, `binning_raw`, `velocity`, `pressure` | physical.process; `binning_raw` only when raw-binned bins exist |
+| 4 | `write` | `NC`, `TSV`, `combine` | per-bin persistence + post-loop combine |
+
+`NC`/`TSV` tick once per dt_bin but map to the single logical `write` stage —
+they are never top-level rows.  `combine` is a run-level `write` substage; the
+GUI omits it from the plan when the Run has only one distinct probe (the pass
+never fires).  When it does run, the phase keeps/restores a probe identity so
+its `Write›Combine` boundary is journaled.
+`tick(Stage.NC/TSV)` arms a `Write›NC`/`TSV` sublevel mark without emitting a
+separate `## Write` boundary; `journal.Reader` opens the named parent stage at
+that mark so the passes nest under `write`, never under the still-open `proc`.
 
 **Progress bar**: `tick()` auto-increments an internal counter and computes
 `frac = round(counter * 100 / n_active)`.  The absolute position is
@@ -641,7 +681,10 @@ are discoverable by Hydra.
 
 `save_config_to_yaml()` collects `gen_metadata()` candidates and writes one
 `date@probe-comment.yaml` per canonical identity `(pcid, comment)` with the
-`# @package _global_` header. New identities take `time_ranges` from
+`# @package _global_` header. Its optional `out_overrides` mapping is applied
+to each yielded `cfg1["out"]` just before writing — the GUI's simplified Scan
+uses it to write full-resolution binning without touching the base config.
+New identities take `time_ranges` from
 `info_devices.yaml/.json` when available: **existing config > device metadata >
 data-discovered edges**. Metadata is loaded lazily only when a new identity
 needs it; generated keys are sorted; writes go through `_write_run_yaml`
@@ -808,7 +851,10 @@ part of the per-text-file config sweep.
    the CLI ``input.path`` may be a glob/regex pattern; each YAML's stored
    ``input.path`` is always a **resolved absolute path** to a concrete file.
    The filter matches the CLI pattern against the YAML's resolved ``input.path``
-   filename using ``csv_load._pattern_to_regex()``.
+   filename using ``csv_load._pattern_to_regex()``.  Raw and corrected filename
+   counterparts are equivalent: ``format_loaded.mod_name()`` supplies both
+   spellings (``I_070.TXT`` ≡ ``@i_70.TXT``), so a composite selection built
+   from corrected files keeps configs backed by their raw sources.
 6. `cli.process_loading_yaml(run_processing, base_cfg=cfg, dir_cfgs=..., cfgs=..., n_cfgs_existed=...)`
    — loads each YAML, merges on top of `cfg`, validates stem match, calls `run_processing(cfg_dc)`.
    Returns `(processed_pcids, failed_pcids, last_cfg)`.
@@ -817,10 +863,27 @@ part of the per-text-file config sweep.
    (`out.db_path` unset / no positive `out.dt_bins` / avg file missing),
    start target (`Combine N probes → file`), completion counts
    (`Combine complete: …`); a failure is logged via `lf.exception` and
-   swallowed so the `Done —` summary always prints (burst-write precedent).
-8. Terminal log: `"Done — {n_ok} probes: {pcids} ok | {n_skipped} skipped ({pcids}) | {n_failed} failed ({pcids})"`
+   swallowed so the `[# Done]` terminal boundary always prints (burst-write precedent).
+8. Terminal log: `"[# Done] {n_ok} probes: {pcids} ok | {n_skipped} skipped ({pcids}) | {n_failed} failed ({pcids})"`
    Counting is by **distinct probe** (not by YAML attempts): a probe that fails
    on one YAML but succeeds on another is considered successful.
+
+### IO error recovery
+
+`tcm.recovery.retry_recoverable` is the single retry policy shared by the CLI and
+processing pipeline.  Transient `OSError` failures are retried at the operation
+that failed, from inner to outer: load (`_load` in `run_processing`),
+process/persist (`_process_and_persist`), then the whole probe
+(`process_loading_yaml`).  Each boundary restarts only its own operation;
+incremental storage skips already-covered groups, so completed bins are not
+duplicated on retry.
+
+The first failure logs a full traceback; later attempts log one line.  Backoff is
+5, 10, 20, 40 minutes (the last delay repeats).  In the GUI the worker pauses on
+`PauseGate` during backoff; Resume unblocks it immediately, and a resume within
+`RECENT_RESUME_WINDOW_S` skips the first re-pause.  `FileNotFoundError`,
+`NotADirectoryError`, `IsADirectoryError`, and non-IO exceptions keep the
+existing skip semantics.
 
 ### `run_processing(cfg)` — single-file processing
 
@@ -846,8 +909,9 @@ part of the per-text-file config sweep.
     full-second ISO timestamps in `dates`, and the merged coefs' `date` becomes the latest
     timestamp. A successful YAML write consumes `input.calib`.  Before first modification,
    `update_coefs_in_run_yaml` creates a timestamped backup
-   (` - backupYYMMDD_HHMMSS.yaml` — whitespace-named, so auto-ignored by the
-   matching contract); subsequent updates reuse the same backup.
+   (` - backupYYMMDD_HHMM.yaml` — whitespace-named, so auto-ignored by the
+   matching contract; a newly generated config uses ` - originalYYMMDD_HHMM.yaml`);
+   subsequent updates reuse the same backup.
 6. **Phase 4 — Save data**: append raw data to `*.raw.nc` via `nc_incremental_update`
    (skip for NC sources **or** when raw NC fast-path was taken — see below).
    Runs after Phase 3 because coefs may be in the same NC file.
@@ -898,7 +962,7 @@ same second (e.g. `2000,1,1,0,14,12`). `time_corr()` in `tcm/utils_time_corr.py`
 
 The correction pipeline (`_correct_time`):
 1. Subset to in-range data — out-of-range data never enters HWM or bilateral
-2. `_trim_overlong_runs` — prevents parking-scan drift for near-integer freq
+2. `_trim_overlong_runs` — fractional grids absorb surplus; only on an exact integer grid are unplaceable samples (> 1 s after label) dropped
 3. `_bilateral_check` — isolated spikes (O(n) per iteration)
 4. `_hwm_check` — sustained backward sections (O(n))
 5. `_find_hole_edges` — segment boundaries on clean subset
@@ -907,19 +971,34 @@ The correction pipeline (`_correct_time`):
 Three modes are available via `input.corr_time_mode` — see `config_tuning.md`
 (§Time correction modes) for the mode decision table and config fields.
 
+**Cross-chunk grid alignment.** During chunked CSV loading `csv_read_gen` sets
+`_grid_state.align_chunks`; `_resolve_freq` estimates once and locks that grid frequency for every
+chunk/file of the probe, and `_snap_to_grid` uses `GRID_ORIGIN_NS` (epoch) for every segment. Grid
+nodes are therefore `k·dt_step` on one lattice across chunks and files. `fs_rounding` chooses the
+compromise: `1` Hz with the 3σ lower confidence bound gives a standard integer grid for instrument
+comparison; finer values (e.g. `0.001` or `3`) keep a precise fractional grid. A new probe
+re-estimates; edge (`first_last_row`) scans never lock a frequency.
+
+**Determined frequency persistence.** After a probe load the per-chunk estimates are collected and a
+robust median is rounded with `fs_rounding` (`robust_freq`). It is logged, written to `input.fs` in the
+active run YAML when that key is unset, and appended to the tksheet metadata comment as
+`calculated fs=…` (idempotent). A mismatch against the grid used in the run, or against an explicitly
+set `input.fs`, logs a warning suggesting to update `input.fs` and press Run again; the re-run then
+loads it and snaps on that grid without re-estimating.
+
 **Diagnostics bitmask** — `save_time_corr_diagnostics()` and
 `plot_time_corr_diagnostics()` produce NPZ arrays (accumulated across chunks)
 with action bitmask per sample:
 
 | Bit | Constant | Meaning |
 |-----|----------|---------|
-| `0x01` | `ACT_TRIM` | Overlong run, sample dropped |
-| `0x02` | `ACT_SPIKE` | Bilateral outlier, dropped |
-| `0x04` | `ACT_BACKWARD` | HWM backward section, dropped |
-| `0x08` | `ACT_HOLE` | Data gap > dt_hole starts here |
-| `0x10` | `ACT_ALARM` | Segment snap RMS exceeds threshold |
-| `0x20` | `ACT_NOT_MONO` | Non-monotone after snap, masked |
-| `0x40` | `ACT_OUT_OF_RANGE` | Excluded by time_ranges |
+| `0x01` | `DiagBit.TRIM` | Unplaceable sample dropped (> 1 s after floored label) |
+| `0x02` | `DiagBit.SPIKE` | Bilateral outlier, dropped |
+| `0x04` | `DiagBit.BACKWARD` | HWM backward section, dropped |
+| `0x08` | `DiagBit.HOLE` | Data gap > dt_hole starts here |
+| `0x10` | `DiagBit.ALARM` | Point-wise snap correction exceeds threshold |
+| `0x20` | `DiagBit.NOT_MONO` | Non-monotone after snap, masked |
+| `0x40` | `DiagBit.OUT_OF_RANGE` | Excluded by time_ranges |
 
 ### Diagnostics under chunked CSV loading
 
@@ -949,6 +1028,21 @@ index offsets).
 chunk's estimate.  Since frequency is estimated independently per chunk
 (~5.02 Hz ± 0.003 Hz typical), this is acceptable for diagnostic purposes.
 
+### Empty chunks under `time_ranges`
+
+A chunk whose every row falls outside `input.time_ranges` is **empty**, not a
+fatal condition: `csv_read_gen` catches `NoTimeSelectedError` from
+`csv_process`, logs `Skipping empty chunk (all outside time range)`, advances
+`n_rows`, and continues with the next chunk.  `t_prev` is deliberately kept:
+it also drives `diag_first` (overlap exclusion), so dropping it would make the
+next chunk look like the first one and clear the accumulated diagnostics NPZ.
+The refusal survives only at the
+`load_from_csv_gen` level: when **no** chunk yields in-range data, it re-raises
+the stored `NoTimeSelectedError`, so a misconfigured window still points at
+`time_ranges` instead of the downstream `No data loaded` abort.  Chunk state
+travels through the nested `_state` dict because `csv_read_gen(**cfg)` receives
+a copy of the config mapping.
+
 ### Filter stages (load vs process)
 
 Filtering is split into two distinct stages by namespace:
@@ -974,14 +1068,19 @@ both support `M` as a shorthand for `Mx`, `My`, `Mz`. Expansion runs at compose 
 
 ### Processing pipeline stages
 
-`_xr/physical.py::process()` applies the following stages in order:
+`_xr/physical.py::process()` applies the following operations.  The stage-tree
+order is `filter local` → `binning_raw` (raw bins only) → `velocity` → `pressure`;
+the actual binning call is raw-side for `0 < dt ≤ dt_min_binning_proc` and
+processed-side for larger bins, where it is charged to that bin's `pressure` pass.
+User-facing stage sequence and branch points:
+[Processing Guide §Pipeline flow](../user_guide/processing.md#pipeline-flow-per-config-run_processing).
 
-1. **filter_local** — NaN-out on raw columns where `cfg_filter.min`/`max` thresholds exceeded
-2. **calc_velocity** — calibration (`fG`/`fInclination`), `g_minus_1` NaN-out on computed `GsumMinus1`, `v_abs_from_incl(kVabs, calc_version)`, `h_minus_1` NaN-out on computed `HsumMinus1`, `polar2dekart`
-3. **calc_pressure** — `polyval2d` + `bad_p_at_bursts_starts_period` (first-2-per-burst NaN-out)
-4. **binning** — `resample(time=dt_bin).mean()` with NaN threshold on valid-sample count.  When data is large (≥ 100 K rows), a persistent `TqdmCallback` is registered in `process()` and passed to each `binning()` call; the dataset is chunked along `time` (1 M rows) and `.compute()` materialises the dask graph so task-level progress is shown in a single bar shared across all bins (`_RESAMPLE_CHUNK_N`, `tqdm_cb` parameter).
+1. **filter local** — NaN-out on raw columns where `cfg_filter.min`/`max` thresholds exceeded
+2. **velocity** — calibration (`fG`/`fInclination`), `g_minus_1` NaN-out on computed `GsumMinus1`, `v_abs_from_incl(kVabs, calc_version)`, `h_minus_1` NaN-out on computed `HsumMinus1`, `polar2dekart`
+3. **pressure** — `polyval2d` + `bad_p_at_bursts_starts_period` (first-2-per-burst NaN-out; the removed count is logged)
+4. **binning** — `resample(time=dt_bin).mean()` with NaN threshold on valid-sample count.  Raw-side binning advances `binning_raw`; processed-side binning advances the current `pressure` pass.  When data is large (≥ 100 K rows), a persistent `TqdmCallback` is registered in `process()` and passed to each `binning()` call; the dataset is chunked along `time` (1 M rows) and `.compute()` materialises the dask graph so task-level progress is shown in a single bar shared across all bins (`_RESAMPLE_CHUNK_N`, `tqdm_cb` parameter).
 
-Coefficient application order (inside `calc_velocity`):
+Coefficient application order (inside the velocity kernel, `calc_velocity()`):
 `prepare_coefs` (zeroing rotation) → `fG(Ag,Cg)` → `fInclination` → `v_abs_from_incl(kVabs, calc_version)` → `azimuth_shift_deg` → `polar2dekart`
 
 ### Memory management

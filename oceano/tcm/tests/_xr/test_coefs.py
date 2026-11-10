@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import logging
+import re
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -733,7 +734,9 @@ class TestUpdateCoefsInRunYaml:
         )
         test_description = "Backward-compatible write preserves existing calibration timestamps"
 
-        update_coefs_in_run_yaml(yaml_path, {"Rz": np.eye(3)})
+        update_coefs_in_run_yaml(
+            yaml_path, {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])}
+        )
 
         data = _read_yaml(yaml_path)
         coefs = data["input"]["coefs"]
@@ -745,7 +748,7 @@ class TestUpdateCoefsInRunYaml:
         )
 
     def test_backup_created_before_first_modification(self, tmp_path):
-        """Timestamped backup ( - backupYYMMDD_HHMMSS) created before first coef write."""
+        """Timestamped backup ( - backupYYMMDD_HHMM) created before first coef write."""
         yaml_path = tmp_path / "@i_01.yaml"
         original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
         yaml_path.write_text(original, encoding="utf-8")
@@ -776,6 +779,37 @@ class TestUpdateCoefsInRunYaml:
         assert backups[1].read_text(encoding="utf-8") == after_first, (
             "Second backup != state before 2nd write"
         )
+
+    def test_newly_generated_backup_uses_original_minute_stamp(self, tmp_path):
+        """A newly generated config backs up as `` - original<yymmdd_HHMM>``."""
+        yaml_path = tmp_path / "240613_1200@i_01.yaml"
+        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        yaml_path.write_text(original, encoding="utf-8")
+
+        update_coefs_in_run_yaml(
+            yaml_path,
+            {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])},
+            newly_generated=True,
+        )
+
+        backups = list(tmp_path.glob("240613_1200@i_01 - original*.yaml"))
+        assert len(backups) == 1, f"Expected one original backup, found {backups!r}"
+        assert re.fullmatch(r"240613_1200@i_01 - original\d{6}_\d{4}\.yaml", backups[0].name)
+        assert backups[0].read_text(encoding="utf-8") == original
+
+    def test_preexisting_backup_keeps_backup_minute_stamp(self, tmp_path):
+        """A pre-existing config keeps the `` - backup<yymmdd_HHMM>`` suffix."""
+        yaml_path = tmp_path / "@i_01.yaml"
+        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        yaml_path.write_text(original, encoding="utf-8")
+
+        update_coefs_in_run_yaml(
+            yaml_path, {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])}
+        )
+
+        backups = list(tmp_path.glob("@i_01 - backup*.yaml"))
+        assert len(backups) == 1, f"Expected one backup, found {backups!r}"
+        assert re.fullmatch(r"@i_01 - backup\d{6}_\d{4}\.yaml", backups[0].name)
 
 
 # --------------------------------------------------------------------------- #

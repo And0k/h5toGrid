@@ -524,7 +524,10 @@ class TestStripTzDatetime:
         ds = _sample_ds_tz_utc()
         result = strip_tz_datetime(ds)
         # Compare via int64 view (both should be same ns-since-epoch)
-        expected_ns = ds.coords["time"].values.astype("datetime64[ns]").astype(np.int64)
+        # .data avoids the deprecated DatetimeIndex.values on the tz-aware source
+        expected_ns = (
+            pd.DatetimeIndex(ds.coords["time"].data).to_numpy(dtype="datetime64[ns]").astype(np.int64)
+        )
         result_ns = result.coords["time"].values.astype("datetime64[ns]").astype(np.int64)
         np.testing.assert_array_equal(result_ns, expected_ns)
 

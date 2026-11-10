@@ -4,17 +4,23 @@
 """
 
 from __future__ import annotations
-from utils import log_init
-import traceback
+
 import tkinter as tk
 from contextlib import suppress
 from queue import Empty
+
+from utils import log_init
+
 import tcm_gui.theme
+from tcm import stage_ctx
 from tcm.states import ScanStage
+
 from .._i18n import (
     STRINGS as _S,
-    fmt_status,
 )  # Chrome with auto-detection of OS locale if LANG=auto
+from .._i18n import (
+    fmt_status,
+)
 from .._rtf_clipboard import copy_rich
 from ..browser.browser import link_display
 from ..const import (
@@ -23,6 +29,27 @@ from ..const import (
 from ..log_bridge import drain
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _put_overall(app, text: str) -> None:
+    """Write the state line; fall back to Label.config on partial test hosts."""
+    if (fn := getattr(app, "_set_overall_text", None)) is not None:
+        fn(text)
+    elif (lbl := getattr(app, "_overall_lbl", None)) is not None:
+        lbl.config(text=text)
+
+
+def _put_path(app, pct: int, state: str) -> None:
+    """Update the path caption when the host exposes the rich helper."""
+    if (fn := getattr(app, "_set_path_lbl_progress", None)) is not None:
+        fn(pct, state)
+
+
+def _restore_path(app) -> None:
+    """Restore the idle path caption when the host exposes the helper."""
+    if (fn := getattr(app, "_restore_path_lbl", None)) is not None:
+        fn()
+
 
 # Worker→GUI result dispatch — static map, not a per-tick rebuilt dict (O5).
 # Holder classes own the named methods; instance binding happens at call via
@@ -40,13 +67,78 @@ class AppEngineMixin:
     """300 ms poll dispatcher, log-widget handling, stage/progress translation helpers."""
 
     def _poll(self) -> None:
-        if not self._status_font_fitted:
-            self._fit_status_font()
-        self._poll_dirty_tabs()
-        self._poll_logs()
-        self._poll_progress()
-        self._poll_results()
-        self.root.after(self.POLL, self._poll)
+        """300 ms dispatcher — a failing step never kills the loop or strands a scan.
+
+        Every sub-step is isolated: ``_poll_results`` must still drain a
+        finished ``scan_ok``/``scan_error`` even when progress rendering
+        raises, otherwise the scan clock and Run→Pause would never clear.
+        Rescheduling happens unconditionally; a unique failure is logged with
+        its full traceback once (``_poll_errors``), not on every tick.
+        """
+        try:
+            if not self._status_font_fitted:
+                self._fit_status_font()
+        except Exception as exc:
+            with suppress(Exception):
+                self._report_poll_error("_fit_status_font", exc)
+        ok = True
+        for name, step in (
+            ("_poll_dirty_tabs", self._poll_dirty_tabs),
+            ("_poll_logs", self._poll_logs),
+            ("_poll_progress", self._poll_progress),
+            ("_poll_results", self._poll_results),
+        ):
+            try:
+                step()
+            except Exception as exc:
+                ok = False
+                with suppress(Exception):
+                    self._report_poll_error(name, exc)
+        if ok:
+            with suppress(Exception):
+                self._poll_errors.clear()
+        with suppress(Exception):
+            self.root.after(self.POLL, self._poll)
+
+    def _report_poll_error(self, step: str, exc: BaseException) -> None:
+        """Full traceback for one unique poll-step failure + localized short status."""
+        key = (step, f"{type(exc).__name__}: {exc}")
+        if key in self._poll_errors:
+            return
+        self._poll_errors.add(key)
+        _lf.error("GUI poll step {} failed", step, exc_info=(type(exc), exc, exc.__traceback__))
+        if step == "_poll_results" and getattr(self, "_scan_active", False):
+            # The queued scan result may be lost with the handler — never
+            # leave the clock cursor / Run→Pause stranded.
+            self._abort_scan(exc)
+            return
+        prefix = "error.scan" if getattr(self, "_scan_active", False) else "error.run"
+        try:
+            self._surface_error(exc, _S.get(prefix, "Error: {p}"))
+        except Exception:
+            _lf.exception("Failed to surface poll error from {}", step)
+
+    def _abort_scan(self, exc: BaseException) -> None:
+        """Unexpected scan failure: clear clock/lock + restore Run; trace stays in the log."""
+        self._end_scan()
+        with suppress(Exception):
+            self.rt.progress_stage.set(0, 0, "")
+            self.rt.progress_overall.set(0, 0, "")
+        self._cfg_state = ScanStage.DEFAULT
+        self._cfg_detail = ""
+        self._run_forced_during_scan = False
+        with suppress(Exception):
+            self._set_overall_text(self._default_stage_text())
+        with suppress(Exception):
+            self._fail_stage_tree()
+        with suppress(Exception):
+            self._run_btn.config(text=_S["run_btn.text"])
+        with suppress(Exception):
+            self._update_run_btn_state()
+        try:
+            self._surface_error(exc, _S.get("error.scan", "Scan: {p}"), tip_path="path_field")
+        except Exception:
+            _lf.exception("Failed to surface the aborted scan")
 
     def _poll_dirty_tabs(self) -> None:
         """Sync dirty indicator on rail cells — separate config vs metadata."""
@@ -58,12 +150,16 @@ class AppEngineMixin:
     def _on_log_motion(self, event: tk.Event) -> None:
         """Show log status text while mouse is actively moving; fade on pause."""
         f1 = get_widget_meta(self._log, "f1_anchor")
-        # Link hover wins over the row status — the status shows the full target
-        # (files render shrunk in the log); kept while the pointer rests on the link.
+        # Link hover wins over the row status — the status text reveals the
+        # full target as a link (display text equals the target; files render
+        # shrunk in the log); kept while the pointer rests on the link.
         if url := self._log.link_at(event.x, event.y):
             self._log_link_hover = url
             self._cancel_dwell()
-            self._set_status(link_display(url), raw=True)
+            # Status text reveals the full target as a literal link — replacing
+            # the log status hint and any lingering dwell tip (always, so a full
+            # dir link never leaves the previous text behind).
+            self._set_status(link_display(url), raw=True, link_url=url)
         else:
             self._log_link_hover = ""
             # Log's F1 anchor (if any) — stored for both status and dwell.
@@ -112,23 +208,56 @@ class AppEngineMixin:
     def _poll_logs(self) -> None:
         self._log.config(state="normal")
         st = getattr(self, "_stage_tree", None)
-        if st is not None and getattr(self.wk, "busy", False):
-            try:
-                from tcm import stage_ctx
 
-                if plan := stage_ctx.stage_plan():
-                    st.set_plan(plan)
-            except Exception:
-                pass
-        _on_rec = st.observe if st is not None else None
+        def _on_record(rec) -> None:
+            # Follow first: the new config's tree must be in place before its
+            # boundary records are observed.
+            self._follow_run_record(rec)
+            if (tree := getattr(self, "_stage_tree", None)) is not None:
+                tree.observe(rec)
+
+        def _on_line(rec, line: str) -> None:
+            self._log_index.observe(rec, line)
+
         if (
-            drain(self.rt.log_queue, self._log, self._allowed_dir(), on_record=_on_rec)
+            drain(
+                self.rt.log_queue,
+                self._log,
+                self._allowed_dir(),
+                on_record=_on_record,
+                on_line=_on_line,
+            )
             and self._log_autoscroll
         ):
             self._log.see("end")
         self._log.config(state="disabled")
         if st is not None and self._stage_tree_shown:
             self._place_stage_tree()
+
+    def _follow_run_record(self, rec) -> None:
+        """Remap the tree (and the tab, unless editing) to each new run config."""
+        if not getattr(self, "_run_active", False):
+            return
+        cfg = getattr(rec, "cfg", None)
+        if not cfg or cfg == self._run_followed_cfg or cfg not in getattr(self, "_pages", {}):
+            return
+        self._run_followed_cfg = cfg
+        plan, subs = self._stage_plan_for(cfg)
+        pcid = self._pcid_of(cfg)
+        if not getattr(self, "_user_editing", False):
+            self._select_tab(cfg, lazy=False, point=False)
+        self._point_stage_tree(cfg, pcid, plan=plan, write_subs=subs, fresh=True)
+
+    def _on_edit_begin(self) -> None:
+        """Mark an open cell editor: Run follow remaps the tree but not the tab."""
+        self._user_editing = True
+        self._hide_tip()
+        self._hide_progress_widgets()
+
+    def _on_edit_end(self) -> None:
+        """Close the editing guard; the tab catches up only on the next config."""
+        self._user_editing = False
+        self._unfreeze_status()
 
     def _on_copy_rich(self, event: tk.Event) -> str | None:
         """Root-level ``<<Copy>>`` → rich-copy the selection of any text surface.
@@ -191,9 +320,10 @@ class AppEngineMixin:
         same awaiting-a-path affordance as the readonly tksheet pages.
         """
         self._rail.set_disabled(disabled)
-        self._overall_lbl.config(
-            foreground=tcm_gui.theme.CELL_DEFAULT_VAL_FG if disabled else tcm_gui.theme.FG_DEFAULT
-        )
+        color = tcm_gui.theme.CELL_DEFAULT_VAL_FG if disabled else tcm_gui.theme.FG_DEFAULT
+        self._overall_lbl.config(foreground=color)
+        if (tag := getattr(self._overall_lbl, "tag_configure", None)) is not None:
+            tag("name", foreground=color)
 
     # ── search controls: scan/Run lock + scan cursor ───────────────
     def _set_search_locked(self, locked: bool) -> None:
@@ -248,6 +378,12 @@ class AppEngineMixin:
         self._scan_active = True
         self._set_search_locked(True)
         self._set_busy_cursor(True)
+        if (rt := getattr(self, "rt", None)) is not None and (
+            overall := getattr(rt, "progress_overall", None)
+        ) is not None:
+            overall.set(0, 0, "")
+        self._refresh_path_busy_width()
+        _put_path(self, 0, _S.get("path_state.scan", "scan"))
 
     def _end_scan(self) -> None:
         """Leave the scan phase: scanned configs are functional again."""
@@ -256,6 +392,7 @@ class AppEngineMixin:
         self._scan_active = False
         self._set_busy_cursor(False)
         self._set_search_locked(False)
+        _restore_path(self)
 
     def _switch_to_full_mode(self) -> None:
         """Force simplified → full mode (no return path by design)."""
@@ -303,21 +440,24 @@ class AppEngineMixin:
     def _poll_progress(self) -> None:
         # Snapshot both states once — avoids redundant lock acquisitions.
         cur, tot, desc = self.rt.progress_stage.snapshot()
+        # Stage-owned chunk channel: tqdm/dask bars only touch progress_stage,
+        # so the tree keeps the binning/save index instead of task progress.
+        cur_c, tot_c, desc_c = getattr(self.rt, "progress_chunk", self.rt.progress_stage).snapshot()
         # Progress advanced (or stage changed) → new information ends
         # hover-hide; the branches below re-show the row.
-        if (cur, tot, desc) != self._stage_last:
-            self._stage_last = cur, tot, desc
+        state = (cur, tot, desc, cur_c, tot_c, desc_c)
+        if state != self._stage_last:
+            self._stage_last = state
             self._stage_hovering = self._status_hovering = False
-        _cur_o, tot_o, desc_o = self.rt.progress_overall.snapshot()
+        if tot_c > 0 and (st := getattr(self, "_stage_tree", None)) is not None:
+            st.set_live_progress(self._translate_desc(desc_c), cur_c, tot_c)
+        cur_o, tot_o, desc_o = self.rt.progress_overall.snapshot()
         if tot > 0:
             self._prog_stage.config(maximum=tot, value=cur)
-            # Only update stage text while the stage runs AND no error is
-            # surfaced — _surface_error appends the error to the current stage
-            # text; _poll_progress must not clobber it on the next 300 ms tick.
-            if cur < tot and not self._error_active:
-                self._prog_stage_text.config(text=self._translate_desc(desc) or "")
-            if getattr(self, "_stage_tree", None) is not None:
-                self._stage_tree.set_live_progress(self._translate_desc(desc), cur, tot)
+            # Stage text is errors-only; clear stale normal text unless an
+            # error owns it (set by _surface_error until the next clean run).
+            if not self._error_active and self._prog_stage_text.cget("text"):
+                self._prog_stage_text.config(text="")
             # Delayed show avoids flashing the row for very short operations.
             if not self._stage_hovering and not self._stage_shown and self._prog_show_job is None:
                 self._prog_show_job = self.root.after(400, self._show_prog_stage)
@@ -338,21 +478,27 @@ class AppEngineMixin:
             if not self._any_hovering and self.rt.progress_stage.consume_clear():
                 self._set_status("", raw=True)
         if tot_o > 0:
-            # desc_o carries ScanStage i18n keys — translate like stage descs.
-            self._overall_lbl.config(text=self._translate_desc(desc_o) or "")
+            # desc_o carries the full formatted hierarchy or a ScanStage key.
+            _put_overall(self, self._translate_desc(desc_o) or "")
         elif self._cfg_state == ScanStage.DEFAULT:
             # In DEFAULT state, use mode-specific text (full vs non-full).
-            self._overall_lbl.config(text=self._default_stage_text())
+            _put_overall(self, self._default_stage_text())
         else:
-            self._overall_lbl.config(text=f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
-        # Per-config fills → rail; aggregate % → _overall_lbl suffix
+            _put_overall(self, f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
+        # Per-config fills → rail; aggregate overall → search-path caption.
         snaps = self.rt.progress_bank.snapshot_all()
         for cfg, (state, frac, _stage, _lvl) in snaps.items():
             self._rail.set_state(cfg, state, frac)
-        if snaps and self.wk.busy:
-            pct = round(100 * sum(v[1] for v in snaps.values()) / len(snaps))
-            desc_o = self._translate_desc(self.rt.progress_overall.snapshot()[2])
-            self._overall_lbl.config(text=f"{desc_o} \u2014 {pct}%" if desc_o else f"{pct}%")
+        if tot_o > 0:
+            pid = getattr(self.rt, "probe_id", "") or stage_ctx.probe_id()
+            state = (
+                fmt_status(_S.get("path_state.probe", "Probe {id}"), id=pid)
+                if pid
+                else _S.get("path_state.scan", "scan")
+                if self._scan_active
+                else ""
+            )
+            _put_path(self, round(100 * cur_o / tot_o), state)
 
     def _show_prog_stage(self) -> None:
         """Delayed show of the stage progress row — skipped while hover-hidden."""
@@ -365,13 +511,38 @@ class AppEngineMixin:
             self._show_stage_progress()
 
     def _poll_results(self) -> None:
-        """Drain one queued result per 300 ms tick — dispatch via static map (O5)."""
+        """Drain one queued result per tick — a handler crash is logged, not fatal."""
         try:
             kind, payload = self.rt.result_queue.get_nowait()
         except Empty:
             return
-        meth = _RESULT_HANDLERS[kind]
-        getattr(self, meth)(payload)
+        meth = _RESULT_HANDLERS.get(kind)
+        if meth is None:
+            _lf.error("Unknown worker result kind {!r}", kind)
+            return
+        try:
+            getattr(self, meth)(payload)
+        except Exception as exc:
+            _lf.error(
+                "Result handler {} failed for {}", meth, kind, exc_info=(type(exc), exc, exc.__traceback__)
+            )
+            self._recover_result_error(kind, exc)
+
+    def _recover_result_error(self, kind: str, exc: BaseException) -> None:
+        """Restore a usable UI after a result handler crashed (trace already logged)."""
+        try:
+            if kind.startswith("scan"):
+                self._abort_scan(exc)
+            elif kind.startswith("run"):
+                self._run_active = False
+                self._set_search_locked(False)
+                with suppress(Exception):
+                    self._run_btn.config(text=_S["run_btn.text"])
+                with suppress(Exception):
+                    self._update_run_btn_state()
+                self._surface_error(exc, _S.get("error.run", "Run: {p}"))
+        except Exception:
+            _lf.exception("Recovery after a failed {} result", kind)
 
     def _clear_log(self) -> None:
         """Flush pending queue records and clear the ScrolledText widget."""
@@ -383,21 +554,23 @@ class AppEngineMixin:
         self._log.config(state="normal")
         self._log.delete("1.0", "end")
         self._log.config(state="disabled")
+        self._log_index.clear()
+        self._last_tree_pick = None
+        self._log_restored = False
         self._error_active = False
+        self._stage_tree_error_pcid = None
         self._hide_tip()
 
     def _report_tk_exception(self, exc, val, tb) -> None:
-        """Tkinter callback exception → logging → ``_log`` (and console/file handlers).
+        """Tkinter callback exception → full traceback in the log + short status.
 
         Tkinter passes the already-caught ``(exc, val, tb)`` — we are NOT inside
-        an active exception, so ``_lf.exception`` (implicit ``sys.exc_info()``)
-        would lose the traceback: embed it in the message instead.
-        Also surfaces in the GUI log panel via ``_surface_error`` so every
-        Tk callback failure is visible to the user without needing the console.
+        an active exception, so ``exc_info`` is passed explicitly; ``drain``
+        renders that as the full traceback in the GUI log.  ``_surface_error``
+        adds the localized one-line status/tip on top.
         """
-        msg = "".join(traceback.format_exception(exc, val, tb))
-        _lf.error("Exception in Tkinter callback\n{}", msg)
-        # Mirror to GUI log + status tip — general, no per-call try/except needed.
+        _lf.error("Exception in Tkinter callback", exc_info=(exc, val, tb))
+        # Mirror to GUI status + log prefix line — no per-call try/except needed.
         try:
             self._surface_error(val, _S.get("error.run", "Run: {p}"))
         except Exception:

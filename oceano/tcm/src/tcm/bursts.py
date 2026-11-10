@@ -289,3 +289,37 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         lf.info("Wrote burst metadata for {} to {}", ", ".join(new_content), info_file.name)
     except Exception:
         lf.exception("Failed to write burst metadata to {}", info_file)
+def _as_number(v):
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return v
+    return int(f) if f.is_integer() else f
+
+
+def robust_mean(values):
+    dts = []
+    sts = []
+    for pair in (values or []):
+        try:
+            bdt, bst = pair
+        except Exception:
+            continue
+        if _is_placeholder(bdt) or _is_placeholder(bst):
+            continue
+        try:
+            dts.append(float(bdt))
+            sts.append(float(bst))
+        except (TypeError, ValueError):
+            continue
+    if not dts:
+        return None
+    import statistics
+
+    return _as_number(statistics.median(dts)), _as_number(statistics.median(sts))
+
+
+robust_mean_bursts = robust_mean
+mean_bursts = robust_mean
+mean_burst_values = robust_mean
+compute_robust_mean = robust_mean

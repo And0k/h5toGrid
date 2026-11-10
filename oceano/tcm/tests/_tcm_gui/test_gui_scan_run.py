@@ -27,6 +27,9 @@ from omegaconf import OmegaConf
 from tcm import cli, config_yaml, processing
 from tcm._constants import RAW_DIR_NAME
 from tcm.schema import Return
+from tcm_gui.app.pages import AppPagesMixin
+from tcm_gui.runtime import Runtime
+from tcm_gui.worker import Worker
 import utils.log_init
 
 
@@ -158,6 +161,59 @@ class TestGuiScan:
         assert len(result) == 4
         collected = result[3]
         assert len(collected) >= 1
+
+    def test_scan_yaml_trigger_skips_data_discovery(self, gui_project, monkeypatch, mocker):
+        """YAML config selection is resolved by ``processing.run``, not CSV discovery.
+
+        Regression: ``Worker._scan`` probed ``search_csv_files(<…>.yaml)`` first.
+        That probe searched for a data file named like the config, found none, and
+        emitted ``scan_error`` before ``processing.run`` could apply its YAML filter.
+        """
+        tmp_path, _raw_dir, _csv_file, run_dir = gui_project
+        yaml_path = run_dir / "@i_01.yaml"
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["prog"])
+        monkeypatch.setattr(Worker, "_setup", lambda self, _argv: None)
+        discovery = mocker.patch(
+            "tcm.csv_load.search_csv_files",
+            side_effect=AssertionError("CSV discovery must be skipped for a YAML trigger"),
+        )
+
+        rt = Runtime()
+        Worker(rt)._scan(["prog"], str(yaml_path))
+
+        kind, payload = rt.result_queue.get_nowait()
+        assert kind == "scan_ok", f"YAML scan failed: {payload!r}"
+        assert [stem for stem, _yp, _cfg in payload[3]] == ["@i_01"]
+        discovery.assert_not_called()
+
+    def test_scan_multi_yaml_trigger_skips_data_discovery(self, gui_project, monkeypatch, mocker):
+        """Multi-selected YAMLs scan via ``(stem1|stem2).yaml`` — no CSV discovery."""
+        tmp_path, raw_dir, csv_file, run_dir = gui_project
+        second_csv = raw_dir / "@i_02.txt"
+        second_csv.write_text(csv_file.read_text(encoding="utf-8"), encoding="utf-8")
+        second_yaml = run_dir / "@i_02.yaml"
+        second_yaml.write_text(
+            f"# @package _global_\ninput:\n  path: '{second_csv}'\nout:\n  dt_bins: [0]\n",
+            encoding="utf-8",
+        )
+        trigger = AppPagesMixin._fmt_multi((str(run_dir / "@i_01.yaml"), str(second_yaml)))
+        assert trigger.endswith("(@i_01|@i_02).yaml")
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(sys, "argv", ["prog"])
+        monkeypatch.setattr(Worker, "_setup", lambda self, _argv: None)
+        discovery = mocker.patch(
+            "tcm.csv_load.search_csv_files",
+            side_effect=AssertionError("CSV discovery must be skipped for a YAML trigger"),
+        )
+
+        rt = Runtime()
+        Worker(rt)._scan(["prog"], trigger)
+
+        kind, payload = rt.result_queue.get_nowait()
+        assert kind == "scan_ok", f"multi-YAML scan failed: {payload!r}"
+        assert sorted(stem for stem, _yp, _cfg in payload[3]) == ["@i_01", "@i_02"]
+        discovery.assert_not_called()
 
     def test_scan_exit_on_error_false_raises(self, gui_project, monkeypatch):
         """``exit_on_error=False`` raises instead of sys.exit."""
@@ -423,7 +479,7 @@ class TestScanTabs:
         app._path_field = MagicMock()
         app._cfg_detail = ""
         app._initial_scan = False
-        app.rt = SimpleNamespace(progress_stage=MagicMock())
+        app.rt = SimpleNamespace(progress_stage=MagicMock(), progress_overall=MagicMock())
         app._hide_tip = MagicMock()
         app._set_status = MagicMock()
         app._translate_scan_stage = lambda _s: ""
@@ -451,6 +507,7 @@ class TestScanTabs:
         assert added == ["b", "a", "c"]  # tabs follow collected order
         assert events == [("b", ("b", "a", "c"))]  # ONE select, first tab, after all pages
         app._path_field.set_error.assert_called_once_with(False)
+        app.rt.progress_overall.set.assert_called_with(0, 0, "")
 
     def test_scan_error_marks_path_field_red(self, monkeypatch):
         """Failed scan → red fg on the search path field + inert cfg UI re-dim."""
@@ -636,8 +693,8 @@ class TestGuiFullCycle:
         assert "calib" not in (data.get("input") or {}), (
             f"{test_description}: one-shot calib not consumed, got {(data.get('input') or {}).get('calib')!r}"
         )
-        assert list(run_dir.glob("@i_01 - backup*.yaml")), (
-            f"{test_description}: no timestamped backup created"
+        assert list(run_dir.glob("* - original*.yaml")), (
+            f"{test_description}: no original backup created for the newly generated config"
         )
 
 

@@ -14,7 +14,13 @@ pages:
 
 ## Cross-cutting
 
-- [GUI Architecture](architecture.md) — remaining module map (top-level widgets, bridges, runtime), data flow (Scan / Run / Pause), dark/light theme, i18n, type-aware cell rendering, full mode, progress plumbing, CLI integration
+- [GUI Architecture](architecture.md) — top-level overview: module map of remaining (non-mixin) GUI modules, topics index, CLI integration
+- [GUI Data Flow](data_flow.md) — Scan / Run / Pause / poll loop / post-Run reload / CLI handoff
+- [GUI Dark / Light Theme](theme.md) — three-layer theming, UI_SCALE/FONT_SCALE, widget notes
+- [GUI Internationalization (i18n)](i18n.md) — str.yaml categories, locale switching, PathField placeholder
+- [GUI Runtime Modes (Simple / Full)](modes.md) — Ctrl-at-startup escalation, row builders, persistence
+- [GUI Progress Plumbing](progress.md) — ProgressBank, progress_stage, stage tree, log navigation, bridges
+- [GUI Status Bar and Layout](layout.md) — status row geometry, one-shot clear, scan phase, hover-hide
 - [GUI Widgets](widgets.md) — browse button, PathField, floated PathField, SheetHoverBinder, rich clipboard, TabRail
 - [GUI Help System](help_system.md) — chrome auto-registration, doc-driven config-cell hover, `config_reference.md` parser internals, error / dwell tooltips, F1 doc browser
 - [GUI Key Decisions with Rationale](decisions.md)

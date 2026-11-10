@@ -322,7 +322,7 @@ class TestApplyStyles:
         """Date cells (coefs parent with has_date) are right-aligned (``e``).
 
         See :func:`_apply_styles` docs/project_developer_guide/GUI/decisions.md and the CellSpec.kind table in
-        docs/project_developer_guide/GUI/architecture.md ## Type-aware cell rendering — ``"date"`` is
+        docs/project_developer_guide/GUI/sheet.md ## Type-aware cell rendering — ``"date"`` is
         right-aligned, not left.
         """
         cs, mock_sh = self._make_loaded_sheet()
@@ -1185,7 +1185,9 @@ class TestCoefsSectionDwellRu:
             ns._DWELL_HIDE_MS = 0
             ns._labels = []
             ns._status_lbl = type(
-                "L", (), {"set_text": lambda self, t, raw=False, base=None: ns._labels.append(t)}
+                "L",
+                (),
+                {"set_text": lambda self, t, raw=False, base=None, link=None: ns._labels.append(t)},
             )()
             ns._status_lbl_f1_anchor = None
             for fn in (

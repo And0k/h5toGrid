@@ -14,31 +14,27 @@ tab's snapshot; only the active tab is observed live.
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
+from datetime import timedelta
 from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Final
+
+from tcm.states import HIER, SUBPLAN, Stage, display_name, stage_number
 
 from ._i18n import STRINGS as _S
 from ._i18n import fmt_status
 from .const import set_widget_meta
 from .journal import ProbeState, parse_prefix
-from .theme import FG_DEFAULT, LINK_FG, TAG_COLORS
 
-_FIXED: Final = ((1, "load"), (2, "coefs"), (3, "proc"))
-
-# Substages emitted by the pipeline for each stage name.  Order is the order
-# the tree should show while pending; a record may enter them in any order.
-_SUBPLAN: Final[dict[str, tuple[str, ...]]] = {
-    "load": ("read", "time_corr", "merge"),
-    "coefs": ("prepare", "save"),
-    "proc": ("filter_local", "calc_velocity", "calc_pressure", "binning"),
-}
+_DEFAULT_PLAN: Final = (Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.WRITE)
 
 # Sticky priority: level escalation outranks state, interrupted outranks all.
+# ``disabled`` marks historical-only rows; warnings/errors still outrank it.
 _PRIOR: Final = {
     "pending": 0,
+    "disabled": 0,
     "done": 1,
     "running": 2,
     "warning": 3,
@@ -48,12 +44,22 @@ _PRIOR: Final = {
 }
 
 
+def _base_linespace(widget) -> int:
+    """Default Treeview font linespace — row-height source for both style and fit."""
+    try:
+        return tkfont.Font(font=ttk.Style(widget).lookup("Treeview", "font") or "TkDefaultFont").metrics(
+            "linespace"
+        )
+    except Exception:
+        return 15
+
+
 class StageTree(ttk.Treeview):
     """One reusable tree widget, remapped to the active tab's probe."""
 
     def __init__(self, parent, pcid: str, on_pick, on_layout=None) -> None:
         super().__init__(
-            parent, style="Stage.Treeview", columns=("status",), show="tree headings", selectmode="browse"
+            parent, style="Stage.Treeview", columns=(), show="tree headings", selectmode="browse"
         )
         self.pcid = str(pcid)
         self._on_pick = on_pick
@@ -79,61 +85,143 @@ class StageTree(ttk.Treeview):
             borderwidth=0,
         )
         _st.map("Stage.Treeview.Heading", relief=[("active", "flat"), ("pressed", "flat")])
-        self.heading("#0", text=_S.get("stage_tree.heading.stage", "Stage"))
-        self.heading("status", text=_S.get("stage_tree.heading.status", "Status"))
-        self.column("#0", width=170, minwidth=80, stretch=False)
-        self.column("status", width=80, minwidth=60, anchor="e", stretch=False)
-        self.tag_configure("pending", foreground=TAG_COLORS["debug"])
-        self.tag_configure("done", foreground=LINK_FG)
-        self.tag_configure("running", foreground=FG_DEFAULT)
-        self.tag_configure("interrupted", foreground=TAG_COLORS["error"])
-        for lvl, clr in TAG_COLORS.items():
+        # Keep tag foregrounds (warning/error/done) visible while a row is
+        # selected: the default Treeview map forces SystemHighlightText, which
+        # hides the level tint.  Only the selected background is themed.
+        _st.map(
+            "Stage.Treeview",
+            background=[("selected", _th.STAGE_CURRENT_BG)],
+            foreground=[("disabled", _th.TAG_COLORS["debug"])],
+        )
+        _base_font = tkfont.Font(font=_st.lookup("Treeview", "font") or "TkDefaultFont")
+        _st.configure("Stage.Treeview", rowheight=_base_font.metrics("linespace") + 2)
+        self.heading("#0", text=str(pcid))
+        self.column("#0", width=250, minwidth=80, stretch=True)
+        self.tag_configure("pending", foreground=_th.FG_DEFAULT)
+        self.tag_configure("disabled", foreground=_th.TAG_COLORS["debug"])
+        self.tag_configure("done", foreground=_th.DONE_FG)
+        self.tag_configure("running", foreground=_th.FG_DEFAULT)
+        self.tag_configure("current", foreground=_th.FG_DEFAULT, background=_th.STAGE_CURRENT_BG)
+        self.tag_configure("interrupted", foreground=_th.TAG_COLORS["error"])
+        for lvl, clr in _th.TAG_COLORS.items():
             self.tag_configure(lvl, foreground=clr)
         self._tag: dict[str, str] = {}  # iid → current tag (single)
         self._state: dict[str, str] = {}  # iid → pending|running|done
         self._items: set[str] = set()
-        self._base: dict[str, str] = {}  # sublevel iid → bare name
+        self._base: dict[str, str] = {}  # node iid → rendered label
+        self._bare: dict[str, str] = {}  # node iid → canonical stage/sub name
+        self._info: dict[str, str] = {}  # node iid → running info suffix
+        self._counts: dict[str, tuple[int, int]] = {}  # node iid → (current, total)
+        self._disabled: set[str] = set()  # historical-only rows
+        self._disabled_reason: dict[str, str] = {}  # iid → nc|tsv|combine|write|stage
         self._cur: str | None = None  # running stage iid
         self._cur_num: int = 0  # running stage number
         self._live: str | None = None  # live sublevel row iid
         self.user_owned: set[str] = set()  # nodes the user opened — never auto-close
         self._guard = 0
         self._plan: list[str] = []
+        self._current_subs: dict[str, tuple[str, ...]] = {}
+        self._sub_totals: dict[str, int] = {}  # canonical sub name → planned denominator
+        self.dt_min_proc: timedelta | None = None  # raw-binning threshold for the label
+        self._mouse_pressed = False  # a mouse button went down on this tree
+        self._suppress_select = False  # selection event produced by our own mouse pick
         self.bind("<<TreeviewOpen>>", lambda _: self._own(True))
         self.bind("<<TreeviewClose>>", lambda _: self._own(False))
         self.bind("<<TreeviewSelect>>", self._select)
+        self.bind("<ButtonPress-1>", self._on_press, add="+")
+        self.bind("<ButtonRelease-1>", self._on_release, add="+")
         set_widget_meta(
             self, status=fmt_status(_S.get("stage_tree.status", "Stage journal: {pcid}"), pcid=self.pcid)
         )
         self.reset()
 
     # ── plan / nodes ───────────────────────────────────────────────
-    def reset(self, plan: Sequence[str] | None = None) -> None:
-        """Clear and pre-create the full stage/substage hierarchy."""
+    def reset(
+        self,
+        plan: Sequence[str] | None = None,
+        write_subs: Sequence[str] | None = None,
+        sub_totals: Mapping[str, int] | None = None,
+        *,
+        proc_subs: Sequence[str] | None = None,
+        dt_min_proc: timedelta | None = None,
+    ) -> None:
+        """Clear and pre-create the current stage/substage hierarchy.
+
+        *write_subs* / *proc_subs* are the config-derived subplans for the
+        logical ``write`` and ``proc`` stages; other stages use the static
+        :data:`SUBPLAN` registry.  *dt_min_proc* only changes the
+        ``binning_raw`` label.  *sub_totals* supplies planned denominators
+        (``Binning raw``/``Velocity``/``Pressure``/``NC``/``TSV``) so pending
+        rows render ``0/T`` before the first progress record.
+        """
         self.delete(*self.get_children())
         self._tag.clear()
         self._state.clear()
         self._items.clear()
         self._base.clear()
+        self._bare.clear()
+        self._info.clear()
+        self._counts.clear()
+        self._disabled.clear()
+        self._disabled_reason.clear()
         self.user_owned.clear()
         self._cur = self._live = None
         self._cur_num = 0
-        self._plan = list(plan) if plan else [name for _, name in _FIXED]
+        self._sub_totals = dict(sub_totals or {})
+        self.dt_min_proc = dt_min_proc
+        self._plan = list(plan) if plan else list(_DEFAULT_PLAN)
+        self._current_subs = {
+            name: tuple(write_subs)
+            if name == Stage.WRITE and write_subs is not None
+            else tuple(proc_subs)
+            if name == Stage.PROC and proc_subs is not None
+            else SUBPLAN.get(name, ())
+            for name in self._plan
+        }
         for num, name in enumerate(self._plan, start=1):
             self._ensure(num, name)
-            for sub in _SUBPLAN.get(name, ()):
+            for sub in self._current_subs.get(name, ()):
                 self._ensure_sub(num, sub)
             self.item(f"s{num}", open=True)
+        for iid in self._items:
+            self._render(iid)
         self._notify_layout()
 
-    def set_plan(self, plan: Sequence[str]) -> None:
-        """Adopt the backend stage plan when it differs from the current one."""
-        if list(plan) != self._plan:
-            self.reset(plan)
+    def plan_matches(
+        self,
+        plan: Sequence[str] | None,
+        write_subs: Sequence[str] | None = None,
+        sub_totals: Mapping[str, int] | None = None,
+        *,
+        proc_subs: Sequence[str] | None = None,
+        dt_min_proc: timedelta | None = None,
+    ) -> bool:
+        """True when plan, subplans, denominators, and raw-bin threshold match."""
+        return plan is None or (
+            list(plan) == self._plan
+            and (write_subs is None or tuple(write_subs) == self._current_subs.get(Stage.WRITE, ()))
+            and (proc_subs is None or tuple(proc_subs) == self._current_subs.get(Stage.PROC, ()))
+            and (dt_min_proc is None or dt_min_proc == self.dt_min_proc)
+            and (sub_totals is None or dict(sub_totals) == self._sub_totals)
+        )
+
+    def set_plan(
+        self,
+        plan: Sequence[str],
+        write_subs: Sequence[str] | None = None,
+        sub_totals: Mapping[str, int] | None = None,
+        *,
+        proc_subs: Sequence[str] | None = None,
+        dt_min_proc: timedelta | None = None,
+    ) -> None:
+        """Adopt a new current plan (and subplans) when it differs."""
+        if not self.plan_matches(plan, write_subs, sub_totals, proc_subs=proc_subs, dt_min_proc=dt_min_proc):
+            self.reset(plan, write_subs, sub_totals, proc_subs=proc_subs, dt_min_proc=dt_min_proc)
 
     def set_pcid(self, pcid: str) -> None:
         """Point the widget at another probe without recreating it."""
         self.pcid = str(pcid)
+        self.heading("#0", text=str(pcid))
         set_widget_meta(
             self, status=fmt_status(_S.get("stage_tree.status", "Stage journal: {pcid}"), pcid=self.pcid)
         )
@@ -150,68 +238,189 @@ class StageTree(ttk.Treeview):
                 return int(rh)
         except Exception:
             pass
-        try:
-            return tkfont.Font(self, self.cget("font")).metrics("linespace") + 4
-        except Exception:
-            return 20
+        return _base_linespace(self) + 2
+
+    def content_height(self) -> int:
+        """Pixels needed for heading + every visible row + border (no scrolling)."""
+        rows, rh = self.visible_rows(), self.row_height()
+        first = self.get_children()
+        header = first_box[1] if first and (first_box := self.bbox(first[0])) else rh + 8
+        return header + rows * rh + 4
+
+    def preferred_width(self) -> int:
+        """Minimal width fitting header, row names, indent, and the arrow."""
+        style = ttk.Style(self)
+        font = tkfont.Font(font=style.lookup("Stage.Treeview", "font") or "TkDefaultFont")
+        head_font = tkfont.Font(font=style.lookup("Stage.Treeview.Heading", "font") or "TkHeadingFont")
+        heading = str(self.heading("#0")["text"])
+        width = max(
+            head_font.measure(heading) + 24,
+            max(
+                (
+                    font.measure(str(self.item(iid, "text"))) + (20 if ":" in iid else 0) + 24
+                    for iid in self._tag
+                ),
+                default=80,
+            ),
+        )
+        return max(80, width)
+
+    def current_info(self) -> tuple[str, str, str]:
+        """Current headline, live info, and state tag for external readers."""
+        if not (iid := self._live or self._cur):
+            return "", "", ""
+        head = self._base.get(self._cur, "") if self._cur else self._base.get(iid, "")
+        if self._live and self._cur:
+            head = f"{head}{HIER}{self._base.get(self._live, '')}"
+        return head, self._info.get(iid, ""), self._tag.get(iid, self._state.get(iid, ""))
+
+    def _stage_num(self, name: str) -> int:
+        """Resolve a stage name to its plan position (index-free log prefix)."""
+        logical = name.lower()
+        return self._plan.index(logical) + 1 if logical in self._plan else stage_number(logical)
 
     def _ensure(self, num: int, name: str) -> str:
         iid = f"s{num}"
         if iid not in self._tag:
-            self.insert(
-                "",
-                "end",
-                iid=iid,
-                text=f"{num} {name}",
-                values=(_S.get("stage_tree.pending", "\u2014"),),
-                tags=("pending",),
-            )
+            label = display_name(name, dt_min=self.dt_min_proc)
+            self.insert("", "end", iid=iid, text=label, tags=("pending",))
             self._tag[iid] = self._state[iid] = "pending"
+            self._base[iid] = label
+            self._bare[iid] = name
         return iid
 
     def _ensure_sub(self, num: int, name: str) -> str:
         iid = f"s{num}:{name}"
         if iid not in self._tag:
-            self.insert(
-                f"s{num}",
-                "end",
-                iid=iid,
-                text=name,
-                values=(_S.get("stage_tree.pending", "\u2014"),),
-                tags=("pending",),
-            )
+            label = display_name(name, dt_min=self.dt_min_proc)
+            self.insert(f"s{num}", "end", iid=iid, text=label, tags=("pending",))
             self._tag[iid] = self._state[iid] = "pending"
-            self._base[iid] = name
+            self._base[iid] = label
+            self._bare[iid] = name
             self._items.add(iid)
         return iid
 
+    def _mark_disabled(self, iid: str, reason: str) -> None:
+        """Paint a historical-only row gray; it stays selectable."""
+        self._disabled.add(iid)
+        self._disabled_reason[iid] = reason
+        if self._tag.get(iid) not in ("warning", "error", "critical"):
+            self._tag[iid] = "disabled"
+            self.item(iid, tags=("disabled",))
+
+    # ── external row accessors ─────────────────────────────────────
+    def name_at(self, num: int) -> str:
+        """Canonical stage name for plan position *num* (empty when absent)."""
+        return str(self._bare.get(f"s{num}", ""))
+
+    def is_disabled(self, item: str) -> bool:
+        """True iff *item* exists only in the restored history, not the current plan."""
+        return item in self._disabled
+
+    def disabled_reason(self, item: str) -> str:
+        """Reason key for a disabled *item* (``nc``/``tsv``/``combine``/``write``/``stage``)."""
+        return self._disabled_reason.get(item, "")
+
     # ── state transitions ─────────────────────────────────────────
-    def enter_stage(self, num: int, name: str = "") -> None:
+    def enter_stage(self, num: int, name: str = "", status: str = "") -> None:
         """[## …] boundary: previous stage → done (children ✔), this one opens."""
-        _done = _S.get("stage_tree.done", "\u2714")
-        _run = _S.get("stage_tree.running", "\u2026")
         iid = self._ensure(num, name or str(num))
         if iid == self._cur:
             return
         if self._cur:
-            self._close_children(self._cur, "done", _done)
-            self._set_state(self._cur, "done", _done)
+            self._snap_counts(self._cur)
+            self._close_children(self._cur, "done")
+            self._set_state(self._cur, "done")
         self._close_live()
         self._cur, self._cur_num = iid, num
-        self._set_state(iid, "running", _run)
+        self._info[iid] = (status or "").strip()
+        self._set_state(iid, "running")
         with self._guarded():
             self.item(iid, open=True)
+        self._select_live(iid)
         self.see(iid)
         self._notify_layout()
 
-    def _close_children(self, iid: str, state: str, status: str) -> None:
+    def _close_children(self, iid: str, state: str) -> None:
         for child in self.get_children(iid):
-            self._set_state(child, state, status)
+            self._set_state(child, state)
 
-    def _set_state(self, iid: str, state: str, status: str) -> None:
+    def _snap_counts(self, stage_iid: str) -> None:
+        """Complete non-error counted rows of a closing stage.
+
+        Fast passes can finish between 300 ms polls; the backend logs an
+        ``incomplete`` ERROR when a pass really missed a bin, so a row without
+        an error tag and a known planned denominator is safe to complete here.
+        """
+        for child in self.get_children(stage_iid):
+            if child in self._disabled or self._tag.get(child) in ("warning", "error", "critical"):
+                continue
+            total = self._sub_totals.get(self._bare.get(child, ""), 0)
+            n = self._counts.get(child, (0, 0))[0]
+            if n and total > n:
+                self._counts[child] = (total, total)
+                self._render(child)
+
+    def count_hint(self, iid: str) -> tuple[str, int, int]:
+        """``(bare_name, current, planned_total)`` for hover help on a row."""
+        bare = self._bare.get(iid, "")
+        current = self._counts.get(iid, (0, 0))[0]
+        total = max(current, self._sub_totals.get(bare, 0))
+        return bare, current, total
+
+    def _count_text(self, iid: str) -> str:
+        """Render a row's counter: ``n/total`` while running, ``n`` when done.
+
+        ``1``-based by construction (the pipeline publishes pass numbers).  A
+        pending but planned row shows ``0/total`` immediately; a finished
+        complete pass drops the denominator.  A denominator below the current
+        index is clamped so the row can never read ``5/4``.
+        """
+        n, total = self._counts.get(iid, (0, 0))
+        total = max(total, n) or self._sub_totals.get(self._bare.get(iid, ""), 0)
+        if n <= 0:
+            if total > 0 and self._state.get(iid) != "done":
+                return f"0/{total}"
+            return ""
+        if total <= 0:
+            return f"{n}"
+        if self._state.get(iid) == "done" and n >= total:
+            return f"{n}"
+        return f"{n}/{total}"
+
+    def _render(self, iid: str) -> None:
+        """Repaint a row from its base label plus the retained progress count."""
+        base = self._base.get(iid, "")
+        count = self._count_text(iid)
+        text = f"{base} {count}" if base and count else base
+        if str(self.item(iid, "text")) != text:
+            self.item(iid, text=text)
+            self._notify_layout()
+
+    def _row_for(self, desc: str) -> str | None:
+        """Current-stage sublevel row named by *desc* (case-insensitive)."""
+        key = str(desc).strip().lower()
+        if not key or not self._cur_num:
+            return None
+        prefix = f"s{self._cur_num}:"
+        return next(
+            (iid for iid, bare in self._bare.items() if iid.startswith(prefix) and bare.lower() == key),
+            None,
+        )
+
+    def _set_state(self, iid: str, state: str) -> None:
         self._state[iid] = state
-        self.item(iid, values=(status,))
-        if _PRIOR[state] > _PRIOR[self._tag[iid]]:
+        if state in ("done", "pending", "interrupted"):
+            self._info.pop(iid, None)
+            self._render(iid)
+        if iid in self._disabled and self._tag.get(iid) == "disabled":
+            return  # historical-only rows keep their gray until WARNING+ escalates
+        current = self._tag[iid]
+        # Normal lifecycle may complete a running row; warning/error stay sticky.
+        promotes = (state == "done" and current in ("pending", "running")) or (
+            state == "running" and current == "pending"
+        )
+        if promotes or _PRIOR[state] > _PRIOR[current]:
             self._tag[iid] = state
             self.item(iid, tags=(state,))
 
@@ -226,84 +435,178 @@ class StageTree(ttk.Treeview):
 
     def enter_sublevel(self, name: str, status: str = "") -> None:
         """[### …]: mark the planned substage running; repeats update in place."""
-        _run = _S.get("stage_tree.running", "\u2026")
         if not self._cur:
             return
         self._close_live()
         iid = self._ensure_sub(self._cur_num, name)
+        self._counts.pop(iid, None)  # new occurrence starts without the old count
         self._live = iid
-        self._set_state(iid, "running", status or _run)
-        self.item(iid, text=name)
+        self._info[iid] = (status or "").strip()
+        self._set_state(iid, "running")
+        self._select_live(iid)
         self.see(iid)
         self._notify_layout()
 
     def _close_live(self) -> None:
-        if self._live and self._state.get(self._live) == "running":
-            self._set_state(self._live, "done", _S.get("stage_tree.done", "\u2714"))
+        if self._live:
+            if self._state.get(self._live) == "running":
+                self._set_state(self._live, "done")
+            self._info.pop(self._live, None)
         self._live = None
 
     def finish(self) -> None:
         """Run ended: the last running stage/substage is complete."""
-        _done = _S.get("stage_tree.done", "\u2714")
         if self._cur:
-            self._close_children(self._cur, "done", _done)
-            self._set_state(self._cur, "done", _done)
+            self._snap_counts(self._cur)
+            self._close_children(self._cur, "done")
+            self._set_state(self._cur, "done")
         self._close_live()
         self._cur, self._cur_num = None, 0
         self._notify_layout()
 
     def set_live_progress(self, desc: str, n: int, total: int) -> None:
-        """progress_stage poll → numbered text on the live substage row."""
-        if not self._live:
+        """progress_chunk poll → ``N/T`` suffix on the row that owns the count.
+
+        The owner may be an outer pass while a nested sublevel is live
+        (``Binning raw 3/5`` counts raw bins while ``Velocity``/``Pressure`` run); the suffix
+        is retained when the row later completes.  Empty *desc* falls back to
+        the live row.
+        """
+        key = str(desc).strip().lower()
+        iid = (
+            self._live
+            if self._live and (not key or key == self._bare.get(self._live, "").lower())
+            else self._row_for(desc)
+        )
+        if iid is None:
             return
-        base = self._base.get(self._live, self.item(self._live, "text").split(" ", 1)[0])
-        if desc and desc != base:
-            return  # stale bar from the previous substage — keep the current row
-        self.item(self._live, text=f"{base} {n}/{total}" if total else base)
+        if total > 0 or n > 0:
+            self._counts[iid] = (n, total)
+        else:
+            self._counts.pop(iid, None)
+        if iid == self._live:
+            if count := self._count_text(iid):
+                self._info[iid] = count
+            else:
+                self._info.pop(iid, None)
+        self._render(iid)
 
     # ── feed: live records / restore ───────────────────────────────
     def observe(self, rec: logging.LogRecord) -> None:
         pf = parse_prefix(getattr(rec, "stage_prefix", ""))
-        if not pf or pf.get("pcid") != self.pcid:
+        if not pf:
+            return
+        if pf.get("terminal"):
+            self.finish()  # run-level [# Done]: close the last live stage
+            return
+        if pf.get("pcid") != self.pcid:
             return
         match getattr(rec, "stage_fresh", 0):
             case 2:
-                if "num" in pf:
-                    self.enter_stage(int(pf["num"]), pf.get("name", ""))
+                if name := pf.get("name"):
+                    self.enter_stage(self._stage_num(name), name, getattr(rec, "boundary_msg", ""))
             case 3:
                 if "sub" in pf:
+                    # A sublevel boundary can be the first mark of a stage
+                    # (set_stage without details → set_sublevel): open the
+                    # parent stage first so NC/TSV never attach to Proc.
+                    if name := pf.get("name"):
+                        self.enter_stage(self._stage_num(name), name)
                     self.enter_sublevel(pf["sub"], getattr(rec, "boundary_msg", ""))
-        if rec.levelno >= logging.WARNING and "num" in pf:
+        if rec.levelno >= logging.WARNING and "name" in pf:
+            num = self._stage_num(pf["name"])
             lvl = rec.levelname.lower()
-            self.escalate(int(pf["num"]), lvl)
+            self.escalate(num, lvl)
             if "sub" in pf:
-                self._escalate_iid(f"s{pf['num']}:{pf['sub']}", lvl)
+                self._escalate_iid(f"s{num}:{pf['sub']}", lvl)
 
     def apply_snap(
-        self, ps: ProbeState, ended: bool, plan: Sequence[str] | None = None, active: bool = False
+        self,
+        ps: ProbeState,
+        ended: bool,
+        plan: Sequence[str] | None = None,
+        write_subs: Sequence[str] | None = None,
+        sub_totals: Mapping[str, int] | None = None,
+        active: bool = False,
+        *,
+        proc_subs: Sequence[str] | None = None,
+        dt_min_proc: timedelta | None = None,
     ) -> None:
-        """Restore from Reader: seen stages done; last interrupted/running."""
-        _done = _S.get("stage_tree.done", "\u2714")
-        _run = _S.get("stage_tree.running", "\u2026")
-        _interrupted = _S.get("stage_tree.interrupted", "interrupted")
+        """Restore from Reader: seen stages done; last interrupted/running.
+
+        The rendered hierarchy is the union of the *current* plan (fresh,
+        pending) and every stage/sublevel found in the journal.  History-only
+        rows are gray ``disabled`` — they remain clickable — while rows still
+        present in the current plan keep their restored state color.
+        """
         restore_plan = list(plan) if plan else [seg.name for _, seg in sorted(ps.stages.items())]
-        self.reset(restore_plan or None)
+        self.reset(
+            restore_plan or None,
+            write_subs,
+            sub_totals,
+            proc_subs=proc_subs,
+            dt_min_proc=dt_min_proc,
+        )
+        current_by_num = dict(enumerate(self._plan, start=1))
+        historical = {num: seg.name for num, seg in ps.stages.items()}
+        for num in sorted(set(current_by_num) | set(historical)):
+            planned = num in current_by_num
+            name = current_by_num[num] if planned else historical[num]
+            iid = self._ensure(num, name)
+            if not planned:
+                self._mark_disabled(iid, self._stage_reason(name))
+            current_subs = self._current_subs.get(name, ()) if planned else ()
+            hist_subs = [sseg.name for sseg in ps.subs.get(num, [])]
+            for sub in dict.fromkeys((*current_subs, *hist_subs)):
+                sid = self._ensure_sub(num, sub)
+                if sub not in current_subs:
+                    self._mark_disabled(sid, self._sub_reason(name, sub))
         for num, seg in ps.stages.items():
             iid = self._ensure(num, seg.name)
-            if active and num == ps.last:
-                self._set_state(iid, "running", _run)
+            if iid in self._disabled:
+                self._set_state(iid, "done")
+            elif active and num == ps.last:
+                self._set_state(iid, "running")
                 self._cur, self._cur_num = iid, num
+                self._select_live(iid)
             elif not ended and num == ps.last:
-                self._set_state(iid, "interrupted", _interrupted)
+                self._set_state(iid, "interrupted")
             else:
-                self._set_state(iid, "done", _done)
+                self._set_state(iid, "done")
         for num, ssegs in ps.subs.items():
             for sseg in ssegs:
-                iid = self._ensure_sub(num, sseg.name)
-                self._set_state(iid, "done", _done)
+                self._set_state(self._ensure_sub(num, sseg.name), "done")
+        # Completed static stages close every planned child, not only the
+        # sublevels that happened to emit a boundary record (Filter_local /
+        # Calc_velocity arm a mark that the next setter may overwrite).  Write
+        # is config-dependent: its subplan stays history-authoritative.
+        for num, seg in ps.stages.items():
+            iid = self._ensure(num, seg.name)
+            if (
+                iid in self._disabled
+                or self._state.get(iid) != "done"
+                or self._bare.get(iid, "").lower() == Stage.WRITE
+            ):
+                continue
+            for child in self.get_children(iid):
+                if child not in self._disabled:
+                    self._set_state(child, "done")
         if ps.ok is False and ps.last:
             self.escalate(ps.last, "error")
         self._notify_layout()
+
+    @staticmethod
+    def _stage_reason(name: str) -> str:
+        """Disabled-reason key for a history-only stage."""
+        return "write" if str(name).lower() == Stage.WRITE else "stage"
+
+    @staticmethod
+    def _sub_reason(stage_name: str, sub: str) -> str:
+        """Disabled-reason key for a history-only sublevel."""
+        if str(stage_name).lower() != Stage.WRITE:
+            return "stage"
+        key = str(sub).lower()
+        return key if key in (Stage.NC.lower(), Stage.TSV.lower(), Stage.COMBINE) else "write"
 
     # ── user ownership of open/close ───────────────────────────────
     def _own(self, opened: bool) -> None:
@@ -319,13 +622,77 @@ class StageTree(ttk.Treeview):
         finally:
             self._guard -= 1
 
+    def _on_press(self, _event) -> None:
+        """Remember that the next selection may come from a mouse click."""
+        self._mouse_pressed = True
+
+    def _on_release(self, event) -> None:
+        """Pick the clicked row on every click — even when it is already selected.
+
+        ``<<TreeviewSelect>>`` does not fire for a second click on the same
+        row, so the release handler identifies the item itself and suppresses
+        the selection event that the class binding will emit afterwards.
+        """
+        pressed, self._mouse_pressed = self._mouse_pressed, False
+        if not pressed:
+            return
+        if (iid := self.identify("item", event.x, event.y)) and self._pick_iid(str(iid)):
+            self._suppress_select = True
+            self.after_idle(self._clear_suppress_select)
+
+    def _clear_suppress_select(self) -> None:
+        self._suppress_select = False
+
+    def _select_live(self, iid: str) -> None:
+        """Highlight the live node without firing the user-pick callback."""
+        self._suppress_select = True
+        try:
+            self.selection_set(iid)
+            self.focus(iid)
+        except Exception:
+            self._suppress_select = False
+            return
+        self.after_idle(self._clear_suppress_select)
+
     def _select(self, _e) -> None:
-        iid = self.focus()
+        """Keyboard/mouse selection event — mouse clicks are picked on release."""
+        if self._mouse_pressed or self._suppress_select:
+            self._suppress_select = False
+            return
+        self._pick_iid(self.focus())
+
+    def _pick_iid(self, iid: str) -> bool:
+        """Invoke the pick callback for *iid*; return whether it was a plan row."""
         if ":" in iid:
             stage_iid, name = iid.split(":", 1)
-            self._on_pick(self.pcid, int(stage_iid[1:]), name)
+            num = self._num_of(stage_iid)
+            if num:
+                self._on_pick(self.pcid, num, name)
+                return True
         elif iid.startswith("s"):
-            self._on_pick(self.pcid, int(iid[1:]), None)
+            num = self._num_of(iid)
+            if num:
+                self._on_pick(self.pcid, num, None)
+                return True
+        return False
+
+    @staticmethod
+    def _num_of(stage_iid: str) -> int:
+        """Plan position encoded in a stage iid (``s3`` → 3); 0 when malformed."""
+        try:
+            return int(stage_iid[1:])
+        except (TypeError, ValueError):
+            return 0
+
+    def fail(self) -> None:
+        """Mark the current (or first) stage and live substage as errored."""
+        if self._cur:
+            self._escalate_iid(self._cur, "error")
+        elif self._tag:
+            self._escalate_iid(next(iter(self._tag)), "error")
+        if self._live:
+            self._escalate_iid(self._live, "error")
+        self._notify_layout()
 
     def _notify_layout(self) -> None:
         if self._on_layout is not None:

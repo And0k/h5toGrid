@@ -47,16 +47,12 @@ def _bank():
 
 
 def stage_desc(desc: str) -> None:
-    """Update overall progress description and mark a stage boundary.
+    """Mark a stage boundary for the per-config ProgressBank.
 
-    Called at each processing phase start so the GUI reflects the current
-    stage immediately.  Additionally advances the per-config state machine
-    of :class:`ProgressBank` (tab strip fill).  No-op when GUI is inactive.
+    The full overall state line is owned by :mod:`tcm.stage_ctx` and must not
+    be overwritten here — this hook only advances the tab-strip state machine.
+    No-op when GUI is inactive.
     """
-    if not _runtime:
-        return
-    cur, tot, _ = _runtime.progress_overall.snapshot()
-    _runtime.progress_overall.set(cur, tot, desc)
     if bank := _bank():
         bank.stage_start(_current_cfg, canon_stage(desc))
 

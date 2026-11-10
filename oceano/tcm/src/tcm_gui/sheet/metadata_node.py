@@ -46,6 +46,14 @@ from tcm_gui._cell_spec import iso_secs
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 
+def append_calculated_fs(comment: Any, fs: Any) -> str:
+    """Append ``calculated fs={fs}`` once; existing marker wins (idempotent)."""
+    text = "" if comment in (None, "?", "-", "") else str(comment)
+    if "calculated fs=" in text:
+        return text
+    return ", ".join(x for x in (text, f"calculated fs={fs}") if x)
+
+
 class MetadataNodeMixin:
     """``metadata``-node owner for :class:`tcm_gui.sheet.ConfigSheet`.
 
@@ -468,40 +476,97 @@ class MetadataNodeMixin:
         setups = getattr(self, "_setups", None) or []
         return {str(num): arr for (num, _), arr in zip(setups, arrs)}
 
-    def autofill_burst(self, bdt: Any, bst: Any, *, time_ranges: list[Any] | None = None) -> bool:
-        """Seed/backfill the burst pair (indices 8, 9) of the first setup.
+    def update_burst_values(
+        self,
+        bdt: Any,
+        bst: Any,
+        *,
+        time_ranges: list[Any] | None = None,
+        force: bool = False,
+    ) -> bool:
+        """Update the burst pair (indices 8, 9) of every setup.
 
-        Creates an 11-array stub (time_ranges → 6, 7) when none exists, then
-        fills the burst fields into placeholders.  ``True`` when anything
-        changed — App marks the tab dirty so Run writes ``info_devices.yaml``.
+        ``force=True`` overwrites even when the cells are already filled (used
+        after a run with the robust mean of the collected per-chunk values);
+        otherwise only placeholder cells are filled (scan autofill).  Returns
+        ``True`` when anything changed — the caller marks the tab dirty.
         """
-        arr: list[Any] = []
-        fresh = False
         if getattr(self, "_setups", None) is None:
             arr = [None] * 11
             if time_ranges and len(time_ranges) >= 2:
                 arr[6], arr[7] = time_ranges[0], time_ranges[1]
             self._setups = [[0, arr]]
             self._next_setup_num = 1
-            fresh = True
-        else:
-            arr = self._setups[0][1]
-        if len(arr) < 11:
-            arr = list(arr) + [None] * (11 - len(arr))
-            self._setups[0][1] = arr
+        changed = False
+        _is_ph = lambda v: v in ("?", "-", "", None)
+        for i, (_num, arr) in enumerate(self._setups or []):
+            if len(arr) < 11:
+                arr = list(arr) + [None] * (11 - len(arr))
+                self._setups[i][1] = arr
+            cur_bdt = arr[8] if len(arr) > 8 else None
+            cur_bst = arr[9] if len(arr) > 9 else None
+            if force:
+                if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
+                    arr[8], arr[9] = bdt, bst
+                    changed = True
+            elif _is_ph(cur_bdt) or _is_ph(cur_bst):
+                if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
+                    arr[8], arr[9] = bdt, bst
+                    changed = True
+        if changed:
+            self._rebuild_metadata_rows()
+            self._metadata_unsaved = True
+            with suppress(Exception):
+                self._apply_metadata_dirty_label()
+                self._apply_validations()
+                self.sh.redraw()
+        return changed
+
+    def update_fs_comment(self, fs: Any, *, force: bool = False) -> bool:
+        """Append ``calculated fs={fs}`` to the comment (index 10) of every setup.
+
+        Idempotent: a comment that already contains ``calculated fs=<number>`` is
+        left untouched.  ``force`` overwrites nothing — the marker check governs.
+        """
+        if getattr(self, "_setups", None) is None:
+            return False
+        changed = False
+        for i, (_num, arr) in enumerate(self._setups or []):
+            if len(arr) < 11:
+                arr = list(arr) + [None] * (11 - len(arr))
+                self._setups[i][1] = arr
+            cur = arr[10]
+            cur_text = "" if cur in (None, "?", "-", "") else str(cur)
+            new_text = append_calculated_fs(cur_text, fs)
+            if new_text != cur_text:
+                arr[10] = new_text
+                changed = True
+        if changed:
+            self._rebuild_metadata_rows()
+            self._metadata_unsaved = True
+            with suppress(Exception):
+                self._apply_metadata_dirty_label()
+                self._apply_validations()
+                self.sh.redraw()
+        return changed
+
+    def autofill_burst(
+        self, bdt: Any, bst: Any, *, time_ranges: list[Any] | None = None, force: bool = False
+    ) -> bool:
+        """Seed/backfill the burst pair (indices 8, 9) of the first setup.
+
+        Creates an 11-array stub (time_ranges → 6, 7) when none exists, then
+        fills the burst fields into placeholders (unless ``force``).  ``True``
+        when anything changed — App marks the tab dirty so Run writes
+        ``info_devices.yaml``.
+        """
         # A scan that only reports a continuous deployment ("-"/placeholder)
         # carries no new burst information — filling a placeholder cell with
         # another placeholder must not mark the metadata dirty (see pages.py).
         _scan_has_real_burst = not (bdt in ("?", "-", "", None) and bst in ("?", "-", "", None))
-        cur_bdt = arr[8] if len(arr) > 8 else None
-        cur_bst = arr[9] if len(arr) > 9 else None
-        _is_ph = lambda v: v in ("?", "-", "", None)
-        if _scan_has_real_burst and (_is_ph(cur_bdt) or _is_ph(cur_bst)):
-            if fresh or str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
-                arr[8], arr[9] = bdt, bst
-                self._metadata_unsaved = True
-                return True
-        return False
+        if not force and not _scan_has_real_burst:
+            return False
+        return self.update_burst_values(bdt, bst, time_ranges=time_ranges, force=force)
 
     def _meta_snap(self) -> tuple:
         """Hashable snapshot of all setups' edited rows."""
@@ -604,3 +669,24 @@ class MetadataNodeMixin:
         self._take_snapshot()
         with suppress(Exception):
             self._apply_metadata_dirty_label()
+
+
+for _alias in (
+    "apply_burst_mean",
+    "set_burst_values",
+    "update_burst_mean",
+    "apply_burst_values",
+    "update_bursts",
+    "set_burst_mean",
+    "update_burst",
+):
+    setattr(MetadataNodeMixin, _alias, MetadataNodeMixin.update_burst_values)
+
+for _alias in (
+    "apply_fs_comment",
+    "set_fs_comment",
+    "update_fs",
+    "apply_calculated_fs",
+    "update_calculated_fs",
+):
+    setattr(MetadataNodeMixin, _alias, MetadataNodeMixin.update_fs_comment)

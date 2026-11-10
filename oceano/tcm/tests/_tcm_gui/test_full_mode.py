@@ -61,11 +61,12 @@ class TestFullDefaults:
 
 
 class TestSimplifiedOutDefaults:
-    """Simplified (Shift-less) mode injects ``out`` binning defaults at composition.
+    """Simplified (Shift-less) mode writes ``out`` binning overrides at Scan.
 
-    `Worker._out_overrides` feeds `SIMPLE_OUT_DEFAULTS` into Scan/Run — full
-    resolution only — unless the launch CLI already overrides a `dt_bins` key
-    or the GUI started in full mode.
+    `Worker._out_overrides` feeds `SIMPLE_OUT_DEFAULTS` into Scan's generated
+    run YAMLs — full resolution only — unless the launch CLI already overrides
+    a `dt_bins` key or the GUI started in full mode.  Run never applies them:
+    averaging parameters come from the YAML or the full-mode schema defaults.
     """
 
     @staticmethod
@@ -89,6 +90,52 @@ class TestSimplifiedOutDefaults:
     def test_skipped_when_cli_overrides(self, monkeypatch, argv):
         monkeypatch.setattr(sys, "argv", ["tcm_gui", *argv])
         assert self._overrides(False) == {}, f"CLI override must win: {argv}"
+
+    def test_run_never_injects_out_overrides(self, monkeypatch, tmp_path):
+        """Run leaves averaging parameters to the YAML or full-mode defaults."""
+        from tcm import cli as tcm_cli
+        from tcm import paths as tcm_paths
+
+        rt = Runtime()
+        rt.full_mode = False
+        worker = Worker(rt)
+        captured: dict = {}
+
+        def fake_call(fun, **kwargs):
+            captured.update(kwargs)
+            return [], [], None, []
+
+        monkeypatch.setattr(worker, "_setup", lambda *_a, **_k: None)
+        monkeypatch.setattr(worker, "_wrap", lambda fun: fun)
+        monkeypatch.setattr(tcm_cli, "call_in_raw_dir", fake_call)
+        monkeypatch.setattr(tcm_paths, "find_dir_raw_absolute", lambda _p: tmp_path)
+        worker._run("D:/data/_raw", ["i_01"])
+        assert "out" not in captured, f"Run must not inject out overrides: {captured}"
+        assert not rt.config_gen_out, "Run must leave no generation overrides behind"
+
+    def test_scan_keeps_base_defaults_and_sets_generation_overrides(self, monkeypatch, tmp_path):
+        """Scan stores overrides for written YAMLs, never in the base composition."""
+        from tcm import cli as tcm_cli
+        from tcm import csv_load as tcm_csv_load
+
+        rt = Runtime()
+        rt.full_mode = False
+        worker = Worker(rt)
+        captured: dict = {}
+
+        def fake_call(fun, **kwargs):
+            captured.update(kwargs)
+            return [], [], None, []
+
+        monkeypatch.setattr(worker, "_setup", lambda *_a, **_k: None)
+        monkeypatch.setattr(worker, "_wrap", lambda fun: fun)
+        monkeypatch.setattr(tcm_cli, "call_in_raw_dir", fake_call)
+        monkeypatch.setattr(tcm_csv_load, "search_csv_files", lambda *_a, **_k: {})
+        worker._scan(["tcm_gui"], str(tmp_path))
+        assert "out" not in captured, f"Scan base composition must keep full defaults: {captured}"
+        assert rt.config_gen_out == SIMPLE_OUT_DEFAULTS, (
+            f"Scan generation overrides lost: {rt.config_gen_out!r}"
+        )
 
 
 def _load_full_sheet(root, cfg):

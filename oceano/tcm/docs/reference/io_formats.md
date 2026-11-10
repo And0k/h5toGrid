@@ -150,25 +150,33 @@ A run YAML is processed only when **both** hold:
    `pcid_key` strips any `{prefix}@` part, lowercases, and applies the
    `format.parse_name` regex (case-insensitive) to yield the canonical
    `(pcid, comment)`: pcid must match always; the comment must match when
-   present on **either** side (so `-backup…` / renamed / comment-less stems
-   of one probe do not cross-match files of another comment).
+   present on **either** side (so `-backup…` / `-original…` / renamed /
+   comment-less stems of one probe do not cross-match files of another comment).
 2. the `input.path` file exists. Else the YAML considered *stale* and ignored with a WARNING.
+
+When `input.path` selects concrete files (including the GUI composite
+`parent/(@i_66[.]TXT|@i_70[.]TXT)` built from a multi-file Browse), filename
+matching is **counterpart-aware**: the stored name and its corrected/raw
+spelling compare equally via [`mod_name()`](../../src/tcm/format_loaded.py)
+(`I_070.TXT` ≡ `@i_70.TXT`). A pre-existing config backed by the raw source is
+therefore kept when the user selects the corrected file, instead of being
+silently dropped by the literal filename filter.
 
 Stale configs are **never deleted** — regeneration
 overwrites only same-name files; copies (whitespace in the YAML name) and
 identity-mismatched YAMLs stay on disk, never deleted.
 (pcid + comment via [`format.pcid_key`](../../../src/tcm/format.py)).
 Whitespace-named copies are excluded already at discovery
-([`get_existed_cfgs()`](../../src/tcm/config_yaml.py)) — a lone backup
-counts as *no config*, so the canonical config is regenerated and the
-backup is silently left untouched.
+([`get_existed_cfgs()`](../../src/tcm/config_yaml.py)) — a lone backup or
+`-original` copy counts as *no config*, so the canonical config is regenerated
+and the copy is silently left untouched.
 
 
 Everything else is **ignored with a WARNING and never deleted**:
 
 | Case | Example | Detection | Handling |
 |---|---|---|---|
-| whitespace in YAML stem | `@i_p05 - Copy.yaml` | any whitespace in the stem | excluded from discovery (`get_existed_cfgs`) — user backup: not counted, never processed, never deleted; a lone backup does not suppress regeneration |
+| whitespace in YAML stem | `@i_p05 - Copy.yaml` | any whitespace in the stem | excluded from discovery (`get_existed_cfgs`) — user backup/`- original` copy: not counted, never processed, never deleted; it does not suppress regeneration |
 | retired calibration config | `@i_p05-calib.yaml` | `format.is_calibration_stem()` (`pcid_key` comment normalized to `calib`) | excluded by default (`include_temporary=False`); processed only when the user selects that YAML explicitly |
 | stem identity ≠ `input.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?"); binary inputs compare against the pinned table name instead of the multi-probe file stem |
 | stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing, or no usable `input.path`) | not deleted; excluded from processing, orphan WARNING |
@@ -225,9 +233,10 @@ Writes go through one layer
 
 1. serialize first, then compare with the current file text;
 2. equal text → DEBUG no-op, no write and no backup;
-3. otherwise back up the pre-write text (latest `… - backup…` is reused only
-   when it already equals that text; distinct pre-write states get distinct
-   microsecond-stamped backups) and replace the file atomically via a
+3. otherwise back up the pre-write text (latest `… - backup…` / `… - original…`
+   is reused only when it already equals that text; distinct pre-write states
+   get distinct minute-stamped backups, `original` for a newly generated config
+   and `backup` for a pre-existing one) and replace the file atomically via a
    same-directory temp file.
 
 Generated configs are written with recursively **sorted keys**; existing files

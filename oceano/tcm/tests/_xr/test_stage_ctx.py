@@ -23,14 +23,16 @@ from tcm.stage_ctx import (
     _lf,
     advance,
     clear,
+    finish,
     set_probe,
     set_stage,
     set_stage_plan,
     set_sublevel,
     set_work,
     snapshot,
+    tick,
 )
-
+from tcm.states import DONE_MARK, HIER, THIN, Stage
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -41,6 +43,14 @@ def _clean_ctx():
     clear()
     yield
     clear()
+
+
+_STAGE_PLAN = [Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.WRITE]
+
+
+def _set_plan() -> None:
+    """Install the four logical stages so denominators are asserted."""
+    set_stage_plan(len(_STAGE_PLAN), _STAGE_PLAN)
 
 
 @pytest.fixture()
@@ -54,6 +64,7 @@ def stage_logger(caplog):
     handler = logging.StreamHandler()
     handler.setLevel(logging.DEBUG)
     logger.addHandler(handler)
+    _set_plan()
     # Also attach filter to tcm.stage_ctx (used by set_stage/set_sublevel details)
     _lf.addFilter(filt)
     with (
@@ -131,7 +142,7 @@ class TestBuildPrefix:
                     stage_num=1,
                     stage_name="load",
                 ),
-                "probe i90 stage 1 load",
+                f"Probe i90{HIER}Load",
                 id="single-probe-single-cfg",
             ),
             pytest.param(
@@ -144,7 +155,7 @@ class TestBuildPrefix:
                     stage_num=2,
                     stage_name="coefs",
                 ),
-                "probe i90 1/2 stage 2 coefs",
+                f"Probe i90{HIER}Coefs",
                 id="multi-probe-single-cfg",
             ),
             pytest.param(
@@ -157,7 +168,7 @@ class TestBuildPrefix:
                     stage_num=4,
                     stage_name="NC",
                 ),
-                "probe i67 2.3/2.5 stage 4 NC",
+                f"Probe i67{HIER}Write",
                 id="multi-probe-multi-cfg",
             ),
             pytest.param(
@@ -176,12 +187,13 @@ class TestBuildPrefix:
                     stage_num=0,
                     stage_name="combine",
                 ),
-                "probe i90 1/2 combine",
+                f"Probe i90{HIER}Write",
                 id="combine-stage-num-zero",
             ),
         ],
     )
     def test_prefix_format(self, kwargs, expected):
+        _set_plan()
         set_probe(
             kwargs.get("probe_id", ""),
             kwargs.get("probe_idx", 0),
@@ -194,11 +206,127 @@ class TestBuildPrefix:
         assert result == expected, f"Prefix format: expected {expected!r}, got {result!r}"
 
     def test_prefix_with_sublevel(self):
-        """Sublevel appends '/ name' to prefix."""
+        """Sublevel appends its indexed item to the hierarchy."""
+        _set_plan()
         set_probe("i90", 1, 1, 1, 1)
         set_stage(1, "load")
         set_sublevel("read")
-        assert _build_prefix() == "probe i90 stage 1 load / read"
+        assert _build_prefix() == f"Probe i90{HIER}Load{HIER}Read"
+
+    def test_finish_emits_terminal_done_mark(self, stage_logger, caplog):
+        """The run terminal is a fresh level-1 scope with the summary in its mark."""
+        summary = "2 probes: i90, i67 ok | 0 skipped () | 0 failed ()"
+        finish(summary)
+        assert f"[# {DONE_MARK}] {summary}" in caplog.text, (
+            "finish() must emit the terminal mark with the same summary"
+        )
+        assert _build_prefix() == "", "terminal context must not leak into later prefixes"
+
+    def test_finish_follows_combine_mark(self, stage_logger, caplog):
+        """Combine must be logged before the terminal boundary."""
+        set_probe("i90", 1, 1, 2, 1)
+        set_stage(0, Stage.WRITE, "Combining 2 probes")
+        set_sublevel("combine", "Merging probe groups")
+        finish("2 probes: i90 ok | 0 failed ()")
+        assert caplog.text.index("Combining 2 probes") < caplog.text.index(f"[# {DONE_MARK}]"), (
+            "terminal boundary must be the last run record"
+        )
+
+
+# ── Immediate publication ────────────────────────────────────────────────
+
+
+class TestImmediatePublication:
+    """Every boundary publishes to both sinks without waiting for a log record."""
+
+    @staticmethod
+    def _capture_runtime():
+        from types import SimpleNamespace
+
+        captured: list[tuple] = []
+        state = [0, 0, ""]
+
+        def _overall_set(cur, tot, desc):
+            state[:] = cur, tot, desc
+            captured.append(("overall", desc))
+
+        mock_rt = SimpleNamespace(
+            progress_overall=SimpleNamespace(set=_overall_set, snapshot=lambda: tuple(state)),
+            progress_stage=SimpleNamespace(
+                set=lambda cur, tot, desc: captured.append(("stage", cur, tot, desc))
+            ),
+            progress_chunk=SimpleNamespace(
+                set=lambda cur, tot, desc: captured.append(("chunk", cur, tot, desc))
+            ),
+            progress_bank=SimpleNamespace(inner=lambda *_: None, stage_start=lambda *_: None),
+        )
+        return mock_rt, captured
+
+    def test_set_sublevel_publishes_stage_and_overall_immediately(self):
+        from tcm_gui import progress_bridge as pb
+
+        mock_rt, captured = self._capture_runtime()
+        old_rt = pb.get_runtime()
+        pb.set_runtime(mock_rt)
+        try:
+            _set_plan()
+            set_probe("i90", 1, 1, 2, 1)
+            set_stage(1, "load")
+            captured.clear()
+            set_sublevel("read", chunk=2, chunk_total=10)
+            assert ("stage", 2, 10, "read") in captured, (
+                f"sublevel must publish the leaf bar immediately: {captured!r}"
+            )
+            overall = next(row[1] for row in captured if row[0] == "overall")
+            assert overall.endswith(f"1/3.{THIN}Read{HIER}Chunk 2/10"), (
+                f"overall must carry the indexed sublevel and chunk: {overall!r}"
+            )
+        finally:
+            pb.set_runtime(old_rt)
+
+    def test_tick_maps_nc_to_write_substage(self):
+        from tcm_gui import progress_bridge as pb
+
+        mock_rt, captured = self._capture_runtime()
+        old_rt = pb.get_runtime()
+        pb.set_runtime(mock_rt)
+        try:
+            set_probe("i90", 1, 1, 1, 1)
+            set_stage_plan(6, [Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.NC, Stage.TSV, Stage.NC])
+            captured.clear()
+            tick(Stage.NC, chunk=2, chunk_total=4)
+            overall = next(row[1] for row in captured if row[0] == "overall")
+            assert f"4/4.{THIN}Write{HIER}1/3.{THIN}NC{HIER}Chunk 2/4" in overall, (
+                f"NC must render under the single Write stage: {overall!r}"
+            )
+            assert ("stage", 2, 4, "NC") in captured, (
+                f"tick must publish the NC chunk to the bar: {captured!r}"
+            )
+            assert ("chunk", 2, 4, "NC") in captured, (
+                f"tick must publish the NC chunk to the stage-tree channel: {captured!r}"
+            )
+        finally:
+            pb.set_runtime(old_rt)
+
+    def test_nested_sublevel_keeps_owner_chunk_leaf(self):
+        """velocity/pressure keep reporting the Binning raw owner row."""
+        from tcm_gui import progress_bridge as pb
+
+        mock_rt, captured = self._capture_runtime()
+        old_rt = pb.get_runtime()
+        pb.set_runtime(mock_rt)
+        try:
+            _set_plan()
+            set_probe("i90", 1, 1, 1, 1)
+            set_stage(3, "proc")
+            set_sublevel("binning_raw", chunk=1, chunk_total=5)
+            captured.clear()
+            set_sublevel("velocity")
+            assert ("chunk", 1, 5, "binning_raw") in captured, (
+                f"nested sublevel must keep the chunk owner leaf: {captured!r}"
+            )
+        finally:
+            pb.set_runtime(old_rt)
 
 
 # ── Logging filter ───────────────────────────────────────────────────────
@@ -212,7 +340,7 @@ class TestStageContextFilter:
         set_probe("i90", 1, 1, 2, 1)
         set_stage(1, "load")
         stage_logger.info("Loading data")
-        assert "[## probe i90 1/2 stage 1 load] Loading data" in caplog.text, (
+        assert f"[## Probe i90{HIER}Load] Loading data" in caplog.text, (
             f"Boundary mark missing: {caplog.text!r}"
         )
 
@@ -221,8 +349,24 @@ class TestStageContextFilter:
         set_probe("i90", 1, 1, 1, 1)
         set_stage(1, "load")
         set_sublevel("read", "chunk %d/%d", 1, 3)
-        assert "[### probe i90 stage 1 load / read] chunk 1/3" in caplog.text, (
+        assert f"[### Probe i90{HIER}Load{HIER}Read] chunk 1/3" in caplog.text, (
             f"Sublevel mark missing: {caplog.text!r}"
+        )
+
+    def test_detail_less_sublevel_emits_boundary_once(self, stage_logger, caplog):
+        """A short sublevel without details still writes its own journal mark."""
+        set_probe("i90", 1, 1, 1, 1)
+        set_stage(3, "proc")
+        caplog.clear()
+
+        set_sublevel("filter_local")
+        set_sublevel("filter_local")  # same sublevel repeat — no second boundary
+
+        marks = [r for r in caplog.records if getattr(r, "stage_fresh", 0) == 3]
+        assert len(marks) == 1, f"one boundary per new sublevel: {[r.getMessage() for r in marks]!r}"
+        assert "Filter local" in marks[0].getMessage(), f"boundary message missing: {marks[0].getMessage()!r}"
+        assert marks[0].stage_prefix == f"Probe i90{HIER}Proc{HIER}Filter local", (
+            f"boundary prefix wrong: {marks[0].stage_prefix!r}"
         )
 
     def test_warning_within_scope_gets_plain_prefix(self, stage_logger, caplog):
@@ -233,9 +377,7 @@ class TestStageContextFilter:
         stage_logger.info("first record")
         # Now a warning within the same scope
         stage_logger.warning("Sparse region")
-        assert "[probe i90 1/2 stage 1 load] Sparse region" in caplog.text, (
-            f"WARNING prefix wrong: {caplog.text!r}"
-        )
+        assert f"[Probe i90{HIER}Load] Sparse region" in caplog.text, f"WARNING prefix wrong: {caplog.text!r}"
 
     def test_stage_prefix_attribute_always_set(self, stage_logger, caplog):
         """stage_prefix is set on every record regardless of level."""
@@ -247,7 +389,7 @@ class TestStageContextFilter:
             stage_logger.debug("debug msg")
         # Find record by original message (may have been prefixed)
         record = next(r for r in caplog.records if "debug msg" in r.getMessage())
-        assert getattr(record, "stage_prefix", None) == "probe i90 stage 2 coefs", (
+        assert getattr(record, "stage_prefix", None) == f"Probe i90{HIER}Coefs", (
             f"stage_prefix attribute missing or wrong: {getattr(record, 'stage_prefix', None)!r}"
         )
 
@@ -277,19 +419,18 @@ class TestStageContextFilter:
             h.setLevel(logging.DEBUG)
             logger.addHandler(h)
         set_probe("i90", 1, 1, 1, 1)
+        _set_plan()
         set_stage(1, "load")
         with caplog.at_level(logging.WARNING, logger="test_double_prefix"):
             logger.warning("Test msg")
-        assert caplog.text.count("[## probe i90 stage 1 load]") == 1, (
-            f"Double prefix detected: {caplog.text!r}"
-        )
+        assert caplog.text.count(f"[## Probe i90{HIER}Load]") == 1, f"Double prefix detected: {caplog.text!r}"
 
     def test_combine_stage_prefix(self, stage_logger, caplog):
         """COMBINE stage (num=0) shows name without 'stage 0' prefix."""
         set_probe("i90", 1, 1, 1, 1)
         set_stage(0, "combine")
         stage_logger.warning("Combining probes")
-        assert "[## probe i90 combine] Combining probes" in caplog.text, (
+        assert f"[## Probe i90{HIER}Write] Combining probes" in caplog.text, (
             f"COMBINE prefix wrong: {caplog.text!r}"
         )
 
@@ -297,7 +438,7 @@ class TestStageContextFilter:
         """set_stage() with details emits the boundary record on tcm.stage_ctx logger."""
         set_probe("i90", 1, 1, 1, 1)
         set_stage(1, "load", "Loading %s", "@i90.TXT")
-        assert "[## probe i90 stage 1 load] Loading @i90.TXT" in caplog.text, (
+        assert f"[## Probe i90{HIER}Load] Loading @i90.TXT" in caplog.text, (
             f"set_stage details not logged: {caplog.text!r}"
         )
 
@@ -612,9 +753,7 @@ class TestTickProgressBarCompletion:
             # Prove that skipping even ONE TSV tick drops below 100
             self._simulate_probe(stem_idx=1, n_cfgs=1, n_active=12, n_nc_ticks=5, n_tsv_ticks=3)
             final_cur_skip, _ = snaps[-1]
-            assert final_cur_skip < 100, (
-                f"Missing one TSV tick must drop below 100, got {final_cur_skip}"
-            )
+            assert final_cur_skip < 100, f"Missing one TSV tick must drop below 100, got {final_cur_skip}"
         finally:
             pb.set_runtime(old_rt), pb.set_cfg(old_cfg)
 

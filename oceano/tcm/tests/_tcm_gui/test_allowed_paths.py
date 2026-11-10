@@ -288,6 +288,34 @@ class TestLogText:
         assert log.get("1.0", "end-1c") == text  # untouched — no shrinking, no link
         assert not log.tag_ranges("loglink")
 
+    def test_double_slash_links_left_part_only(self, log, tmp_path):
+        root = str(tmp_path)
+        log.insert_linked(f"see {root}\\f.nc//comment ok", (), root)
+        assert log.get("1.0", "end-1c") == "see f.nc//comment ok", (
+            "path//tail must link only its part before //, shrunk like any file link"
+        )
+        (a, b) = log.tag_ranges("loglink")
+        assert log.get(a, b) == "f.nc", "linked chunk must be the compact display, not the tail"
+        assert log.link_url_at(f"{a}+1c") == _allowed_paths.to_uri(f"{root}\\f.nc")
+
+    def test_double_slash_dir_links_left_part_only(self, log, tmp_path):
+        (tmp_path / "sub").mkdir()
+        root = str(tmp_path)
+        log.insert_linked(f"in {root}\\sub//note end", (), root)
+        assert log.get("1.0", "end-1c") == f"in {root}\\sub//note end"
+        (a, b) = log.tag_ranges("loglink")
+        assert log.get(a, b) == f"{root}\\sub", "dir display stays full, tail stays plain"
+        assert log.link_url_at(f"{a}+1c") == _allowed_paths.to_uri(f"{root}\\sub")
+
+    def test_link_text_at_returns_display(self, log, tmp_path):
+        (tmp_path / "sub").mkdir()
+        root = str(tmp_path)
+        log.insert_linked(f"see {root}\\f.nc in {root}\\sub end", (), root)
+        (a1, _b1, _a2, b2) = log.tag_ranges("loglink")
+        assert log.link_text_at(f"{a1}+1c") == "f.nc", "file display is shrunk to the name"
+        assert log.link_text_at(f"{b2}-1c") == f"{root}\\sub", "dir display is the full path"
+        assert log.link_text_at("1.0") is None, "outside links — no text"
+
     def test_open_link_routes_to_open_md_link(self, log, monkeypatch):
         calls = []
         monkeypatch.setattr(log_bridge_mod, "open_md_link", calls.append)
@@ -447,24 +475,91 @@ class TestHoverLine:
         label.set_hover_line(r"C:\x\_y\_raw\f.nc")
         assert r"C:\x\_y\_raw\f.nc" in label.get("1.0", "end-1c")
 
-    def test_hover_row_is_plain_not_a_link(self, label):
-        """The revealed path in the status bar must not re-link into a hyperlink."""
+    def test_hover_row_is_a_link_to_itself(self, label):
+        """The revealed path row is itself a link: display text equals the target."""
         label.set_text("Ready", raw=True)
         label.set_hover_line(r"C:\x\_raw\f.nc")
         text = label.get("1.0", "end-1c")
         assert text.endswith(r"C:\x\_raw\f.nc")
-        # no link range anywhere — the revealed path is plain text, not a hyperlink
-        assert label.tag_ranges("link") == ()
-        # the row index carries only the plain normal tag, no link/data tags
+        # one link range — the row, with literal (unparsed) display text
+        (a, b) = label.tag_ranges("link")
+        assert label.get(a, b) == r"C:\x\_raw\f.nc"
         row_start = f"1.0 + {len('Ready') + 1}c"
-        assert label.tag_names(row_start) == ("normal",)
+        assert label.link_url_at(row_start) == _allowed_paths.to_uri(r"C:\x\_raw\f.nc")
+        assert set(label.tag_names(row_start)) == {"normal", "link"}
 
-    def test_raw_status_path_not_autolinked(self, label):
-        """A path shown as raw status (e.g. a log-hover reveal) must not be re-linked."""
-        label.set_text(r"C:\data\f.nc", raw=True)
-        assert label.tag_ranges("link") == ()
-        # displayed verbatim (full path, not shrunk to a file name)
-        assert label.get("1.0", "end-1c") == r"C:\data\f.nc"
+    def test_hover_row_explicit_url_kept(self, label):
+        """An explicit target rides the row instead of a derived file: URI."""
+        label.set_text("Ready")
+        label.set_hover_line("docs", url="https://example.com/d")
+        (a, b) = label.tag_ranges("link")
+        assert label.get(a, b) == "docs"
+        assert label.link_url_at(f"{a}+1c") == "https://example.com/d"
+
+    def test_show_link_hover_skips_full_display(self, label):
+        """No row when the hovered link already displays the target; shrunk links get one."""
+        from tcm_gui.app.status import AppStatusMixin
+
+        full = r"C:\data\f.nc"
+        url = _allowed_paths.to_uri(full)
+        app = SimpleNamespace(_status_lbl=label)
+        # Status text revealed by a log hover: a literal link whose text == target
+        label.set_text(full, raw=True, link=url)
+        assert AppStatusMixin._show_link_hover(app, url) is False
+        assert label.get("1.0", "end-1c") == full, "no duplicate row for the already-full link"
+        # Auto-linked status text shrinks the file name — the row reveals the path
+        label.set_text(f"Configuration: {full}")
+        assert label.link_text_for_url(url) == "f.nc"
+        assert AppStatusMixin._show_link_hover(app, url) is True
+        assert label.get("1.0", "end-1c") == f"Configuration: f.nc\n{full}"
+        AppStatusMixin._show_link_hover(app, "")
+        assert label.get("1.0", "end-1c") == "Configuration: f.nc"
+
+    def test_raw_status_path_autolinked(self, label):
+        """Raw status skips Markdown parsing but still auto-links bare paths (rail hover, etc.)."""
+        label.set_text(r"Configuration C:\data\f.nc", raw=True)
+        assert label.get("1.0", "end-1c") == "Configuration f.nc", (
+            "raw text keeps literal chars; path shrinks"
+        )
+        (a, b) = label.tag_ranges("link")
+        assert label.get(a, b) == "f.nc"
+        assert label.link_url_at(f"{a}+1c") == _allowed_paths.to_uri(r"C:\data\f.nc")
+
+    def test_natural_width_includes_hover_line(self, label):
+        """The link-hover row widens the label — its full path must never be clipped."""
+        label.set_text("Ready", raw=True)
+        full = r"C:\a\very\long\path\file_name.nc"
+        label.set_hover_line(full)
+        pad = int(label.cget("padx")) * 2
+        expected = label._fonts["plain"].measure(full) + pad
+        actual = label._natural_width(label._current, pad)
+        assert actual == expected, f"hover row width must be measured: {actual=} {expected=}"
+
+    def test_natural_width_uses_shrunk_display(self, label, tmp_path):
+        """Width is measured from the rendered (shrunk) span, not the full raw path."""
+        full = str(tmp_path / "f.nc")
+        label.set_text(f"Configuration {full}", raw=True)
+        pad = int(label.cget("padx")) * 2
+        expected = label._fonts["plain"].measure("Configuration f.nc") + pad
+        actual = label._natural_width(label._current, pad)
+        assert actual == expected, (
+            f"status width must fit the displayed text, not the full path: {actual=} {expected=}"
+        )
+
+    def test_raw_status_markdown_chars_kept(self, label):
+        """Raw text is never Markdown-parsed (underscores in a path stay literal)."""
+        label.set_text(r"_raw_dir\text", raw=True)
+        assert label.get("1.0", "end-1c") == r"_raw_dir\text"
+
+    def test_set_text_link_literal_display(self, label):
+        """set_text(link=...) renders the literal text as one link span — no parse, no split."""
+        target = _allowed_paths.to_uri(r"C:\x\_raw\f.nc")
+        label.set_text(r"C:\x\_raw\f.nc", raw=True, link=target)
+        # display stays literal (``\\_`` unmangled, full path unshrunk) yet clickable
+        assert label.get("1.0", "end-1c") == r"C:\x\_raw\f.nc"
+        (a, b) = label.tag_ranges("link")
+        assert label.get(a, b) == r"C:\x\_raw\f.nc"
+        assert label.link_url_at(f"{a}+1c") == target
 
     def test_rerender_keeps_current(self, label):
         """rerender must keep _current — _fit_width reads it (else width collapses to 1)."""
@@ -526,3 +621,60 @@ class TestLinkHover:
         leave(SimpleNamespace(x=1, y=1))  # re-hovering sets last
         leave(SimpleNamespace(x=-1, y=-1))  # then leaving clears
         assert shown == [uri, uri, ""]
+
+
+# ── _on_log_motion reveal routing (status text replaced with a literal link) ──
+
+
+class TestOnLogMotionReveal:
+    @pytest.fixture
+    def label(self, _session_tk_root):
+        if _session_tk_root is None:
+            pytest.skip("Tk unavailable")
+        w = MarkdownLabel(_session_tk_root)
+        yield w
+        w.destroy()
+
+    @staticmethod
+    def _ns(label, url):
+        class _FakeLog:
+            """Hashable link_at stub (SimpleNamespace is unhashable — widget_meta.get needs a key)."""
+
+            def link_at(self, x, y):
+                return url
+
+        ns = SimpleNamespace(_status_lbl=label, status_calls=[])
+        ns._log = _FakeLog()
+        ns._log_link_hover = ""
+        ns._log_status_job = None
+        ns._log_status_fade_ms = 600
+        ns._dwell_widget = object()  # != _log — take the arm-dwell path
+        ns._status_lbl_f1_anchor = None
+        ns.root = SimpleNamespace(after=lambda ms, fn: "job", after_cancel=lambda j: None)
+        ns._on_log_status_fade = lambda: None
+        ns._cancel_dwell = lambda: None
+        ns._arm_dwell = lambda *a: None
+        ns._set_status = lambda text, *a, **k: ns.status_calls.append((text, a, k))
+        return ns
+
+    def test_dir_link_replaces_status_with_link(self, label, tmp_path):
+        """Full-display (dir) hover still reveals the target — replacing a stale log hint."""
+        from tcm_gui.app.engine import AppEngineMixin
+
+        (tmp_path / "sub").mkdir()
+        sub = str(tmp_path / "sub")
+        url = _allowed_paths.to_uri(sub)
+        ns = self._ns(label, url)
+        AppEngineMixin._on_log_motion(ns, SimpleNamespace(x=1, y=1))
+        assert ns.status_calls == [(sub, (), {"raw": True, "link_url": url})]
+
+    def test_file_link_replaces_status_with_link(self, label, tmp_path):
+        """Shrunk file hover reveals the full path in the status text — as a link."""
+        from tcm_gui.app.engine import AppEngineMixin
+
+        root = str(tmp_path)
+        url = _allowed_paths.to_uri(f"{root}\\f.nc")
+        ns = self._ns(label, url)
+        AppEngineMixin._on_log_motion(ns, SimpleNamespace(x=1, y=1))
+        assert ns.status_calls == [(f"{root}\\f.nc", (), {"raw": True, "link_url": url})]
+        assert label.get("1.0", "end-1c") == "", "no duplicate hover row — the status text is the reveal"

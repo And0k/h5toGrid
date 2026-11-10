@@ -6,6 +6,7 @@ to meta_finder.file_finder (no unfiltered rglob, no file reads).
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
@@ -63,8 +64,8 @@ class TestCollectAnchors:
 
 
 class TestMetaFinderGuard:
-    def test_file_trigger_returns_none_without_device_scan(self, tmp_path, monkeypatch):
-        """A file trigger must not reach meta_finder.find_device_dirs."""
+    def test_file_trigger_returns_none_without_device_scan(self, tmp_path, monkeypatch, caplog):
+        """A file trigger must not reach meta_finder.find_device_dirs and must stay silent."""
         from meta_finder import file_finder
 
         def _boom(_path):
@@ -73,9 +74,11 @@ class TestMetaFinderGuard:
         monkeypatch.setattr(file_finder, "find_device_dirs", _boom)
         src = tmp_path / "@i_66.TXT"
         src.write_text("dummy\n", encoding="utf-8")
-        assert anchors._anchors_via_meta_finder(src) is None, (
-            "non-directory triggers have no device anchors and must not warn in meta_finder"
-        )
+        with caplog.at_level(logging.DEBUG, logger="tcm.anchors"):
+            assert anchors._anchors_via_meta_finder(src) is None, (
+                "non-directory triggers have no device anchors and must not warn in meta_finder"
+            )
+        assert not caplog.records, "non-directory trigger is an expected branch — log nothing"
 
 
 class TestMergeExistedCfgs:
