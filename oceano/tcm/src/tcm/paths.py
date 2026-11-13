@@ -17,18 +17,14 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import timedelta
 from functools import cached_property
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any, Final
-
-from omegaconf import DictConfig, OmegaConf
 
 from data_layout import constants as dlc
 from data_layout import dates as dld
-from utils import log_init
+from omegaconf import DictConfig, OmegaConf
 
 from tcm import _constants, schema
-
-lf = log_init.LoggingStyleAdapter(__name__)
 
 
 class PathLayout:
@@ -282,9 +278,13 @@ def find_dir_raw_absolute(path_in: Path) -> Path:
 
     Resolution order:
       1. ``find_dir_raw`` → ``_raw/`` ancestor found → return it.
-      2. Not found → warn, delegate to :func:`_fallback_anchor`.
+      2. Not found → delegate to :func:`_fallback_anchor`.
 
     Always returns a valid directory — never ``None``.
+
+    Pure resolver: the user-facing "not standard" notice belongs to the
+    pipeline entry (:func:`tcm.cli.call_in_raw_dir`), so a scan/run logs it
+    once instead of every anchor lookup here.
 
     .. note::
        This is the **CLI bootstrap** anchor (``os.chdir``, ``cfg_proc/`` search).
@@ -295,11 +295,6 @@ def find_dir_raw_absolute(path_in: Path) -> Path:
     """
     if (dir_raw := find_dir_raw(path_in)) is not None:
         return dir_raw
-    lf.warning(
-        "Not standard input path {}: raw data should be in {} subdirectory. Using deepest dir as anchor…",
-        path_in,
-        _constants.RAW_DIR_NAME,
-    )
     return _fallback_anchor(path_in)
 
 

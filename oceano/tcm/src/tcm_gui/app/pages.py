@@ -8,10 +8,12 @@ from __future__ import annotations
 import copy
 import logging
 import re
+import threading
 import tkinter as tk
 from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path, PurePath
+from queue import Empty
 from tkinter import ttk
 from typing import Any
 
@@ -37,6 +39,15 @@ from ..sheet import ConfigSheet
 from . import reload
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def higher_fs(calculated: float | None, processed: float | None) -> float | None:
+    """Return *calculated* when it should replace ``input.fs``; never lower the grid.
+
+    The GUI only raises the run config to the standardized determined frequency.
+    ``None`` means nothing is written (equal/lower calculated or no calculated value).
+    """
+    return calculated if calculated is not None and (processed is None or calculated > processed) else None
 
 
 def _explicit_out_path_disables(yaml_path: Path | None) -> set[str]:
@@ -88,12 +99,40 @@ def _fill_generated_out_paths(cfg: dict, explicitly_disabled: set[str] = frozens
                 out[key] = dv
 
 
+def _deliver_lazy_fill(
+    app: object,
+    stem: str,
+    time_ranges: list[str] | None,
+    bdt: str | None,
+    bst: str | None,
+) -> None:
+    """Hand a lazy-fill result to the main thread without touching Tk here.
+
+    Tests run their synchronous Thread fake on the main thread and apply
+    inline; real workers enqueue for ``AppPagesMixin._poll_lazy_fill`` —
+    calling ``root.after`` from several worker threads is what made fast tab
+    switching race.
+    """
+    if threading.current_thread() is threading.main_thread():
+        app._apply_lazy_fill(stem, time_ranges, bdt, bst)
+    elif (queue := getattr(app, "_lazy_fill_queue", None)) is not None:
+        queue.put((stem, time_ranges, bdt, bst))
+    else:
+        _lf.debug("Lazy fill result dropped for {} — no main-thread queue", stem)
+
+
 class AppPagesMixin:
     """Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run result handlers, lazy per-row fill."""
 
     _nb_hovering: bool = False  # set by _on_rail_hover, read by _any_hovering
 
-    def _select_tab(self, stem: str, lazy: bool = True, point: bool = True) -> None:
+    def _select_tab(
+        self,
+        stem: str,
+        lazy: bool = True,
+        point: bool = True,
+        arm_hide: bool = True,
+    ) -> None:
         """Switch to *stem* page (rail click or programmatic).
 
         No events, no guards — the rail is the sole selection owner;
@@ -103,36 +142,61 @@ class AppPagesMixin:
         *point* remaps the stage tree to this tab and replays its journal
         snapshot; Run follow passes ``point=False`` to install a fresh plan
         itself.  *lazy=False* skips the per-row YAML fill (background follow
-        must never write files during a Run).
+        must never write files during a Run).  *arm_hide=False* leaves the
+        auto-hide timer alone — Ctrl+Tab must not hide a tree the pointer is
+        keeping visible over Run/Pause or the progress rail.
         """
         if (frame := self._tab_of.get(stem)) is None:
             return
+        # A click owns the target; a stale progress-column hover must not win.
+        self._stage_tree_hover_stem = None
+        # Capture the leaving tab's view state before the raise: expanded nodes
+        # and scroll offset are copied onto the entering sheet (same layout).
+        view_state = None
+        if (old_stem := self._current) is not None and old_stem != stem:
+            if (old_cs := self._pages.get(old_stem)) is not None and hasattr(old_cs, "capture_view_state"):
+                try:
+                    view_state = old_cs.capture_view_state()
+                except Exception:
+                    _lf.debug("View-state capture failed for {}", old_stem, exc_info=True)
         frame.tkraise()
         self._current = stem
         self._rail.set_selected(stem)
         pcid = self._pcid_of(stem)
-        if point and not getattr(self, "_run_active", False):
-            plan, subs = self._stage_plan_for(stem)
-            totals = self._stage_totals_for(stem)
-            proc_fn = getattr(self, "_proc_plan_for", None)
-            proc_subs, dt_min_proc = proc_fn(stem) if callable(proc_fn) else (None, None)
-            st = getattr(self, "_stage_tree", None)
-            keep = (
-                st is not None
-                and str(st.pcid) == str(pcid)
-                and st.plan_matches(
-                    plan,
-                    subs,
-                    totals,
-                    proc_subs=proc_subs,
-                    dt_min_proc=dt_min_proc,
+        tree_shown = getattr(self, "_stage_tree_shown", False)
+        if (
+            point
+            and tree_shown
+            and not getattr(self, "_run_active", False)
+            and not getattr(self, "_scan_active", False)
+        ):
+            # The three plan getters each resolve the same config; memoise one
+            # resolve for this tab remap (the biggest per-switch CPU cost).
+            self._plan_memo = {}
+            try:
+                plan, subs = self._stage_plan_for(stem)
+                totals = self._stage_totals_for(stem)
+                proc_fn = getattr(self, "_proc_plan_for", None)
+                proc_subs, dt_min_proc = proc_fn(stem) if callable(proc_fn) else (None, None)
+                st = getattr(self, "_stage_tree", None)
+                keep = (
+                    st is not None
+                    and str(st.pcid) == str(pcid)
+                    and st.plan_matches(
+                        plan,
+                        subs,
+                        totals,
+                        proc_subs=proc_subs,
+                        dt_min_proc=dt_min_proc,
+                    )
+                    and getattr(self, "_stage_tree_source", None) in ("live", "restore")
                 )
-                and getattr(self, "_stage_tree_source", None) in ("live", "restore")
-            )
-            if not keep:
-                self._point_stage_tree(
-                    stem, pcid, plan=plan, write_subs=subs, sub_totals=totals, restore=True
-                )
+                if not keep:
+                    self._point_stage_tree(
+                        stem, pcid, plan=plan, write_subs=subs, sub_totals=totals, restore=True
+                    )
+            finally:
+                self._plan_memo = None
         # During Run the tree follows rec.cfg (`_follow_run_record`) and must
         # not replay journal colors into a config awaiting reprocessing.
         # Deferred: fill time_ranges/burst for this row only (scan created stubs without reading files)
@@ -141,9 +205,77 @@ class AppPagesMixin:
                 self._lazy_fill_for_stem(stem)
             except Exception:
                 pass
+        # Apply the leaving tab's view state after any lazy reload — a reload
+        # rebuilds rows and would otherwise reset open flags / scroll.
+        if view_state is not None:
+            if (new_cs := self._pages.get(stem)) is not None and hasattr(new_cs, "apply_view_state"):
+                try:
+                    new_cs.apply_view_state(view_state)
+                except Exception:
+                    _lf.debug("View-state apply failed for {}", stem, exc_info=True)
+        # A rail click while the tree is visible restarts its auto-hide timer;
+        # Run follow (point=False) and keyboard cycling (arm_hide=False) must
+        # not change whether the tree is currently shown.
+        if point and tree_shown and arm_hide:
+            if arm := getattr(self, "_arm_stage_tree_hide", None):
+                arm()
+            elif (root := getattr(self, "root", None)) is not None and (
+                cb := getattr(self, "_hide_stage_tree_delayed", None)
+            ):
+                delay = getattr(self, "_log_status_fade_ms", 600)
+                self._stage_tree_hide_job = root.after(delay, cb)
+
+    def _switch_config_tab(self, reverse: bool = False, steps: int = 1) -> str:
+        """Cycle the visible config tab; wraps around at either end.
+
+        *steps* moves several tabs at once (a coalesced Ctrl+Tab burst).
+        Forward from no current tab selects the first one, reverse selects the
+        last.  Returns ``"break"`` so Ctrl+Tab does not also move focus.
+        """
+        names = list(self._tab_of)
+        if len(names) < 2:
+            return "break"
+        step = -abs(steps) if reverse or steps < 0 else abs(steps)
+        current = self._current
+        target = (
+            (names.index(current) + step) % len(names)
+            if current in names
+            else (0 if step > 0 else len(names) - 1)
+        )
+        self._select_tab(names[target], arm_hide=False)
+        return "break"
+
+    def _switch_tab(self, delta: int = 1) -> str:
+        """Directional alias — positive *delta* forward, negative backward."""
+        return self._switch_config_tab(steps=delta)
+
+    def _on_ctrl_tab(self, event=None) -> str:
+        """Ctrl+Tab handler; coalesces a fast burst into one tab switch.
+
+        The sheet binds this at widget level (tksheet's ``<Tab>`` binding would
+        otherwise consume Ctrl+Tab and move the cell selection), while the root
+        binding covers every other focused widget.  ``after_idle`` collects all
+        presses queued in the same event-loop turn, so a held/repeated shortcut
+        performs at most one expensive ``_select_tab``.
+        """
+        reverse = getattr(event, "keysym", "") == "ISO_Left_Tab" or bool(getattr(event, "state", 0) & 0x0001)
+        step = -1 if reverse else 1
+        if (root := getattr(self, "root", None)) is None:
+            return self._switch_config_tab(steps=step)  # minimal test host
+        self._pending_tab_switch = getattr(self, "_pending_tab_switch", 0) + step
+        if getattr(self, "_tab_switch_job", None) is None:
+            self._tab_switch_job = root.after_idle(self._flush_tab_switch)
+        return "break"
+
+    def _flush_tab_switch(self) -> None:
+        """Apply the coalesced Ctrl+Tab burst once the event queue settles."""
+        self._tab_switch_job = None
+        steps, self._pending_tab_switch = getattr(self, "_pending_tab_switch", 0), 0
+        if steps and getattr(self, "_tab_of", None):
+            self._switch_config_tab(steps=steps)
 
     def _on_rail_context(self, stem: str, x_root: int, y_root: int) -> None:
-        """Right-click menu on rail tab: Remove (drop now) / Disable↔Enable (mute)."""
+        """Right-click menu on rail tab: Remove / Disable↔Enable / switch mode."""
         if stem not in self._tab_of or self.wk.busy:
             return
         menu = tk.Menu(self.root, tearoff=0)
@@ -157,6 +289,14 @@ class AppPagesMixin:
             ),
             command=lambda: self._set_tab_muted(stem, not muted),
         )
+        # Mode toggle: simplified ↔ full editing mode (rebuilds sheets in place).
+        if getattr(self, "_full_mode", False):
+            mode_label = str(_S.get("rail_ctx.simple_mode", "Simple mode"))
+            mode_cmd = lambda: self._switch_to_simple_mode()  # noqa: E731
+        else:
+            mode_label = str(_S.get("rail_ctx.full_mode", "Full mode"))
+            mode_cmd = lambda: self._switch_to_full_mode()  # noqa: E731
+        menu.add_command(label=mode_label, command=mode_cmd)
         try:
             menu.tk_popup(x_root, y_root)
         finally:
@@ -230,12 +370,26 @@ class AppPagesMixin:
         cs._lazy_pending = True  # type: ignore[attr-defined]
 
         def _work() -> None:
-            time_ranges, bdt, bst = self._read_edges_and_burst(stem, cfg)
-            self.root.after(0, lambda: self._apply_lazy_fill(stem, time_ranges, bdt, bst))
-
-        import threading
+            _deliver_lazy_fill(self, stem, *self._read_edges_and_burst(stem, cfg))
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _poll_lazy_fill(self) -> None:
+        """Apply one completed background lazy-fill result per poll tick.
+
+        One sheet reload per 300 ms tick keeps a burst of finished workers from
+        stalling the event loop when several tabs were visited quickly.
+        """
+        if (queue := getattr(self, "_lazy_fill_queue", None)) is None:
+            return
+        try:
+            stem, time_ranges, bdt, bst = queue.get_nowait()
+        except Empty:
+            return
+        try:
+            self._apply_lazy_fill(stem, time_ranges, bdt, bst)
+        except Exception:
+            _lf.exception("Lazy fill apply failed for {}", stem)
 
     def _read_edges_and_burst(self, stem: str, cfg: dict) -> tuple[list[str] | None, str | None, str | None]:
         """Read file edges + burst for a single config (pure, thread-safe).
@@ -337,6 +491,7 @@ class AppPagesMixin:
                             pass
                 # Refresh sheet display
                 try:
+                    view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
                     cs.load(
                         cs._cfg,
                         full=self._full_mode,
@@ -346,6 +501,8 @@ class AppPagesMixin:
                         sync_status=getattr(cs, "_sync_status", None),
                         metadata_path=getattr(cs, "_metadata_path", None),
                     )
+                    if view_state is not None:
+                        cs.apply_view_state(view_state)
                     cs.sh.redraw()
                 except Exception:
                     pass
@@ -424,6 +581,8 @@ class AppPagesMixin:
         self._set_status("", raw=True)
         self._show_stage_progress()
         self._prog_stage_text.config(text=_S["status.loading"])
+        # The overall caption switches with the stage row above, not on the next poll.
+        self._show_scan_caption()
         self._scan()
 
     def _scan(self) -> None:
@@ -492,6 +651,9 @@ class AppPagesMixin:
         self._rail.add_tab(stem)
 
         cs = ConfigSheet(frame, status_hint=_S["browse_btn.status_files"])
+        # Widget-level Ctrl+Tab wins over tksheet's plain <Tab> cell navigation.
+        for widget in (cs.sh.MT, cs.sh.RI, cs.sh.CH, cs.sh.TL):
+            self._bind_ctrl_tab(widget)
         cs.sh.pack(fill="both", expand=True, padx=2, pady=2)
         cs._mgr = BrowseButtonManager(
             cs.sh,
@@ -626,7 +788,10 @@ class AppPagesMixin:
         # get_coefs returns numpy arrays; cfg models the run YAML (plain lists)
         cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
         cs._cfg["input"]["coefs"].update(to_omegaconf.to_omegaconf_compatible_types(coefs))
+        view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
         cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config, return_enum=schema.Return)
+        if view_state is not None:
+            cs.apply_view_state(view_state)
 
     def _on_scan_list(self, payload) -> None:
         """Parent with multiple _raw anchors — list-fill only, no meta_finder/processing.
@@ -753,6 +918,13 @@ class AppPagesMixin:
 
     def _apply_scan_result(self, result) -> None:
         if not result or len(result) < 4:
+            return
+        collected = result[3] if len(result) >= 4 else []
+        if not collected:
+            # Empty scan result: do not touch tabs/pages — delegate to the
+            # standard error recovery path (see _on_scan_error).
+            _lf.error("Scan collected no configs for {}", self._path_field.get())
+            self._on_scan_error(RuntimeError(f"No configs collected for {self._path_field.get()}"))
             return
         # Burst GET is metadata, not input — scan returns it for display only (write on Run)
         sync_result: dict | None = None
@@ -961,20 +1133,29 @@ class AppPagesMixin:
                                 self._rail.set_dirty(stem, bool(cs.is_dirty), True)
                         except Exception:
                             pass
-            # Append the determined sampling frequency to the metadata comment (once).
+            # Offer the determined sampling frequency in input.fs + the metadata comment.
             try:
                 from tcm import processing as _proc_mod
 
                 fs_by_pcid = getattr(_proc_mod, "_LAST_FREQ_BY_PCID", {}) or {}
+                fs_used_by_pcid = getattr(_proc_mod, "_LAST_USED_FREQ_BY_PCID", {}) or {}
                 fs_mean = getattr(_proc_mod, "_LAST_FREQ_MEAN", None)
+                fs_used_mean = getattr(_proc_mod, "_LAST_USED_FREQ_MEAN", None)
             except Exception:
-                fs_by_pcid, fs_mean = {}, None
+                fs_by_pcid, fs_used_by_pcid, fs_mean, fs_used_mean = {}, {}, None, None
             for stem, cs in list(self._pages.items()):
-                fs_val = fs_by_pcid.get(stem, fs_mean)
-                if fs_val is None:
+                fs_calc = fs_by_pcid.get(stem, fs_mean)
+                if fs_calc is None:
                     continue
+                fs_used = fs_used_by_pcid.get(stem, fs_used_mean)
+                fs_offer = higher_fs(fs_calc, fs_used)
                 try:
-                    if hasattr(cs, "update_fs_comment") and cs.update_fs_comment(fs_val, force=True):
+                    changed = False
+                    if fs_offer is not None and hasattr(cs, "update_input_value"):
+                        changed = cs.update_input_value("fs", fs_offer) or changed
+                    if hasattr(cs, "update_fs_comment"):
+                        changed = cs.update_fs_comment(fs_calc, fs_used) or changed
+                    if changed:
                         self._rail.set_dirty(stem, bool(cs.is_dirty), True)
                 except Exception:
                     pass

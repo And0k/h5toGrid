@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import tcm_gui.sheet as sheet_mod
+from tcm import _constants
 from tcm_gui import theme
 from tcm_gui.sheet import ConfigSheet
 
@@ -105,6 +106,7 @@ class TestApplyCombineTint:
             f"context-None paths must not warn, got {logged!r}"
         )
 
+    @pytest.mark.skipif(not _constants.H5_AVAILABLE, reason="h5-only needed-path warning semantics")
     def test_needed_but_unset_warns(self, tint_log):
         """Positive bins with empty paths warn on the path rows (needed but unset)."""
         cs = _sheet({"db": ("",), "avg": ("",), "bins": ("0", "600")})
@@ -118,6 +120,7 @@ class TestApplyCombineTint:
             f"needed-but-unset paths must reach the log, got {logged!r}"
         )
 
+    @pytest.mark.skipif(not _constants.H5_AVAILABLE, reason="h5-only needed-path warning semantics")
     def test_enabled_rows_repainted_defaults(self):
         """Enabled values never warn; at-default cells keep (or regain) gray."""
         cs = _sheet({"db": ("D:/x.proc.nc",), "avg": ("D:/x.proc_Avg.nc",), "bins": ("0", "600")})
@@ -135,6 +138,19 @@ class TestApplyCombineTint:
         assert calls[(5, 0)] == theme.CELL_DEFAULT_VAL_FG, (
             f"enabled at-default dt_bins cell returns to gray, got {calls!r}"
         )
+
+    def test_noh5_empty_ok_filled_unused_warns(self, monkeypatch, tint_log):
+        """noh5: empty hdf5 paths are fine; a filled leftover path warns as unused."""
+        monkeypatch.setattr(_constants, "H5_AVAILABLE", False)
+        cs = _sheet({"db": ("D:/x.proc.nc",), "avg": ("",), "bins": ("0", "600")})
+        cs._apply_combine_tint()
+
+        calls = _fg_calls(cs)
+        assert calls[(3, 0)] == theme.TAG_COLORS["warning"], f"filled hdf5 path must warn, got {calls!r}"
+        assert calls[(4, 0)] == cs._fg_default, f"empty hdf5 path must stay normal, got {calls!r}"
+        logged = [t for t in tint_log if "Combine disabled" in t]
+        assert any("out.db_path unused in this build" in t for t in logged), logged
+        assert not any("out.avg_db_path" in t for t in logged), logged
 
     def test_rows_absent_noop(self):
         """Sheet without the ``out`` section (simplified mode) does nothing."""

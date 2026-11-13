@@ -157,6 +157,7 @@ class TestIntegrationDiscovery:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
 class TestPipelineIntegration:
     """Full pipeline: load_raw → prepare_coefs → _process_and_persist → proc.nc."""
 
@@ -312,6 +313,7 @@ class TestPipelineIntegration:
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
 class TestCoefPersistence:
     """run_processing + zeroing → coefs persisted to NC or YAML."""
 

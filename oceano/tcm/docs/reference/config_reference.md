@@ -55,7 +55,7 @@ All fields are defined in [`tcm/schema.py`](../../src/tcm/schema.py) via the `Co
 | `corr_time_outlier_threshold_s` = `0.6` | Spike detection sensitivity (seconds). Lower = stricter. Samples deviating more than this from neighbors are flagged. |
 | `dt_interp_between` = `1.5` | Minimum gap (seconds) to distinguish a real data hole from jitter within a burst. |
 | `dt_hole_warning` = `600` | Alert threshold for data gaps (seconds). Gaps larger than this trigger a warning. `None` disables. |
-| `fs` = `null` | Locked sampling frequency (Hz). When set, overrides the estimate. Written automatically after a run when unset. |
+| `fs` = `null` | Locked sampling frequency (Hz). When set, overrides the estimate. The GUI offers the determined value in the tksheet for the user to apply; outside the GUI only a warning is logged. |
 | `fs_rounding` = `2` | Allowed sampling-frequency precision: the estimate is ceiled **up** to it (higher grid rate ⇒ fewer unplaceable samples). `>1` = decimal places, `0<v≤1` = Hz step, `0`/`None` = exact. Fractional grids are kept. |
 | `tables_log` = `['{}/logFiles']` | NC log group name template (`{}` → table name). |
 
@@ -69,8 +69,13 @@ This fields can be passed through CLI directly or through YAML configs, that liv
 - pcid — canonical identificator, e.g. `i3.txt` → `i03`;
 - `-comment` — the source-name part after the pcid (case and `-`/`_` separators normalized:
   `INKL_P05_маг.TXT` → `-маг`) — multiple files of one probe get distinct, collision-free names.
+- `@` is **mandatory**: a YAML whose stem lacks it (`i03.yaml`, `000101_0000-i03.yaml`) is ignored,
+  even when the pcid would match.
+- to **ignore** a YAML reliably, use an explicit-only marker (`-calib`, `-backup…`, `-original…`)
+  or wrap the whole stem in parentheses (`(@i03).yaml`); ignored files are not processed and
+  never deleted.  Whitespace is not a discovery criterion.
 To be applied YAML name should match raw data file name (stem). Full rules:
-[Config-file matching](io_formats.md#config-file-matching-to-the-normalized-raw-data-file-name).
+[Which YAML names are discovered and used](io_formats.md#config-file-matching).
 
 
 Every run configuration YAML starts with `# @package _global_` so Hydra merges it into the top-level Config.

@@ -52,7 +52,16 @@ from .tint import _DATE_PH_COL, _values_equal
 
 def _path_exists(path_str: str) -> bool:
     """True iff *path_str* (after ``~`` expansion) exists or matches files via glob."""
-    return Path(path_str).expanduser().exists() or bool(_glob_mod.glob(path_str))
+    p = Path(path_str).expanduser()
+    try:
+        from tcm.config_yaml import input_path_exists
+        from tcm.search import is_archive_composite
+    except ImportError:
+        pass
+    else:
+        if is_archive_composite(p):
+            return input_path_exists(path_str)
+    return p.exists() or bool(_glob_mod.glob(path_str))
 
 
 def _input_path_matches_config(path_str: str, page_stem: str) -> bool:
@@ -146,12 +155,39 @@ class SheetStylesMixin:
     # Coef meta types — always numeric; skip Hydra path resolution for these.
     _COEF_TYPES = frozenset({"2d", "1d", "1d_flat", "scalar", "_coef_child"})
 
+    def _node_depth(self, iid: Any) -> int:
+        """Tree depth of *iid*: top-level roots are 0, their children are 1."""
+        depth, parent = 0, self._meta.get(iid, {}).get("parent")
+        while parent:
+            depth += 1
+            parent = self._meta.get(parent, {}).get("parent")
+        return depth
+
     def _apply_open(self) -> None:
-        """Re-apply desired open states stored in meta during construction."""
+        """Apply the auto open policy: default nodes contract, non-default ones expand.
+
+        Every all-default container contracts, including the top-level
+        ``input``/``metadata`` roots.  Non-default top-level sections expand;
+        second-level containers always contract so a deep section never unfolds
+        on load.  Deeper containers keep the default/non-default rule, so
+        expanding the contracted second level reveals changed rows instantly.
+        """
         for iid, m in list(self._meta.items()):
-            if m.get("open"):
-                with suppress(AttributeError, TclError, TypeError):
-                    self.sh.item(iid, open_=True)
+            try:
+                children = self.sh.get_children(iid)
+            except (AttributeError, TclError, TypeError, ValueError):
+                children = ()
+            if not children:
+                continue
+            nad = getattr(self, "_node_at_default", None)
+            try:
+                at_default = bool(nad(iid)) if callable(nad) else not bool(m.get("open"))
+            except (AttributeError, IndexError, KeyError, TclError, TypeError, ValueError):
+                at_default = not bool(m.get("open"))
+            desired = False if at_default or self._node_depth(iid) == 1 else True
+            with suppress(AttributeError, TclError, TypeError):
+                self.sh.item(iid, open_=desired)
+            m["open"] = desired
 
     def _cell_spec_for(self, iid: str, m: Mapping[str, Any], meta_col: int) -> CellSpec:
         """Resolve ``CellSpec`` for a cell at *meta_col* in row *iid*."""
@@ -380,7 +416,14 @@ class SheetStylesMixin:
                 if not path_str or path_str.startswith("<"):
                     continue
 
-                if _path_exists(path_str):
+                exists = _path_exists(path_str)
+                # An absent metadata file is the normal "save new file in default
+                # path" case — not an error, so keep normal color (part 1).
+                if m.get("is_metadata_root") and not exists:
+                    sh.highlight_cells(row=r, column=0, fg=self._fg_default, redraw=False)
+                    continue
+
+                if exists:
                     # Restore normal fg: gray if value matches config default, else default fg.
                     dv = self._default_for_cell(iid, m, 0)
                     if dv is not NO_DEFAULT and _values_equal(path_str, dv):

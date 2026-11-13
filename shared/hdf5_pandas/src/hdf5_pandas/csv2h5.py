@@ -41,7 +41,7 @@ from utils.log_init import init_logging, my_logging
 
 import hdf5_pandas.csv_specific_proc
 from hdf5_pandas import h5
-from hdf5_pandas.h5_dask_pandas import filter_global_minmax, filter_local
+from hdf5_pandas.h5_dask_pandas import filter_drop_rows, filter_nan_out
 
 dask.config.set(scheduler='synchronous')  # !!! for debug
 
@@ -350,13 +350,13 @@ def init_input_cols(cfg_in=None):
     return cfg_in
 
 
-def set_filterGlobal_minmax(a: pd.DataFrame | dd.DataFrame,
+def set_filter_drop_rows(a: pd.DataFrame | dd.DataFrame,
         cfg_filter: Mapping[str, Any] | None = None,
         log: MutableMapping[str, Any] | None = None,
         dict_to_save_last_time: MutableMapping[str, Any] | None = None
 ) -> tuple[pd.DataFrame | dd.DataFrame, pd.DatetimeIndex]:
     """
-    Finds bad with filterGlobal_minmax and removes it from a
+    Finds bad with filter_drop_rows and removes it from a
     Adds remaining 'rows' and 'rows_filtered' to log
 
     :param a:
@@ -384,10 +384,10 @@ def set_filterGlobal_minmax(a: pd.DataFrame | dd.DataFrame,
             }
         meta_time = pd.Series([], name='Time', dtype=np.bool_)  # pd.Series([], name='Time',dtype='M8[ns]')
 
-        # Applying filterGlobal_minmax(a, tim, cfg_filter) to dask or pandas dataframe
+        # Applying filter_drop_rows(a, tim, cfg_filter) to dask or pandas dataframe
         if isinstance(a, dd.DataFrame):  # may be dask or not dask array
-            out = filter_global_minmax(a, cfg_filter)
-            # a.map_partitions(filterGlobal_minmax, None, cfg_filter, meta=meta_time)
+            out = filter_drop_rows(a, cfg_filter)
+            # a.map_partitions(filter_drop_rows, None, cfg_filter, meta=meta_time)
 
             # # i_starts = np.diff(np.append(tim.searchsorted(a.divisions), len(tim))).tolist()
             # i_starts = [len(p) for p in bGood.partitions]
@@ -422,7 +422,7 @@ def set_filterGlobal_minmax(a: pd.DataFrame | dd.DataFrame,
                 out = a
         else:
             log['rows'] = len(a)  # shape[0]
-            out = filter_global_minmax(a, cfg_filter)  # b_ok_ds.values.compute()?
+            out = filter_drop_rows(a, cfg_filter)  # b_ok_ds.values.compute()?
             tim = out.index
             sum_good = len(tim)
 
@@ -449,7 +449,7 @@ def set_filterGlobal_minmax(a: pd.DataFrame | dd.DataFrame,
     return out, tim
 
 
-def filter_local_with_file_name_settings_old(d: pd.DataFrame | dd.DataFrame,
+def filter_nan_out_with_file_name_settings_old(d: pd.DataFrame | dd.DataFrame,
         cfg: Mapping[str, Any],
         path_csv: PurePath) -> pd.DataFrame | dd.DataFrame:
     """
@@ -470,7 +470,7 @@ def filter_local_with_file_name_settings_old(d: pd.DataFrame | dd.DataFrame,
     """
 
     # general filtering
-    d = filter_local(d, cfg['filter'])
+    d = filter_nan_out(d, cfg['filter'])
 
     # filtering based on file name
     if cfg['filter'].get('b_bad_cols_in_file_name'):
@@ -509,7 +509,7 @@ def filter_local_with_file_name_settings_old(d: pd.DataFrame | dd.DataFrame,
     return d
 
 
-def filter_local_with_file_name_settings(
+def filter_nan_out_with_file_name_settings(
     d: Union[pd.DataFrame, 'dd.DataFrame'],
     cfg: Mapping[str, Any],
     path_csv: PurePath,
@@ -536,7 +536,7 @@ def filter_local_with_file_name_settings(
         - Optional prefixes: 'up_' or 'down_' to filter only ascending/descending pressure rows
     """
     # General filtering
-    d = filter_local(d, cfg['filter'])
+    d = filter_nan_out(d, cfg['filter'])
 
     # File-name-based filtering
     if cfg['filter'].get('b_bad_cols_in_file_name'):
@@ -1363,7 +1363,7 @@ def main(new_arg=None, **kwargs):
                 continue
             try:
                 # filter
-                d, tim = set_filterGlobal_minmax(
+                d, tim = set_filter_drop_rows(
                     d, cfg_filter=cfg['filter'], log=cfg['out']['log'], dict_to_save_last_time=cfg['in'])
             except TypeError:  # "TypeError: Cannot compare type NaTType with type str_" if len(d) = 0
                 lf.exception('can not process: no data?')  # warning
@@ -1380,7 +1380,7 @@ def main(new_arg=None, **kwargs):
             else:
                 lf.warning('no data! => skip file')
                 continue
-            d = filter_local_with_file_name_settings(d, cfg, path_csv, meta=meta_out_df)
+            d = filter_nan_out_with_file_name_settings(d, cfg, path_csv, meta=meta_out_df)
 
             h5.append(cfg['out'], d, cfg['out']['log'], tim=tim)  # , log_dt_from_utc=cfg['in']['dt_from_utc']
     # Sort if we have any processed data else don't because ``ptprepack`` not closes hdf5 source if it not finds data

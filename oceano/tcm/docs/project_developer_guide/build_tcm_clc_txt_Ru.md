@@ -61,6 +61,12 @@
 при отсутствии `h5py`/`pytables` возвращают пустой результат, а не падают при импорте.
 `tcm` и `tcm_gui` не зависят от `pytables`.
 
+`h5py`, `h5netcdf` и `scipy` **не нужны** noh5-дистрибутиву: коэффициенты берутся
+из `yaml_export/`, а калибровочный пайплайн в него не входит. Для тестов
+`noh5-tcm-gui` включает feature `test` (pytest-плагины), но не эти пакеты —
+HDF5/NC- и калибровочные тесты автоматически пропускаются (см.
+[testing.md](testing.md#lightweight-noh5-run)).
+
 Отдельно указаны build-строки для BLAS-пакетов:
 
 ```toml
@@ -354,16 +360,19 @@ pixi run -e bin-optim-tcm build-tcm-gui --build-root B:\Temp
 | Точка входа         | `scripts/tcm_proc.py`          | `src/tcm_gui/__main__.py`          |
 | `console`           | `True`                        | **`False`** (оконное приложение)   |
 | tkinter             | Исключён                      | **Включён**                        |
-| `h5py`              | Исключён                      | **Включён**                        |
-| `scipy`, `matplotlib` | Исключён                    | **Включён**                        |
+| `h5py`              | Исключён                      | **Включён** в `bin-optim-tcm`, исключён в `noh5-tcm-gui` |
+| `scipy`, `matplotlib` | Исключён                    | **Включён** в `bin-optim-tcm`      |
 | `tksheet`           | —                             | **Включён** (hidden import)        |
 | `rthook_noh5_bins`  | Включён                       | **Не используется**                |
 | Данные `src/tcm_gui`| —                             | **Включён**                        |
-| Бинарные фильтры    | `.h5`, `.hdf5` исключены      | `.h5`, `.hdf5` **не** исключены   |
+| Бинарные фильтры    | `.h5`, `.hdf5`, `hdf5*` исключены | в `bin-optim-tcm` HDF5 остаётся; в `noh5-tcm-gui` `hdf5*` DLL исключены |
 | Pure-модули         | `tcm.*`, `utils.*`, `veusz_helpers.*`, `meta_finder.*` исключены | `tcm.*`, `utils.*`, `veusz_helpers.*`, `meta_finder.*` исключены |
 
 Общая логика (фильтрация бинарников, сборка данных) вынесена в
 `scripts/build/spec_common.py` и используется обоими spec-файлами.
+В noh5-сборке `should_keep_binary` отбрасывает `hdf5.dll`, `hdf5_hl.dll`
+и другие бинарники с `hdf5`/`h5py` в имени (а `should_keep_data` — данные
+`*.h5`/`*.hdf5`); в `bin-optim-tcm` они остаются.
 
 ### 3.6. Замыкание DLL libarchive
 
@@ -397,6 +406,10 @@ netCDF4) выкинул бы зависимость libarchive.
 и резолвится в рантайме через `_VEND_DIR` (`PROJECT_ROOT.parents[1]/_build` —
 одна формула для dev и заморозки, как `DOC_DIR`). Подкаталоги `todo/`
 документации исключаются из сборки (`spec_common.should_keep_data`).
+В noh5-сборках (`H5_AVAILABLE` false) тот же фильтр отбрасывает данные
+`*.h5`/`*.hdf5` — в частности `cfg/coef/calibration*.h5`: коэффициенты берутся
+из `yaml_export/` (см. [io_formats.md](../reference/io_formats.md#coefficient-source-priority)).
+В `bin-optim-tcm` h5py доступен, поэтому `calibration.h5` остаётся в дистрибутиве.
 
 Зеркальное дерево (§2.3) делает браузер документации консистентным без
 конвертаций путей: `DOC_DIR` вычисляется одной формулой для dev и заморозки

@@ -107,6 +107,13 @@ Same syntax as GitHub (https://docs.github.com/en/get-started/writing-on-github/
   `[text](url)` links behave as before.
 
 
+## Specification variables
+
+When a documented name or value is composed of parsed parts, write each parsed part in braces as
+`{part}` and define the full parsing grammar once, early in the document or in a linked
+specification.  Do not spell out the concrete parsed values in prose; refer to the variable and
+let the linked specification carry the details.
+
 ## Images
 
 Relative path to any configured image type (png, jpg, gif, webp, svg, bmp,
@@ -136,6 +143,13 @@ Anything else is not served — link only to these classes.
   to one line and group related links under a specific heading.
 - A section with a single vague item should be folded into its parent or
   split into a dedicated page instead of kept as a catch-all.
+- **One hierarchy per document**: when a page needs both an overview and
+  per-item details, use the same section tree for both. Do not repeat a
+  directory/class hierarchy or the same file list in a second table or a
+  parallel section; merge the lists under their common root. Put per-node
+  metadata (marker, timing, owner, status) in that node's short description
+  instead of a duplicate summary table. Headings are labels, not process
+  arrows — prefer `Test suites` over `Workflow → test map`.
 
 ## Self-check
 
@@ -243,8 +257,8 @@ General rules:
 
 | Mode | Content regime | Example consumer |
 |-------|---------|-------------------|
-| `<mode>dirs</mode>` (STR `path_field.status.dirs`) | Input data directory + GUI browse-dir hint | GUI path field (default) — md general + STR suffix |
-| `<mode>files</mode>` (STR `path_field.status.files`) | Individual file selection — data files or their configs + GUI browse-files hint | GUI path field with Shift — md general + STR suffix |
+| `<mode>dirs</mode>` (STR `path_field.status.dirs`) | Input data directory + GUI browse-dir hint | GUI path field with Shift — md general + STR suffix |
+| `<mode>files</mode>` (STR `path_field.status.files`) | Individual file selection — data files or their configs + GUI browse-files hint | GUI path field (default) — md general + STR suffix |
 | `<mode>dir</mode>` / `<mode>file</mode>` (STR `input.coefs.path.status.*`) | Coefficient source: directory vs single file | `input.coefs.path` status hints (md general + STR suffix) |
 | - | Input specification patterns — glob, regex, directory, YAML | General field information, error message, CLI help |
 

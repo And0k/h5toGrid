@@ -38,7 +38,8 @@ class SheetEditMixin:
         c = event.column
         val = event.value
 
-        if not val or not val.strip():
+        # Checkbox undo/redo replays carry bools, not editor text.
+        if not val or not isinstance(val, str) or not val.strip():
             return val
 
         # Coordinate-less = index (row-text) / header edit → free text; skipped
@@ -52,8 +53,7 @@ class SheetEditMixin:
             return val
 
         iid = self._iid_at_row(event.row)
-        m = self._meta.get(iid, {})
-        if m.get("browse"):
+        if (m := self._meta.get(iid, {})).get("browse"):
             return val  # overflow-column edits accepted; rerouted in end_edit
 
         # Date cells converge on one display spelling.  Sorted rows keep an

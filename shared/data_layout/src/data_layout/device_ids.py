@@ -13,6 +13,30 @@ default_device_id_pattern = (
 )
 
 
+def parse_device_id(
+    device_id: str,
+    *,
+    pattern: str = default_device_id_pattern,
+    fullmatch: bool = False,
+) -> dict[str, str] | None:
+    """Return named groups of *pattern* for *device_id*, or ``None``.
+
+    Uses ``re.fullmatch`` when *fullmatch* is true, otherwise ``re.match``.
+    """
+    if not device_id:
+        return None
+    d = device_id.lower().strip()
+    if not d:
+        return None
+    try:
+        match = re.fullmatch(pattern, d, re.IGNORECASE) if fullmatch else re.match(pattern, d, re.IGNORECASE)
+    except re.error:
+        return None
+    if match is None:
+        return None
+    return match.groupdict()
+
+
 def normalize_device_id(
     device_id: str,
     *,
@@ -26,34 +50,18 @@ def normalize_device_id(
     when neither is present). ``prefix=""`` returns the number only. ``validate``
     rejects IDs with neither type nor model.
     """
-    if not device_id:
-        return None
-    d = device_id.lower().strip()
-    if not d:
-        return None
-    try:
-        match = re.match(f"^{pattern}$", d, re.IGNORECASE)
-    except re.error:
-        return None
-    if match is None:
+    parts = parse_device_id(device_id, pattern=pattern, fullmatch=True)
+    if parts is None:
         return None
 
-    def _group(name: str) -> str:
-        value = match.group(name)
-        return value or ""
-
-    prefix_found = "".join(
-        (value[0] if value else "") for value in (_group("type"), _group("model"))
-    )
+    # Explicit `prefix` wins; otherwise derive it from the matched type/model.
+    prefix_found = "".join(value[:1] for value in (parts.get("type"), parts.get("model")) if value)
     if prefix_found:
-        if prefix is None:
-            prefix = prefix_found
+        prefix = prefix_found if prefix is None else prefix
     elif validate:
         return None
     elif prefix is None:
         prefix = "i"
 
-    number = _group("number") or ("0" if _group("zeros") else "")
-    # If an explicit prefix was supplied, it wins; otherwise use the derived one.
-    effective_prefix = "" if prefix is None else prefix
-    return f"{effective_prefix}{number}"
+    number = parts.get("number") or ("0" if parts.get("zeros") else "")
+    return f"{prefix or ''}{number}"

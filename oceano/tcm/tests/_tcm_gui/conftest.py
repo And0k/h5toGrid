@@ -2,14 +2,81 @@
 
 from __future__ import annotations
 
+import fnmatch
 import re
 import tkinter as tk
 from itertools import takewhile
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from tcm import _constants, policy, schema
+
+# Filename patterns → disjoint GUI subgroup marker (first match wins).  The
+# groups partition `tests/_tcm_gui/` by feature so each can run independently;
+# `gui_other` catches future files until they are assigned explicitly.
+_GUI_GROUP_MARKERS: dict[str, tuple[str, ...]] = {
+    "gui_workflow": (
+        "test_gui_scan_run.py",
+        "test_reload.py",
+        "test_entry_streams.py",
+        "test_worker_scan_log.py",
+        "test_progress_bridge.py",
+        "test_poll_resilience.py",
+        "test_pause_gate.py",
+        "test_log_bridge.py",
+        "test_log_debug_filter.py",
+        "test_log_splitter.py",
+        "test_stage_tree_*.py",
+        "test_stage_log_nav.py",
+        "test_journal*.py",
+        "test_tab_rail_disable.py",
+    ),
+    "gui_sheet": (
+        "test_sheet*.py",
+        "test_metadata_*.py",
+        "test_cell_spec.py",
+        "test_dirty_revision.py",
+        "test_path_*.py",
+        "test_numbered_dropdown_expand.py",
+        "test_date_placeholder_edit.py",
+        "test_placeholder_write_untrack.py",
+        "test_lazy_fill.py",
+        "test_hover_hide.py",
+        "test_layout_independent_copy.py",
+        "test_rtf_clipboard.py",
+        "test_meta_pairs.py",
+        "test_instant_calib.py",
+    ),
+    "gui_docs": (
+        "test_help_*.py",
+        "test_md_parse.py",
+        "test_status_*.py",
+        "test_about_build_meta.py",
+        "test_documentation_browser.py",
+        "test_allowed_paths.py",
+        "test_i18n_fmt.py",
+        "test_const_meta.py",
+        "test_f1_status_label.py",
+    ),
+    "gui_window": ("test_close_guard.py", "test_window_placement.py", "test_full_mode*.py"),
+}
+
+
+def pytest_collection_modifyitems(items):
+    """Apply one disjoint GUI subgroup marker from the test file's name."""
+    gui_dir = Path(__file__).parent
+    for item in items:
+        if gui_dir not in item.path.parents:
+            continue
+        for marker, patterns in _GUI_GROUP_MARKERS.items():
+            if any(fnmatch.fnmatchcase(item.path.name, pattern) for pattern in patterns):
+                item.add_marker(getattr(pytest.mark, marker))
+                break
+        else:
+            item.add_marker(pytest.mark.gui_other)
+
 
 _REF_DOC = {"en": "config_reference.md", "ru": "config_reference_Ru.md"}
 """Reference doc filename per language — single source of truth for doc-driven tests."""
@@ -69,9 +136,9 @@ def _auto_use_h5_set():
     token = policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, _constants.H5_AVAILABLE))
     yield
     policy._io.reset(token)
-    import gc
-
-    gc.collect()  # force HDF5 C-object cleanup while handles are still valid
+    # NOTE: gc.collect() intentionally omitted — it dominated runtime (~3x
+    # slower) and full suites stay green; HDF5 handles are released by their
+    # owning context managers/fixture teardown.
 
 
 # Theme isolation: ``theme.apply_theme_defaults`` mutates module globals in

@@ -58,7 +58,7 @@ tcm/
         calc.py             ← xr.apply_ufunc wrappers around incl_calc/calc.py
         dataset.py          ← open_csv_chunks, open_nc, merge_probes
         io.py               ← load_raw (single entry point), ds_to_csv, open_hdf5
-        filters.py          ← data quality filter application (filter_global_minmax, filter_local,
+        filters.py          ← data quality filter application (filter_drop_rows, filter_nan_out,
                               apply_load_time_ranges, warn_on_holes)
         calibration/        ← standalone calibration pipeline
             calibrate.py    ← ellipsoid fitting (Li & Griffiths quadric-form, pure numpy)
@@ -103,11 +103,11 @@ Two-layer architecture in `tcm/paths.py`:
 |----------|---------|---------|
 | `find_dir_raw(path_in)` | Walk ancestors for `_raw/` (case-insensitive) | `_raw/` dir or `None` |
 | `_fallback_anchor(path_in)` | The single no-`_raw` fallback rule: deepest dir; inside `cfg_proc/` → `cfg_proc.parent` | anchor dir (always valid) |
-| `find_dir_raw_absolute(path_in)` | CLI bootstrap anchor (`os.chdir`, `cfg_proc/` search): warns, then delegates to `_fallback_anchor` | `_raw/` dir or fallback (always valid, never `None`) |
+| `find_dir_raw_absolute(path_in)` | CLI bootstrap anchor (`os.chdir`, `cfg_proc/` search): pure resolver, delegates to `_fallback_anchor` | `_raw/` dir or fallback (always valid, never `None`) |
 
 `find_dir_raw_absolute` resolution:
 1. `find_dir_raw` → `_raw/` ancestor found → return it
-2. Not found → warn, anchor = *path_in* if directory else its parent
+2. Not found → anchor = *path_in* if directory else its parent (no logging — `cli.call_in_raw_dir` emits at most one user notice per directory per process, via `_warn_nonstandard_dir`)
 3. Anchor inside `cfg_proc/` → `cfg_proc`'s parent (mirrors the `_raw` layout
    where configs live in the anchor's `cfg_proc/run`; a Run trigger
    `…/cfg_proc/run/(stems).yaml` built by `tcm_gui.worker._run` must anchor
@@ -268,7 +268,9 @@ Key conventions:
 from `cfg_proc/hydra/job_logging/colorlog.yaml` (console handler only) before any task
 function runs; the file handler is created by ``cli._setup_file_handler`` inside ``_store``.
 Callers using `cli.call_in_raw_dir` inherit the same logging setup
-(console: `colorlog` formatter with colored `funcName|message`;
+(console: `StageColoredFormatter` — timestamp in the record's level colour, blue `name.funcName:lineno`,
+stage-coloured prefix+body for stage starts, level colour for warnings;
+GUI additionally shows stage starts with a green timestamp and bold green body;
 file: `AnsiStrippedFormatter` with `asctime|name|levelname|message`)
 
 > **Why `AnsiStrippedFormatter`?** Python ≥ 3.13 colours tracebacks natively via
@@ -340,7 +342,7 @@ so its tree node cannot stay green.
 `set_sublevel` always emits a boundary record: with details that DEBUG line is
 the record; without details a generic `Name` DEBUG line is emitted when the
 sublevel changes.  A short detail-less step therefore cannot disappear from the
-journal when the next setter overwrites the armed mark (`Filter local`,
+journal when the next setter overwrites the armed mark (`NaN out`,
 `Velocity`).
 
 **Boundary marks** in the file log (consumed by `StageContextFilter`, one per state change):
@@ -351,6 +353,7 @@ journal when the next setter overwrites the armed mark (`Filter local`,
 | `[## …›Stage]` | INFO | `set_stage` — always logged |
 | `[### …›Sub]` | DEBUG | `set_sublevel` with details |
 | `[# Done]` | INFO | `stage_ctx.finish(summary)` — last record, after combine |
+| `[# … done]` | INFO | `stage_ctx.done(...)` — optional stage/substage close, counter optional |
 | `[prefix]` | WARNING+ | any record within a scope, no mark |
 
 ```
@@ -382,11 +385,23 @@ boundary emitted by `stage_ctx.finish(summary)` after the post-loop combine.
 creates a `Done` probe or stage, and warns when the boundary is absent —
 the restored last stage is then `interrupted`.
 
+`stage_ctx.done(details, done_n=…, total=…)` writes the optional closing
+boundary for the current stage or sublevel, e.g.
+`[# Write›Combine done] 4 bin group(s) merged …` or
+`[# Probe i90›Write›NC done 3/5]`.  Without a counter the row closes
+immediately; with one the tree waits for `done_n == total`.  This is the
+recommended place for the stage's final statistics: the line is INFO (visible
+even when the stage's start is DEBUG) and the tree click loads the stage span
+including it. A substage start with nothing beyond its title should log just
+`...` at DEBUG (`set_sublevel(name, "...")`); put the final counts in one INFO
+`done` line instead of repeating the title in every start record. A stage left
+open at the terminal boundary is painted as an unclosed error.
+
 | # | Name | Substages | Description |
 |---|------|-----------|-------------|
 | 1 | `load` | `read`, `time_correction`, `merge` | CSV chunked load + time correction |
 | 2 | `coefs` | `prepare`, `save` | prepare_coefs + save |
-| 3 | `proc` | `filter_local`, `binning_raw`, `velocity`, `pressure` | physical.process; `binning_raw` only when raw-binned bins exist |
+| 3 | `proc` | `filter_nan_out`, `binning_raw`, `velocity`, `pressure` | physical.process; `binning_raw` only when raw-binned bins exist |
 | 4 | `write` | `NC`, `TSV`, `combine` | per-bin persistence + post-loop combine |
 
 `NC`/`TSV` tick once per dt_bin but map to the single logical `write` stage —
@@ -499,8 +514,10 @@ ranges (see [Re-run behavior](#re-run-behavior)). Coefs are written twice
 (last YAML wins). Combined output deduplicates via `dict.fromkeys()`.
 
 **Stem validation**: before calling `process_fun`, YAML stems are validated
-against `input.path` — whitespace-named configs are ignored, then canonical
-identities (`format.pcid_key()`) must agree. See
+against `input.path` — ignored-stem configs (missing `@`, or a whole-stem
+parenthesized trigger; see `config_yaml.is_ignored_config_stem()`) and explicit-only
+stems (see `config_yaml.is_explicit_only_stem()`) are excluded at discovery, then
+canonical identities (`format.pcid_key()`) must agree. See
 [Config-file matching](/docs/reference/io_formats.md#config-file-matching).
 
 ### `call_in_raw_dir()` — entry point for non-processing pipelines
@@ -737,8 +754,9 @@ Each run YAML is linked to a corrected raw input file through **two mechanisms**
 - `probe_from_name(pcid_stem)` → `parse_name()` regex extracts `(model, number)`.
 
 **Stem validation** (`processing.run()` → `cli.process_loading_yaml`):
-whitespace-named configs are ignored first, then YAML
-stem and `input.path` canonical identities must agree via
+ignored-stem configs (missing `@`, or a whole-stem parenthesized trigger) and explicit-only
+stems are excluded first, then
+YAML stem and `input.path` canonical identities must agree via
 `format.pcid_key()` — skipped with one WARNING, never deleted. Full rules:
 [Config-file matching](/docs/reference/io_formats.md#config-file-matching).
 
@@ -791,8 +809,10 @@ time) made it unusable in the frozen distribution.
 
 ### `get_existed_cfgs(dir_cfgs)` → `{pcid: [stems, …]}`
 
-Defined in `tcm/config_yaml.py`. Globs `*.yaml` in `dir_cfgs`, derives pcid
-from stem via `format.probe_from_name`, keeps all stems per pcid.
+Defined in `tcm/config_yaml.py`. Globs `*.yaml` in `dir_cfgs`, skips stems
+rejected by `is_ignored_config_stem()` (missing `@`, or a whole-stem parenthesized trigger) or
+`is_explicit_only_stem()` (unless `include_temporary`), derives
+pcid from stem via `format.probe_from_name`, keeps all stems per pcid.
 
 ### `find_stale_cfgs(cfgs_existed, dir_cfgs)` → stale pcid set
 
@@ -909,9 +929,10 @@ existing skip semantics.
     full-second ISO timestamps in `dates`, and the merged coefs' `date` becomes the latest
     timestamp. A successful YAML write consumes `input.calib`.  Before first modification,
    `update_coefs_in_run_yaml` creates a timestamped backup
-   (` - backupYYMMDD_HHMM.yaml` — whitespace-named, so auto-ignored by the
-   matching contract; a newly generated config uses ` - originalYYMMDD_HHMM.yaml`);
-   subsequent updates reuse the same backup.
+    (` - backupYYMMDD_HHMM.yaml` — explicit-only marker (`-backup…`), so ignored for
+    discovery unless explicitly selected; a newly generated config uses
+    ` - originalYYMMDD_HHMM.yaml`);
+    subsequent updates reuse the same backup.
 6. **Phase 4 — Save data**: append raw data to `*.raw.nc` via `nc_incremental_update`
    (skip for NC sources **or** when raw NC fast-path was taken — see below).
    Runs after Phase 3 because coefs may be in the same NC file.
@@ -980,11 +1001,12 @@ comparison; finer values (e.g. `0.001` or `3`) keep a precise fractional grid. A
 re-estimates; edge (`first_last_row`) scans never lock a frequency.
 
 **Determined frequency persistence.** After a probe load the per-chunk estimates are collected and a
-robust median is rounded with `fs_rounding` (`robust_freq`). It is logged, written to `input.fs` in the
-active run YAML when that key is unset, and appended to the tksheet metadata comment as
-`calculated fs=…` (idempotent). A mismatch against the grid used in the run, or against an explicitly
-set `input.fs`, logs a warning suggesting to update `input.fs` and press Run again; the re-run then
-loads it and snaps on that grid without re-estimating.
+robust median is rounded with `fs_rounding` (`robust_freq`). It is logged; in the GUI it is pushed into
+the tksheet `input.fs` cell and appended to the metadata comment as
+`Calculated fs=…, processed fs=…` (idempotent), so closing the sheet asks the user to apply it. Outside
+the GUI only the warning is emitted. A mismatch against the grid used in the run, or against an
+explicitly set `input.fs`, logs a warning; the re-run then loads it and snaps on that grid without
+re-estimating.
 
 **Diagnostics bitmask** — `save_time_corr_diagnostics()` and
 `plot_time_corr_diagnostics()` produce NPZ arrays (accumulated across chunks)
@@ -1047,7 +1069,7 @@ a copy of the config mapping.
 
 Filtering is split into two distinct stages by namespace:
 
-1. **Load-stage** (`input.min`/`input.max` + `input.time_ranges`) — rows **dropped**. Applied in `_xr/io.py::load_raw()` for **all** sources (NC/HDF5: `apply_load_time_ranges` + `filter_global_minmax`; CSV: `filter_global_minmax` only, time_ranges applied by `time_corr`).
+1. **Load-stage** (`input.min`/`input.max` + `input.time_ranges`) — rows **dropped**. Applied in `_xr/io.py::load_raw()` for **all** sources (NC/HDF5: `apply_load_time_ranges` + `filter_drop_rows`; CSV: `filter_drop_rows` only, time_ranges applied by `time_corr`).
 
    **Range mask end-bound semantics**: `input.time_ranges` end values are
    **inclusive** in the config (user specifies `"2026-07-20T09:55:05"` meaning
@@ -1057,7 +1079,7 @@ Filtering is split into two distinct stages by namespace:
    prevents boundary data loss from CF float64 round-trip precision drift
    (~200 ns at current epoch) when re-reading NC files.
 
-2. **Process-stage** (`filter.min`/`filter.max`) — values → NaN, rows **preserved**. Applied in `_xr/physical.py::process()` via `filter_local()`. `bad_p_at_bursts_starts_period` NaN-out in `calc_pressure()`. `g_minus_1`/`h_minus_1` NaN-out in `calc_velocity()`.
+2. **Process-stage** (`filter.min`/`filter.max`) — values → NaN, rows **preserved**. Applied in `_xr/physical.py::process()` via `filter_nan_out()`. `bad_p_at_bursts_starts_period` NaN-out in `calc_pressure()`. `g_minus_1`/`h_minus_1` NaN-out in `calc_velocity()`.
 
 ### Filter expansion
 
@@ -1069,13 +1091,13 @@ both support `M` as a shorthand for `Mx`, `My`, `Mz`. Expansion runs at compose 
 ### Processing pipeline stages
 
 `_xr/physical.py::process()` applies the following operations.  The stage-tree
-order is `filter local` → `binning_raw` (raw bins only) → `velocity` → `pressure`;
+order is `NaN out` → `binning_raw` (raw bins only) → `velocity` → `pressure`;
 the actual binning call is raw-side for `0 < dt ≤ dt_min_binning_proc` and
 processed-side for larger bins, where it is charged to that bin's `pressure` pass.
 User-facing stage sequence and branch points:
 [Processing Guide §Pipeline flow](../user_guide/processing.md#pipeline-flow-per-config-run_processing).
 
-1. **filter local** — NaN-out on raw columns where `cfg_filter.min`/`max` thresholds exceeded
+1. **NaN out** — NaN-out on raw columns where `cfg_filter.min`/`max` thresholds exceeded
 2. **velocity** — calibration (`fG`/`fInclination`), `g_minus_1` NaN-out on computed `GsumMinus1`, `v_abs_from_incl(kVabs, calc_version)`, `h_minus_1` NaN-out on computed `HsumMinus1`, `polar2dekart`
 3. **pressure** — `polyval2d` + `bad_p_at_bursts_starts_period` (first-2-per-burst NaN-out; the removed count is logged)
 4. **binning** — `resample(time=dt_bin).mean()` with NaN threshold on valid-sample count.  Raw-side binning advances `binning_raw`; processed-side binning advances the current `pressure` pass.  When data is large (≥ 100 K rows), a persistent `TqdmCallback` is registered in `process()` and passed to each `binning()` call; the dataset is chunked along `time` (1 M rows) and `.compute()` materialises the dask graph so task-level progress is shown in a single bar shared across all bins (`_RESAMPLE_CHUNK_N`, `tqdm_cb` parameter).

@@ -11,6 +11,9 @@ from pathlib import Path
 
 from tcm import _constants
 
+# Cached copy — specs/tests may flip this to simulate a different build env.
+H5_AVAILABLE: bool = getattr(_constants, "H5_AVAILABLE", False)
+
 PROJECT_ROOT = _constants.resource_root()
 SPEC_DIR = Path(os.path.abspath(__file__)).parent
 
@@ -231,6 +234,8 @@ def should_keep_binary(entry: tuple, extra_exclude: list[str] | None = None) -> 
     name = os.path.basename(dest_name).lower()
     if name in KEEP_BINARIES:
         return True  # libarchive closure — explicitly bundled, exempt from excludes
+    if not _h5_available() and any(pat in name for pat in ("hdf5", "h5py")):
+        return False  # noh5 dist: HDF5 runtime is dead weight
     if any(pat in name for pat in patterns):
         return False
     pyd_mod = os.path.splitext(name)[0].split(".")[0]
@@ -240,14 +245,32 @@ def should_keep_binary(entry: tuple, extra_exclude: list[str] | None = None) -> 
     )
 
 
-def should_keep_data(entry: tuple) -> bool:
+def _h5_available() -> bool:
+    """Whether the build env provides h5py — matches ``tcm._constants``.
+
+    Specs/tests may flip either ``spec_common.H5_AVAILABLE`` or
+    ``tcm._constants.H5_AVAILABLE`` to simulate a noh5 build, so consult both.
+    """
+    return bool(getattr(_constants, "H5_AVAILABLE", False) and globals().get("H5_AVAILABLE", True))
+
+
+def should_keep_data(entry: tuple, extra_exclude_exts: list[str] | None = None) -> bool:
     """Exclude todo/ & done/ dirs, dev junk (`AGENTS.md`, `descript.ion`,
-    ``*-`` backup scripts) and pattern-matched files from bundled data."""
+    ``*-`` backup scripts) and pattern-matched files from bundled data.
+
+    In a noh5 build (``H5_AVAILABLE`` false) HDF5 coefficient/data files
+    (``*.h5``/``*.hdf5``) are dropped too — the runtime falls back to the
+    bundled ``yaml_export/`` tree, so shipping them only bloats the dist.
+    """
     dest_name = entry[0]
     name = os.path.basename(dest_name).lower()
     if name in ("descript.ion", "agents.md") or name.endswith(("-.py", "~.py", "-.md", "~.md")):
         return False
     if any(pat in name for pat in EXCLUDE_BINARIES):
+        return False
+    if extra_exclude_exts and any(name.endswith(ext.lower()) for ext in extra_exclude_exts):
+        return False
+    if not _h5_available() and name.endswith((".h5", ".hdf5")):
         return False
     parts = dest_name.replace("\\", os.sep).replace("/", os.sep).split(os.sep)
     return not {"todo", "done"}.intersection(parts)
@@ -297,7 +320,5 @@ def collect_docs(exclude: set[str] | None = None) -> list[tuple[str, str]]:
                 continue
             for p in docs_root.rglob("*"):
                 if p.is_file() and p.name not in exclude:
-                    docs.append(
-                        (str(p), f"shared/{p.parent.relative_to(shared_root).as_posix()}")
-                    )
+                    docs.append((str(p), f"shared/{p.parent.relative_to(shared_root).as_posix()}"))
     return docs

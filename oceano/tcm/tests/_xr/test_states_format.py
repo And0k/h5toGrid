@@ -44,7 +44,7 @@ def test_fmt_item_renders_index_capitalized_name_and_total(num, name, total, exp
         pytest.param(
             "binning_raw",
             timedelta(seconds=2),
-            "Binning raw \u2264 2 s",
+            "Binning raw\u2009\u2264\u20092s",
             id="raw-binning-threshold",
         ),
         pytest.param("binning_raw", None, "Binning raw", id="raw-binning-without-threshold"),
@@ -61,7 +61,7 @@ def test_display_name_humanizes_stage_keys(name, dt_min, expected):
     [
         pytest.param("Time correction", "time_correction", id="space-to-key"),
         pytest.param("Binning raw", "binning_raw", id="binning-raw-to-key"),
-        pytest.param("Filter local", "filter_local", id="filter-local-to-key"),
+        pytest.param("NaN out", "filter_nan_out", id="filter-local-to-key"),
         pytest.param("Velocity", "velocity", id="velocity-key"),
         pytest.param("NC", "NC", id="acronym-preserved-by-caller"),
     ],

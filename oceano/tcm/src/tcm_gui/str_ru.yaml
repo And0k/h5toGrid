@@ -8,7 +8,7 @@
 
 # ── Window chrome ──────────────────────────────────────────────────────────
 window.title: "ТСМ"
-default_page.stem: "Значения по умолчанию"
+default_page.stem: "Конфигурация не инициализирована"
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Путь поиска"
@@ -22,13 +22,15 @@ path_field.tooltip: "Редактируйте по Enter или двойному
 path_field.placeholder: "D:/data/_raw/*i*.txt"
 path_field.placeholder_files: "D:/data/_raw/(i*raw_file1[.]txt|i*raw_file2[.]txt)"
 path_field.placeholder_probe: "i_01_измерение.txt"
-path_field.status.dirs: "**(Пере)загружает конфигурации во вкладки**. Кнопка `Обзор` открывает диалог выбора *каталога* (для поиска в ней данных с маской по умолчанию `*i*.txt`): для выбора *файлов* нажмите с `Shift`."
-path_field.status.files: "**(Пере)загружает конфигурации во вкладки**. Кнопка `Обзор` открывает диалог выбора индивидуальных **файлов**: данных или их конфигураций `{pcid}*.yaml` (путь к данным - уже у них внутри)."
+path_field.status.dirs: "**(Пере)загружает конфигурации во вкладки**. Кнопка `Обзор` открывает диалог выбора *каталога* (для поиска в ней данных с маской по умолчанию `*i*.txt`)."
+path_field.status.files: "**(Пере)загружает конфигурации во вкладки**. Кнопка `Обзор` открывает диалог выбора индивидуальных **файлов**: данных или их конфигураций `{pcid}*.yaml` (путь к данным - уже у них внутри). Для выбора *каталога* нажмите с `Shift`."
+input.path.placeholder: "D:/data/_raw/@i_p5.txt"
+input.coefs.path.placeholder: "D:/cfg_proc/run/@i.yaml"
 input.coefs.path.status.dirs: "Кнопка `Обзор` открывает диалог выбора *каталога* YAML-файлов: для выбора файлов нажмите клавишу `Shift`."
 input.coefs.path.status.files: "Кнопка `Обзор` открывает диалог выбора индивидуальных **файлов**."
 # Суффикс даты узла coefs — добавляется к документному краткому тексту при наведении на узел coefs.
 input.coefs.date.status: "Запись: {date}"
-# Специфичный статус даты для строк коэффов с ячейкой даты (заменяет общий
+# Специфичный статус даты для строк коэфф-тов с ячейкой даты (заменяет общий
 # "Даты калибровки по компонентам").  Ag+Cg делят ячейку даты Ag; Ah+Ch — ячейку Ah.
 input.coefs.date.accelerometer: "Дата калибровки акселерометра"
 input.coefs.date.magnetometer: "Дата калибровки магнитометра"
@@ -47,7 +49,7 @@ run.resume: "Продолжить обработку"
 prog_status.status: "Текущий этап и прогресс обработки"
 # keep chrome status strings single-paragraph as _fit_status_font() caps the label to one row
 log.status: "Журнал обработки с цветовой маркировкой уровня ({#debug}отладка{/}/{#info}инфо{/}/{#warning}предупреждение{/}/{#error}ошибка{/})"
-log.debug.toggle: "Отладка"
+log.debug.toggle: "Отладочные"
 log.menu.show_debug: "Показывать отладочные сообщения"
 log.menu.hide_debug: "Скрыть отладочные сообщения"
 log.menu.select_all: "Выделить все"
@@ -60,19 +62,19 @@ prog_stage.status: "Прогресс текущего этапа в активн
 tab.status: "Конфигурация {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Выбор **каталога**; удерживайте `Shift` для выбора **файлов**"
 browse_btn.status_files: "Выбор файлов"
+browse_btn.status_dir: "Выбор файлов; удерживайте `Shift` для выбора **каталога**"
+browse_btn.status_dirs: "Выбор каталога"
 full_mode.ctrl_hint: "{#warning}`Ctrl` — при подтверждении включится полный режим редактирования (без возврата){/}"
 empty_area.synced: |-
   Редактируйте параметры и метаданные (изменения сохранятся при запуске).
 
   {#sheet_default}по умолчанию{/}/{#sheet_placeholder}подсказка{/}/{#sheet_changed}изменено{/}/{#sheet_invalid}ошибка{/}/{#sheet_warning}предупреждение{/}
-
-  Чтобы восстановить значение по умолчанию: удалить значение, нажать `Enter`/двойной щелчок по пустой ячейке (щелчок вне ячейки оставляет её пустой).
 empty_area.unsaved: |-
   **Таблица параметров и метаданных пуста**. Значения: {#sheet_default}по умолчанию{/}/
   {#sheet_placeholder}подсказка{/}/{#sheet_changed}изменено{/}/{#sheet_invalid}ошибка{/}/{#sheet_warning}предупреждение{/}.
 
   Для начала введите путь к данным выше: включен режим, требующий последовательного заполнения
-  (переключение на продвинутый — по удержанию `Ctrl` открывая обзор файлов)
+  (переключение на продвинутый — по удержанию `Ctrl` открывая обзор файлов или контекстное меню на вкладке)
 empty_area.unsaved_full: |-
   Редактируйте или введите путь поиска выше для перезагрузки параметров.
 
@@ -104,7 +106,13 @@ about.meta.company: "Атлантическое отделение Инстит�
 # ── Close guard (WM_DELETE_WINDOW) ────────────────────────────────────────
 dialog.close.title: "Закрыть ТСМ"
 dialog.close_busy.text: "Обработка выполняется. Всё равно закрыть?"
-dialog.close_dirty.text: "Несохранённые изменения будут потеряны. Сохранить конфигурации и метаданные перед закрытием?"
+dialog.close_dirty.text: "Сохранить перед закрытием следующие изменения?\n\n{items}"
+dialog.close_dirty.group: "{kind}: {tabs}"
+dialog.close_dirty.group_join: "\n"
+dialog.close_dirty.tabs_join: ", "
+dialog.close_dirty.configs: "конфигурации"
+dialog.close_dirty.metadata: "метаданные"
+dialog.close_dirty.both: "конфигурации и метаданные"
 
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Обзор пути данных"
@@ -144,6 +152,8 @@ status.default: "Что прикажете?"
 status.ready: "Загружены"
 status.loading: "Загрузка\u2026"
 status.starting: "Запуск\u2026"
+# Строка подсказки при наведении на ошибку — напоминает, как закрыть подсказку.
+status.esc_close: "*`Esc` — закрыть*"
 
 # ── Error prefixes (log queue) ────────────────────────────────────────────
 error.scan: "Сканирование: {p}"
@@ -171,23 +181,24 @@ stage.composing_stem: "Сборка {stem}\u2026"
 stage.loading: "Загрузка"
 
 # ── Scan lifecycle ────────────────────────────────────────────────────────
-scan_stage.default: "Конфигурация обработки: сгенерируйте/найдите введя выше директорию\\файл/glob/regex данных/конфигурации"
-scan_stage.default_full: "Конфигурация оработки: обновите введя путь выше или редактируйте вручную (полный режим редактирования включен)"
-scan_stage.scan: "Поиск/генрация конфигураций…"
+scan_stage.default: "Введите выше путь к файлам данных или директории их поиска (можно с regex/glob) или конфигурации обработки"
+scan_stage.default_full: "Конфигурация обработки: обновите введя путь выше или редактируйте вручную (полный режим редактирования включен)"
+scan_stage.scan: "Поиск/генерация конфигураций…"
 scan_stage.done: "Конфигурации обработки данных, метаданные постановки"
 
 # ── Stage tree ────────────────────────────────────────────────────────────
 stage_tree.heading.stage: "Этап"
 stage_tree.heading.status: "Статус"
 stage_tree.status: "Журнал этапов: {pcid}"
-stage_tree.tooltip: "Наведите курсор на колонку прогресса у журнала или на кнопку Запуск/Пауза, чтобы открыть дерево этапов. Щёлкните этап или подуровень, чтобы перейти к его началу; повторный щелчок переключает его предупреждения и ошибки."
+stage_tree.tooltip: "Щёлкните этап или подуровень, чтобы перейти к его началу; повторный щелчок переключает его предупреждения и ошибки."
 stage_tree.stage_hover: "Этап обработки: {name}"
 stage_tree.sub_hover: "Подуровень этого этапа: {name}"
-stage_tree.count_hover.binning_raw: "Биннинг исходных данных: {n}/{total} бинов с dt ≤ {dt_min}. Биннинг обработанных данных учитывается в Velocity/Pressure."
+stage_tree.count_hover.binning_raw: "Биннинг исходных данных: {n}/{total} бинов с dt\u2009≤\u2009{dt_min}. Биннинг обработанных данных учитывается в Velocity/Pressure."
 stage_tree.count_hover.velocity: "Проход скорости: {n}/{total} выходных наборов (noAvg и оба пути биннинга)."
 stage_tree.count_hover.pressure: "Проход давления: {n}/{total} выходных наборов; биннинг обработанных данных относится к этому проходу."
 stage_tree.count_hover.nc: "Запись NetCDF: {n}/{total} бинов."
 stage_tree.count_hover.tsv: "Запись текста (TSV): {n}/{total} бинов."
+stage_tree.count_hover.read: "Чтение CSV: объединено {n}/{total} фрагментов. Источники NetCDF/HDF5 загружаются за один проход, поэтому счётчик фрагментов не показывается."
 stage_tree.disabled_hover: "Исторический этап, отсутствующий в текущей конфигурации — щёлкните, чтобы открыть его журнал."
 stage_tree.disabled_hover.nc: "Двоичный (NC) вывод отключён в текущей конфигурации — только исторический этап; щёлкните, чтобы открыть журнал."
 stage_tree.disabled_hover.tsv: "Текстовый (TSV) вывод отключён в текущей конфигурации — только исторический этап; щёлкните, чтобы открыть журнал."
@@ -202,6 +213,7 @@ stage_tree.pending: "\u2014"
 stage_tree.done: "\u2714"
 stage_tree.running: "\u2026"
 stage_tree.interrupted: "прервано"
+stage_tree.unclosed: "не закрыт"
 
 # ── Device metadata sync ───────────────────────────────────────────────────
 time_ranges.hover.broader: "шире чем в info_devices [{s}, {e}] — {#sheet_warning}проверьте{/}"
@@ -234,3 +246,12 @@ prog_status.tooltip: "Текущий этап обработки"
 rail_ctx.remove: "Убрать"
 rail_ctx.disable: "Отключить"
 rail_ctx.enable: "Включить"
+rail_ctx.full_mode: "Полный режим"
+rail_ctx.simple_mode: "Упрощённый режим"
+# Alternate spellings kept as one-value aliases (menu lookup + tests).
+rail_ctx.mode_full: "Полный режим"
+rail_ctx.mode_simple: "Упрощённый режим"
+rail_ctx.switch_to_full: "Полный режим"
+rail_ctx.switch_to_simple: "Упрощённый режим"
+rail_ctx.switch_full: "Полный режим"
+rail_ctx.switch_simple: "Упрощённый режим"

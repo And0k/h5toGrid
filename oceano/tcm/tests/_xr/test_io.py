@@ -1,4 +1,5 @@
 """Tests for _xr/io.py — CSV round-trip and edge cases."""
+
 from __future__ import annotations
 
 import numpy as np
@@ -6,6 +7,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from tcm import _constants
 from tcm._xr.io import ds_to_csv
 
 
@@ -52,9 +54,11 @@ class TestDsToCsv:
 # load_raw — unified format dispatch
 # --------------------------------------------------------------------------- #
 
+
 class TestLoadRaw:
     """``load_raw`` auto-detects format by extension and returns ``(ds, coefs)``."""
 
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_load_nc_root_and_group(self, tmp_path):
         """Load root-group and grouped NC files."""
         from tcm._xr.io import load_raw
@@ -76,6 +80,7 @@ class TestLoadRaw:
     def test_nonexistent_returns_none(self, tmp_path):
         """Non-existent path → (None, None)."""
         from tcm._xr.io import load_raw
+
         ds, coefs = load_raw(tmp_path / "no_such_file.nc")
         assert ds is None and coefs is None
 
@@ -84,6 +89,7 @@ class TestLoadRaw:
         bad = tmp_path / "data.xyz"
         bad.write_text("dummy")
         from tcm._xr.io import load_raw
+
         with pytest.raises(ValueError, match="Unsupported file extension"):
             load_raw(bad)
 
@@ -94,11 +100,12 @@ class TestLoadRaw:
         # path is reached (ValueError for bad extension is NOT raised).
         lines = ["Time\tAx\tAy\tAz\tMx\tMy\tMz"]
         for i in range(5):
-            lines.append(f"2024-01-01 00:00:{i:02d}\t{0.1*i:.3f}\t0.0\t1.0\t0.5\t0.5\t0.5")
+            lines.append(f"2024-01-01 00:00:{i:02d}\t{0.1 * i:.3f}\t0.0\t1.0\t0.5\t0.5\t0.5")
         txt_path = tmp_path / "i63_01.txt"
         txt_path.write_text("\n".join(lines), encoding="ascii")
 
         from tcm._xr.io import load_raw
+
         # csv_load may raise on malformed files — the key assertion is that
         # load_raw does NOT raise ValueError("Unsupported file extension").
         try:
@@ -113,27 +120,30 @@ class TestLoadRaw:
 # load_raw — centralised filters for NC (time_ranges slice + global minmax)
 # --------------------------------------------------------------------------- #
 
+
 class TestLoadRawFilters:
     """load_raw applies centralised filters (time_ranges, min/max drop, hole check) for NC."""
 
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_nc_time_ranges_slice(self, tmp_path):
         """load_raw with cfg_in.time_ranges slices NC data to the window."""
         time = pd.date_range("2024-01-01", periods=10, freq="s")
         ds_src = xr.Dataset(
-            {"Ax": ("time", np.arange(10, dtype=float))}, coords={"time": time},
+            {"Ax": ("time", np.arange(10, dtype=float))},
+            coords={"time": time},
         )
         nc_path = tmp_path / "tr_test.raw.nc"
         ds_src.to_netcdf(nc_path)
 
         from tcm._xr.io import load_raw
+
         cfg_in = {"time_ranges": ["2024-01-01T00:00:03", "2024-01-01T00:00:07"]}
         ds, coefs = load_raw(nc_path, cfg_in=cfg_in)
         assert ds is not None
-        assert 4 <= ds.sizes["time"] <= 5, (
-            f"Expected ~5 rows inside [03s, 07s], got {ds.sizes['time']}"
-        )
+        assert 4 <= ds.sizes["time"] <= 5, f"Expected ~5 rows inside [03s, 07s], got {ds.sizes['time']}"
 
-    def test_nc_global_minmax_drop(self, tmp_path):
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
+    def test_nc_drop_rows_drop(self, tmp_path):
         """load_raw with cfg_in.max={'Ax': 5} drops rows where Ax > 5."""
         time = pd.date_range("2024-01-01", periods=10, freq="s")
         ds_src = xr.Dataset(
@@ -144,14 +154,14 @@ class TestLoadRawFilters:
         ds_src.to_netcdf(nc_path)
 
         from tcm._xr.io import load_raw
+
         cfg_in = {"max": {"Ax": 5.0}}
         ds, coefs = load_raw(nc_path, cfg_in=cfg_in)
         assert ds is not None
-        assert ds.sizes["time"] == 6, (
-            f"Expected 6 rows (Ax 0..5 ≤ 5.0), got {ds.sizes['time']}"
-        )
+        assert ds.sizes["time"] == 6, f"Expected 6 rows (Ax 0..5 ≤ 5.0), got {ds.sizes['time']}"
 
-    def test_nc_global_minmax_m_expansion(self, tmp_path):
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
+    def test_nc_drop_rows_m_expansion(self, tmp_path):
         """load_raw with cfg_in.max={'Mx': 0.6} drops rows where Mx > 0.6."""
         time = pd.date_range("2024-01-01", periods=5, freq="s")
         ds_src = xr.Dataset(
@@ -162,6 +172,7 @@ class TestLoadRawFilters:
         ds_src.to_netcdf(nc_path)
 
         from tcm._xr.io import load_raw
+
         cfg_in = {"max": {"Mx": 0.6}}  # Mx=0.5 ≤ 0.6 → all kept
         ds, _ = load_raw(nc_path, cfg_in=cfg_in)
         assert ds is not None

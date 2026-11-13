@@ -57,13 +57,36 @@ def _base_linespace(widget) -> int:
 class StageTree(ttk.Treeview):
     """One reusable tree widget, remapped to the active tab's probe."""
 
-    def __init__(self, parent, pcid: str, on_pick, on_layout=None) -> None:
+    def __init__(
+        self,
+        parent,
+        pcid: str,
+        on_pick,
+        on_layout=None,
+        on_header_click=None,
+        on_heading_click=None,
+        on_config_click=None,
+        header_click=None,
+        config_click=None,
+        **_extra,
+    ) -> None:
         super().__init__(
             parent, style="Stage.Treeview", columns=(), show="tree headings", selectmode="browse"
         )
         self.pcid = str(pcid)
         self._on_pick = on_pick
         self._on_layout = on_layout
+        header_cb = next(
+            (
+                cb
+                for cb in (on_header_click, on_heading_click, on_config_click, header_click, config_click)
+                if cb is not None
+            ),
+            None,
+        )
+        self._header_click = header_cb
+        self.on_header_click = header_cb
+        self._header_pressed = False
         from tkinter import ttk as _ttk
 
         import tcm_gui.theme as _th
@@ -112,6 +135,8 @@ class StageTree(ttk.Treeview):
         self._bare: dict[str, str] = {}  # node iid → canonical stage/sub name
         self._info: dict[str, str] = {}  # node iid → running info suffix
         self._counts: dict[str, tuple[int, int]] = {}  # node iid → (current, total)
+        self._count_cache: dict[str, dict[str, tuple[int, int]]] = {}  # pcid → counts
+        self._done: set[str] = set()  # iid with an explicit ``done`` marker
         self._disabled: set[str] = set()  # historical-only rows
         self._disabled_reason: dict[str, str] = {}  # iid → nc|tsv|combine|write|stage
         self._cur: str | None = None  # running stage iid
@@ -144,6 +169,7 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        preserve_counts: bool = False,
     ) -> None:
         """Clear and pre-create the current stage/substage hierarchy.
 
@@ -153,7 +179,16 @@ class StageTree(ttk.Treeview):
         ``binning_raw`` label.  *sub_totals* supplies planned denominators
         (``Binning raw``/``Velocity``/``Pressure``/``NC``/``TSV``) so pending
         rows render ``0/T`` before the first progress record.
+
+        *preserve_counts* keeps the probe's cached counters across a rebuild
+        (tab switch / journal restore).  A fresh Run clears both the live
+        counters and the cache.
         """
+        if preserve_counts:
+            if self._counts:
+                self._remember_counts()
+        else:
+            self._count_cache.pop(self.pcid, None)
         self.delete(*self.get_children())
         self._tag.clear()
         self._state.clear()
@@ -162,6 +197,7 @@ class StageTree(ttk.Treeview):
         self._bare.clear()
         self._info.clear()
         self._counts.clear()
+        self._done.clear()
         self._disabled.clear()
         self._disabled_reason.clear()
         self.user_owned.clear()
@@ -183,6 +219,10 @@ class StageTree(ttk.Treeview):
             for sub in self._current_subs.get(name, ()):
                 self._ensure_sub(num, sub)
             self.item(f"s{num}", open=True)
+        if preserve_counts:
+            for iid, count in self._count_cache.get(self.pcid, {}).items():
+                if iid in self._tag:
+                    self._counts[iid] = count
         for iid in self._items:
             self._render(iid)
         self._notify_layout()
@@ -213,14 +253,31 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        preserve_counts: bool = False,
     ) -> None:
         """Adopt a new current plan (and subplans) when it differs."""
         if not self.plan_matches(plan, write_subs, sub_totals, proc_subs=proc_subs, dt_min_proc=dt_min_proc):
-            self.reset(plan, write_subs, sub_totals, proc_subs=proc_subs, dt_min_proc=dt_min_proc)
+            self.reset(
+                plan,
+                write_subs,
+                sub_totals,
+                proc_subs=proc_subs,
+                dt_min_proc=dt_min_proc,
+                preserve_counts=preserve_counts,
+            )
+
+    def _remember_counts(self) -> None:
+        """Cache the current probe's counters before another probe replaces them."""
+        self._count_cache[self.pcid] = dict(self._counts)
 
     def set_pcid(self, pcid: str) -> None:
         """Point the widget at another probe without recreating it."""
-        self.pcid = str(pcid)
+        new_pcid = str(pcid)
+        if new_pcid != self.pcid:
+            self._remember_counts()
+            self._counts.clear()
+            self._done.clear()
+        self.pcid = new_pcid
         self.heading("#0", text=str(pcid))
         set_widget_meta(
             self, status=fmt_status(_S.get("stage_tree.status", "Stage journal: {pcid}"), pcid=self.pcid)
@@ -253,11 +310,13 @@ class StageTree(ttk.Treeview):
         font = tkfont.Font(font=style.lookup("Stage.Treeview", "font") or "TkDefaultFont")
         head_font = tkfont.Font(font=style.lookup("Stage.Treeview.Heading", "font") or "TkHeadingFont")
         heading = str(self.heading("#0")["text"])
+        # Text starts ~21 px in for a top-level row and gains one indent step
+        # (20 px) per nesting level; keep a small right-hand margin too.
         width = max(
             head_font.measure(heading) + 24,
             max(
                 (
-                    font.measure(str(self.item(iid, "text"))) + (20 if ":" in iid else 0) + 24
+                    21 + (20 if ":" in iid else 0) + font.measure(str(self.item(iid, "text"))) + 8
                     for iid in self._tag
                 ),
                 default=80,
@@ -328,9 +387,16 @@ class StageTree(ttk.Treeview):
         if iid == self._cur:
             return
         if self._cur:
-            self._snap_counts(self._cur)
-            self._close_children(self._cur, "done")
-            self._set_state(self._cur, "done")
+            if self._cur in self._done:
+                self._complete_counts(self._cur)
+                self._close_children(self._cur, "done")
+                self._set_state(self._cur, "done")
+            else:
+                # A stage boundary without a prior done marker = unclosed work.
+                self._info[self._cur] = _S.get("stage_tree.unclosed", "unclosed")
+                self._set_state(self._cur, "error")
+                if self._live:
+                    self._set_state(self._live, "error")
         self._close_live()
         self._cur, self._cur_num = iid, num
         self._info[iid] = (status or "").strip()
@@ -345,19 +411,21 @@ class StageTree(ttk.Treeview):
         for child in self.get_children(iid):
             self._set_state(child, state)
 
-    def _snap_counts(self, stage_iid: str) -> None:
-        """Complete non-error counted rows of a closing stage.
+    def _complete_counts(self, stage_iid: str) -> None:
+        """Set every planned counted child of an explicitly completed stage to its total.
 
-        Fast passes can finish between 300 ms polls; the backend logs an
-        ``incomplete`` ERROR when a pass really missed a bin, so a row without
-        an error tag and a known planned denominator is safe to complete here.
+        A ``done`` marker is authoritative even when the 300 ms poll missed
+        every pass or when a cached probe was captured before its own marker.
+        Rows already owned by a warning/error or a historical-only row are left
+        untouched.
         """
         for child in self.get_children(stage_iid):
             if child in self._disabled or self._tag.get(child) in ("warning", "error", "critical"):
                 continue
             total = self._sub_totals.get(self._bare.get(child, ""), 0)
-            n = self._counts.get(child, (0, 0))[0]
-            if n and total > n:
+            if total <= 0:
+                continue
+            if self._counts.get(child) != (total, total):
                 self._counts[child] = (total, total)
                 self._render(child)
 
@@ -439,12 +507,54 @@ class StageTree(ttk.Treeview):
             return
         self._close_live()
         iid = self._ensure_sub(self._cur_num, name)
-        self._counts.pop(iid, None)  # new occurrence starts without the old count
+        # Keep the last known count: the next progress poll updates it, and a
+        # repeated boundary must not erase the index captured for tab switches.
         self._live = iid
         self._info[iid] = (status or "").strip()
         self._set_state(iid, "running")
         self._select_live(iid)
         self.see(iid)
+        self._notify_layout()
+
+    def finish_stage(
+        self,
+        name: str,
+        sub: str | None = None,
+        count: int | None = None,
+        total: int | None = None,
+    ) -> None:
+        """Close a stage/substage on an explicit ``[# … done]`` marker.
+
+        A ``done/total`` counter closes the row only when it reaches the
+        denominator; a bare marker closes immediately.  Progress is untouched.
+        """
+        num = self._stage_num(name)
+        if not num:
+            return
+        iid = f"s{num}:{sub}" if sub else f"s{num}"
+        if iid not in self._tag:
+            return
+        if total is not None:
+            n = count or 0
+            self._counts[iid] = (n, total)
+            self._render(iid)
+            if n < total:
+                if iid == self._live:
+                    self._info[iid] = self._count_text(iid)
+                self._notify_layout()
+                return
+        self._done.add(iid)
+        if sub:
+            if self._live == iid:
+                self._close_live()
+            self._set_state(iid, "done")
+        else:
+            self._complete_counts(iid)
+            self._close_live()
+            self._close_children(iid, "done")
+            self._set_state(iid, "done")
+            if self._cur == iid:
+                self._cur, self._cur_num = None, 0
         self._notify_layout()
 
     def _close_live(self) -> None:
@@ -455,11 +565,19 @@ class StageTree(ttk.Treeview):
         self._live = None
 
     def finish(self) -> None:
-        """Run ended: the last running stage/substage is complete."""
+        """Run ended: close explicit done rows, flag open ones, snap counters."""
         if self._cur:
-            self._snap_counts(self._cur)
-            self._close_children(self._cur, "done")
-            self._set_state(self._cur, "done")
+            if self._cur in self._done:
+                self._complete_counts(self._cur)
+                self._close_children(self._cur, "done")
+                self._set_state(self._cur, "done")
+            else:
+                # No [# … done] marker: the stage never closed.  Keep it red
+                # instead of silently painting an interrupted pass green.
+                self._info[self._cur] = _S.get("stage_tree.unclosed", "unclosed")
+                self._set_state(self._cur, "error")
+                if self._live:
+                    self._set_state(self._live, "error")
         self._close_live()
         self._cur, self._cur_num = None, 0
         self._notify_layout()
@@ -499,6 +617,19 @@ class StageTree(ttk.Treeview):
         if pf.get("terminal"):
             self.finish()  # run-level [# Done]: close the last live stage
             return
+        if "done" in pf:
+            name = pf.get("name", "")
+            num = self._stage_num(name)
+            if not num:
+                return
+            if (pcid := pf.get("pcid")) and pcid != self.pcid:
+                return
+            if "pcid" not in pf and num != self._cur_num:
+                return  # run-level done applies only to the currently running stage
+            total_s = pf.get("done_total", "")
+            count = int(pf["done"]) if total_s and pf["done"].isdigit() else None
+            self.finish_stage(name, pf.get("sub"), count, int(total_s) if total_s else None)
+            return
         if pf.get("pcid") != self.pcid:
             return
         match getattr(rec, "stage_fresh", 0):
@@ -513,6 +644,10 @@ class StageTree(ttk.Treeview):
                     if name := pf.get("name"):
                         self.enter_stage(self._stage_num(name), name)
                     self.enter_sublevel(pf["sub"], getattr(rec, "boundary_msg", ""))
+        if (chunk := getattr(rec, "stage_chunk", None)) and (sub := pf.get("sub")):
+            # Boundary records carry the pass counter; apply it before the next
+            # fast sublevel overwrites the polled progress_chunk value.
+            self.set_live_progress(sub, *chunk)
         if rec.levelno >= logging.WARNING and "name" in pf:
             num = self._stage_num(pf["name"])
             lvl = rec.levelname.lower()
@@ -531,13 +666,18 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        preserve_counts: bool = True,
+        run_combine_done: bool = False,
     ) -> None:
-        """Restore from Reader: seen stages done; last interrupted/running.
+        """Restore from Reader: done stages green, unclosed/error rows red.
 
         The rendered hierarchy is the union of the *current* plan (fresh,
         pending) and every stage/sublevel found in the journal.  History-only
         rows are gray ``disabled`` — they remain clickable — while rows still
         present in the current plan keep their restored state color.
+        *preserve_counts* keeps counters collected during the live Run.
+        *run_combine_done* propagates the run-level ``Combine done`` marker,
+        journaled under one probe, to every probe's planned Combine row.
         """
         restore_plan = list(plan) if plan else [seg.name for _, seg in sorted(ps.stages.items())]
         self.reset(
@@ -546,6 +686,7 @@ class StageTree(ttk.Treeview):
             sub_totals,
             proc_subs=proc_subs,
             dt_min_proc=dt_min_proc,
+            preserve_counts=preserve_counts,
         )
         current_by_num = dict(enumerate(self._plan, start=1))
         historical = {num: seg.name for num, seg in ps.stages.items()}
@@ -571,6 +712,9 @@ class StageTree(ttk.Treeview):
                 self._select_live(iid)
             elif not ended and num == ps.last:
                 self._set_state(iid, "interrupted")
+            elif ended and not seg.done:
+                self._info[iid] = _S.get("stage_tree.unclosed", "unclosed")
+                self._set_state(iid, "error")
             else:
                 self._set_state(iid, "done")
         for num, ssegs in ps.subs.items():
@@ -591,6 +735,28 @@ class StageTree(ttk.Treeview):
             for child in self.get_children(iid):
                 if child not in self._disabled:
                     self._set_state(child, "done")
+        # An explicit stage done marker is authoritative for its counters:
+        # polling can miss fast passes, and a probe cached before its marker
+        # would otherwise keep a 2/5 or 4/5 index forever.
+        for num, seg in ps.stages.items():
+            if seg.done and self._state.get(f"s{num}") == "done":
+                self._complete_counts(f"s{num}")
+        # Combine is run-level: the journal records its done marker only under
+        # the probe that happened to be active after the loop.  Propagate that
+        # explicit marker to every probe whose plan includes the row; without
+        # one (old logs, failed combine) the row stays unclosed/pending.
+        if run_combine_done and ps.ok is not False:
+            for num, seg in ps.stages.items():
+                if str(seg.name).lower() != Stage.WRITE or self._state.get(f"s{num}") != "done":
+                    continue
+                for child in self.get_children(f"s{num}"):
+                    if (
+                        self._bare.get(child, "").lower() == Stage.COMBINE
+                        and child not in self._disabled
+                        and self._state.get(child) != "done"
+                    ):
+                        self._done.add(child)
+                        self._set_state(child, "done")
         if ps.ok is False and ps.last:
             self.escalate(ps.last, "error")
         self._notify_layout()
@@ -622,8 +788,14 @@ class StageTree(ttk.Treeview):
         finally:
             self._guard -= 1
 
-    def _on_press(self, _event) -> None:
+    def _on_press(self, event) -> None:
         """Remember that the next selection may come from a mouse click."""
+        try:
+            if self.identify("region", event.x, event.y) == "heading":
+                self._header_pressed = True
+                return
+        except Exception:
+            pass
         self._mouse_pressed = True
 
     def _on_release(self, event) -> None:
@@ -633,6 +805,16 @@ class StageTree(ttk.Treeview):
         row, so the release handler identifies the item itself and suppresses
         the selection event that the class binding will emit afterwards.
         """
+        header_pressed = getattr(self, "_header_pressed", False)
+        self._header_pressed = False
+        if header_pressed:
+            cb = getattr(self, "_header_click", None) or getattr(self, "on_header_click", None)
+            if callable(cb):
+                try:
+                    cb(self.pcid)
+                except TypeError:
+                    cb()
+            return
         pressed, self._mouse_pressed = self._mouse_pressed, False
         if not pressed:
             return

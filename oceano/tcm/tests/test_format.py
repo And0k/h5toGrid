@@ -117,6 +117,41 @@ class TestPcidKey:
         assert fmt.pcid_key("i_90-backup251201_120000") != fmt.pcid_key("i_90")
 
 
+class TestExplicitOnlyMarkers:
+    @pytest.mark.parametrize(
+        ("stem", "expected"),
+        [
+            pytest.param("@i_01-calib", True, id="calib"),
+            pytest.param("@i_01-calib2024", True, id="calib-with-timestamp"),
+            pytest.param("@i_01_calib_1", True, id="calib-underscore-ordinal"),
+            pytest.param("@i_01 - backup", True, id="backup-plain"),
+            pytest.param("@i_01 - backup260908_1502", True, id="backup-timestamp"),
+            pytest.param("@i_01-original", True, id="original-plain"),
+            pytest.param("@i_01 - original260625_0121", True, id="original-timestamp"),
+            pytest.param("@i_01-backup-sensor", False, id="incomplete-backup-word"),
+            pytest.param("@i_01-calibrated", False, id="incomplete-calib-word"),
+        ],
+    )
+    def test_is_explicit_only_stem(self, stem, expected):
+        assert fmt.is_explicit_only_stem(stem) is expected, (
+            f"explicit-only marker mismatch for {stem!r}: {expected=!r}"
+        )
+
+    @pytest.mark.parametrize(
+        ("stem", "expected"),
+        [
+            pytest.param("@i_01-calib", True, id="calib"),
+            pytest.param("@i_01-calib2024", True, id="calib-with-timestamp"),
+            pytest.param("@i_01-backup", False, id="backup-is-not-calib"),
+            pytest.param("@i_01-original", False, id="original-is-not-calib"),
+        ],
+    )
+    def test_is_calibration_stem(self, stem, expected):
+        assert fmt.is_calibration_stem(stem) is expected, (
+            f"calibration marker mismatch for {stem!r}: {expected=!r}"
+        )
+
+
 class TestStemToPcid:
     @pytest.mark.parametrize(
         ("stem", "expected"),

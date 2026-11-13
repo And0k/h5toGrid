@@ -92,7 +92,12 @@ def load_raw(
     if path is None:
         path = cfg_in["path"]
     path = Path(path)
-    if (suffix := path.suffix.lower()) in _constants.EXT_NC:
+    if (suffix := path.suffix.lower()) in _constants.EXT_BINARY:
+        from tcm.search import is_archive_composite
+
+        if is_archive_composite(path):
+            raise ValueError("Binary archive members are not supported; extract them first")
+    if suffix in _constants.EXT_NC:
         # ── NC ───────────────────────────────────────────────────────────────
         from tcm._xr.dataset import open_nc
 
@@ -106,24 +111,23 @@ def load_raw(
             ds = filters.apply_load_time_ranges(ds, cfg_in.get("time_ranges"))
     elif suffix in _constants.EXT_CSV:
         # ── CSV / TXT ────────────────────────────────────────────────────────
-        # Progressive concat: release each chunk after merging instead of
-        # accumulating all frames (peak ≈ 2× total data otherwise).
-        ds = None
-        n_chunks = 0
+        # Collect chunks and concatenate once: repeated xr.concat per chunk copies
+        # the growing result and is O(N·chunks), which dominates multi-million-row loads.
+        ds_list = []
         for ds_chunk, _meta in dataset.open_csv_chunks(
             path,
             text_type=text_type,
             cfg_in=cfg_in,
             chunk_time=chunk_time,
         ):
-            n_chunks += 1
             stage_ctx.set_sublevel("read")
-            ds = ds_chunk if ds is None else xr.concat([ds, ds_chunk], dim="time")
+            ds_list.append(ds_chunk)
             stage_ctx.advance()
-        if ds is None:
+        if not ds_list:
             lf.warning("No data loaded from {}", path)
             return None, None
-        stage_ctx.set_sublevel("merge", "Merged %d CSV chunk(s)", n_chunks)
+        ds = ds_list[0] if len(ds_list) == 1 else xr.concat(ds_list, dim="time")
+        stage_ctx.set_sublevel("merge", "Merged %d CSV chunk(s)", len(ds_list))
         coefs = None  # CSV has no embedded coefs
         # CSV already applies time_ranges via time_corr during parsing — no re-apply here.
     else:
@@ -142,15 +146,8 @@ def load_raw(
     ds = nc_utils.strip_tz_datetime(ds)
 
     if cfg_in:  # apply raw-col DROP + hole check
-        ds = filters.filter_global_minmax(ds, cfg_in)
+        ds = filters.filter_drop_rows(ds, cfg_in)
         filters.warn_on_holes(ds, cfg_in.get("dt_hole_warning"))
-    lf.info(
-        "Loaded {}: {} ({:d} vars, {:d} rows)",
-        suffix,
-        path.name,
-        len(ds.data_vars),
-        ds.sizes.get("time", 0),
-    )
     return ds, coefs
 
 

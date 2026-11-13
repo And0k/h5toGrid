@@ -43,6 +43,17 @@ lf = LoggingStyleAdapter(__name__)
 # Shared constant — century prefix for 2-digit year bytes (mirrors tcm.format.century)
 century = b"20"
 
+# ``pd.to_datetime`` component name → raw byte-string date column.  Parsing integer
+# components avoids the per-value decode/zfill/str.cat cost of building ISO strings.
+_DATE_COMPONENT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("year", "yyyy"),
+    ("month", "mm"),
+    ("day", "dd"),
+    ("hour", "HH"),
+    ("minute", "MM"),
+    ("second", "SS"),
+)
+
 
 # =========================================================================== #
 # Low-level helpers
@@ -258,13 +269,27 @@ def loaded_tcm(
     - Applies ``time_shift`` bad-time correction (linear or affine).
     - Inverts magnetometer channels if ``invert_magnetometer`` is set.
     """
+    # Fast path: parse the six byte-string date columns directly into integer
+    # components (avoids the slow decode/zfill/str.cat pipeline in
+    # concat_to_iso8601).  Bad values make the integer cast fail; fall back to
+    # the legacy string parser, which forward-fills unparseable entries.
     try:
-        date = concat_to_iso8601(a)
-    except Exception as e:
-        lf.exception("Can not convert date in {}", a)
-        raise e
-
-    tim_index = chars_array_to_datetimeindex(date, "datetime64[ns]")
+        tim_index = pd.DatetimeIndex(
+            pd.to_datetime(
+                {unit: a[col].to_numpy().astype(int) for unit, col in _DATE_COMPONENT_COLUMNS},
+                errors="coerce",
+            )
+        )
+        if tim_index.isna().any():
+            tim_index = pd.DatetimeIndex(pd.Series(tim_index).ffill())
+    except (ValueError, TypeError) as exc:
+        lf.debug("Fast date-component parsing failed ({}); using ISO string parser", exc)
+        try:
+            date = concat_to_iso8601(a)
+        except Exception:
+            lf.exception("Can not convert date in {}", a)
+            raise
+        tim_index = chars_array_to_datetimeindex(date, "datetime64[ns]")
 
     # time_shift correction
     if csv_specific_param is not None:

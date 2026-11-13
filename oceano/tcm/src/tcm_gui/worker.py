@@ -32,8 +32,13 @@ class Worker:
     def scan(self, original_argv: list[str], data_path: str) -> None:
         self._spawn(self._scan, original_argv, data_path)
 
-    def run(self, data_path: str, stems: list[str]) -> None:
-        self._spawn(self._run, data_path, stems)
+    def run(self, data_path: str, stems: list[str], overwrite_db=None, splice=False, **kw) -> None:
+        # Ctrl+click on the Run button forces a splice (overwrite) run.
+        if splice or kw.get("ctrl") or kw.get("force") or kw.get("overwrite"):
+            overwrite_db = "splice" if overwrite_db in (None, False, True) else overwrite_db
+        if overwrite_db is True:
+            overwrite_db = "splice"
+        self._spawn(self._run, data_path, stems, overwrite_db)
 
     # ── internals ───────────────────────────────────────────────────
 
@@ -252,7 +257,7 @@ class Worker:
             _lf.exception(_S.get("error.log.scan", "scan failed"))
             self.rt.result_queue.put(("scan_error", exc))
 
-    def _run(self, data_path: str, stems: list[str]) -> None:
+    def _run(self, data_path: str, stems: list[str], overwrite_db=None) -> None:
         from pathlib import Path
 
         from tcm import _constants, cli, paths, processing
@@ -274,12 +279,17 @@ class Worker:
         # ("(tube)") are safe.
         dir_raw = paths.find_dir_raw_absolute(Path(data_path).absolute())
         stem_path = str(dir_raw / _constants.CFG_PROC_DIR_NAME / "run" / f"({'|'.join(stems)}).yaml")
+        call_kw: dict = dict(
+            config_name="config",
+            input={"path": stem_path},
+            exit_on_error=False,
+        )
+        if overwrite_db:
+            call_kw["out"] = {"overwrite_db": overwrite_db}
         try:
             res = cli.call_in_raw_dir(
                 self._wrap(processing.run),
-                config_name="config",
-                input={"path": stem_path},
-                exit_on_error=False,
+                **call_kw,
             )
             self.rt.result_queue.put(("run_ok", res))
         except SystemExit as exc:

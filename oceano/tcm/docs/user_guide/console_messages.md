@@ -19,12 +19,16 @@ The pipeline logs a summary line at INFO on completion:
 |---------|---------|
 | `[# Done] N probes: i90, i67 OK` | All requested probes processed successfully |
 | `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
-| `[# Done] N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above |
+| `[# Done] N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above; each failure is logged at ERROR with a full traceback, so there is always a matching ERROR above |
 
 `[# Done]` is the run-level terminal boundary.  If it is absent, the run did
-not finish: the GUI marks the last restored stage `interrupted`, and
-`journal.Reader` logs `last stage unfinished`.  The stage transitions summarized
-here follow the sequence in
+  not finish: the GUI marks the last restored stage `interrupted`, and
+  `journal.Reader` logs `last stage unfinished`; a probe that stops mid-run is
+  logged at ERROR with a full traceback, so a missing `[# Done]` always has a
+  matching ERROR above.  Stage/substage completion uses
+the optional `[# … done]` boundary; `done/total` waits for the denominator, and
+an open row at `[# Done]` is shown red as `unclosed`.  The stage transitions
+summarized here follow the sequence in
 [Processing Guide §Pipeline flow](processing.md#pipeline-flow-per-config-run_processing).
 
 ## Log levels
@@ -34,6 +38,7 @@ here follow the sequence in
 | `DEBUG` | Per-stem checks, snap RMS, segment counts, coef load details |
 | `INFO` | Pipeline progress — config discovery, coef loading, stage transitions, summary |
 | `WARNING` | Time correction anomalies, stale configs, file-not-found, zeroing interval has no data |
+| `ERROR` | Any probe that stops during processing — logged with a full traceback; no exception type gets a quieter message |
 
 Log file location: `cfg_proc/log/{timestamp}/processing.log` (inside the data
 directory). When `program.return_` is non-default (e.g. `<cfg_from_args>`),
@@ -87,9 +92,10 @@ At INFO level:
 | `{pcid}: info_devices [{start}, {end}]` | Time range from metadata for this probe |
 | `  written to {stem}.yaml` | Time range written from metadata to config |
 | `  already configured but broader than metadata: {stem}.yaml [...]` | **Warning**: config has wider range than metadata |
-| `Ignoring N config(s) (whitespace in name): ...` | **Warning**: YAML name contains whitespace (user backup); kept on disk, not processed. Backups are normally excluded from discovery already — a lone backup triggers config regeneration instead of an empty run |
+| `Ignoring N config(s) (ignored stem: missing @ or whole-stem parentheses): ...` | **Warning**: YAML stem lacks the mandatory `@` or is fully wrapped in parentheses (non-canonical name / GUI trigger artifact); kept on disk, not processed. Such files are normally excluded from discovery already — a lone copy triggers config regeneration instead of an empty run. Whitespace is not a discovery criterion; to ignore a YAML reliably use an explicit-only marker (`-calib`, `-backup…`, `-original…`) or wrap the whole stem in parentheses |
 | `Skipping N config(s) — YAML stem ≠ input.path (manual copy?): ...` | **Warning**: config stem identity ≠ its `input.path` (renamed/manual copy); kept on disk, not processed |
 | `Orphan configs (input.path points to not existing file): ... — ignored!` | **Warning**: stale config — source file missing; kept on disk, not processed (configs are never auto-deleted) |
+| `Archive composite input {path} → probe {identity}` | **Info**: an archive member path is treated as one probe identity, read directly without unpacking the archive |
 | `N source(s) share identity ... and are skipped (...)` | **Warning**: several discovered files map to one probe; the best source (NC > H5 > text, then shortest path) is configured. Add a comment to a data filename to keep another source |
 | `Calibration config <old> retired as <new>; coefs written to <normal>` | **Info**: one-shot `input.calib` was applied, coefficients were written to the normal config, and the trigger config became explicit-only `-calib` |
 | `Calibration retirement failed for ... — keeping input.calib for retry` | **Warning**: normal-YAML write failed; data processing continues and the calibration config/triggers stay for the next run |
@@ -116,7 +122,8 @@ At WARNING level only when anomalies exceed thresholds:
 | `ValueError` with param diff on re-run | Processing parameters changed since last run | Use `out.overwrite_db=splice` to reprocess |
 | `Ex_nothing_done` exit | No matching configs or all stale | Check `input.path` pattern, verify source files exist |
 | Config has wider range than metadata | YAML `time_ranges` wider than file metadata | Narrow `time_ranges` to actual deployment period |
-| `FileNotFoundError` during processing | Source file deleted, stale config remains | Remove stale YAML from `cfg_proc/run/` |
+| `FileNotFoundError` during processing | Source file deleted, stale config remains; or a stale config points at an archive member that no longer exists | Remove stale YAML from `cfg_proc/run/`, or re-point `input.path` at a valid source |
+| `Malformed 7-Zip archive` / `Skipping 7z archive … (py7zr not available)` | libarchive cannot parse that archive, or py7zr is not installed; the archive is skipped | Install py7zr, or repack the archive with an uncompressed header |
 | `Inverted time edges [...] — repaired to parsed-rows span [...] (min at line N, max at line M)` | **Warning**: file is non-monotonic (`start > end` from first/last rows) — the extractor scanned all parseable timestamps and YAML stores their min/max (scan-time span, not the corrected Run load); interior line numbers pinpoint the wrap | Verify the source file; processing continues on the scanned span |
 | `Inverted extracted time_ranges [...] — keeping pair ...` | **Error**: inverted pair with no readable file (metadata sync, unreadable file) — kept so `main_init` strips it at Run into a full load | Fix the run YAML `time_ranges` or the source; full file is loaded instead |
 | `Inverted time_ranges {...} ignored for {...} — full-file load to determine min/max` | **Warning**: inverted pair reached load (e.g. hand-edited YAML) — filter dropped | Fix the run YAML `time_ranges`; full file is loaded instead and its range logged |
@@ -133,6 +140,7 @@ At WARNING level only when anomalies exceed thresholds:
 | `Skipped N/M bad lines, …` | `data_proc_funcs._extract_burst_info_from_lines` | INFO |
 | `Time extraction is not successful from …` | `data_proc_funcs.extract_time_info_from_text_file` | WARNING — single reader, no fallback chain; tcm logs `Time extraction failed for … (unified reader)` per file |
 | `Found N _raw anchors …` / `Anchor … has no files …` | `tcm/anchors.py`, `tcm/search.py` | INFO |
+| `libarchive listing failed for {archive}: ...` / `Skipping 7z archive {archive} (py7zr not available): ...` | `meta_finder.utils_sys.gen_from_archive` | DEBUG/INFO — archive discovery fell back or skipped an archive; the archive is not processed in that case |
 
 
 ## See also

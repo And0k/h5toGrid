@@ -61,22 +61,22 @@ class ConfigInCoefs_InclProc:
     Rz: list[list[float]] | None = field(
         default_factory=lambda: [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
     )
+    azimuth_shift_deg: float | None = 180
     kVabs: list[float] | None = field(default_factory=lambda: [10, -10, -10, -3, 3])
+    kVabs_switch_to_linear: float | None = (
+        70.0  # Θ_last°: linear-tangent start; legacy kVabs[5] migrates here on load
+    )
     P_t: Annotated[list[list[float]], (3, 3)] | None = None  # override only (file-provided); see docs table
     P: list[float] | None = field(
         default_factory=lambda: [0, 1]
     )  # UNUSED — legacy scalar triple superseded by P_t
     PBattery: list[float] | None = field(default_factory=lambda: [0, 1])  # UNUSED — legacy, see P
     PTemp: list[float] | None = field(default_factory=lambda: [0, 1])  # UNUSED — legacy, see P
-    azimuth_shift_deg: float | None = 180
     dates: dict[str, str] | None = field(  # struct=False to allow dynamic keys
         default_factory=lambda: OmegaConf.create({}, flags={"struct": False})
     )
     date: str | None = None
     calc_version: str = "trigonometric(incl)"
-    kVabs_switch_to_linear: float | None = (
-        70.0  # Θ_last°: linear-tangent start; legacy kVabs[5] migrates here on load
-    )
 
 
 @dataclass

@@ -14,13 +14,14 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import tcm_gui.sheet as sheet_mod
 import pytest
 
+import tcm_gui.sheet as sheet_mod
+from tcm import _constants
+from tcm_gui._i18n import STRINGS
 from tcm_gui.cli_cfg import NO_DEFAULT, default_for_path
 from tcm_gui.sheet import ConfigSheet
 from tcm_gui.theme import CELL_DEFAULT_VAL_FG
-
 
 # -- _default_for_path -----------------------------------------------------------
 
@@ -153,6 +154,7 @@ class TestDefaultForCell:
         assert cs._default_for_cell("iid", m, 0) is NO_DEFAULT
 
 
+@pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
 class TestGeneratedOutDbDefaults:
     """``out.db_path`` / ``out.avg_db_path`` default to generated proc paths.
 
@@ -798,3 +800,35 @@ class TestContainerEditability:
         par = next(i for i, m in cs._meta.items() if m.get("path") == "input")
         iid = cs._ins(par, "empty_cont", [""] * cs._nv, "")
         assert cs._meta[iid]["max_col"] == 0, f"unspecified-width row must default to 0: {cs._meta[iid]}"
+
+
+class TestPathPlaceholders:
+    """Node path cells resolve to their concrete Hydra-path examples.
+
+    The sheet keys rows by node path (``input``, ``input.coefs``), while the
+    i18n keys stay the Hydra leaf (``input.path.placeholder`` …).
+    """
+
+    @staticmethod
+    def _sheet() -> ConfigSheet:
+        with patch.object(sheet_mod, "Sheet"):
+            cs = ConfigSheet.__new__(ConfigSheet)
+        cs._meta = {
+            "input": {"path": "input", "key": "input", "max_col": 1},
+            "coefs": {"path": "input.coefs", "key": "coefs", "max_col": 1},
+        }
+        return cs
+
+    @pytest.mark.parametrize(
+        ("iid", "key", "description"),
+        [
+            ("input", "input.path.placeholder", "input node cell shows the per-probe file example"),
+            ("coefs", "input.coefs.path.placeholder", "coefs node cell shows the coefs file example"),
+        ],
+        ids=["input-path", "coefs-path"],
+    )
+    def test_node_cell_placeholder(self, iid: str, key: str, description: str):
+        cs = self._sheet()
+        assert (actual := cs._placeholder_for(iid, 0)) == STRINGS[key], (
+            f"{description}: {actual=!r}, expected={STRINGS[key]!r}"
+        )

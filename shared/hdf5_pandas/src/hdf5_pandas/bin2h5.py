@@ -19,7 +19,7 @@ from typing import Any, Mapping
 import numpy as np
 import pandas as pd
 
-from hdf5_pandas.csv2h5 import init_input_cols, set_filterGlobal_minmax
+from hdf5_pandas.csv2h5 import init_input_cols, set_filter_drop_rows
 from hdf5_pandas.h5_dask_pandas import h5
 from hdf5_pandas import h5
 from utils.init import my_argparser_common_part, cfg_from_args, init_file_names, Ex_nothing_done, \
@@ -381,7 +381,7 @@ def main(new_arg=None, **kwargs):
                 print('No data => skip file')
                 continue
 
-            df, tim = set_filterGlobal_minmax(df, cfg_filter=cfg['filter'], log=log_item,
+            df, tim = set_filter_drop_rows(df, cfg_filter=cfg['filter'], log=log_item,
                                               dict_to_save_last_time=cfg['in'])
             if log_item['rows_filtered']:
                 print('filtered out {}, remains {}'.format(log_item['rows_filtered'], log_item['rows']))

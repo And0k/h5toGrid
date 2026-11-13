@@ -1,5 +1,4 @@
 #!/usr/bin/env python
-# coding:utf-8
 """
 Author:  Andrey Korzh <ao.korzh@gmail.com>
 Purpose: load CTD data from Veusz sections (there they are filtered),
@@ -7,27 +6,29 @@ Purpose: load CTD data from Veusz sections (there they are filtered),
     create 2D grids for depth layers (to make 3D plot)
 Created: 02.09.2016
 """
-from sys import stdout as sys_stdout
-from fnmatch import fnmatch
 from datetime import timedelta
-from pathlib import Path
-from typing import Dict
 from itertools import product
+from pathlib import Path
+from sys import stdout as sys_stdout
+
 import numpy as np
+
 #from numpy.core.records import fromarrays
 import pandas as pd
 from scipy import interpolate
 
 if __debug__:
     from matplotlib import pyplot as plt
-from utils.filters import inearestsorted
-from hdf5_pandas.h5_dask_pandas import filter_local, filter_local_arr
-from veusz_helpers.veuszPropagate import load_vsz_closure
-from grid2d_vsz import ge_sections, write_grd_fun
+from grid2d_vsz import write_grd_fun
 from gs_surfer import griddata_by_surfer  #sec_edges
+from hdf5_pandas.h5_dask_pandas import filter_nan_out, filter_nan_out_arr
+from veusz_helpers.veuszPropagate import load_vsz_closure
+
+from utils.filters import inearestsorted
+from utils.init import standard_error_info
+
 # idata_from_tpoints, runs_ilast_good, track_b_invert
 from utils.time import timezone_view
-from utils.init import standard_error_info
 
 # ##############################################################################
 startSectionN = 1  # 1 Debug: skipped sections!!!!
@@ -35,7 +36,7 @@ db_path = r'D:\Cruises\BlackSea\220920\220920.h5'
 
 # r'D:\Cruises\BlackSea\220620\220620.h5'
 # r'D:\Cruises\BlackSea\200909_Ashamba\200909_Ashamba.h5'
-params = [u'Temp', u'Sal', u'SigmaTh']  # , u'O2', u'pH', u'Eh', u'ChlA', u'Turb'
+params = ['Temp', 'Sal', 'SigmaTh']  # , u'O2', u'pH', u'Eh', u'ChlA', u'Turb'
 pst = 5
 pen = 80
 pstep = 5
@@ -108,7 +109,7 @@ if not path_dir_temp_srf.is_dir():
 # ----------------------------------------------------------------------
 # skipping files marked bad
 vszFs = [p for p in Path(cfg['vsz_files']['path'].parent).glob(cfg['vsz_files']['path'].name) if not p.stem.endswith('-')]
-print('Process {} sections'.format(len(vszFs)))
+print(f'Process {len(vszFs)} sections')
 # Load data #################################################################
 bFirst = True
 timeEnd_Last = np.datetime64('0')
@@ -127,7 +128,7 @@ try:
                     continue  # skip before specified start
 
                 # Load filtered down runs data
-                print('\n{}. {}'.format(isec, vszF))
+                print(f'\n{isec}. {vszF}')
                 vsze, ctd = load_vsz(vszF, veusze=vsze, prefix='CTD')
                 if 'ends' not in ctd:
                     print('data error!')
@@ -139,8 +140,8 @@ try:
                 df_nav = storeIn.select(tblN, qstr, columns=cols_nav)  # DepEcho
                 # qstr = qstr_trange_pattern.format(ctd['time'][0], df_nav.index[0])
                 # Nind_st = storeIn.select_as_coordinates(tblN, "index=={}".format(df_nav.index[0]))[0]
-                df_nav = filter_local(df_nav, cfg['filter'])
-                ctd = filter_local_arr(ctd, {k: v for k, v in cfg['filter'].items() if k in ctd})
+                df_nav = filter_nan_out(df_nav, cfg['filter'])
+                ctd = filter_nan_out_arr(ctd, {k: v for k, v in cfg['filter'].items() if k in ctd})
                 for col in df_nav.columns:
                     b_ok = df_nav[col].notna()
                     n_ind = inearestsorted(
@@ -188,7 +189,7 @@ try:
         y_resolution /= (1.852 * 60)  # %km2deg(1)
         for centers, qstr in gen_queries(ranges, patterns, margins, print_patern=print_patern):
             file_stem = file_patern.format_map({
-                k: (lambda f, i: f'{int(i):02d}' + '{:.2f}'.format(f).strip('0').rstrip('.')
+                k: (lambda f, i: f'{int(i):02d}' + f'{f:.2f}'.strip('0').rstrip('.')
                     )(np.modf(c)) if isinstance(c, float) else c for k, c in centers.items()
                 })
             file_stem_no_time = file_patern_no_time.format_map(centers)
@@ -228,7 +229,7 @@ try:
                                     zorder=10)
                         # delete outlines:
                         bBad = abs(data_check[param] - np.nanmean(data_check[param])) > maxDiff[param]
-                        print('delete {}/{} outlines'.format(bBad.sum(), bBad.size))
+                        print(f'delete {bBad.sum()}/{bBad.size} outlines')
                         data_check.loc[bBad, param] = np.nan
                     # interpolate to center depth:  # need smooth?
                     if data_check.empty:
@@ -320,7 +321,6 @@ try:
                             plt.savefig(path_stem.with_suffix('.png'))  # , dpi= 200
                             # plt.show()
                             plt.close()
-                            pass
                         except Exception as e:
                             print('\nCan no draw contour! ', standard_error_info(e))
                     # gdal_drv_grid.Register()

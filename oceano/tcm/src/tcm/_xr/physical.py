@@ -25,7 +25,7 @@ from utils import log_init
 import tcm.calibration.orientation
 from tcm import stage_ctx as _stage_ctx
 from tcm._xr import calc as calc_xr
-from tcm._xr.filters import filter_local
+from tcm._xr.filters import filter_nan_out
 from tcm.incl_calc import calc
 
 lf = log_init.LoggingStyleAdapter(__name__)
@@ -276,7 +276,7 @@ def process(
     coef_zeroing_matrix
         Optional rotation matrix applied to Ag, Ah before velocity calc.
     cfg_filter
-        Filter configuration (passed to :func:`filter_local`).
+        Filter configuration (passed to :func:`filter_nan_out`).
     dt_bins
         Binning intervals.  ``timedelta(0)`` means no-averaging output.
     dt_min_binning_proc
@@ -302,8 +302,8 @@ def process(
         }
 
     # 2. Filter
-    _stage_ctx.set_sublevel("filter_local", "process-stage NaN filtering")
-    ds = filter_local(ds_raw, cfg_filter, ignore_absent={"h_minus_1", "g_minus_1"})
+    _stage_ctx.set_sublevel("filter_nan_out", "process-stage NaN filtering")
+    ds = filter_nan_out(ds_raw, cfg_filter, ignore_absent={"h_minus_1", "g_minus_1"})
     bad_p_period = cfg_filter.get("bad_p_at_bursts_starts_period", "") if cfg_filter else ""
 
     need_d_out = dt_bins[0] == timedelta(0)
@@ -338,7 +338,7 @@ def process(
         # velocity/pressure passes so the live counters stay monotonic.
         vel_i, press_i = 1, 1
     if n_raw:
-        _stage_ctx.set_sublevel("binning_raw", "%d raw bin(s) ≤ %d s", n_raw, dt_min_s)
+        _stage_ctx.set_sublevel("binning_raw", "%d raw bin(s) ≤ %ds", n_raw, dt_min_s)
     for dt_bin in pbar:
         bin_label = f"{int(dt_bin.total_seconds())}s"
         bin_before_physical = dt_bin <= dt_min_binning_proc
@@ -352,7 +352,7 @@ def process(
             pbar.set_postfix_str(f"raw {bin_label}-binning ")
             _stage_ctx.set_sublevel(
                 "binning_raw",
-                "raw %s ≤ %d s",
+                "raw %s ≤ %ds",
                 bin_label,
                 dt_min_s,
                 chunk=raw_i,
@@ -365,21 +365,21 @@ def process(
                 pbar.set_postfix_str(f"{bin_label}: no data after binning")
                 continue
             pbar.set_postfix_str(f"velocity {bin_label} ({ds_binned.sizes.get('time', 0):} rows)")
-            _stage_ctx.set_sublevel("velocity", "velocity %s", bin_label, chunk=vel_i, chunk_total=n_out)
+            _stage_ctx.set_sublevel("velocity", "...", chunk=vel_i, chunk_total=n_out)
             d_avg = calc_velocity(ds_binned, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
         else:
             # Compute velocity once on raw, then reuse it for every large bin.
             if not velocity_computed:
                 pbar.set_postfix_str(f"velocity raw ({n_rows:} rows)")
                 lf.debug("Computing velocity on raw data ({} rows)", n_rows)
-                _stage_ctx.set_sublevel("velocity", "velocity %s", bin_label, chunk=vel_i, chunk_total=n_out)
+                _stage_ctx.set_sublevel("velocity", "...", chunk=vel_i, chunk_total=n_out)
                 d = calc_velocity(ds, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
                 velocity_computed = True
             else:
-                _stage_ctx.set_sublevel("velocity", "velocity %s", bin_label, chunk=vel_i, chunk_total=n_out)
+                _stage_ctx.set_sublevel("velocity", "...", chunk=vel_i, chunk_total=n_out)
             d_avg = d
 
-        _stage_ctx.set_sublevel("pressure", "pressure %s", bin_label, chunk=press_i, chunk_total=n_out)
+        _stage_ctx.set_sublevel("pressure", "...", chunk=press_i, chunk_total=n_out)
         if bin_before_physical:
             d_avg = calc_pressure(d_avg, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
         else:

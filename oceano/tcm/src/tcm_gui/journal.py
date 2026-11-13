@@ -7,10 +7,12 @@ of a probe; sublevel segments nest within the stage they name.  A sublevel mark
 whose parent stage changed opens that stage first (``tick(Stage.NC)`` arms
 ``Write›NC`` without emitting a separate ``## Write`` record).
 Within-context ``[prefix]`` marks (WARNING+) carry identity but do not affect
-segmentation.  Run completion is the level-1 terminal boundary ``[# Done]``;
-it sets :attr:`Reader.ended` and stores its summary tail for the GUI
-``100% done: …`` caption.  A missing boundary leaves the last stage unfinished
-(docs/project_developer_guide/CLI.md §processing.run).
+segmentation.  Optional ``[# … done]`` marks close a stage/sublevel early;
+``done/total`` waits for the denominator.  Run completion is the level-1
+terminal boundary ``[# Done]``; it sets :attr:`Reader.ended` and stores its
+summary tail for the GUI ``100% done: …`` caption.  A missing terminal boundary
+leaves the last stage unfinished (docs/project_developer_guide/CLI.md
+§processing.run).
 
 Only the current hierarchy format is parsed — no legacy ``stage N name``
 compatibility (old logs may render partial history).
@@ -40,7 +42,11 @@ LOG_SUBDIR: Final = Path("cfg_proc") / "log"  # hydra.run.dir convention
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 _PROBE_RE: Final = re.compile(r"Probe (?P<pcid>\S+)")
-_MARK_RE: Final = re.compile(rf"\[(?P<marks>#+)? ?(?P<prefix>{re.escape(DONE_MARK)}|Probe [^\]]+)\]")
+_MARK_RE: Final = re.compile(r"\[(?P<marks>#+)? ?(?P<prefix>[^\]]+)\]")
+_DONE_SPEC_RE: Final = re.compile(
+    r"^(?P<base>.+?)\s+done(?:\s+(?P<count>\d+)/(?P<total>\d+))?$",
+    re.IGNORECASE,
+)
 _DONE_RE: Final = re.compile(r"\d+ probes: (?P<ok>[\w,]*) ok.*failed \((?P<fail>[\w,]*)\)")
 _TERMINAL_RE: Final = re.compile(rf"\[# {re.escape(DONE_MARK)}\]\s*(?P<summary>.*)")
 
@@ -54,17 +60,25 @@ def parse_prefix(s: str) -> dict[str, str] | None:
     """Index-free hierarchy ``Probe {id}›Stage›Sub`` → identity.
 
     Logs carry names only; stage numbers are recovered from the canonical
-    stage order by the caller.  ``Done`` is the run-level terminal marker and
-    is returned as a terminal identity, never as a probe.  Returns ``None``
-    when no probe starts it.
+    stage order by the caller.  ``Done`` is the run-level terminal marker.
+    A `` done`` suffix marks a stage/substage completion; the optional
+    ``done/total`` counter is returned as ``done`` + ``done_total``.
+    Returns ``None`` when no probe/hierarchy starts it.
     """
     if s == DONE_MARK:
         return {"terminal": DONE_MARK}
-    parts = s.split(HIER)
-    if not parts or (m := _PROBE_RE.fullmatch(parts[0])) is None:
+    base, done = s, None
+    if m := _DONE_SPEC_RE.fullmatch(s):
+        base = m["base"].strip()
+        done = (m["count"] or "", m["total"] or "")
+    parts = base.split(HIER)
+    out: dict[str, str] = {}
+    if parts and (m := _PROBE_RE.fullmatch(parts[0])):
+        out["pcid"] = m["pcid"]
+        parts = parts[1:]
+    elif done is None:
         return None
-    out = {"pcid": m["pcid"]}
-    for part in parts[1:]:
+    for part in parts:
         if not (name := part.strip()):
             continue
         name = _canon_name(name)
@@ -72,6 +86,10 @@ def parse_prefix(s: str) -> dict[str, str] | None:
             out["sub"] = name
         else:
             out["name"] = name
+    if done is not None:
+        out["done"] = done[0] or "done"
+        if done[0]:
+            out["done_total"] = done[1]
     return out
 
 
@@ -90,6 +108,7 @@ class StageSeg:
     a: int
     name: str = ""
     b: int | None = None  # None only mid-fold; EOF closes every span
+    done: bool = False  # explicit ``[# … done]`` completion marker
 
 
 @dataclass(slots=True)
@@ -100,6 +119,7 @@ class SubSeg:
     a: int
     name: str
     b: int | None = None
+    done: bool = False  # explicit ``[# … done]`` completion marker
 
 
 @dataclass(slots=True)
@@ -195,6 +215,7 @@ class Reader:
         cur_probe: dict[str, StageSeg] = {}  # pcid → open level-1 probe span
         saw_stage = False
         terminal: str | None = None
+        last_pcid = ""  # target for run-level ``[# Stage done]`` markers
         n = 0
         with open(path, encoding="utf-8", errors="replace") as fh:
             for n, line in enumerate(fh):
@@ -212,7 +233,33 @@ class Reader:
                     cur_probe.clear()
                     terminal = self._done(line)
                     continue
+                if "done" in pf:
+                    # Optional stage/substage completion.  A counter must reach
+                    # its total before the span closes; a bare ``done`` closes it.
+                    pcid = pf.get("pcid") or last_pcid
+                    if not pcid or pcid not in self.probes:
+                        continue
+                    count, total = pf.get("done", ""), pf.get("done_total", "")
+                    if not (count.isdigit() and total.isdigit() and int(count) < int(total)):
+                        if pf.get("sub"):
+                            if (sseg := cur_sub.pop(pcid, None)) and sseg.name == pf["sub"]:
+                                sseg.b = n + 1
+                                sseg.done = True
+                        else:
+                            if sseg := cur_sub.pop(pcid, None):
+                                sseg.b = n + 1
+                                sseg.done = True
+                            if (sseg := cur_stage.get(pcid)) and (
+                                not pf.get("name") or sseg.name == pf["name"]
+                            ):
+                                sseg.b = n + 1
+                                sseg.done = True
+                                cur_stage.pop(pcid, None)
+                                cur_num.pop(pcid, None)
+                    continue
+
                 pcid = pf["pcid"]
+                last_pcid = pcid
                 p = self.probes.setdefault(pcid, ProbeState(pcid=pcid))
                 # Level-1 probe registration: a full span used to reload the
                 # whole probe section on a restored tree click.  Probes run

@@ -24,7 +24,7 @@ and enforces a visible-row invariant before status or overlay publication.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from tkinter import TclError
 from typing import Any
@@ -51,6 +51,9 @@ from .popup import disable_unsafe_menus, install_menu_patch
 from .resize import CellBoundaryColumnResize
 from .rows import SheetRowsMixin
 from .style import SheetStylesMixin, _path_exists
+from .xscroll_overlay import install as _install_xscroll_overlay
+
+_install_xscroll_overlay()
 from .tint import _DATE_PH_COL, SheetTintMixin, _values_equal
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -94,6 +97,7 @@ class ConfigSheet(
     DATA_COL_BASE: int = 1
 
     def __init__(self, parent, status_hint: str = "") -> None:
+        _install_xscroll_overlay()
         self.sh = Sheet(
             parent,
             treeview=True,
@@ -158,6 +162,9 @@ class ConfigSheet(
         # Full-precision instant-apply values: {coef_key: {"value": …}}; the
         # number formatter supplies the rounded display, storage stays raw.
         self._coef_overrides: dict[str, dict[str, Any]] = {}
+        # Instant-apply dates for coefs without a date cell (azimuth_shift_deg):
+        # {coef_key: ISO-T} — merged into get_edited_dates() for YAML persistence.
+        self._date_overrides: dict[str, str] = {}
         # Fired when an apply checkbox is clicked — App computes + writes back
         self.on_instant_apply: Callable[[str], None] | None = None
         # Normal (non-default) text color — "clear" side of gray/blue toggles
@@ -352,6 +359,7 @@ class ConfigSheet(
             self._meta.clear()
             self._apply_boxes = {}
             self._coef_overrides = {}
+            self._date_overrides = {}
             self._user_rows = set()  # fresh tree — no user-added rows survive reload
             self._user_col_base = None  # column base re-derives on first append
             self._hide_hover_field()  # rows are about to die
@@ -476,14 +484,15 @@ class ConfigSheet(
         return out
 
     def get_edited_dates(self) -> dict[str, str]:
-        """Return non-empty date values from date-metadata rows.
+        """Return non-empty date values from date cells plus instant-apply overrides.
 
         Placeholder cells (dim ``YYYY-MM-DD HH:MM:SS``) are treated as empty
         via :meth:`CellPlaceholder.get` — the hint never leaks into YAML.
         Values are canonicalized to stored ISO-T seconds; the sheet itself keeps
         the space-separated display spelling.  Metadata rows (``is_metadata``)
         are not coef dates — skip them (they have no ``key`` in the coefs sense
-        and would KeyError).
+        and would KeyError).  Coefs without a date cell (``azimuth_shift_deg``)
+        carry their instant-apply date in ``_date_overrides``.
         """
         row_of = self._row_map()
         out: dict[str, str] = {}
@@ -495,6 +504,9 @@ class ConfigSheet(
             d = self._ph.get(self.sh, r, _DATE_PH_COL)
             if d and m.get("key"):
                 out[m["key"]] = iso_secs(d) or d
+        # Instant-applied coefs without a date cell (azimuth_shift_deg) keep their
+        # date in an override until the next load/save.
+        out.update({key: date for key, date in getattr(self, "_date_overrides", {}).items() if date})
         return out
 
     def get_edited_input_path(self) -> str:
@@ -708,6 +720,37 @@ class ConfigSheet(
         self._snap = self._data_snapshot()
         self._snap_rev = getattr(self, "_rev", 0)
 
+    def update_input_value(self, key: str, value: Any) -> bool:
+        """Set ``input.<key>`` in the sheet (creating the row if needed).
+
+        Mirrors :meth:`update_fs_comment`'s role for the *input* section: the
+        determined frequency lands in the editable ``input.fs`` cell, so closing
+        the sheet asks the user to apply it (no silent YAML write).
+        """
+        meta = getattr(self, "_meta", {})
+
+        def iid_for(path: str) -> str | None:
+            return next((iid for iid, m in meta.items() if m.get("path") == path), None)
+
+        input_iid = iid_for("input")
+        if input_iid is None:
+            return False
+        target = iid_for(f"input.{key}")
+        if target is None:
+            self._ins_generic(input_iid, key, value)
+            self._rev = getattr(self, "_rev", 0) + 1
+            changed = iid_for(f"input.{key}") is not None
+        else:
+            new = _raw_or_str(value)
+            changed = self.sh.MT.get_cell_data(target, 0) != new
+            if changed:
+                self.sh.MT.set_cell_data(target, 0, new)
+        if changed:
+            with suppress(Exception):
+                self._apply_validations()
+                self.sh.redraw()
+        return changed
+
     @property
     def is_dirty(self) -> bool:
         """True when any editable coef cell differs from last load/save snapshot.
@@ -728,8 +771,13 @@ class ConfigSheet(
         return dirty
 
     def mark_clean(self) -> None:
-        """Reset dirty flag + revision after a successful write-back."""
+        """Reset dirty flag + revision after a successful write-back.
+
+        Instant-apply date overrides describe the just-persisted state, so they
+        must not leak into a later unrelated write either.
+        """
         self._take_snapshot()
+        self._date_overrides.clear()
 
     def set_readonly(self, readonly: bool) -> None:
         """Block/unblock cell editing.

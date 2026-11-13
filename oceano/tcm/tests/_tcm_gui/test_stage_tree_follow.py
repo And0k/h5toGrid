@@ -146,7 +146,7 @@ def _show_app(*, matches: bool = True) -> SimpleNamespace:
     ns._pcid_of = lambda stem: str(stem)
     ns._stage_plan_for = lambda _stem: (["load", "coefs", "proc", "write"], ["NC"])
     ns._stage_totals_for = lambda _stem: {"binning_raw": 5, "NC": 5}
-    ns._proc_plan_for = lambda _stem: (["filter_local", "binning_raw", "velocity", "pressure"], None)
+    ns._proc_plan_for = lambda _stem: (["filter_nan_out", "binning_raw", "velocity", "pressure"], None)
     ns._ensure_stage_tree = lambda _pcid: ns.tree
     ns._place_stage_tree = lambda **_: None
     ns._point_stage_tree = lambda stem, pcid, *, plan=None, write_subs=None, fresh=False, **_: (
@@ -219,3 +219,87 @@ def test_select_tab_during_run_leaves_tree_to_run_follow():
 
     assert ns._current == "i90", "rail selection still updates the visible page"
     assert ns.point_calls == [], f"Run follow owns the tree - {ns.point_calls!r}"
+
+
+def test_show_stage_tree_progress_target_overrides_run_target():
+    """A progress-column hover shows that config's tree even while Run follows another."""
+    ns = _show_app(matches=True)
+    ns._stage_tree_hover_stem = "i67"
+    ns._tab_of = {"i90": object(), "i67": object()}
+
+    ns._show_stage_tree()
+
+    assert ns.point_calls == [("i67", "i67", ("load", "coefs", "proc", "write"), ("NC",), False)], (
+        f"progress hover must restore the hovered config instead of the Run target - {ns.point_calls!r}"
+    )
+
+
+def test_select_tab_with_visible_tree_switches_tree_and_restarts_hide_timer():
+    """A tab click while the tree is visible remaps it and re-arms the hide timer."""
+    ns = SimpleNamespace(
+        _tab_of={"i90": SimpleNamespace(tkraise=lambda: None)},
+        _current=None,
+        _rail=SimpleNamespace(set_selected=lambda *_: None),
+        _run_active=False,
+        _scan_active=False,
+        _stage_tree=None,
+        _stage_tree_shown=True,
+        _pcid_of=lambda stem: str(stem),
+        _stage_plan_for=lambda _stem: (["load"], []),
+        _stage_totals_for=lambda _stem: {},
+        _proc_plan_for=lambda _stem: (None, None),
+    )
+    ns.point_calls: list[tuple] = []
+    ns.arm_calls: list[bool] = []
+    ns._point_stage_tree = lambda *a, **k: ns.point_calls.append((a, k))
+    ns._arm_stage_tree_hide = lambda: ns.arm_calls.append(True)
+    ns._select_tab = AppPagesMixin._select_tab.__get__(ns)
+
+    ns._select_tab("i90", lazy=False)
+
+    assert ns.point_calls, "a visible tree must be remapped to the clicked tab"
+    assert ns.arm_calls == [True], "the visible tree must get a fresh hide timer"
+
+
+def test_select_tab_with_hidden_tree_leaves_tree_widget_alone():
+    """A tab click only remaps a tree that is already visible."""
+    ns = SimpleNamespace(
+        _tab_of={"i90": SimpleNamespace(tkraise=lambda: None)},
+        _current=None,
+        _rail=SimpleNamespace(set_selected=lambda *_: None),
+        _run_active=False,
+        _scan_active=False,
+        _stage_tree=None,
+        _stage_tree_shown=False,
+        _pcid_of=lambda stem: str(stem),
+    )
+    ns.point_calls: list[tuple] = []
+    ns.arm_calls: list[bool] = []
+    ns._point_stage_tree = lambda *a, **k: ns.point_calls.append((a, k))
+    ns._arm_stage_tree_hide = lambda: ns.arm_calls.append(True)
+    ns._select_tab = AppPagesMixin._select_tab.__get__(ns)
+
+    ns._select_tab("i90", lazy=False)
+
+    assert ns.point_calls == [], f"a hidden tree must not be remapped on tab click - {ns.point_calls!r}"
+    assert ns.arm_calls == [], "a hidden tree needs no hide timer"
+
+
+def test_select_tab_with_visible_tree_restarts_hide_timer():
+    """Selecting a tab while the tree is visible re-arms its auto-hide timer."""
+    ns = SimpleNamespace(
+        _tab_of={"i90": SimpleNamespace(tkraise=lambda: None)},
+        _current=None,
+        _rail=SimpleNamespace(set_selected=lambda *_: None),
+        _run_active=True,
+        _pcid_of=lambda stem: str(stem),
+        _stage_plan_for=lambda _stem: (["load"], []),
+        _stage_tree_shown=True,
+    )
+    ns.arm_calls: list[bool] = []
+    ns._arm_stage_tree_hide = lambda: ns.arm_calls.append(True)
+    ns._select_tab = AppPagesMixin._select_tab.__get__(ns)
+
+    ns._select_tab("i90", lazy=False)
+
+    assert ns.arm_calls == [True], "a visible tree must get a fresh hide timer on tab selection"

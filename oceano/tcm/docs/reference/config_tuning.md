@@ -50,11 +50,12 @@ a precise fractional grid. Without locking, per-chunk estimates would give diffe
 phases and ALARM batches. A new probe re-estimates; edge scans never lock.
 
 **Determined frequency persistence.** After a probe load the per-chunk estimates are collected and a
-robust median is rounded with `fs_rounding`. It is written to `input.fs` in the active run YAML when
-that key is unset, logged (`Determined fs=…`), and appended to the tksheet metadata comment as
-`calculated fs=…` (idempotent). If the determined value differs from the grid used in the run, or from
-an explicitly set `input.fs`, a warning asks to update it and press Run again; a re-run then loads
-`input.fs` and snaps on that grid without re-estimating.
+robust median is rounded with `fs_rounding`. It is logged (`Determined fs=...`); in the GUI it is pushed
+into the tksheet `input.fs` cell and appended to the metadata comment as
+`Calculated fs=..., processed fs=...` (idempotent), so closing the sheet asks the user to apply it.
+Outside the GUI only the warning is emitted. If the determined value differs from the grid used in the
+run, or from an explicitly set `input.fs`, a warning is logged; the re-run then loads it and snaps on
+that grid without re-estimating.
 
 **Config fields affecting time correction** (from `input`):
 
@@ -64,7 +65,7 @@ an explicitly set `input.fs`, a warning asks to update it and press Run again; a
 | `dt_interp_between` | `1.5s` | Minimum gap to detect a real hole (vs jitter within a segment) |
 | `corr_time_outlier_threshold_s` | `0.6s` | Spike/backward detection threshold |
 | `fs_rounding` | `2` | Allowed frequency precision; estimate ceils up. `>1`=decimal places, `0<v≤1`=Hz step, `0`/`None`=exact. Fractional grids are kept. |
-| `fs` | `null` | Locked frequency (Hz); overrides the estimate. Written automatically after a run when unset. |
+| `fs` | `null` | Locked frequency (Hz); overrides the estimate. The GUI offers the determined value in the tksheet; outside the GUI only a warning is logged. |
 
 See [§Time correction](../project_developer_guide/CLI.md#time-correction) for the correction pipeline internals,
 diagnostics bitmask, and edge-row detection behavior.

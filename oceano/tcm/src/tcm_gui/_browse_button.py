@@ -29,7 +29,7 @@ from typing import Any
 
 from tksheet import Sheet
 
-from tcm import _constants, policy as _policy
+from tcm import policy as _policy
 
 from ._i18n import STRINGS as _S
 
@@ -147,6 +147,7 @@ class BrowseOverlay:
         on_status: Callable[[str], None] | None = None,
         status_hint: str | Callable[[], str] = "",
         status_hint_files: str | Callable[[], str] = "",
+        shift_selects_dir: bool = False,
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,
         on_ctrl: Callable[[bool], None] | None = None,
@@ -163,6 +164,7 @@ class BrowseOverlay:
         self._on_status = on_status
         self._status_hint = status_hint
         self._status_hint_files = status_hint_files
+        self._shift_selects_dir = shift_selects_dir
         self._on_shift = on_shift
         self._on_click = on_click
         self._on_ctrl = on_ctrl
@@ -268,7 +270,9 @@ class BrowseOverlay:
         (``_files_only`` or Shift held), the files-specific hint is
         returned; otherwise the default hint.
         """
-        is_file = self._files_only or _is_shift_pressed()
+        is_file = self._files_only or (
+            (not _is_shift_pressed()) if getattr(self, "_shift_selects_dir", False) else _is_shift_pressed()
+        )
         h = self._status_hint_files if (is_file and self._status_hint_files) else self._status_hint
         return h() if callable(h) else h
 
@@ -308,7 +312,10 @@ class BrowseOverlay:
         if self._button is None:
             return
         # files-only: always show file icon (no folder/Shift toggle).
-        is_file = self._files_only or _is_shift_pressed()
+        # shift_selects_dir inverts the Shift mapping: default (no Shift) = files.
+        is_file = self._files_only or (
+            (not _is_shift_pressed()) if getattr(self, "_shift_selects_dir", False) else _is_shift_pressed()
+        )
         self._button.configure(text=_LBL_FILE if is_file else _LBL_DIR)
         if is_file != self._last_is_file:
             # Dedicated Shift callback — decoupled from hover status (_on_status)
@@ -379,7 +386,15 @@ class BrowseOverlay:
                 if fb and os.path.isdir(fb):
                     start = fb
                     break
-        files_mode = bool(getattr(self, "_save_mode", False) or self._files_only or _is_shift_pressed())
+        files_mode = bool(
+            getattr(self, "_save_mode", False)
+            or self._files_only
+            or (
+                (not _is_shift_pressed())
+                if getattr(self, "_shift_selects_dir", False)
+                else _is_shift_pressed()
+            )
+        )
         try:
             if getattr(self, "_save_mode", False):
                 result = filedialog.asksaveasfilename(
@@ -451,6 +466,7 @@ class BrowseButtonManager:
         status_hint: str = "",
         filetypes=COEF_FILETYPES,
         dir_title: str = "",
+        shift_selects_dir: bool = False,
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,
         on_end: Callable[[], None] | None = None,
@@ -473,6 +489,7 @@ class BrowseButtonManager:
             self._read_cell,
             filetypes=filetypes,
             dir_title=dir_title,
+            shift_selects_dir=shift_selects_dir,
             on_status=on_status,
             status_hint=status_hint,
             on_shift=on_shift,

@@ -1,7 +1,7 @@
 """
 xarray-native filtering for Dataset time-series — load-stage DROP + process-stage NaN-out.
 
-Replaces ``filter_global_minmax`` and ``filter_local`` with fixed
+Replaces ``filter_drop_rows`` and ``filter_nan_out`` with fixed
 ``ds.where()`` equivalents that read nested ``cfg['min']`` / ``cfg['max']`` dicts.
 """
 
@@ -26,7 +26,7 @@ lf = log_init.LoggingStyleAdapter(__name__)
 # --------------------------------------------------------------------------- #
 
 
-def filter_global_minmax(
+def filter_drop_rows(
     ds: xr.Dataset,
     cfg_in: Mapping[str, Any] | None = None,
 ) -> xr.Dataset:
@@ -66,7 +66,7 @@ def filter_global_minmax(
 
             col = next((c for c in ds.data_vars if c.lower() == col_key.lower()), None)
             if col is None:
-                lf.warning("filter_global_minmax: no column '{}'!", col_key)
+                lf.warning("filter_drop_rows: no column '{}'!", col_key)
                 continue
 
             cond = ds[col] >= val if lim_key == "min" else ds[col] <= val
@@ -82,7 +82,7 @@ def filter_global_minmax(
 # --------------------------------------------------------------------------- #
 
 
-def filter_local(
+def filter_nan_out(
     ds: xr.Dataset,
     cfg_filter: Mapping[str, Any] | None = None,
     ignore_absent: set[str] | None = None,
@@ -129,12 +129,12 @@ def filter_local(
             if col is None:
                 if col_key in ignore_absent:
                     continue
-                lf.debug("filter_local: skipping unknown key '{}'", col_key)
+                lf.debug("filter_nan_out: skipping unknown key '{}'", col_key)
                 continue
 
             # NaN-out values exceeding threshold (abs for limit-sign symmetry)
             ds[col] = ds[col].where(np.abs(ds[col]) <= val)
-            lf.debug("filter_local: NaN-out {}|{}| > {:g}", lim_key, col_key, val)
+            lf.debug("filter_nan_out: NaN-out {}|{}| > {:g}", lim_key, col_key, val)
 
     return ds
 

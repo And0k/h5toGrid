@@ -18,6 +18,8 @@ import tcm_gui.sheet as sheet_mod
 import tcm_gui.theme as theme
 from tkinter import ttk
 
+from tcm import _constants
+
 from tcm_gui._cell_spec import BOOL_SPEC, NUMBER_SPEC, TEXT_SPEC
 
 # ── lightweight fixtures ────────────────────────────────────────────────────
@@ -1209,7 +1211,8 @@ class TestCoefsSectionDwellRu:
             root.update()
             assert len(ns._labels) == 2, f"expected status + dwell writes; got {ns._labels!r}"
             status, dwell = ns._labels
-            assert "Источник коэффициентов" in status, f"status should be the path hint; got {status!r}"
+            expected_status = "Источник коэффициентов" if _constants.H5_AVAILABLE else "каталога"
+            assert expected_status in status, f"status should be the path hint; got {status!r}"
             assert "Должен содержать коэффициенты" in dwell, (
                 f"dwell should be the path Detailed; got {dwell!r}"
             )
@@ -1522,6 +1525,20 @@ class TestOnEditCoordinateless:
         from types import SimpleNamespace
 
         return SimpleNamespace(**{"column": None, "row": None, "value": "", **kw})
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            pytest.param(True, True, id="checkbox-true"),
+            pytest.param(False, False, id="checkbox-false"),
+        ],
+    )
+    def test_checkbox_bool_replay_accepted(self, value, expected):
+        """Checkbox undo/redo events carry bools and must bypass text validation."""
+        cs = self._sheet()
+        assert cs._on_edit(self._ev(row=0, column=2, value=value)) is expected, (
+            f"checkbox value {value!r} rejected by text validation"
+        )
 
     def test_undo_index_replay_accepted(self):
         """Undo replay of a row-text edit (row only, column None) → accepted."""

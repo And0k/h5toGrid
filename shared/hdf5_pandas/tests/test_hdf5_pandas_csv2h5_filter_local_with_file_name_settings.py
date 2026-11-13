@@ -12,7 +12,7 @@ import pandas as pd
 import pytest
 
 # Import the functions to test
-from hdf5_pandas.csv2h5 import filter_local_with_file_name_settings
+from hdf5_pandas.csv2h5 import filter_nan_out_with_file_name_settings
 
 
 @pytest.fixture
@@ -52,7 +52,7 @@ def test_no_filtering_pattern(dask_data, sample_data, config):
     path = PurePath("test_data.txt")  # No filtering pattern
 
     # Apply function
-    result = filter_local_with_file_name_settings(dask_data, config, path)
+    result = filter_nan_out_with_file_name_settings(dask_data, config, path)
     computed_result = result.compute()
 
     # Function should return unchanged data
@@ -73,7 +73,7 @@ def test_basic_filtering(dask_data, sample_data, config):
     path = PurePath("test_data;no_Temp.txt")  # Filter Temp column
 
     # Apply the function
-    result = filter_local_with_file_name_settings(dask_data, config, path)
+    result = filter_nan_out_with_file_name_settings(dask_data, config, path)
     computed_result = result.compute()
 
     # The function should filter the entire Temp column (set all values to NaN)
@@ -106,7 +106,7 @@ def test_directional_filtering_up(dask_data, sample_data, config):
     path = PurePath("test_data;no_up_Temp.txt")  # Filter Temp column with 'up' direction
 
     # Apply the function
-    result = filter_local_with_file_name_settings(dask_data, config, path)
+    result = filter_nan_out_with_file_name_settings(dask_data, config, path)
     computed_result = result.compute()
 
     # With pressure max at index 4, 'up' should filter indices 5-8 (set to NaN)
@@ -143,7 +143,7 @@ def test_directional_filtering_down(dask_data, sample_data, config):
     path = PurePath("test_data;no_down_Temp.txt")  # Filter Temp column with 'down' direction
 
     # Apply the function
-    result = filter_local_with_file_name_settings(dask_data, config, path)
+    result = filter_nan_out_with_file_name_settings(dask_data, config, path)
     computed_result = result.compute()
 
     # With pressure max at index 4, 'down' should filter indices 0-4 (set to NaN)
@@ -191,7 +191,7 @@ def test_ox_special_case(config):
     path = PurePath("test_data;no_Ox.txt")  # Filter O2 and O2ppm columns
 
     # Apply function
-    result = filter_local_with_file_name_settings(dask_data_with_ox, config, path)
+    result = filter_nan_out_with_file_name_settings(dask_data_with_ox, config, path)
     computed_result = result.compute()
 
     # Function should filter both O2 and O2ppm columns
@@ -234,7 +234,7 @@ def test_multiple_columns_filtering(dask_data, sample_data, config, filename, ex
     path = PurePath(filename)
 
     # Apply function
-    result = filter_local_with_file_name_settings(dask_data, config, path)
+    result = filter_nan_out_with_file_name_settings(dask_data, config, path)
     computed_result = result.compute()
 
     # Check that expected columns are filtered (set to NaN)

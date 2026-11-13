@@ -3,12 +3,39 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Dict
 
 import numpy as np
 import pandas as pd
 import pytest
+
+# Optional suites are ignored in lightweight (noh5) environments: their modules
+# import h5py/scipy at collection time, but the distribution itself never needs
+# either (HDF5 falls back to yaml_export/; calibration is a separate feature).
+collect_ignore_glob: list[str] = []
+_have_h5 = find_spec("h5py") is not None
+_have_nc = _have_h5 and find_spec("h5netcdf") is not None
+_have_scipy = find_spec("scipy") is not None
+
+if not _have_h5:
+    collect_ignore_glob += [
+        "_xr/test_binary_config_time.py",
+        "_xr/test_e2e_real_data.py",
+        "_xr/test_overwrite_db.py",
+        "_xr/test_pipeline_output.py",
+        "_xr/test_storage_nc.py",
+    ]
+if not _have_nc:
+    collect_ignore_glob += [
+        "_xr/test_combine_probes.py",
+        "_xr/test_combine_probes_outcome_logging.py",
+        "_xr/test_ensure_dim_scales_idempotent.py",
+        "_xr/test_roundtrip.py",
+    ]
+if not _have_scipy:
+    collect_ignore_glob.append("_calibration")
 
 # Directory ↔ suite marker — the single source of truth (per-file pytestmark for
 # suite membership is forbidden; feature markers like comparison/clipboard stay per-test)

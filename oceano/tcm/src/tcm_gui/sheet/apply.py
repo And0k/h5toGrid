@@ -6,10 +6,13 @@ Instant-apply trigger boxes: read/pending state, checkbox rendering, clear/write
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import suppress
+from contextlib import contextmanager, suppress
+from datetime import datetime
 from typing import Any, Final
 
 from utils import log_init
+
+from .tint import _DATE_PH_COL
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -22,6 +25,37 @@ class SheetApplyMixin:
     def _calib_iid(self, path: str) -> Any | None:
         """Row iid for Hydra *path* (e.g. ``input.calib.g0xyz``), else None."""
         return next((iid for iid, m in self._meta.items() if m.get("path") == path), None)
+
+    def _coef_iid(self, key: str) -> Any | None:
+        """Row iid holding coefficient *key*, else None."""
+        return next((iid for iid, m in self._meta.items() if m.get("key") == key), None)
+
+    def current_coef(self, key: str, default: Any = None) -> Any:
+        """Live full-precision value of coefficient *key* (matrix, list or scalar).
+
+        ``get_edited_coefs`` is a changed-only write-back diff; instant applies
+        need the *current* value to add to and the loaded ``Ag``/``Cg`` matrices.
+        """
+        if (iid := self._coef_iid(key)) is None:
+            return default
+        m = self._meta[iid]
+        if (kind := m.get("type")) == "2d":
+            nr, nc = m["shape"]
+            return [
+                [float(self._cell_str(child, col) or 0) for col in range(nc)]
+                for child in (m.get("children") or [])[:nr]
+            ]
+        if kind == "1d_flat":
+            return [float(self._cell_str(iid, col) or 0) for col in range(int(m.get("len") or 0))]
+        if kind == "scalar":
+            value = self._cell_str(iid, 0)
+            if not value:
+                return default
+            try:
+                return float(value)
+            except ValueError:
+                return value
+        return default
 
     def get_instant_cells(self, kind: str) -> dict[str, list[str] | str]:
         """Raw trigger strings for *kind* (``g0xyz`` | ``coordinates`` | ``azimuth_add``)."""
@@ -138,70 +172,129 @@ class SheetApplyMixin:
             with suppress(Exception):
                 self.on_validity_change()
 
-    def clear_instant_trigger(self, kind: str) -> None:
-        """Blank trigger cells for *kind* only (in-memory; YAML syncs on Run)."""
+    def _write_cell(self, iid: Any, col: int, value: Any) -> None:
+        """Write *value* and refresh tint/labels skipped by programmatic writes."""
+        if (row := self._internal_row(iid)) is None:
+            return
+        self.sh.set_cell_data(row, col, value, redraw=False)
+        with suppress(Exception):
+            self._apply_edit_value(iid, col, value)
+
+    def _trigger_cells(self, kind: str) -> list[tuple[Any, int]]:
+        """``(iid, col)`` cells of trigger *kind*."""
         from tcm_gui.sheet.instant_calib import COORDS_N, G0XYZ_N
 
-        if kind == "g0xyz":
-            if (iid := self._calib_iid("input.calib.g0xyz")) is not None and (
-                r := self._internal_row(iid)
-            ) is not None:
-                for j in range(G0XYZ_N):
-                    self.sh.set_cell_data(r, j, "", redraw=False)
-        elif kind == "coordinates":
-            if (cid := self._calib_iid("input.calib.coordinates")) is not None and (
-                r := self._internal_row(cid)
-            ) is not None:
-                for j in range(COORDS_N):
-                    self.sh.set_cell_data(r, j, "", redraw=False)
-        elif (aid := self._calib_iid("input.calib.azimuth_add")) is not None and (
-            r := self._internal_row(aid)
-        ) is not None:
-            self.sh.set_cell_data(r, 0, "", redraw=False)
+        width = {"g0xyz": G0XYZ_N, "coordinates": COORDS_N}.get(kind, 1)
+        iid = self._calib_iid(f"input.calib.{kind}")
+        return [(iid, col) for col in range(width)] if iid is not None else []
+
+    def _raw_cell(self, iid: Any, col: int) -> tuple[bool, Any]:
+        """Cell state for undo: ``(is_placeholder, raw value)``."""
+        row = self._internal_row(iid)
+        if row is None:
+            return False, ""
+        return self._ph.has(row, col), self.sh.MT.get_cell_data(row, col)
+
+    def _snapshot_calib(self, cells: list[tuple[Any, int]]) -> dict:
+        """Cell + override + date state restored by one calibration undo step."""
+        coefs_iid = self._coef_iid("coefs")
+        return {
+            "cells": {(iid, col): self._raw_cell(iid, col) for iid, col in cells},
+            "coef_overrides": {key: dict(value) for key, value in self._coef_overrides.items()},
+            "date_overrides": dict(self._date_overrides),
+            "coefs_date": self._meta[coefs_iid].get("_coefs_date") if coefs_iid is not None else None,
+        }
+
+    def _restore_calib(self, state: dict) -> None:
+        """Restore a calibration snapshot without pushing another undo step."""
+        for (iid, col), (placeholder, value) in state["cells"].items():
+            row = self._internal_row(iid)
+            if placeholder and row is not None:
+                self._ph.show(self.sh, row, col, self._placeholder_for(iid, col) or "", self._ghost_fg())
+                continue
+            if row is not None and self._ph.has(row, col):
+                self._ph.clear(self.sh, row, col)
+            self._write_cell(iid, col, value)
+        self._coef_overrides = {key: dict(value) for key, value in state["coef_overrides"].items()}
+        self._date_overrides = dict(state["date_overrides"])
+        if (coefs_iid := self._coef_iid("coefs")) is not None:
+            self._meta[coefs_iid]["_coefs_date"] = state["coefs_date"]
+        self._sync_apply_boxes()
+        with suppress(Exception):
+            self._apply_node_label_colors()
+        with suppress(Exception):
+            self._post_write_refresh()
+        with suppress(Exception):
+            self.sh.redraw()
+
+    @contextmanager
+    def _calib_undo(self, cells: list[tuple[Any, int]]):
+        """Coalesce writes to *cells* (and their state) into one undo step."""
+        if (bridge := getattr(self, "_undo_bridge", None)) is None:
+            yield
+            return
+        with bridge.group_cells(lambda: self._snapshot_calib(cells), self._restore_calib):
+            yield
+
+    def clear_instant_trigger(self, kind: str) -> None:
+        """Blank trigger cells for *kind* only (in-memory; YAML syncs on Run)."""
+        for iid, col in self._trigger_cells(kind):
+            self._write_cell(iid, col, "")
+
+    def _stamp_instant_date(self, key: str) -> None:
+        """Record *key* as calibrated now and refresh the overall coefs date.
+
+        ``azimuth_shift_deg`` has no date cell (unlike 2-D coef parents), so its
+        instant-apply date lives in ``_date_overrides`` and is merged into
+        :meth:`get_edited_dates`; :meth:`mark_clean` drops it after persistence.
+        """
+        self._date_overrides[key] = datetime.now().replace(microsecond=0).isoformat()
+        self._recompute_coefs_date()
 
     def write_instant_rz(self, Rz: Any) -> None:
         """Write 3×3 *Rz* into coefs rows, stamp date, clear g0xyz.
 
         Cells store the full-precision matrix (the number formatter shows the
         rounded text); the same value is held in ``_coef_overrides`` for
-        write-back while the cells still match it.
+        write-back while the cells still match it. Programmatic writes bypass
+        ``end_edit_cell``, so tint/validation/label state is refreshed here.
         """
         import numpy as _np
 
-        pid = next(
-            (iid for iid, m in self._meta.items() if m.get("key") == "Rz" and m.get("type") == "2d"),
-            None,
-        )
-        if pid is None:
+        if (pid := self._coef_iid("Rz")) is None or self._meta[pid].get("type") != "2d":
             raise KeyError("Rz coef row absent — cannot apply g0xyz")
         arr = _np.asarray(Rz, dtype=float).reshape(3, 3)
-        self._coef_overrides["Rz"] = {"value": arr.tolist()}
-        for i, ch in enumerate((self._meta[pid].get("children") or [])[:3]):
-            if (r := self._internal_row(ch)) is None:
-                continue
-            for j in range(3):
-                self.sh.set_cell_data(r, j, float(arr[i, j]), redraw=False)
-        self._update_coef_date(pid)
-        self.clear_instant_trigger("g0xyz")
+        children = (self._meta[pid].get("children") or [])[:3]
+        cells = [(child, col) for child in children for col in range(3)]
+        cells += [(pid, _DATE_PH_COL), *self._trigger_cells("g0xyz")]
+        with self._calib_undo(cells):
+            self._coef_overrides["Rz"] = {"value": arr.tolist()}
+            for i, child in enumerate(children):
+                for col in range(3):
+                    self._write_cell(child, col, float(arr[i, col]))
+            self._update_coef_date(pid)
+            self.clear_instant_trigger("g0xyz")
         self._sync_apply_boxes()
         with suppress(Exception):
             self.sh.redraw()
 
     def write_instant_shift(self, value: float, kind: str) -> None:
-        """Write azimuth shift scalar, clear only the applied trigger (*kind*)."""
-        iid = self._calib_iid("input.coefs.azimuth_shift_deg")
-        if iid is None:
-            iid = next(
-                (ii for ii, m in self._meta.items() if m.get("key") == "azimuth_shift_deg"),
-                None,
-            )
+        """Write azimuth shift scalar, date-stamp it, clear only *kind*.
+
+        Instant writes bypass ``end_edit_cell``; restyle the cell/ancestors and
+        stamp the date here so the change is visible (normal, not default blue)
+        and persisted as a calibration update on Run.
+        """
+        iid = self._calib_iid("input.coefs.azimuth_shift_deg") or self._coef_iid("azimuth_shift_deg")
         if iid is None:
             raise KeyError("azimuth_shift_deg coef row absent")
         full = float(value)
-        self._coef_overrides["azimuth_shift_deg"] = {"value": full}
-        if (r := self._internal_row(iid)) is not None:
-            self.sh.set_cell_data(r, 0, full, redraw=False)
-        self.clear_instant_trigger(kind)
+        cells = [(iid, 0), *self._trigger_cells(kind)]
+        with self._calib_undo(cells):
+            self._coef_overrides["azimuth_shift_deg"] = {"value": full}
+            self._write_cell(iid, 0, full)
+            self._stamp_instant_date("azimuth_shift_deg")
+            self.clear_instant_trigger(kind)
         self._sync_apply_boxes()
         with suppress(Exception):
             self.sh.redraw()

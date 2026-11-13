@@ -43,7 +43,7 @@ from utils.init import (
 from utils.time import timezone_view
 
 from hdf5_pandas import h5
-from hdf5_pandas.csv2h5 import set_filterGlobal_minmax
+from hdf5_pandas.csv2h5 import set_filter_drop_rows
 
 date_format_ISO9115 = "%Y-%m-%dT%H:%M:%S"  # for Obninsk
 lf = LoggingStyleAdapter(logging.getLogger(__name__))
@@ -1317,7 +1317,7 @@ def main(new_arg=None):
 
                     if df.size:  # if size == 0 we save only log but not data
                         # filter, updates cfg['out']['log']['rows']
-                        df, _ = set_filterGlobal_minmax(df, cfg["filter"], cfg["out"]["log"])
+                        df, _ = set_filter_drop_rows(df, cfg["filter"], cfg["out"]["log"])
                     if "rows" not in cfg["out"]["log"]:
                         l.warning("no data!")
                         continue

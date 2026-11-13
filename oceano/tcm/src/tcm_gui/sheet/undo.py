@@ -1,13 +1,13 @@
-"""Group undo for metadata ``setup`` splits — interposed on tksheet's native chronology.
+"""Group undo for composite mutations — interposed on tksheet's native chronology.
 
 No second global undo system: native ``MT.undo``/``MT.redo`` (menu entries,
-``Ctrl+Z``/``Ctrl+Shift+Z``) keep working for every ordinary edit.  Only the
-metadata interval split (:meth:`MetadataNodeMixin.split_setup`, which rebuilds
-the whole ``metadata`` subtree) is coalesced into a single step: the fragments
-the rebuild pushes onto ``MT.undo_stack`` are discarded and one marker
-(``GROUP_EVENT``) carrying ``before``/``after`` model snapshots takes their
-place in the same native stack, so chronological order against cell edits is
-preserved.
+``Ctrl+Z``/``Ctrl+Shift+Z``) keep working for every ordinary edit.  Two custom
+mutations are coalesced into one native step each: the metadata interval split
+(:meth:`MetadataNodeMixin.split_setup`, which rebuilds the whole subtree) and
+instant calibration (:mod:`tcm_gui.sheet.apply`, multiple cells + overrides +
+dates).  Their writes push no native cell entries, so one marker
+(``GROUP_EVENT``/``CELL_GROUP_EVENT``) carrying ``before``/``after`` snapshots
+takes their place in the same stack, preserving chronology against cell edits.
 
 Interception point is ``MT.extra_begin_ctrl_z_func`` — tksheet calls it at the
 top of both :meth:`undo` and :meth:`redo` (``begin_undo``/``begin_redo``).
@@ -34,9 +34,16 @@ from typing import Any
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
-__all__ = ["GROUP_EVENT", "GroupUndoBridge", "MetadataTree", "suspend_native_pushes"]
+__all__ = [
+    "CELL_GROUP_EVENT",
+    "GROUP_EVENT",
+    "GroupUndoBridge",
+    "MetadataTree",
+    "suspend_native_pushes",
+]
 
 GROUP_EVENT = "metadata_split"
+CELL_GROUP_EVENT = "cell_group"
 """``eventname`` of group markers pushed onto ``MT.undo_stack``/``MT.redo_stack``."""
 
 
@@ -76,9 +83,9 @@ def _mt_of(meta: Any) -> Any:
 
 
 def _top_is_group(stack: Any) -> bool:
-    """True when the top native-stack entry is a group marker."""
+    """True when the top native-stack entry is any group marker."""
     with suppress(Exception, IndexError, AttributeError, TypeError, KeyError):
-        if stack and stack[-1].get("data", {}).get("eventname") == GROUP_EVENT:
+        if stack and stack[-1].get("data", {}).get("eventname") in {GROUP_EVENT, CELL_GROUP_EVENT}:
             return True
     return False
 
@@ -187,13 +194,13 @@ class MetadataTree:
 
 
 class GroupUndoBridge:
-    """Coalesce split rebuilds into one native-chronology step; else delegate.
+    """Coalesce composite mutations into one native-chronology step; else delegate.
 
     Installs ``MT.extra_begin_ctrl_z_func`` once per ``MainTable`` (re-installs
-    only swap the routed bridge).  :meth:`group` wraps the model mutation; the
-    pre/post snapshots become the marker payload.  :meth:`undo`/``redo`` and
-    :meth:`can_undo`/``can_redo` simply forward to the native stack, which
-    routes group markers back here through the hook.
+    only swap the routed bridge).  :meth:`group` wraps a metadata rebuild;
+    :meth:`group_cells` wraps arbitrary cell/state writes via caller snapshots.
+    :meth:`undo`/``redo`` and :meth:`can_undo`/``can_redo`` forward to the native
+    stack, which routes markers back here through the hook.
     """
 
     EVENT = GROUP_EVENT
@@ -228,6 +235,38 @@ class GroupUndoBridge:
             {"name": GROUP_EVENT, "data": {"eventname": GROUP_EVENT, "before": before, "after": after}}
         )
         # _lf.debug("group-undo: pushed marker (undo depth={})", len(mt.undo_stack))
+
+    @contextmanager
+    def group_cells(self, snapshot: Any, restore: Any) -> Iterator[GroupUndoBridge]:
+        """Coalesce arbitrary sheet/state writes into one native-chronology marker.
+
+        *snapshot*/*restore* are caller-supplied callables; the marker payload
+        keeps ``before``/``after`` snapshots plus *restore*, so undo/redo can
+        replay non-cell state (``_coef_overrides``, ``_date_overrides``, …) that
+        tksheet's native cell event could not carry.
+        """
+        mt = self._mt
+        before = snapshot()
+        try:
+            with suspend_native_pushes(mt):
+                yield self
+        except BaseException:
+            restore(before)
+            raise
+        after = snapshot()
+        with suppress(Exception):
+            mt.purge_redo_stack()  # new edit invalidates redo — native semantics
+        mt.undo_stack.append(
+            {
+                "name": CELL_GROUP_EVENT,
+                "data": {
+                    "eventname": CELL_GROUP_EVENT,
+                    "before": before,
+                    "after": after,
+                    "restore": restore,
+                },
+            }
+        )
 
     def can_undo(self) -> bool:
         """True when the native stack (group markers included) can undo."""
@@ -280,11 +319,20 @@ class GroupUndoBridge:
             return result
         return None
 
+    def _restore_marker(self, marker: Any, key: str) -> bool:
+        """Restore a group marker's *key* snapshot; True when metadata changed."""
+        data = marker["data"]
+        if data.get("eventname") == CELL_GROUP_EVENT:
+            data["restore"](data[key])
+            return False
+        _apply_snapshot(self._meta, data[key])
+        return True
+
     def _undo_group(self, mt: Any) -> None:
         """Pop the marker, restore ``before``, carry it to the redo stack."""
         marker = mt.undo_stack.pop()
         try:
-            _apply_snapshot(self._meta, marker["data"]["before"])
+            metadata_changed = self._restore_marker(marker, "before")
         except Exception:
             mt.undo_stack.append(marker)  # failed restore keeps the chronology
             raise
@@ -293,15 +341,15 @@ class GroupUndoBridge:
             mt.sheet_modified(marker["data"], purge_redo=False)
         with suppress(Exception):
             mt.PAR.emit_event("<<Undo>>", marker["data"])
-        # Group undo restored the model — notify peers (split structure changed).
-        with suppress(Exception):
-            mt._notify_metadata_changed()  # type: ignore[attr-defined]
+        if metadata_changed:
+            with suppress(Exception):
+                mt._notify_metadata_changed()  # type: ignore[attr-defined]
 
     def _redo_group(self, mt: Any) -> None:
         """Pop the marker, restore ``after``, carry it back to the undo stack."""
         marker = mt.redo_stack.pop()
         try:
-            _apply_snapshot(self._meta, marker["data"]["after"])
+            metadata_changed = self._restore_marker(marker, "after")
         except Exception:
             mt.redo_stack.append(marker)
             raise
@@ -310,6 +358,6 @@ class GroupUndoBridge:
             mt.sheet_modified(marker["data"], purge_redo=False)
         with suppress(Exception):
             mt.PAR.emit_event("<<Redo>>", marker["data"])
-        # Group redo restored the model — notify peers.
-        with suppress(Exception):
-            mt._notify_metadata_changed()  # type: ignore[attr-defined]
+        if metadata_changed:
+            with suppress(Exception):
+                mt._notify_metadata_changed()  # type: ignore[attr-defined]

@@ -168,7 +168,7 @@ class TestRunPipeline:
         assert mock_proc.call_count == expected_count
 
     def test_backup_only_dir_regenerates(self, project_dir, make_cfg, mocker):
-        """Lone whitespace-named backup in run dir → excluded from discovery,
+        """Lone explicit-only backup in run dir → excluded from discovery,
         canonical config regenerated and processed; backup never processed."""
         cfg = make_cfg(project_dir)
         raw_dir = project_dir / _constants.RAW_DIR_NAME
@@ -190,6 +190,31 @@ class TestRunPipeline:
         assert mock_proc.call_count == 1
         assert Path(mock_proc.call_args.args[0].input.path).stem == "i_01"
         assert backup.exists()  # user backup kept on disk, never processed
+
+    def test_trigger_only_dir_regenerates(self, project_dir, make_cfg, mocker):
+        """Trigger artifacts / no-``@`` names are not configs: regenerate the canonical one."""
+        cfg = make_cfg(project_dir)
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        raw_file = raw_dir / "i_01.txt"
+        trigger = run_dir / "(000101_0000-i_01).yaml"
+        trigger.write_text(f"input:\n  path: {raw_file}\n")
+        bare = run_dir / "000101_0000-i_01.yaml"
+        bare.write_text(f"input:\n  path: {raw_file}\n")
+
+        def _fake_save(_cfg, _dirs, **_kwargs):
+            (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {raw_file}\n")
+
+        mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_fake_save)
+        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        processing.run(cfg)
+
+        assert mock_proc.call_count == 1, "ignored stems must not suppress regeneration"
+        assert Path(mock_proc.call_args.args[0].input.path).stem == "i_01"
+        assert trigger.exists() and bare.exists(), "ignored YAMLs stay untouched, never processed"
 
     def test_no_configs_exits_cleanly(self, project_dir, make_cfg, mocker):
         """No configs + no files → no processing, no crash."""
@@ -293,10 +318,11 @@ class TestRunPipeline:
         with caplog.at_level("WARNING", logger="tcm.processing"):
             processing.run(cfg)
 
-        # Only the real config is processed; the whitespace-named one is ignored
+        # Only the real config is processed; the whitespace-named one is skipped
+        # (identity differs) under the new discovery rules.
         assert mock_proc.call_count == 1
-        assert "ignoring" in caplog.text.lower()
-        assert "whitespace" in caplog.text.lower()
+        assert "skipping" in caplog.text.lower()
+        assert "manual copy" in caplog.text.lower()
 
     @pytest.mark.parametrize(
         ("filter_kind", "pattern", "expected"),
@@ -689,6 +715,69 @@ class TestSafeCfgDir:
         monkeypatch.setattr(sys, "frozen", True, raising=False)
         monkeypatch.setattr(sys, "executable", str(exe))
         assert _constants._repo_root() == exe.parent.resolve()
+
+
+def test_nonstandard_notice_once_per_directory(tmp_path, caplog):
+    """One notice per non-standard dir; a standard ``_raw`` dir is silent."""
+    incoming = tmp_path / "incoming"
+    incoming.mkdir()
+    raw = tmp_path / _constants.RAW_DIR_NAME
+    raw.mkdir()
+    with caplog.at_level("WARNING", logger="tcm.cli"):
+        cli._warn_nonstandard_dir(incoming)
+        cli._warn_nonstandard_dir(incoming)
+        cli._warn_nonstandard_dir(raw)
+    assert caplog.text.count("Not standard input path") == 1, caplog.text
+
+
+class TestCounterpartMatching:
+    """Stored corrected config retained when the user enters the raw filename."""
+
+    def test_stored_corrected_config_retained_for_raw_entry(self, tmp_path, mocker):
+        data_dir = tmp_path / "incoming"
+        data_dir.mkdir()
+        src = data_dir / "INKL_P01.TXT"
+        src.write_text("dummy\n", encoding="utf-8")
+        (data_dir / "@i_p1.TXT").write_text("dummy\n", encoding="utf-8")
+        cfgdir = data_dir / "cfg_proc" / "run"
+        cfgdir.mkdir(parents=True)
+        (cfgdir / "@i_p1.yaml").write_text(
+            f"# @package _global_\ninput:\n  path: '{data_dir / '@i_p1.TXT'}'\nout:\n  dt_bins: [0]\n",
+            encoding="utf-8",
+        )
+        # Non-probe YAML: get_existed_cfgs keeps it via its raw-stem fallback;
+        # sync must not re-parse it as a probe (regression: TypeError on None).
+        notes_src = data_dir / "notes.txt"
+        notes_src.write_text("dummy\n", encoding="utf-8")
+        (cfgdir / "notes.yaml").write_text(
+            f"# @package _global_\ninput:\n  path: '{notes_src}'\nout:\n  dt_bins: [0]\n",
+            encoding="utf-8",
+        )
+        mocker.patch("tcm.config_yaml.gen_metadata", return_value=iter([]))
+        mocker.patch(
+            "tcm.processing.run_processing",
+            return_value=OmegaConf.create({"input": {"path": str(data_dir / "@i_p1.TXT")}}),
+        )
+
+        cfg = DictConfig(
+            {
+                "input": {"path": str(src), "ids": None},
+                "out": {"dt_bins": [0]},
+                "filter": {},
+                "program": {"return_": Return.CFG_FROM_ARGS, "verbose": "INFO"},
+            }
+        )
+        res = processing.run(cfg)
+        collected_stems = [stem for stem, _, _ in (res[3] if res else [])]
+        assert "@i_p1" in collected_stems, f"counterpart config dropped: {collected_stems!r}"
+
+    def test_sync_ignores_unparseable_config_stem(self, tmp_path):
+        """A non-probe YAML must not crash the metadata sync."""
+        dir_cfgs = tmp_path / "run"
+        dir_cfgs.mkdir()
+        (dir_cfgs / "notes.yaml").write_text("input:\n  path: x\n", encoding="utf-8")
+        result = config_yaml.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"notes": ["notes"]})
+        assert result is None, "no metadata file must yield no sync result"
 
 
 class TestRunDirWithoutRaw:

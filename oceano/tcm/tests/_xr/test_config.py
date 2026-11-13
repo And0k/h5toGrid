@@ -4,6 +4,7 @@ Covers: new input.min/max fields, corr_time_* moved to input,
 ConfigFilterCalib inherits ConfigFilter_InclProc, ConfigStore proc group,
 calibration ConfigInCalib(ConfigIn_InclProc).
 """
+
 from __future__ import annotations
 
 import os
@@ -19,6 +20,7 @@ from omegaconf import DictConfig, OmegaConf
 import tcm.schema  # noqa: F401 — triggers ConfigStore registration
 from tcm import _constants
 from tcm.schema import (
+    _HAS_CALIBRATION,
     Config,
     ConfigFilter_InclProc,
     ConfigFilterCalib,
@@ -32,7 +34,9 @@ from tcm.config_yaml import gen_metadata
 # ConfigStore groups
 # --------------------------------------------------------------------------- #
 
+
 class TestConfigStoreGroups:
+    @pytest.mark.skipif(not _HAS_CALIBRATION, reason="calibration/scipy unavailable")
     def test_proc_group_registered(self):
         """ConfigStore has proc group with calib and spectrum options."""
         repo = ConfigStore.instance().repo
@@ -61,6 +65,7 @@ class TestConfigStoreGroups:
 # ConfigIn_InclProc — new fields
 # --------------------------------------------------------------------------- #
 
+
 class TestConfigInFields:
     def test_input_has_min_max(self):
         """ConfigIn_InclProc has min/max dicts for raw-col DROP."""
@@ -82,6 +87,7 @@ class TestConfigInFields:
 # --------------------------------------------------------------------------- #
 # ConfigFilter_InclProc — only NaN-out fields
 # --------------------------------------------------------------------------- #
+
 
 class TestConfigFilterFields:
     def test_filter_has_no_time_corr(self):
@@ -110,6 +116,7 @@ class TestConfigFilterFields:
 # --------------------------------------------------------------------------- #
 # corr_time_mode migration: callers read from input, not filter
 # --------------------------------------------------------------------------- #
+
 
 class TestCorrTimeModeMigration:
     """Verify that corr_time_mode is accessible from cfg.input, not cfg.filter.
@@ -140,8 +147,7 @@ class TestCorrTimeModeMigration:
         cfg_dir = tmp_path / "cfg_proc"
         cfg_dir.mkdir()
         (cfg_dir / "config.yaml").write_text(
-            "defaults:\n"
-            "  - input: base\n  - out: base\n  - filter: base\n  - program: base\n  - _self_\n"
+            "defaults:\n  - input: base\n  - out: base\n  - filter: base\n  - program: base\n  - _self_\n"
         )
         old_cwd = os.getcwd()
         try:
@@ -167,16 +173,18 @@ class TestCorrTimeModeMigration:
         from tcm.config_yaml import gen_metadata
 
         # Minimal cfg that gen_metadata would see (DictConfig, structured)
-        cfg = DictConfig({
-            "input": {
-                "path": "/nonexistent",
-                "tables": ["incl*"],
-                "corr_time_mode": True,
-                "dt_from_utc": 0,
-            },
-            "out": {"dt_bins": [0, 2]},
-            "filter": {"corr_time_mode": True},  # old location — should NOT be read
-        })
+        cfg = DictConfig(
+            {
+                "input": {
+                    "path": "/nonexistent",
+                    "tables": ["incl*"],
+                    "corr_time_mode": True,
+                    "dt_from_utc": 0,
+                },
+                "out": {"dt_bins": [0, 2]},
+                "filter": {"corr_time_mode": True},  # old location — should NOT be read
+            }
+        )
         # gen_metadata will try to discover tables and fail (no file) —
         # that's fine; the key assertion is that it doesn't crash on
         # cfg["filter"]["corr_time_mode"] before reaching file I/O.
@@ -189,13 +197,13 @@ class TestCorrTimeModeMigration:
                 pytest.fail(f"gen_metadata still reads corr_time_mode from filter: {e}")
             # other errors are fine (file not found, etc.)
 
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_gen_metadata_survives_missing_dt_bins(self, tmp_path):
         """gen_metadata does not crash when cfg["out"] has no dt_bins (plain dict after to_container).
 
         TDD regression: OmegaConf.to_container → create round-trip drops structured
         defaults, leaving cfg["out"] as a plain dict without dt_bins.
         """
-
 
         # Create a minimal NC file with an incl table group so discovery succeeds
         nc_path = tmp_path / "test.nc"
@@ -207,16 +215,18 @@ class TestCorrTimeModeMigration:
         ds.to_netcdf(nc_path, group="incl_p05", engine=_constants.nc_engine)
 
         # Simulate post-round-trip config: out is a plain dict missing dt_bins
-        cfg = DictConfig({
-            "input": {
-                "path": str(nc_path),
-                "tables": ["incl*"],
-                "corr_time_mode": True,
-                "dt_from_utc": 0,
-            },
-            "out": {"table": ""},  # no dt_bins — simulates to_container drop
-            "filter": {},
-        })
+        cfg = DictConfig(
+            {
+                "input": {
+                    "path": str(nc_path),
+                    "tables": ["incl*"],
+                    "corr_time_mode": True,
+                    "dt_from_utc": 0,
+                },
+                "out": {"table": ""},  # no dt_bins — simulates to_container drop
+                "filter": {},
+            }
+        )
         try:
             results = list(gen_metadata(cfg, [nc_path]))
             assert results, "gen_metadata should yield at least one probe config"
@@ -239,9 +249,7 @@ class TestDefaultTablesPattern:
         from tcm.schema import ConfigIn_InclProc
 
         cfg = ConfigIn_InclProc()
-        assert cfg.tables == ["incl*"], (
-            f"Default tables pattern should be ['incl*'], got {cfg.tables}"
-        )
+        assert cfg.tables == ["incl*"], f"Default tables pattern should be ['incl*'], got {cfg.tables}"
 
     @pytest.mark.parametrize(
         ("table_name", "should_match"),
@@ -263,8 +271,6 @@ class TestDefaultTablesPattern:
         regex = re.compile(_glob_to_regex(pattern))
         matches = regex.fullmatch(table_name) is not None
         if should_match:
-            assert matches, (
-                f"Pattern {pattern!r} (regex {regex.pattern!r}) should match {table_name!r}"
-            )
+            assert matches, f"Pattern {pattern!r} (regex {regex.pattern!r}) should match {table_name!r}"
         else:
             assert not matches, f"Pattern {pattern!r} should NOT match {table_name!r}"

@@ -287,6 +287,7 @@ class AppStatusMixin:
             if self._initial_scan and not self._stage_shown:
                 self._show_stage_progress()
                 self._prog_stage_text.config(text=_S["status.loading"])
+                self._show_scan_caption()
             elif not self._initial_scan:
                 self._set_status(_S["status.ready"], raw=True)
 
@@ -311,9 +312,16 @@ class AppStatusMixin:
 
     def _top_hover_status(self, is_file: bool | None = None) -> str:
         """Compose the top search-field hover status: Shift file/dir base + Ctrl hint."""
+        shift_selects_dir = getattr(self._path_field, "_shift_selects_dir", False)
         if is_file is None:
-            is_file = _is_shift_pressed() and bool(self._path_field._shift_status)
-        base = self._path_field._shift_status if is_file else self._path_field._path_status
+            if shift_selects_dir:
+                is_file = not _is_shift_pressed()
+            else:
+                is_file = _is_shift_pressed()
+        if shift_selects_dir:
+            base = self._path_field._path_status if is_file else self._path_field._shift_status
+        else:
+            base = self._path_field._shift_status if is_file else self._path_field._path_status
         return self._with_ctrl_hint(base)
 
     def _on_path_hover_in(self) -> None:
@@ -328,7 +336,10 @@ class AppStatusMixin:
         self._status_lbl_f1_anchor = f1
         # Dwell: doc-driven Detailed for the current pathField regime (dirs/files),
         # fallback to generic STR tooltip.
-        _mode = "files" if _is_shift_pressed() and self._path_field._shift_status else "dirs"
+        shift_selects_dir = getattr(self._path_field, "_shift_selects_dir", False)
+        _shifted = _is_shift_pressed()
+        _files_mode = _shifted != shift_selects_dir
+        _mode = "files" if _files_mode else "dirs"
         if (
             (de := help_for_path("path_field", mode=_mode, detail="Detailed"))
             and isinstance(de.body, str)
@@ -603,6 +614,7 @@ class AppStatusMixin:
     def _on_status_enter(self, _event: tk.Event | None = None) -> None:
         """Pointer entered the status text — pause the dwell auto-close."""
         self._status_hovering = True
+        self._status_leaving = False
         self._cancel_dwell_hide_job()
 
     def _show_link_hover(self, url: str) -> bool:
@@ -614,10 +626,19 @@ class AppStatusMixin:
         in full (e.g. the status text a log hover just revealed), no row is
         added: it would duplicate the same link on the next line.  Returns
         True when a row was shown.
+
+        While an error tooltip owns the label (``_tip_active``), a non-link
+        hover (or an off-link motion) surfaces the localized ``Esc to close``
+        hint row instead — the tooltip persists until ``<Escape>``.  A real
+        Leave (flagged by ``_status_leaving``) clears the row.
         """
+        leaving = getattr(self, "_status_leaving", False)
+        self._status_leaving = False
+        tip_active = getattr(self, "_tip_active", False)
         if not url:
-            self._status_lbl.set_hover_line("")
-            return False
+            hint = _S["status.esc_close"] if tip_active and not leaving else ""
+            self._status_lbl.set_hover_line(hint)
+            return bool(hint)
         display = link_display(url)
         shown = fn(url) if (fn := getattr(self._status_lbl, "link_text_for_url", None)) else None
         if shown == display:
@@ -628,6 +649,7 @@ class AppStatusMixin:
 
     def _on_status_leave(self, _event: tk.Event | None = None) -> None:
         """Pointer left the status text — restart the linger countdown."""
+        self._status_leaving = True
         self._status_hovering = False
         if self._dwell_active:
             self._cancel_dwell_hide_job()
@@ -644,6 +666,7 @@ class AppStatusMixin:
         self._clear_dwell_now()  # error takes precedence over dwell
         self._cancel_status_job()  # error tip shows immediately — drop pending switch
         self._tip_active = True
+        self._status_lbl._tip_active = True
         # Relative links in the body resolve against config_reference_*.md.
         self._status_lbl.set_text(text, base=doc_path(resolve_lang()))
         if anchor is not None:
@@ -670,6 +693,7 @@ class AppStatusMixin:
             return
         self._tip_active = False
         self._dwell_active = False
+        self._status_lbl._tip_active = False
         self._dwell_widget = None
         self._cancel_dwell_job()
         self._cancel_dwell_hide_job()

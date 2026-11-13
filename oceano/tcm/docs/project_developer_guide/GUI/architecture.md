@@ -148,7 +148,7 @@ Mutable runtime state: color globals (`FUNC_COLOR`, `FG_DEFAULT`, `NODE_DEFAULT_
 
 ### `stage_tree.py`, `log_index.py`, `journal.py`
 
-Hover tree over the log, stage-log navigation, and journal restore — detail in [progress.md §Stage tree and log navigation](progress.md#stage-tree-and-log-navigation).
+Stage-tree hover/click targets, stage-log navigation, and journal restore — detail in [progress.md §Stage tree and log navigation](progress.md#stage-tree-and-log-navigation).
 
 ### `_rtf_clipboard.py`
 

@@ -6,19 +6,24 @@ from __future__ import annotations
 
 import ast
 import logging
+import os
 import re
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-import h5py
+try:
+    import h5py
+except ImportError:  # noh5 distribution/test env
+    h5py = None  # type: ignore[assignment]
 import numpy as np
 import pytest
 import xarray as xr
 from ruamel.yaml import YAML
 
 import tcm._xr.coefs as _coefs_mod
+from tcm import _constants
 from tcm._xr.coefs import (
     get_coef_zeroing_matrix,
     load_coefs_from_nc,
@@ -35,6 +40,8 @@ def _stub_get_coefs(paths, tbl, coefs_ovr=None):
 
 
 _GET_COEFS_TARGET = "tcm.incl_calc.coefs.get_coefs"
+_requires_h5 = pytest.mark.skipif(h5py is None, reason="h5py unavailable")
+_requires_nc = pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
 
 
 # --------------------------------------------------------------------------- #
@@ -169,6 +176,7 @@ _SAMPLE_COEFS: dict[str, Any] = {
 }
 
 
+@_requires_h5
 class TestSaveCoefsToNc:
     """save_coefs_to_nc writes coefs dict to NetCDF4 /{tbl}/coef/ group."""
 
@@ -278,7 +286,7 @@ class TestSaveCoefsToNc:
             ),
             pytest.param(
                 "string date overwrites existing shorter string",
-                h5py.string_dtype(),
+                None,  # dtype marker unused; keeps collection safe without h5py
                 "old_date",
                 "2023-08-13T07:29:28",
                 id="str-over-str-shorter",
@@ -325,6 +333,7 @@ class TestSaveCoefsToNc:
         np.testing.assert_allclose(loaded["Rz"], Rz_new, atol=1e-10)
 
 
+@_requires_h5
 class TestLoadCoefsFromNc:
     """load_coefs_from_nc reads coefs from /{tbl}/coef/ group in NC4 file."""
 
@@ -394,6 +403,7 @@ class TestLoadCoefsFromNc:
         assert load_coefs_from_nc(nc_path_factory(tmp_path), tbl) is None
 
 
+@_requires_h5
 class TestVelocityCoefPersistence:
     """kVabs_switch_to_linear / calc_version roundtrip + legacy kVabs[5] split."""
 
@@ -473,6 +483,7 @@ class TestVelocityCoefPersistence:
         assert before == after
 
 
+@_requires_h5
 class TestLoadCoefsNcIntegration:
     """load_coefs() dispatches to NC reader for .nc suffix."""
 
@@ -515,6 +526,7 @@ class TestGetCoefsPTsupersessionEndToEnd:
 class TestCoefsCompatibility:
     """Load coefs from bundled calibration.h5, yaml_export, and verify NC roundtrip."""
 
+    @_requires_h5
     def test_load_coefs_from_real_h5(self):
         """load_coefs reads from the bundled calibration.h5."""
         coef_path = ConfigInCoefs_InclProc.path
@@ -559,6 +571,7 @@ class TestCoefsCompatibility:
         assert "PBattery" not in coefs
         assert "PTemp" not in coefs
 
+    @_requires_nc
     def test_nc_roundtrip_with_real_coefs(self, tmp_path):
         """Write real coefs to NC, read back — values match."""
         coef_path = ConfigInCoefs_InclProc.path
@@ -760,6 +773,23 @@ class TestUpdateCoefsInRunYaml:
         backups = list(tmp_path.glob("@i_01 - backup*.yaml"))
         assert len(backups) == 1, f"Expected 1 backup, found {len(backups)}: {backups}"
         assert backups[0].read_text(encoding="utf-8") == original, "Backup content != original"
+
+    def test_backup_keeps_original_mtime(self, tmp_path):
+        """A backup created by renaming must not reset the original file date."""
+        yaml_path = tmp_path / "@i_01.yaml"
+        yaml_path.write_text("# @package _global_\ninput:\n  coefs: {}\n", encoding="utf-8")
+        original_mtime = 1_700_000_000
+        os.utime(yaml_path, (original_mtime, original_mtime))
+
+        update_coefs_in_run_yaml(
+            yaml_path, {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])}
+        )
+
+        backups = list(tmp_path.glob("@i_01 - backup*.yaml"))
+        assert len(backups) == 1, f"Expected 1 backup, found {len(backups)}: {backups}"
+        assert backups[0].stat().st_mtime == pytest.approx(original_mtime, abs=1), (
+            f"backup mtime changed: expected {original_mtime}, got {backups[0].stat().st_mtime}"
+        )
 
     def test_distinct_states_get_distinct_backups_and_noop_adds_none(self, tmp_path):
         """Each distinct pre-write state gets one backup; a no-op write adds none."""

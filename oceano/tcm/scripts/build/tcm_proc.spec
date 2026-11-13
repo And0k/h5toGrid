@@ -291,10 +291,10 @@ a = Analysis(
 # ---------------------------------------------------------------------------
 
 # CLI-only: also exclude .h5/.hdf5 binaries (noh5 env has no h5py)
-_cli_extra = [".h5", ".hdf5"]
+_cli_extra = [".h5", ".hdf5", "hdf5"]
 
 a.binaries = [b for b in a.binaries if should_keep_binary(b, _cli_extra)]
-a.datas = [d for d in a.datas if should_keep_data(d)]
+a.datas = [d for d in a.datas if should_keep_data(d, [".h5", ".hdf5"])]
 
 a.pure = [m for m in a.pure if not m[0].startswith(DATA_PKG_PREFIXES)]
 # Exclude distributed scheduler modules (not available in noh5 environment)

@@ -23,6 +23,11 @@ Both NC and HDF5 extract coefficients from `/{tbl}/coef/` within the same file.
 All downstream processing is format-agnostic — `load_raw()` returns
 `(ds_raw, coefs_from_file)` regardless of source.
 
+Archive members can be addressed directly as composite paths
+`…/archive.zip/inner/@i_058.TXT` (or `.7z`). They are read through
+`meta_finder.utils_sys.open_archive_member` without unpacking the archive;
+raw members are processed as-is (no correction) and binary members are rejected.
+
 For metadata-discovery binary layouts (root groups, time datasets, and TCM
 categories), see
 [Binary Functionality (HDF5/MAT/NC)](../../../meta_finder/docs/project_developer_guide/binary_functionality.md);
@@ -141,18 +146,21 @@ suffix stays significant where copies must remain distinguishable
 ([`format.pcid_key()`](../../src/tcm/format.py) — comment separators/case
 normalized, so `INKL_P05_маг.TXT` matches `@i_p05-маг.yaml`).
 
-### Config-file matching to the normalized raw data file name
+### Which YAML names are discovered and used {#config-file-matching}
 
 A run YAML is processed only when **both** hold:
 
 1. Normalized YAML name matches the normalized input file name:
    `format.pcid_key(yaml_stem) == format.pcid_key(input.path_stem)` —
-   `pcid_key` strips any `{prefix}@` part, lowercases, and applies the
-   `format.parse_name` regex (case-insensitive) to yield the canonical
-   `(pcid, comment)`: pcid must match always; the comment must match when
-   present on **either** side (so `-backup…` / `-original…` / renamed /
-   comment-less stems of one probe do not cross-match files of another comment).
+   `pcid_key` strips any `{prefix}@` part, lowercases, and applies
+   `format.parse_name` to yield `(pcid, comment)`.  Both the pcid and the
+   normalized `{comment}` must match, so `-backup…` / `-original…` / renamed /
+   comment-less stems of one probe do not cross-match files of another comment.
 2. the `input.path` file exists. Else the YAML considered *stale* and ignored with a WARNING.
+
+An explicitly selected config (for example a `-calib` / `-backup…` / `-original…` file passed
+directly) skips only the stem↔path identity check; it must still point at an existing
+`input.path`.
 
 When `input.path` selects concrete files (including the GUI composite
 `parent/(@i_66[.]TXT|@i_70[.]TXT)` built from a multi-file Browse), filename
@@ -162,22 +170,29 @@ spelling compare equally via [`mod_name()`](../../src/tcm/format_loaded.py)
 therefore kept when the user selects the corrected file, instead of being
 silently dropped by the literal filename filter.
 
-Stale configs are **never deleted** — regeneration
-overwrites only same-name files; copies (whitespace in the YAML name) and
-identity-mismatched YAMLs stay on disk, never deleted.
-(pcid + comment via [`format.pcid_key`](../../../src/tcm/format.py)).
-Whitespace-named copies are excluded already at discovery
-([`get_existed_cfgs()`](../../src/tcm/config_yaml.py)) — a lone backup or
-`-original` copy counts as *no config*, so the canonical config is regenerated
-and the copy is silently left untouched.
+Stale configs are **never deleted** — regeneration overwrites only same-name
+files; explicit-only copies and identity-mismatched YAMLs stay on disk.
+
+Discovery rules (single source of truth): see the table below.  Whitespace is
+**not** a discovery criterion — accidental spaces neither hide a file nor force
+users to insert spaces; a space-named copy may be discovered and is skipped at
+use time because its `{comment}` differs.  The only comment-based exclusions
+are the explicit-only markers `-calib`, `-backup…`, `-original…` (with an
+optional suffix).  A run YAML must contain the `@` delimiter of the documented
+name `{yymmdd_hhmm}@{probe}[-{comment}].yaml`; a stem without `@`
+(`i_p01.yaml`, `000101_0000-i_p01.yaml`) is **ignored**.  A stem fully
+wrapped in parentheses (the GUI Run-trigger shape `(stem1|stem2)`) is ignored
+too; parentheses inside a probe comment (`i_p05-zeroing(tube)`) remain
+legitimate.  The `@{probe}` part is validated against `meta_finder`'s device
+grammar.
 
 
 Everything else is **ignored with a WARNING and never deleted**:
 
 | Case | Example | Detection | Handling |
 |---|---|---|---|
-| whitespace in YAML stem | `@i_p05 - Copy.yaml` | any whitespace in the stem | excluded from discovery (`get_existed_cfgs`) — user backup/`- original` copy: not counted, never processed, never deleted; it does not suppress regeneration |
-| retired calibration config | `@i_p05-calib.yaml` | `format.is_calibration_stem()` (`pcid_key` comment normalized to `calib`) | excluded by default (`include_temporary=False`); processed only when the user selects that YAML explicitly |
+| ignored stem (missing `@`, whole-stem parentheses) | `i_p01.yaml`, `000101_0000-i_p01.yaml`, `(000101_0000-i_p01).yaml` | `is_ignored_config_stem()`: no `@`, or stem starts with `(` and ends with `)` | excluded from discovery (`get_existed_cfgs`) — non-canonical name / GUI Run-trigger artifact: not counted, never processed, never deleted; it does not suppress regeneration. Parentheses inside a probe comment (`i_p05-zeroing(tube).yaml`) are kept |
+| explicit-only marker (`-calib`, `-backup…`, `-original…`, optional suffix) | `@i_p05-calib.yaml`, `@i_p01-backup260908_1502.yaml` | `format.is_explicit_only_stem()` (`format.is_calibration_stem()` for the `calib` marker) | excluded by default (`include_temporary=False`); processed only when explicitly selected |
 | stem identity ≠ `input.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?"); binary inputs compare against the pinned table name instead of the multi-probe file stem |
 | stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing, or no usable `input.path`) | not deleted; excluded from processing, orphan WARNING |
 

@@ -6,6 +6,8 @@ Run/Pause/Resume driver + pre-Run writes (coefs YAML, instant-apply triggers).
 from __future__ import annotations
 
 from contextlib import suppress
+from pathlib import Path
+from typing import Any
 
 from utils import log_init
 
@@ -17,6 +19,49 @@ from .._i18n import (
 from ..sheet import ConfigSheet
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _is_ctrl_pressed() -> bool:
+    """Delegate to the browse-button helper so module/test patches are honoured."""
+    try:
+        import tcm_gui._browse_button as _bb
+
+        fn = getattr(_bb, "_is_ctrl_pressed", None)
+        if callable(fn):
+            return bool(fn())
+    except Exception:
+        pass
+    return False
+
+
+def _retarget_generated_yaml(app: Any, stem: str, yp: Path, time_ranges: Any) -> str:
+    """Rename a newly generated YAML to match ``time_ranges[0]``'s date prefix.
+
+    The pre-write backup keeps the old stem, so only the live config moves (the
+    backup is the pre-rename state).  A target collision or an OS error leaves
+    the name unchanged rather than risking an overwrite.  All tab-keyed maps
+    move with the stem via :func:`tcm_gui.app.reload._rebind_tabs`.
+    """
+    if not config_yaml.date_prefix(time_ranges):
+        return stem
+    new_stem = config_yaml.dated_run_yaml_stem(yp.stem, time_ranges)
+    new_path = yp.with_name(new_stem + yp.suffix)
+    if new_stem == yp.stem or new_path.exists():
+        if new_stem != yp.stem:
+            _lf.warning("Cannot rename {} to {} — target exists", yp.name, new_path.name)
+        return stem
+    try:
+        yp.rename(new_path)
+    except OSError:
+        _lf.warning("Could not rename {} to {}", yp.name, new_path.name, exc_info=True)
+        return stem
+    app._yaml_paths.pop(stem, None)
+    app._yaml_paths[new_stem] = new_path
+    if hasattr(app, "_tab_of"):
+        from . import reload as _reload
+
+        _reload._rebind_tabs(app, {stem: str(new_path)})
+    return new_stem
 
 
 class AppRunMixin:
@@ -50,7 +95,15 @@ class AppRunMixin:
         except Exception:
             pass
 
-    def _on_run(self) -> None:
+    def _on_run(self, event=None, ctrl=False) -> None:
+        # Ctrl+click forces a splice (overwrite) run instead of the default append.
+        if not ctrl:
+            try:
+                ctrl = bool(getattr(event, "state", 0) & 0x0004)
+            except Exception:
+                ctrl = False
+        if not ctrl:
+            ctrl = _is_ctrl_pressed()
         if self.wk.busy:
             gate = self.rt.pause_gate
             (gate.resume if gate.paused else gate.pause)()
@@ -65,8 +118,11 @@ class AppRunMixin:
         ):
             return
         try:
+            _new_stems: list[str] = []
             for s in stems:
-                self._write_coefs(s, self._pages[s])
+                _ns = self._write_coefs(s, self._pages[s])
+                _new_stems.append(_ns if _ns else s)
+            stems = _new_stems
             self._write_metadata()
         except Exception as exc:
             _lf.exception("Run pre-write failed")
@@ -98,13 +154,17 @@ class AppRunMixin:
         # change — Run keeps the UI inspectable and metadata editable.
         self._set_search_locked(True)
         try:
-            self.wk.run(self._path_field.get(), stems)
+            self.wk.run(
+                self._path_field.get(),
+                stems,
+                overwrite_db="splice" if ctrl else None,
+            )
         except BaseException:
             self._run_active = False
             self._set_search_locked(False)
             raise
 
-    def _write_coefs(self, stem: str, cs: ConfigSheet) -> None:
+    def _write_coefs(self, stem: str, cs: ConfigSheet) -> str:
         """Write sheet edits back to the run YAML — only if user changed something.
 
         ``input.path`` + ``input.coefs`` keep their dedicated write path (flat
@@ -113,13 +173,16 @@ class AppRunMixin:
         in simple mode too) plus ``out``/``filter``/``proc``/``program`` — comes
         from the generic :meth:`ConfigSheet.get_edited_full` (``sections=None``),
         merged by :func:`config_yaml.update_run_yaml`.
+
+        :returns: the tab stem, possibly renamed when a newly generated config
+            follows its persisted ``input.time_ranges[0]`` date prefix.
         """
         overlay_pending = bool(getattr(cs, "_newly_generated_overlay", False))
         newly_generated = bool(getattr(cs, "_newly_generated_config", False))
         if not cs.is_dirty and not overlay_pending:
-            return
+            return stem
         if not (yp := self._yaml_paths.get(stem)):
-            return
+            return stem
         coefs, dates, path = cs._current_state()
         coefs_date = getattr(cs, "get_coefs_date", lambda: "")()
         coefs_node: dict = dict(coefs)
@@ -146,15 +209,17 @@ class AppRunMixin:
             cs._newly_generated_overlay = False
             cs._newly_generated_config = False
             cs._time_ranges_overlay = None
-            return
+            return stem
         if newly_generated:
             config_yaml.update_run_yaml(yp, patch, newly_generated=True)
+            stem = _retarget_generated_yaml(self, stem, yp, (patch.get("input") or {}).get("time_ranges"))
         else:
             config_yaml.update_run_yaml(yp, patch)
         cs.mark_clean()
         cs._newly_generated_overlay = False
         cs._newly_generated_config = False
         cs._time_ranges_overlay = None
+        return stem
 
     def _on_instant_apply(self, stem: str, kind: str) -> None:
         """Apply data-independent calib in-sheet (no YAML write — Run persists).
@@ -171,23 +236,25 @@ class AppRunMixin:
             return
         tip = f"input.calib.{kind}"
         try:
-            coefs = cs.get_edited_coefs()
-            base = coefs.get("azimuth_shift_deg", 0) or 0
+            # Add to the *live* coefficient, never the changed-only diff: an
+            # unedited loaded value is absent from get_edited_coefs().
+            base = float(cs.current_coef("azimuth_shift_deg", 0) or 0)
             if kind == "g0xyz":
                 cells = cs.get_instant_cells("g0xyz")["g0xyz"]
                 g0 = _ic.parse_g0xyz(cells)  # type: ignore[arg-type]
-                if coefs.get("Ag") is None or coefs.get("Cg") is None:
+                Ag, Cg = cs.current_coef("Ag"), cs.current_coef("Cg")
+                if Ag is None or Cg is None:
                     raise KeyError("Ag/Cg coef rows absent")
-                cs.write_instant_rz(_ic.rz_from_g0xyz(g0, coefs["Ag"], coefs["Cg"]))
+                cs.write_instant_rz(_ic.rz_from_g0xyz(g0, Ag, Cg))
                 self._set_status(_S.get("instant.ok.rz", "Rz updated from g0xyz — saved on Run"))
             elif kind == "coordinates":
                 cells = cs.get_instant_cells("coordinates")["coordinates"]
                 coords = _ic.parse_coords(cells)  # type: ignore[arg-type]
-                cs.write_instant_shift(_ic.shift_with_tuning(float(base), None, coords), kind)
+                cs.write_instant_shift(_ic.shift_with_tuning(base, None, coords), kind)
                 self._set_status(_S.get("instant.ok.coords", "azimuth_shift_deg updated — saved on Run"))
             else:
                 add = _ic.parse_add(cs.get_instant_cells("azimuth_add")["azimuth_add"])  # type: ignore[arg-type]
-                cs.write_instant_shift(_ic.shift_with_tuning(float(base), add, None), kind)
+                cs.write_instant_shift(_ic.shift_with_tuning(base, add, None), kind)
                 self._set_status(_S.get("instant.ok.add", "azimuth_shift_deg updated — saved on Run"))
         except Exception as e:
             _lf.exception("Instant apply failed")

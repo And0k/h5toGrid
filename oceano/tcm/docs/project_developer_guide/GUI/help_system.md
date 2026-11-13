@@ -297,6 +297,10 @@ binding), or cell edit begin (``ConfigSheet.on_edit_begin`` → ``_hide_tip``;
 fired from ``_on_begin_edit_cell`` and ``_on_field_edit_start``, excluding the
 Top PathField which is a ``PathField``, not a ``ConfigSheet``).
 
+While the tooltip is on screen, hovering its text in ``_status_lbl`` surfaces
+the localized ``STR["status.esc_close"]`` hover row (the same mechanism as the
+link-hover full-target row) as a reminder of the dismissal key.
+
 ``_hide_tip`` also clears dwell tooltip state (``_dwell_active``,
 ``_dwell_widget``, pending job) — both tooltip types share the same
 ``_status_lbl`` overlay and dismissal triggers.  It releases the

@@ -226,6 +226,7 @@ class TestOpenCsv:
 # --------------------------------------------------------------------------- #
 
 
+@pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
 class TestOpenNc:
     """open_nc loads data and coefs from NetCDF4 files."""
 
@@ -297,6 +298,7 @@ class TestOpenNc:
 
 
 class TestProcessInmemory:
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_full_sensor_data(self, sensor_ds, identity_coefs, tmp_path):
         """sensor_ds → process_inmemory(dt=0) → netCDF roundtrip.
 

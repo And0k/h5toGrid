@@ -2,12 +2,18 @@ import re
 from datetime import datetime
 
 import numpy as np
+from data_layout import device_ids as dli
 from utils import init
 import utils.log_init
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
 PROBE_WILDCARD = "*"
+
+_TCM_DEVICE_PATTERN = (
+    r"[^iw]*(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?)"
+    r"(?P<model>[bdp]|[0bdp]{1,4}]|)(?P<chars2>_?0*)(?P<number>\d{1,4})(?P<comment>.*)"
+)
 
 
 def pcid_to_raw_name(pcid: str):
@@ -214,13 +220,8 @@ def parse_name(name: str) -> dict[str, str] | None:
     name = name.lower()
 
     # 1. Regular file stem — captures full suffix as 'comment'
-    m = re.match(
-        r"[^iw]*(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?)"
-        r"(?P<model>[bdp]|[0bdp]{1,4}]|)(?P<chars2>_?0*)(?P<number>\d{1,4})(?P<comment>.*)",
-        name,
-    )
+    m = dli.parse_device_id(name, pattern=_TCM_DEVICE_PATTERN)
     if m:
-        m = m.groupdict()
         m["chars0"] = ""
         return m
 
@@ -283,14 +284,39 @@ def pcid_key(core: str) -> tuple[str, str]:
     )
 
 
-def is_calibration_stem(stem: str) -> bool:
-    """Whether *stem* is a retired calibration config (``…-calib``).
+_EXPLICIT_ONLY_RE = re.compile(r"(?P<marker>calib|backup|original)(?:\d.*)?", re.IGNORECASE)
 
-    The marker is the normalized comment from :func:`pcid_key`, so ``-calib``,
-    ``_calib`` and ``-CALIB`` all collapse to ``calib``; such configs are
-    explicit-only and invisible to normal discovery.
+
+def _explicit_marker(stem: str) -> str | None:
+    """Return the explicit-only marker of *stem* (``calib``/``backup``/``original``), or ``None``.
+
+    The marker lives in the normalized comment from :func:`pcid_key`; separator
+    characters (whitespace, ``-``, ``_``) are stripped first, so ``-calib``,
+    ``_calib``, ``-CALIB``, ``- backup 2`` and ``-backup260908_1502`` all
+    resolve.  Any suffix after the marker word must be numeric, so
+    ``-calibrated`` / ``-backup-sensor`` stay ordinary comments.
     """
-    return pcid_key(stem)[1] == "calib"
+    normalized = re.sub(r"[\s_-]+", "", pcid_key(stem)[1])
+    match = _EXPLICIT_ONLY_RE.fullmatch(normalized)
+    return match["marker"].lower() if match else None
+
+
+def is_explicit_only_stem(stem: str) -> bool:
+    """Whether *stem* is an explicit-only config (``-calib`` / ``-backup…`` / ``-original…``).
+
+    An optional numeric/ordinal suffix is accepted for every marker, including
+    ``-calib``, so ``-calib2024`` is recognized as calibration.
+    """
+    return _explicit_marker(stem) is not None
+
+
+def is_calibration_stem(stem: str) -> bool:
+    """Whether *stem* is a retired calibration config (``…-calib…``).
+
+    Thin check on the shared marker parser, so ``-calib`` and ``-calib2024``
+    are both recognized and never re-retired.
+    """
+    return _explicit_marker(stem) == "calib"
 
 
 def stem_to_pcid(stem: str) -> str:

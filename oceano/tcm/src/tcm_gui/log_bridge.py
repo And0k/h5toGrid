@@ -46,7 +46,7 @@ from . import _allowed_paths, const, progress_bridge, theme
 from .browser.browser import open_md_link
 
 # Re-export for ``install()`` callers.
-__all__ = ["QueueHandler", "install", "drain", "split_stage_prefix"]
+__all__ = ["QueueHandler", "install", "drain", "split_stage_prefix", "stage_level"]
 
 # Browser mark injected by StageContextFilter: ``[# Done]``, ``[# Probe i90]``,
 # ``[## …Load]``, ``[### …Read]``.  Only this leading span gets the hierarchy
@@ -64,6 +64,12 @@ def split_stage_prefix(msg: str) -> tuple[str, str]:
     """
     m = _STAGE_PREFIX_RE.match(msg or "")
     return (m[1], msg[m.end() :]) if m else ("", msg or "")
+
+
+def stage_level(prefix: str) -> int:
+    """Hierarchy level from a stage prefix: number of leading ``#`` (1..3)."""
+    m = re.match(r"^\[(#+)", prefix or "")
+    return min(len(m.group(1)), 3) if m else 1
 
 
 class QueueHandler(logging.Handler):
@@ -167,13 +173,35 @@ def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
         # Terminal summaries are distinct; failures make them red, not green.
         summary = f"[# {DONE_MARK}]" in msg or "Scan done — " in msg
         tag = "error" if summary and " failed (" in msg else "done" if summary else rec.levelname.lower()
-        w.insert("end", f"{ts}│", tag)
-        w.insert("end", f"{rec.funcName}│", ("func", tag) if tag == "debug" else "func")
-        prefix, body = split_stage_prefix(msg)
-        if prefix:
-            insert(prefix, ("stage_prefix", tag))
-            insert(f"{body}\n", tag)
+        # Only genuine stage-start records (the first record after a setter,
+        # below WARNING) are green; a WARNING inside a stage keeps its severity
+        # colour on the whole body, including the context prefix.
+        stage_start = tag != "error" and (
+            (getattr(rec, "stage_fresh", 0) > 0 and rec.levelno < logging.WARNING) or tag == "done"
+        )
+        if stage_start:
+            # Live records carry the filter's exact prefix/body split; fall
+            # back to the text regex for filter-less records.
+            if getattr(rec, "stage_shown", False) and getattr(rec, "stage_prefix_display", ""):
+                prefix, body = rec.stage_prefix_display, getattr(rec, "stage_body", msg)
+            else:
+                prefix, body = split_stage_prefix(msg)
+            lvl = getattr(rec, "stage_level", 0) or (stage_level(prefix) if prefix else 1)
+            stag = f"stage{lvl}"
+            # Timestamp keeps the record's log-level colour; only the message
+            # body (prefix + body) may be overwritten by the stage colour.
+            # The level tag rides along so DEBUG elide and RTF export work.
+            w.insert("end", f"{ts}│", rec.levelname.lower())
+            w.insert("end", f"{rec.funcName}│", ("func", tag) if tag == "debug" else "func")
+            body_tag = "done" if tag == "done" else (stag, tag)
+            if prefix:
+                insert(prefix, (stag, tag))
+                insert(f"{body}\n", body_tag)
+            else:
+                insert(f"{msg}\n", body_tag)
         else:
+            w.insert("end", f"{ts}│", tag)
+            w.insert("end", f"{rec.funcName}│", ("func", tag) if tag == "debug" else "func")
             insert(f"{msg}\n", tag)
         if rec.exc_info:  # exception records: full traceback — exact error location
             insert("".join(traceback.format_exception(*rec.exc_info)), tag)

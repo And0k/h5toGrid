@@ -161,7 +161,7 @@ main()
   |           +-- cfg["out"]["log"] = {"fileName": ..., "fileChangeTime": ...}
   |           +-- df_raw = cfg["in"]["db"].select(tbl, query)
   |           +-- func_before_filter(df_raw, log_row=r, cfg=cfg)
-  |           +-- set_filterGlobal_minmax(df, cfg["filter"], cfg["out"]["log"])
+  |           +-- set_filter_drop_rows(df, cfg["filter"], cfg["out"]["log"])
   |           +-- df = func_after_filter(df, cfg=cfg)  # log_runs in runs mode
   |           +-- h5.append(cfg["out"], df, cfg["out"]["log"], ...)
   |

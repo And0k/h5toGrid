@@ -61,6 +61,10 @@ and `tick_stages` (one NC per `dt_bins` entry, one TSV per bin at/above
 `dt_bins_min_save_text`). `processing.py` drives ticks from the same resolver,
 so the tree and the progress bar cannot drift.
 
+**Header cycling.** Clicking the stage tree header (config name) cycles the
+visible tree to the next config tab in circular order via
+`App._cycle_stage_tree_config`; the active tab is left untouched. The tree
+width now keeps room for the header and the nested `Time correction` row.
 **Anchor and trigger.** `App._stage_tree_anchor()` resolves the active page's
 tksheet (`ConfigSheet.sh`); `_place_stage_tree` pins the tree to its top-left
 corner and lifts it above the sheet. When no page is resolvable it falls back
@@ -69,6 +73,18 @@ to the log's top-left. `App._stage_tree_trigger_rects()` unions the rail's
 trigger arms the same 600 ms delayed show; a visible tree stays while the
 pointer is on any trigger or anywhere on the tree widget itself, and hides
 only after leaving both — the gap between the rail and the tree is off-region.
+
+**Progress segments name their config.** `_rail_progress_tab_at_screen` maps
+the pointer's y to the tab whose progress segment it is in. A progress hover
+therefore targets that config: a hidden tree waits for the usual 600 ms show,
+while a visible tree swaps to the hovered segment immediately. Moving off the
+bar to Run/Pause clears the target and restores the selected/running plan.
+
+**Tab click, not tab hover.** The tab column never triggers the tree on hover;
+only the progress column and Run/Pause do. Clicking a tab while the tree is
+visible remaps it to that tab's plan (outside Run/Scan) and restarts its
+auto-hide timer (`_arm_stage_tree_hide`). A hidden tree is left untouched; the
+next progress-column hover resolves the selected tab's plan from `_current`.
 
 **Log debug filter.** DEBUG records are always inserted, but every chunk of a
 debug row (timestamp, function, message/traceback) carries the `debug` tag and
@@ -108,15 +124,25 @@ is omitted when no positive bin is at/below `input.dt_min_binning_proc`.
 run-level combine never fires).
 
 **Live counters.** `progress_chunk` is a stage-owned channel separate from
-`progress_stage` (which tqdm/dask task bars overwrite). `StageTree.set_live_progress`
+`progress_stage` (which tqdm/dask task bars overwrite).  Fast sublevel boundaries
+also carry `stage_chunk=(n, total)` on their log record, so a kernel that
+finishes before the 300 ms poll cannot lose its index. `StageTree.set_live_progress`
 matches the leaf to its current-stage row (falling back to the live row), so
 `Binning raw 3/5` counts only raw-binned bins; `Velocity`/`Pressure` own one
 pass per output dataset, and `NC`/`TSV` rows show their per-bin saving chunk. Counters are 1-based
 pass numbers; the denominator is clamped to the index during Run and a
-finished complete pass renders the index only (`Binning raw 5`). A fast pass can
-finish between 300 ms polls: `_snap_counts` completes a counted row when its
-stage closes unless the backend logged an `incomplete` `ERROR` (that keeps
-the node red). Counts survive row completion and are cleared by `reset`.
+finished complete pass renders the index only (`Binning raw 5`). A stage
+`done` marker is authoritative: `_complete_counts` sets every planned counted
+child to its total even when the 300 ms poll missed passes or a probe was
+cached before its own marker; error/disabled rows stay untouched. `apply_snap`
+runs the same completion for every stage with a journal `done` marker, so a
+probe cached at `2/5` or `4/5` during Run follow restores as `5` instead of
+keeping the last polled index. Counts survive row completion and per-probe tab
+switches: `StageTree` caches them by pcid and `reset(..., preserve_counts=True)`
+reloads the active probe's cache. Only a fresh Run
+(`preserve_counts=False`) clears the live counters and the probe's cache. The
+`Read` hover string explains that the index counts merged CSV chunks; NC/HDF5
+loads show no chunk counter because they load in one pass.
 
 **No reload on hide/show.** `_stage_tree_source` marks the widget as `live`
 (Run plan/follow) or `restore` (journal replay). `_show_stage_tree` and a

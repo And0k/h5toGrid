@@ -77,8 +77,11 @@ def make_link_hover_handler(
     ``show(url)`` fires only on change (the About-window pattern, extracted);
     off-link motion publishes ``show("")`` when ``clear_on_off_link`` — the
     row-style behavior (status label) keeps the last target while the pointer
-    stays inside the widget, clearing only on Leave.  *widget* duck-types
-    ``link_at(x, y)`` (``MarkdownLabel``, ``LogText``).
+    stays inside the widget, clearing only on Leave.  While ``widget._tip_active``
+    (an error tooltip owns the label), off-link motion publishes ``show("")`` to
+    swap a link row for the localized Esc-close hint.  *widget* duck-types
+    ``link_at(x, y)`` (``MarkdownLabel``, ``LogText``) and carries the hover-row
+    state ``_hover_line`` / ``_hover_line_url``.
     """
     last = ""
 
@@ -96,6 +99,11 @@ def make_link_hover_handler(
             if url != last:
                 last = url
                 show(url)
+        elif getattr(widget, "_tip_active", False):
+            # Error tooltip: replace a link row with the Esc-close hint; an
+            # existing plain hint row (no URL) is left untouched.
+            if not displayed or getattr(widget, "_hover_line_url", ""):
+                show("")
         elif clear_on_off_link and last:
             last = ""
             show("")
@@ -189,6 +197,7 @@ class MarkdownLabel(tk.Text):
         self._links: list[tuple[str, str, str]] = []  # (start, end, url) spans
         self._hover_line = ""  # link-hover row appended below the rendered text
         self._hover_line_url = ""  # its target ("" = plain row, no link)
+        self._tip_active = False  # error tooltip owns the label — hover shows Esc hint
 
         self._fonts = self._build_fonts(font)
         self._configure_tags()

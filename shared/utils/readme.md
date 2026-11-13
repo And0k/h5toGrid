@@ -35,7 +35,7 @@ Used at call sites: `lf = LoggingStyleAdapter(__name__)`.
 - `LoggingStyleAdapter` — `{}`-style logging over stdlib `%`-style core
 - `LoggingContextFilter` — correct caller funcName/lineno through adapter layers
 - `LoggingFilter_DuplicatesOption` — suppress repeats (`{"filter_same": n}`) or append repeat counters (`{"add_same_counter": n}`)
-- `my_logging(name)` — adapter + duplicate filter in one call
+- `my_logging(name, logger=None)` — adapter + duplicate filter in one call; explicit `logger` wins
 
 ### Consumers
 - meta_finder: plain `logging.getLogger(__name__)` per module; its CLIs call `setup_logging(...)` once at entry (importing `meta_finder.*` has no logging side effects — regression-tested in `oceano/meta_finder/tests/test_logging_no_side_effects.py`)

@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import re
 
-from hdf5_pandas.h5_dask_pandas import filterGlobal_minmax
+from hdf5_pandas.h5_dask_pandas import filter_drop_rows
 from hdf5_pandas import h5
 # my
 from utils.init import cfg_from_args, my_argparser_common_part, this_prog_basename, Ex_nothing_done
@@ -515,7 +515,7 @@ def main(new_arg=None):
                     dfD = dfD[~dfD.index.round(pd.Timedelta(seconds=1)).duplicated()]
                     # dfD.drop_duplicates(['Lat', 'Lon', 'index'])'
 
-                    bGood = filterGlobal_minmax(dfD, dfD.index, cfg['filter'])
+                    bGood = filter_drop_rows(dfD, dfD.index, cfg['filter'])
                     dfD = dfD[bGood]
                     # Add UTC time and table name to output file name
                     # Local time and table name to gpx object name

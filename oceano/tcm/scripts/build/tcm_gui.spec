@@ -24,6 +24,7 @@ else:
 sys.path.insert(0, str(SPEC_DIR))
 from spec_common import (
     EXCLUDE_BINARIES,
+    H5_AVAILABLE,
     LIBARCHIVE_DLLs,
     RUNTIME_DLLs,
     collect_docs,
@@ -50,6 +51,10 @@ META = load_meta(SPEC_DIR)
 VERSION = META["version"]
 
 block_cipher = None
+
+# noh5 build: never request/collect the HDF5 Python stack (h5py/h5netcdf/hdf5);
+# data/tests fall back to yaml_export and binary filtering drops hdf5*.dll.
+_H5_EXCLUDES = [] if H5_AVAILABLE else ["h5py", "h5netcdf", "tables", "hdf5"]
 
 TCM_SRC = "src/tcm"
 TCM_PROJ = "oceano/tcm"  # project dir in the repo-mirrored frozen tree
@@ -140,7 +145,7 @@ a = Analysis(
         "pandas",
         "pandas._libs",
         "xarray",
-        "h5netcdf",  # NC engine — imported dynamically by xarray (engine=nc_engine)
+        *(["h5netcdf"] if H5_AVAILABLE else []),  # NC engine — dynamic xarray import
         # to Analysis; the documentation browser needs these stdlib modules
         "http.server",  # tcm_gui/browser/server.py
         "webbrowser",  # tcm_gui/browser/browser.py (also NOT in excludes)
@@ -293,6 +298,7 @@ a = Analysis(
         "py_compile",
         "compileall",
         "distributed",
+        *_H5_EXCLUDES,
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

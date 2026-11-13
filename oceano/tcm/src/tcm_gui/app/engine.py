@@ -30,12 +30,21 @@ from ..log_bridge import drain
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
+# ``see("end")`` puts the viewport bottom at exactly 1.0; any upward scroll
+# (even one line in a huge log) lands below it.  The epsilon only absorbs
+# floating-point noise, never a real scroll step.
+_LOG_TAIL_MIN = 1.0 - 1e-9
+
 
 def _put_overall(app, text: str) -> None:
-    """Write the state line; fall back to Label.config on partial test hosts."""
+    """Write the state line; fall back to a plain label on partial test hosts."""
     if (fn := getattr(app, "_set_overall_text", None)) is not None:
-        fn(text)
-    elif (lbl := getattr(app, "_overall_lbl", None)) is not None:
+        try:
+            fn(text)
+            return
+        except AttributeError:  # partial host: no rich ``_overall_lbl`` widget
+            pass
+    if (lbl := getattr(app, "_overall_lbl", None)) is not None:
         lbl.config(text=text)
 
 
@@ -84,6 +93,7 @@ class AppEngineMixin:
         ok = True
         for name, step in (
             ("_poll_dirty_tabs", self._poll_dirty_tabs),
+            ("_poll_lazy_fill", self._poll_lazy_fill),
             ("_poll_logs", self._poll_logs),
             ("_poll_progress", self._poll_progress),
             ("_poll_results", self._poll_results),
@@ -194,16 +204,29 @@ class AppEngineMixin:
         if not self._log_link_hover:
             self._set_status("", raw=True)
 
-    def _on_log_scroll(self, _event: tk.Event) -> None:
-        """Disable auto-scroll when user scrolls up; re-enable at bottom."""
-        self.root.after_idle(self._check_log_scroll_position)
+    def _on_log_scroll(self, _event: tk.Event | None = None) -> None:
+        """User scrolled: pause follow-the-tail until the viewport settles.
+
+        Widget bindings run *before* the Text class binding that moves the
+        viewport, so the position is sampled from ``after_idle``.  Pausing
+        follow immediately keeps any wheel tick from being overridden; the
+        pending flag keeps ``_poll_logs`` from calling ``see("end")`` inside
+        this window, and one job is enough while a wheel or scrollbar drag
+        emits a burst of events.
+        """
+        self._log_autoscroll = False
+        self._log_scroll_pending = True
+        root = getattr(self, "root", None)
+        if root is None:  # headless host: settle immediately
+            self._check_log_scroll_position()
+        elif getattr(self, "_log_scroll_job", None) is None:
+            self._log_scroll_job = root.after_idle(self._check_log_scroll_position)
 
     def _check_log_scroll_position(self) -> None:
-        """After scroll settles, toggle auto-scroll based on position."""
-        y1 = self._log.yview()[1]
-        # see("end") typically gives yview()[1] ≈ 0.91–0.98 depending on
-        # content vs widget height.  Use 0.90 as the "near bottom" threshold.
-        self._log_autoscroll = y1 > 0.90
+        """Follow the tail only while the viewport bottom is at the very end."""
+        self._log_scroll_job = None
+        self._log_scroll_pending = False
+        self._log_autoscroll = self._log.yview()[1] >= _LOG_TAIL_MIN
 
     def _poll_logs(self) -> None:
         self._log.config(state="normal")
@@ -228,6 +251,7 @@ class AppEngineMixin:
                 on_line=_on_line,
             )
             and self._log_autoscroll
+            and not getattr(self, "_log_scroll_pending", False)
         ):
             self._log.see("end")
         self._log.config(state="disabled")
@@ -302,6 +326,12 @@ class AppEngineMixin:
     def _translate_scan_stage(stage: ScanStage) -> str:
         """Translate ScanStage enum value (a ``scan_stage.*`` key) to current locale."""
         return _S.get(stage, str(stage))
+
+    def _show_scan_caption(self) -> None:
+        """Own the scan state line immediately — no wait for the next poll."""
+        self._cfg_state = ScanStage.SCAN
+        self._cfg_detail = ""
+        _put_overall(self, self._translate_scan_stage(ScanStage.SCAN))
 
     def _default_stage_text(self) -> str:
         """Return the appropriate default stage text based on _full_mode.
@@ -382,6 +412,7 @@ class AppEngineMixin:
             overall := getattr(rt, "progress_overall", None)
         ) is not None:
             overall.set(0, 0, "")
+        self._show_scan_caption()
         self._refresh_path_busy_width()
         _put_path(self, 0, _S.get("path_state.scan", "scan"))
 
@@ -390,25 +421,123 @@ class AppEngineMixin:
         if not getattr(self, "_scan_active", False):
             return
         self._scan_active = False
-        self._set_busy_cursor(False)
         self._set_search_locked(False)
+        # Show the browse button before releasing the clock cursor — the cursor
+        # stays ``watch`` until the button is actually on screen.
+        if (pf := getattr(self, "_path_field", None)) is not None:
+            with suppress(Exception):
+                pf.show_browse_initially()
+        self._set_busy_cursor(False)
         _restore_path(self)
 
-    def _switch_to_full_mode(self) -> None:
-        """Force simplified → full mode (no return path by design)."""
-        self._full_mode = True
-        try:
-            self.rt.full_mode = True
-        except Exception:
-            pass
-        try:
-            self._set_cfg_ui_disabled(False)
-        except Exception:
-            pass
-        try:
+    def _switch_mode(self, full: bool | None = None) -> bool:
+        """Switch simplified ↔ full editing mode; rebuild every open sheet in place.
+
+        *full=None* toggles the current mode (rail context menu).  Full mode
+        backfills thin configs with structured defaults exactly like
+        :meth:`_add_page`; simplified mode keeps the loaded config but renders
+        only the ``input`` tree.  Returns ``True`` iff the mode changed.
+        """
+        target = not bool(getattr(self, "_full_mode", False)) if full is None else bool(full)
+        if target == bool(getattr(self, "_full_mode", False)):
+            return False
+        self._full_mode = target
+        with suppress(Exception):
+            self.rt.full_mode = target
+        with suppress(Exception):
+            self._set_cfg_ui_disabled(not target and not bool(getattr(self, "_yaml_paths", {})))
+        self._rebuild_sheets_after_mode_switch()
+        with suppress(Exception):
+            if getattr(self, "_cfg_state", None) == ScanStage.DEFAULT:
+                self._set_overall_text(self._default_stage_text())
+        with suppress(Exception):
             self._refresh_status_after_mode_switch()
-        except Exception:
-            pass
+        with suppress(Exception):
+            self._update_run_btn_state()
+        _lf.info("Editing mode switched to {}", "full" if target else "simplified")
+        return True
+
+    def _rebuild_sheets_after_mode_switch(self) -> None:
+        """Reload every page sheet through the current mode's row builder.
+
+        The sheet's live cell edits are folded back into its config first, so
+        switching modes never discards unsaved values; full mode then backfills
+        thin configs with structured defaults exactly like :meth:`_add_page`.
+        """
+        import copy
+
+        from tcm import schema
+        from tcm.config_yaml import _deep_merge
+        from tcm_gui.cli_cfg import ensure_full_cfg
+
+        from .pages import _explicit_out_path_disables, _fill_generated_out_paths
+
+        yaml_paths = getattr(self, "_yaml_paths", {})
+        scanned = bool(yaml_paths)
+        for stem, cs in list(getattr(self, "_pages", {}).items()):
+            cfg = getattr(cs, "_cfg", None)
+            if not isinstance(cfg, dict):
+                continue
+            cfg = copy.deepcopy(cfg)
+            # Fold live cell edits into the config before rebuilding the rows.
+            with suppress(Exception):
+                _deep_merge(cfg, cs.get_edited_full(None))
+            with suppress(Exception):
+                coefs = cfg.setdefault("input", {}).setdefault("coefs", {})
+                _deep_merge(coefs, cs.get_edited_coefs())
+                if dates := cs.get_edited_dates():
+                    _deep_merge(coefs.setdefault("dates", {}), dates)
+            with suppress(Exception):
+                path_text = cs.get_edited_input_path()
+                if path_text:
+                    cfg.setdefault("input", {})["path"] = path_text
+            # Metadata edits live in cells until read-back — preserve them too.
+            metadata = getattr(cs, "_setups", None)
+            with suppress(Exception):
+                edited = cs.get_edited_metadata_setups()
+                nums = [num for num, _ in (getattr(cs, "_setups", None) or [])]
+                metadata = (
+                    [[nums[i] if i < len(nums) else i, arr] for i, arr in enumerate(edited)]
+                    if edited
+                    else metadata
+                )
+            yaml_path = yaml_paths.get(stem)
+            if self._full_mode:
+                ensure_full_cfg(cfg)
+                _fill_generated_out_paths(cfg, _explicit_out_path_disables(yaml_path))
+            with suppress(Exception):
+                cs._empty_area_hint = _S[
+                    "empty_area.synced"
+                    if yaml_path is not None
+                    else ("empty_area.unsaved_full" if self._full_mode else "empty_area.unsaved")
+                ]
+            try:
+                view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
+                cs.load(
+                    cfg,
+                    full=self._full_mode,
+                    config_root=schema.Config,
+                    return_enum=schema.Return,
+                    metadata=metadata,
+                    sync_status=getattr(cs, "_sync_status", None),
+                    metadata_path=getattr(cs, "_metadata_path", None),
+                )
+                if view_state is not None:
+                    cs.apply_view_state(view_state)
+                cs.set_readonly(not self._full_mode and not scanned)
+                cs.sh.redraw()
+            except Exception:
+                _lf.exception("Mode-switch reload failed for tab {}", stem)
+
+    def _switch_to_full_mode(self) -> None:
+        """Force simplified → full mode (Ctrl commit / rail context menu)."""
+        self._switch_mode(True)
+
+    def _switch_to_simple_mode(self) -> None:
+        """Force full → simplified mode (rail context menu)."""
+        self._switch_mode(False)
+
+    _toggle_mode = _switch_mode
 
     # Back-compat alias — unconditional force variant of the mode switch.
     _enable_full_mode = _switch_to_full_mode

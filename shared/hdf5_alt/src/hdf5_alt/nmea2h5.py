@@ -1,34 +1,32 @@
 # !/usr/bin/env python3
-# coding:utf-8
 """
   Author:  Andrey Korzh <ao.korzh@gmail.com>
   Purpose: Load NMEA to HDF5 pytables table
   Modified: 20.09.2023
 """
 
-import sys
 import logging
+import sys
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, time, timedelta
 from pathlib import Path
 
-from datetime import time, datetime, timedelta
-from typing import Mapping, Optional, List, Sequence, Tuple, Union
-from dataclasses import dataclass, field
-from omegaconf import OmegaConf, MISSING
 import hydra
 import numpy as np
 import pandas as pd
+
 # import vaex
 import pynmea2
-
-from utils import cfg_dataclasses
-
-from utils.init import standard_error_info, call_with_valid_kwargs
 
 # from csv2h5_vaex import argparser_files, with_prog_config
 from hdf5_pandas import h5
 from hdf5_pandas.gpx2h5 import df_rename_cols, h5_sort_filt_append
+from hdf5_pandas.h5_dask_pandas import filter_nan_out
+from omegaconf import MISSING
+from utils import cfg_dataclasses
 from utils.filters import b1spike
-from hdf5_pandas.h5_dask_pandas import filter_local
+from utils.init import call_with_valid_kwargs, standard_error_info
 from utils.log_init import LoggingStyleAdapter
 
 lf = LoggingStyleAdapter(logging.getLogger(__name__))
@@ -37,8 +35,8 @@ cfg = None
 
 
 def load_nmea(
-        file: Path, in_cols: Optional[Sequence[str]] = None,
-        time_prev: Optional[datetime] = None
+        file: Path, in_cols: Sequence[str] | None = None,
+        time_prev: datetime | None = None
 ) -> pd.DataFrame:
     """
     NMEA to DataFrame convertor
@@ -68,10 +66,10 @@ def load_nmea(
 
     def do_if_no_time(
             no_time_sentences: int,
-            t_prev: Union[datetime, None],
+            t_prev: datetime | None,
             d: Mapping,
             nmea_sentence=''
-    ) -> Tuple[int, Union[datetime, None], Mapping]:
+    ) -> tuple[int, datetime | None, Mapping]:
         """
         What to do if no good timestamp in sentence
         :param no_time_sentences: counter of no good timestamp sentences
@@ -114,7 +112,7 @@ def load_nmea(
                             continue
                         time_last = getattr(nmea_sentence, index)
                         b_time_parsed = True
-                    except (AttributeError, KeyError, TypeError) as e:
+                    except (AttributeError, KeyError, TypeError):
                         # AttributeError/KeyError/TypeError if bad timestamp or
                         try:
                             b_time_parsed = isinstance(nmea_sentence.timestamp, time)  # good time
@@ -189,7 +187,6 @@ def load_nmea(
                     for f in search_fields:
                         try:
                             d[f] = getattr(nmea_sentence, f)
-                            pass
                         except AttributeError:
                             continue
 
@@ -262,14 +259,14 @@ hydra.output_subdir = 'cfg'
 @dataclass
 class ConfigInNmeaFiles:
     path: str
-    time_interval: List[str] = field(default_factory=lambda: ['2021-01-01T00:00:00', 'now'])  # UTC
+    time_interval: list[str] = field(default_factory=lambda: ['2021-01-01T00:00:00', 'now'])  # UTC
     dt_from_utc_hours: int = 0
-    skip_sentences: Optional[List[str]] = field(default_factory=list)
-    cols: Optional[List[str]] = field(default_factory=list)
+    skip_sentences: list[str] | None = field(default_factory=list)
+    cols: list[str] | None = field(default_factory=list)
 
 @dataclass
 class ConfigOut(cfg_dataclasses.ConfigOut):
-    cols: Optional[List[str]] = field(default_factory=lambda: ['Time', 'Lat', 'Lon', 'DepEcho'])
+    cols: list[str] | None = field(default_factory=lambda: ['Time', 'Lat', 'Lon', 'DepEcho'])
     # ConfigOut.b_insert_separator will be forced to True where time of new file start > 1D relative to previous time
 
 ConfigProgram = cfg_dataclasses.ConfigProgram
@@ -406,7 +403,7 @@ def do(cfg: Mapping):
                 pass
             df_rename_cols(df, cfg['in']['cols'][1:], *out_cols_for_each_of_in)
 
-            df = filter_local(df, cfg['filter'])
+            df = filter_nan_out(df, cfg['filter'])
 
             # if 'DepEcho' in df.columns and 'depth' in df.columns:  # todo
             #     df['DepEcho'] = df['DepEcho'].where(df['DepEcho'].isna(), df['depth'])

@@ -7,6 +7,7 @@ even when the tree was created before the failure surfaced.
 
 from __future__ import annotations
 
+import logging
 from datetime import timedelta
 from pathlib import Path
 from tkinter import font as tkfont
@@ -67,6 +68,7 @@ def test_first_sublevel_mark_opens_its_parent_stage(tree):
     """A `###` mark without a prior `##` must open Write, not attach NC to Proc."""
     tree.reset(["load", "coefs", "proc", "write"])
     tree.enter_stage(3, "proc")
+    tree.finish_stage("proc")
     prefix = f"Probe i90{HIER}Write{HIER}NC"
     record = type(
         "Rec",
@@ -121,7 +123,7 @@ def test_proc_subplan_without_raw_bins_omits_binning_row(tree):
         ["load", "coefs", "proc", "write"],
         ["NC"],
         {"velocity": 3, "pressure": 3},
-        proc_subs=["filter_local", "velocity", "pressure"],
+        proc_subs=["filter_nan_out", "velocity", "pressure"],
         dt_min_proc=timedelta(seconds=2),
     )
 
@@ -138,12 +140,103 @@ def test_binning_raw_label_includes_configured_threshold(tree):
         ["load", "coefs", "proc", "write"],
         ["NC"],
         {"binning_raw": 5, "NC": 5},
-        proc_subs=["filter_local", "binning_raw", "velocity", "pressure"],
+        proc_subs=["filter_nan_out", "binning_raw", "velocity", "pressure"],
         dt_min_proc=timedelta(seconds=2),
     )
 
-    assert tree.item("s3:binning_raw", "text") == "Binning raw \u2264 2 s 0/5", (
+    assert tree.item("s3:binning_raw", "text") == "Binning raw\u2009\u2264\u20092s 0/5", (
         "raw-binning label must carry the configured threshold"
+    )
+
+
+def test_observe_applies_chunk_from_a_fast_sublevel_boundary(tree):
+    """A boundary record must carry its counter even if no poll sees it."""
+    tree.reset(
+        ["load", "coefs", "proc", "write"],
+        ["NC"],
+        {"binning_raw": 5, "velocity": 5, "pressure": 5, "NC": 5},
+    )
+    rec = logging.LogRecord("tcm.stage_ctx", logging.DEBUG, __file__, 1, "velocity 2s", None, None)
+    rec.stage_prefix = f"Probe i90{HIER}Proc{HIER}Velocity"
+    rec.stage_fresh = 3
+    rec.stage_chunk = (2, 5)
+
+    tree.observe(rec)
+
+    assert tree.count_hint("s3:velocity") == ("velocity", 2, 5), (
+        "the boundary record itself must update the row counter"
+    )
+    assert tree.item("s3:velocity", "text") == "Velocity 2/5", (
+        "the rendered row must show the boundary-carried index"
+    )
+
+
+def test_sublevel_counts_survive_the_next_bin_boundary(tree):
+    """A new bin must not wipe the previous count from a repeated stage row."""
+    tree.reset(
+        ["load", "coefs", "proc", "write"],
+        ["NC"],
+        {"binning_raw": 5, "velocity": 5, "pressure": 5, "NC": 5},
+    )
+    tree.enter_stage(3, "proc")
+    tree.enter_sublevel("velocity")
+    tree.set_live_progress("velocity", 2, 5)
+    assert tree.item("s3:velocity", "text") == "Velocity 2/5", "velocity count must land on its row"
+
+    tree.enter_sublevel("pressure")
+    tree.set_live_progress("pressure", 2, 5)
+    assert tree.item("s3:velocity", "text") == "Velocity 2/5", (
+        "pressure must not steal or clear the velocity count"
+    )
+
+    tree.enter_sublevel("velocity")  # next output bin
+    assert tree.item("s3:velocity", "text") == "Velocity 2/5", (
+        "a repeated velocity boundary must keep the last known index until the next poll"
+    )
+    assert tree.count_hint("s3:velocity") == ("velocity", 2, 5), (
+        "the cached counter must survive the repeated boundary for tab switch"
+    )
+
+
+def test_counts_survive_tab_switch_until_fresh_run(tree):
+    """A finished probe keeps its counters when the shared tree switches tabs."""
+    plan = ["load", "coefs", "proc", "write"]
+    tree.set_pcid("i90")
+    tree.reset(plan, ["NC"], {"binning_raw": 5, "NC": 5}, preserve_counts=True)
+    tree.enter_stage(3, "proc")
+    tree.enter_sublevel("binning_raw")
+    tree.set_live_progress("binning_raw", 5, 5)
+    tree.enter_sublevel("velocity")
+    tree.set_live_progress("velocity", 3, 5)
+
+    tree.set_pcid("i67")
+    tree.reset(plan, ["NC"], {"binning_raw": 5, "NC": 5}, preserve_counts=True)
+    assert tree.item("s3:binning_raw", "text") == "Binning raw 0/5", (
+        "a probe without cached counts starts pending"
+    )
+
+    tree.set_pcid("i90")
+    ps = _probe_state({1: "load", 2: "coefs", 3: "proc"}, {3: ["binning_raw", "velocity"]})
+    tree.apply_snap(
+        ps,
+        ended=True,
+        plan=plan,
+        write_subs=["NC"],
+        sub_totals={"binning_raw": 5, "NC": 5},
+    )
+    assert tree.item("s3:binning_raw", "text") == "Binning raw 5", (
+        "the finished probe must recover its Binning raw index"
+    )
+    assert tree.item("s3:velocity", "text") == "Velocity 3/5", (
+        "incomplete counters must keep n/total after a tab switch"
+    )
+
+    tree.reset(plan, ["NC"], {"binning_raw": 5, "NC": 5})
+    tree.set_pcid("i67")
+    tree.set_pcid("i90")
+    tree.reset(plan, ["NC"], {"binning_raw": 5, "NC": 5}, preserve_counts=True)
+    assert tree.item("s3:binning_raw", "text") == "Binning raw 0/5", (
+        "a fresh run must clear the cached counters for its probe"
     )
 
 
@@ -154,6 +247,7 @@ def test_closing_stage_snaps_missed_final_count(tree):
     tree.enter_sublevel("binning_raw")
     tree.set_live_progress("binning_raw", 2, 5)
 
+    tree.finish_stage("proc")
     tree.enter_stage(4, "write")
 
     assert tree.item("s3:binning_raw", "text") == "Binning raw 5", (
@@ -275,31 +369,45 @@ def test_done_uses_readable_green(tree):
     """Finished work is green (theme-specific token), not link blue."""
     tree.reset(["load"])
     tree.enter_stage(1, "load")
+    tree.finish_stage("load")
     tree.finish()
     assert tree.item("s1", "tags") == ("done",), "finished stage must use the done tag"
     assert str(tree.tag_configure("done", "foreground")) == DONE_FG, "done tag must use the theme green"
 
 
-def test_terminal_done_finishes_without_a_row(tree):
-    """``[# Done]`` closes the live stage and never appears as a tree item."""
-    tree.reset(["load"])
-    tree.enter_stage(1, "load")
-    record = type(
+def _record(prefix: str, msg: str = "") -> object:
+    """Build the minimal LogRecord surface used by StageTree.observe."""
+    return type(
         "Rec",
         (),
         {
-            "stage_prefix": "Done",
+            "stage_prefix": prefix,
             "stage_fresh": 1,
-            "boundary_msg": "2 probes: i90, i67 ok | 0 failed ()",
+            "boundary_msg": msg,
             "levelno": 20,
             "levelname": "INFO",
         },
     )()
-    tree.observe(record)
+
+
+def test_terminal_done_finishes_without_a_row(tree):
+    """``[# Done]`` closes the explicitly done stage and never adds a row."""
+    tree.reset(["load"])
+    tree.enter_stage(1, "load")
+    tree.observe(_record(f"Probe i90{HIER}Load done"))
+    tree.observe(_record("Done", "2 probes: i90, i67 ok | 0 failed ()"))
     assert tree.item("s1", "tags") == ("done",), "terminal boundary must finish the last stage"
     assert all(str(tree.item(iid, "text")) != "Done" for iid in tree.get_children()), (
         "terminal boundary must not create a visible stage row"
     )
+
+
+def test_terminal_without_done_marks_unclosed_error(tree):
+    """An open stage with no ``done`` marker must stay visibly red."""
+    tree.reset(["load"])
+    tree.enter_stage(1, "load")
+    tree.observe(_record("Done", "2 probes: i90, i67 ok | 0 failed ()"))
+    assert tree.item("s1", "tags") == ("error",), "unclosed stage must be highlighted as an error"
 
 
 def test_row_height_keeps_full_glyphs_with_minimal_padding(tree):
@@ -327,18 +435,147 @@ def test_preferred_width_covers_long_header(tree):
     assert tree.preferred_width() >= head_font.measure(heading), "header must not be clipped"
 
 
+def test_write_done_snaps_and_repaints_counts(tree):
+    """The Write done marker must repaint NC/TSV immediately, before Run finish."""
+    tree.reset(["load", "coefs", "proc", "write"], ["NC", "TSV"], {"NC": 5, "TSV": 4})
+    tree.enter_stage(4, "write")
+    tree.enter_sublevel("NC")
+    tree.set_live_progress("NC", 2, 5)
+    tree.enter_sublevel("TSV")
+    tree.set_live_progress("TSV", 1, 4)
+
+    tree.finish_stage("write")
+
+    assert tree.item("s4:NC", "text") == "NC 5", "Write done must repaint the complete NC index"
+    assert tree.item("s4:TSV", "text") == "TSV 4", "Write done must repaint the complete TSV index"
+
+
+def test_finish_snaps_active_counts_when_the_stage_already_closed(tree):
+    """A second finish after the terminal boundary still completes the rows."""
+    tree.reset(["load", "coefs", "proc", "write"], ["NC", "TSV"], {"NC": 5, "TSV": 4})
+    tree.enter_stage(4, "write")
+    tree.enter_sublevel("NC")
+    tree.set_live_progress("NC", 2, 5)
+    tree.enter_sublevel("TSV")
+    tree.set_live_progress("TSV", 1, 4)
+
+    tree.finish_stage("write")  # per-probe Write done
+    tree.finish()  # terminal boundary
+    tree.finish()  # worker result callback
+
+    assert tree.item("s4:NC", "text") == "NC 5", "the active NC row must complete on every finish"
+    assert tree.item("s4:TSV", "text") == "TSV 4", "the active TSV row must complete on every finish"
+
+
+def test_finish_completes_counts_cached_for_another_probe(tree):
+    """A probe cached during Run follow must also reach its planned totals."""
+    tree.reset(["load", "coefs", "proc", "write"], ["NC", "TSV"], {"NC": 5, "TSV": 4})
+    tree.enter_stage(4, "write")
+    tree.enter_sublevel("NC")
+    tree.set_live_progress("NC", 2, 5)
+    tree.enter_sublevel("TSV")
+    tree.set_live_progress("TSV", 1, 4)
+
+    tree.set_pcid("i70")
+    tree.reset(["load", "coefs", "proc", "write"], ["NC", "TSV"], {"NC": 5, "TSV": 4})
+    tree.finish_stage("write")  # active probe done
+    tree.finish()
+
+    tree.set_pcid("i90")
+    tree.reset(
+        ["load", "coefs", "proc", "write"],
+        ["NC", "TSV"],
+        {"NC": 5, "TSV": 4},
+        preserve_counts=True,
+    )
+    ps = _probe_state({1: "load", 2: "coefs", 3: "proc", 4: "write"}, {4: ["NC", "TSV"]})
+    tree.apply_snap(
+        ps,
+        ended=True,
+        plan=["load", "coefs", "proc", "write"],
+        write_subs=["NC", "TSV"],
+        sub_totals={"NC": 5, "TSV": 4},
+    )
+
+    assert tree.item("s4:NC", "text") == "NC 5", "the cached NC pass must complete at Run end"
+    assert tree.item("s4:TSV", "text") == "TSV 4", "the cached TSV pass must complete at Run end"
+
+
+def test_restore_completes_counts_cached_before_write_done(tree):
+    """A probe cached mid-run is completed from its journal done marker."""
+    plan = ["load", "coefs", "proc", "write"]
+    totals = {"NC": 5, "TSV": 4}
+    tree.reset(plan, ["NC", "TSV"], totals)
+    tree.enter_stage(4, "write")
+    tree.enter_sublevel("NC")
+    tree.set_live_progress("NC", 2, 5)
+    tree.enter_sublevel("TSV")
+    tree.set_live_progress("TSV", 1, 4)
+
+    tree.set_pcid("i70")  # cache i90 before its Write done marker
+    tree.reset(plan, ["NC", "TSV"], totals)
+    tree.set_pcid("i90")
+    ps = _probe_state({1: "load", 2: "coefs", 3: "proc", 4: "write"}, {4: ["NC", "TSV"]})
+    tree.apply_snap(ps, ended=True, plan=plan, write_subs=["NC", "TSV"], sub_totals=totals)
+
+    assert tree.item("s4:NC", "text") == "NC 5", (
+        "the journal Write done marker must complete a probe cached at 2/5"
+    )
+    assert tree.item("s4:TSV", "text") == "TSV 4", (
+        "the journal Write done marker must complete a probe cached at 1/4"
+    )
+
+
+def test_apply_snap_marks_run_level_combine_done_on_every_probe(tree):
+    """Combine is logged once but its planned row is green on all probes."""
+    ps = _probe_state({1: "load", 2: "coefs", 3: "proc", 4: "write"}, {4: ["NC", "TSV"]})
+
+    tree.apply_snap(
+        ps,
+        ended=True,
+        plan=["load", "coefs", "proc", "write"],
+        write_subs=["NC", "TSV", "combine"],
+        run_combine_done=True,
+    )
+
+    assert tree.item("s4:combine", "tags") == ("done",), (
+        "a successful Run completes the run-level combine row on a probe without its boundary"
+    )
+
+
+def test_apply_snap_combine_without_done_marker_stays_pending(tree):
+    """Run-level propagation never fabricates Combine success without a marker."""
+    ps = _probe_state({1: "load", 2: "coefs", 3: "proc", 4: "write"}, {4: ["NC", "TSV"]})
+
+    tree.apply_snap(
+        ps,
+        ended=True,
+        plan=["load", "coefs", "proc", "write"],
+        write_subs=["NC", "TSV", "combine"],
+    )
+
+    assert tree.item("s4:combine", "tags") == ("pending",), (
+        "without the explicit run-level Combine done marker the row must stay pending"
+    )
+
+
 def _probe_state(
-    stages: dict[int, str], subs: dict[int, list[str]] | None = None, *, ok: bool | None = True, last: int = 0
+    stages: dict[int, str],
+    subs: dict[int, list[str]] | None = None,
+    *,
+    ok: bool | None = True,
+    last: int = 0,
+    done_stages: bool = True,
 ):
     """Build a journal snapshot with in-memory spans."""
     return ProbeState(
         "i90",
         stages={
-            num: StageSeg(file=Path("tcm_proc.log"), a=idx, name=name, b=idx + 1)
+            num: StageSeg(file=Path("tcm_proc.log"), a=idx, name=name, b=idx + 1, done=done_stages)
             for idx, (num, name) in enumerate(stages.items())
         },
         subs={
-            num: [SubSeg(file=Path("tcm_proc.log"), a=0, name=name, b=1) for name in names]
+            num: [SubSeg(file=Path("tcm_proc.log"), a=0, name=name, b=1, done=done_stages) for name in names]
             for num, names in (subs or {}).items()
         },
         last=last or max(stages, default=0),
@@ -383,7 +620,7 @@ def test_apply_snap_closes_missing_static_sublevels(tree):
 
     tree.apply_snap(ps, ended=True, plan=["load", "coefs", "proc", "write"], write_subs=["NC", "TSV"])
 
-    for iid in ("s3:filter_local", "s3:velocity", "s3:pressure"):
+    for iid in ("s3:filter_nan_out", "s3:velocity", "s3:pressure"):
         assert tree.item(iid, "tags") == ("done",), f"{iid} must inherit the completed Proc state"
     assert tree.item("s4:TSV", "tags") == ("pending",), (
         "Write subplan stays history-authoritative; no false green for a missing pass"
@@ -426,3 +663,45 @@ def test_mouse_pick_fires_on_already_selected_row(root):
     assert calls == [("i90", 1, None), ("i90", 1, None)], (
         f"every click must pick the row, even when already selected - {calls!r}"
     )
+
+
+def test_finish_stage_counter_waits_for_total(tree):
+    """``done n/total`` keeps the row running until the denominator is reached."""
+    tree.reset(["load", "coefs", "proc", "write"], ["NC"], {"NC": 5})
+    tree.enter_stage(4, "write")
+    tree.enter_sublevel("NC")
+
+    tree.finish_stage("write", "NC", 3, 5)
+    assert tree.item("s4:NC", "tags") == ("running",), "partial counter must not close the row"
+    assert tree.item("s4:NC", "text") == "NC 3/5", "partial counter must keep n/total"
+
+    tree.finish_stage("write", "NC", 5, 5)
+    assert tree.item("s4:NC", "tags") == ("done",), "the final counter closes the row"
+    assert tree.item("s4:NC", "text") == "NC 5", "a closed counted row drops the denominator"
+
+
+def test_apply_snap_last_stage_without_done_is_error(tree):
+    """A restored run whose last stage has no done marker is visibly unclosed."""
+    ps = _probe_state(
+        {1: "load", 2: "coefs", 3: "proc", 4: "write"},
+        {4: ["NC", "TSV"]},
+        done_stages=False,
+    )
+
+    tree.apply_snap(ps, ended=True, plan=["load", "coefs", "proc", "write"], write_subs=["NC", "TSV"])
+
+    assert tree.item("s4", "tags") == ("error",), "the last stage without done must be red"
+
+
+def test_run_level_combine_done_closes_substage_only(tree):
+    """A no-probe ``Write›Combine done`` closes Combine, then Write done closes the stage."""
+    tree.reset(["load", "coefs", "proc", "write"], ["NC", "TSV", "combine"])
+    tree.enter_stage(4, "write")
+    tree.enter_sublevel("combine")
+
+    tree.observe(_record("Write›Combine done"))
+    assert tree.item("s4:combine", "tags") == ("done",), "combine must close on its run-level mark"
+    assert tree.item("s4", "tags") == ("running",), "Write stays open until its own done"
+
+    tree.observe(_record("Write done"))
+    assert tree.item("s4", "tags") == ("done",), "stage-level Write done closes the stage"

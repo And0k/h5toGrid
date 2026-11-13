@@ -34,11 +34,12 @@ undo step (``_snapshot_group``/``_restore_group`` below are its protocol).
 from __future__ import annotations
 
 import copy
-from utils import log_init
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from typing import Any
+
+from utils import log_init
 
 from tcm import _constants, _meta_pairs
 from tcm_gui._cell_spec import iso_secs
@@ -46,12 +47,28 @@ from tcm_gui._cell_spec import iso_secs
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 
-def append_calculated_fs(comment: Any, fs: Any) -> str:
-    """Append ``calculated fs={fs}`` once; existing marker wins (idempotent)."""
+def append_calculated_fs(comment: Any, calculated_fs: Any, processed_fs: Any = None) -> str:
+    """Build the ``Calculated fs=...`` phrase, replacing any previous one.
+
+    Both frequencies use at least three decimal places. When the two values are equal the
+    phrase collapses to ``Calculated fs=processed fs={freq}``. ``processed_fs`` defaults to
+    ``calculated_fs`` when the processed grid is unknown. An existing phrase (matched by
+    ``Calculated fs=`` / ``calculated fs=``) is replaced so the comment tracks the latest
+    state instead of being frozen at the first run.
+    """
     text = "" if comment in (None, "?", "-", "") else str(comment)
-    if "calculated fs=" in text:
-        return text
-    return ", ".join(x for x in (text, f"calculated fs={fs}") if x)
+    for marker in ("Calculated fs=", "calculated fs="):
+        idx = text.find(marker)
+        if idx != -1:
+            text = text[:idx].rstrip(" ,.")
+    c = f"{float(calculated_fs):.3f}"
+    pval = processed_fs if processed_fs is not None else calculated_fs
+    p = f"{float(pval):.3f}"
+    if float(calculated_fs) == float(pval):
+        phrase = f"Calculated fs=processed fs={c}"
+    else:
+        phrase = f"Calculated fs={c}, processed fs={p}"
+    return ". ".join(x for x in (text, phrase) if x)
 
 
 class MetadataNodeMixin:
@@ -318,12 +335,14 @@ class MetadataNodeMixin:
         _path = getattr(self, "_metadata_path", None)
         if _path is None:
             _path = self._default_metadata_path()
-        # Autofilled from an absent info_devices.yaml — unsaved only when
-        # there's a real file to save to (non-empty derived path).  The old
-        # guard ``any(not is_placeholder…)`` missed the empty stub with no
-        # ``time_ranges``, and the unconditional ``autofilled`` kept the
-        # default page (no input.path → _path=="") dirty forever.
-        self._metadata_unsaved = autofilled and bool(_path and str(_path).strip())
+        # Unsaved metadata has a real target path (non-empty) and either was
+        # autofilled for a missing probe entry OR the target file is absent —
+        # Run creates it.  The burst-stub path (``metadata`` supplied by the
+        # scan) is not "autofilled", so file absence is checked independently;
+        # an empty derived path (default page, no input.path) stays clean.
+        target = bool(_path and str(_path).strip())
+        file_absent = target and not Path(str(_path)).expanduser().is_file()
+        self._metadata_unsaved = target and (autofilled or file_absent)
 
         meta_iid = self._ins(
             "",
@@ -505,11 +524,7 @@ class MetadataNodeMixin:
                 self._setups[i][1] = arr
             cur_bdt = arr[8] if len(arr) > 8 else None
             cur_bst = arr[9] if len(arr) > 9 else None
-            if force:
-                if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
-                    arr[8], arr[9] = bdt, bst
-                    changed = True
-            elif _is_ph(cur_bdt) or _is_ph(cur_bst):
+            if force or _is_ph(cur_bdt) or _is_ph(cur_bst):
                 if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
                     arr[8], arr[9] = bdt, bst
                     changed = True
@@ -522,11 +537,11 @@ class MetadataNodeMixin:
                 self.sh.redraw()
         return changed
 
-    def update_fs_comment(self, fs: Any, *, force: bool = False) -> bool:
-        """Append ``calculated fs={fs}`` to the comment (index 10) of every setup.
+    def update_fs_comment(self, calculated_fs: Any, processed_fs: Any = None) -> bool:
+        """Replace the ``Calculated fs=...`` phrase in the comment (index 10).
 
-        Idempotent: a comment that already contains ``calculated fs=<number>`` is
-        left untouched.  ``force`` overwrites nothing — the marker check governs.
+        The comment is updated to the latest calculated/processed values (no duplicate
+        phrase); ``processed_fs`` defaults to ``calculated_fs`` when unknown.
         """
         if getattr(self, "_setups", None) is None:
             return False
@@ -537,7 +552,7 @@ class MetadataNodeMixin:
                 self._setups[i][1] = arr
             cur = arr[10]
             cur_text = "" if cur in (None, "?", "-", "") else str(cur)
-            new_text = append_calculated_fs(cur_text, fs)
+            new_text = append_calculated_fs(cur_text, calculated_fs, processed_fs)
             if new_text != cur_text:
                 arr[10] = new_text
                 changed = True
@@ -663,10 +678,10 @@ class MetadataNodeMixin:
         self._apply_validations()
         with suppress(Exception):
             self.sh.redraw()
-        # Rebuilt subtree got fresh iids — stale `_snap` would flag the tab
-        # dirty (and rewrite YAML on Run) without any user edit.
+        # Only the metadata subtree changed; config iids/values are untouched, so the
+        # config snapshot must NOT be retaken — that would erase a config-dirty flag set
+        # by a concurrent input.fs update in the same _on_run_done pass.
         self._take_metadata_snapshot()
-        self._take_snapshot()
         with suppress(Exception):
             self._apply_metadata_dirty_label()
 

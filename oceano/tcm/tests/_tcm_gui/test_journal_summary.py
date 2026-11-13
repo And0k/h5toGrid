@@ -55,3 +55,60 @@ def test_latest_processing_run_without_done_is_unfinished(tmp_path):
     assert rd is not None
     assert rd.ended is False, "the newest processing run has no terminal boundary"
     assert rd.summary == "", "the older run's summary must not be restored"
+
+
+def test_parse_prefix_recognises_done_and_counter():
+    """``done`` is optional, with an optional done/total counter."""
+    from tcm_gui.journal import parse_prefix
+
+    assert parse_prefix("Write›Combine done") == {
+        "name": "write",
+        "sub": "combine",
+        "done": "done",
+    }, "run-level combine done must parse without a probe"
+    assert parse_prefix("Probe i90›Write›NC done 3/5") == {
+        "pcid": "i90",
+        "name": "write",
+        "sub": "NC",
+        "done": "3",
+        "done_total": "5",
+    }, "a counted substage done must keep both numbers"
+
+
+def test_reader_closes_stage_and_sublevel_on_done(tmp_path):
+    """Done markers set span completion flags; counters close only at total."""
+    _log(
+        tmp_path,
+        "12:00:00|tcm.stage_ctx|INFO|[## Probe i90›Write] Writing\n"
+        "12:00:01|tcm.stage_ctx|DEBUG|[### Probe i90›Write›NC] bin 1/2\n"
+        "12:00:02|tcm.stage_ctx|INFO|[# Probe i90›Write›NC done 1/2] first bin\n"
+        "12:00:03|tcm.stage_ctx|INFO|[# Probe i90›Write›NC done 2/2] last bin\n"
+        "12:00:04|tcm.stage_ctx|INFO|[# Probe i90›Write done] write complete\n"
+        "12:00:05|tcm.stage_ctx|INFO|[# Done] 1 probes: i90 ok\n",
+    )
+
+    rd = journal.Reader.open(tmp_path)
+
+    assert rd is not None and rd.probes["i90"].stages[4].done is True, (
+        "stage-level done must mark the stage span complete"
+    )
+    assert rd.probes["i90"].subs[4][-1].done is True, "the final counter must close the substage"
+    assert rd.ended is True
+
+
+def test_reader_applies_run_level_done_to_last_probe(tmp_path):
+    """``[# Write›Combine done]`` closes the active probe's combine sublevel."""
+    _log(
+        tmp_path,
+        "12:00:00|tcm.stage_ctx|INFO|[## Probe i90›Write] Writing\n"
+        "12:00:01|tcm.stage_ctx|DEBUG|[### Probe i90›Write›Combine] merging\n"
+        "12:00:02|tcm.stage_ctx|INFO|[# Write›Combine done] 4 groups merged\n"
+        "12:00:03|tcm.stage_ctx|INFO|[# Probe i90›Write done] write complete\n"
+        "12:00:04|tcm.stage_ctx|INFO|[# Done] 1 probes: i90 ok\n",
+    )
+
+    rd = journal.Reader.open(tmp_path)
+
+    assert rd is not None
+    assert rd.probes["i90"].stages[4].done is True, "run-level stage done must close the last probe"
+    assert rd.probes["i90"].subs[4][-1].done is True, "run-level combine done must close its sublevel"

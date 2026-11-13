@@ -3,6 +3,7 @@ import re
 import sys
 from collections import defaultdict, deque, namedtuple
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from functools import update_wrapper
 from itertools import chain, dropwhile, groupby, islice
@@ -16,7 +17,7 @@ import pandas as pd
 from utils import init
 import utils.log_init
 
-from . import _constants, format, policy, stage_ctx, utils_time_corr
+from . import format, policy, search, stage_ctx, utils_time_corr
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
@@ -82,6 +83,9 @@ def estimate_n_chunks(
     if not blocksize:
         return 1
     try:
+        if search.is_archive_composite(Path(path)):
+            lf.debug("estimate_n_chunks: archive composite {} → 1 chunk", path)
+            return 1
         file_size = path.stat().st_size
         if file_size == 0:
             return 0
@@ -429,11 +433,11 @@ def csv_process(
     # Removing rows with bad time
     df_filt = df.loc[b_ok, list(cfg_in["dtype_out"].names)]
     time_filt = time_cor[b_ok]
-    n_dup = time_filt.size - np.unique(time_filt).size
-    if n_dup:
+    time_idx = pd.DatetimeIndex(time_filt)
+    if (dup_mask := time_idx.duplicated()).any():
         raise ValueError(
-            f"csv_process: {n_dup} duplicate time(s) after b_ok filter. "
-            f"First dup at index {np.flatnonzero(np.diff(time_filt.view(np.int64)) == 0)[0]}"
+            f"csv_process: {int(dup_mask.sum())} duplicate time(s) after b_ok filter. "
+            f"First dup at index {int(dup_mask.argmax())}"
         )
     df_filt = df_filt.set_index(time_filt).rename_axis("Time")
 
@@ -483,7 +487,7 @@ def extract_csv_edges(
     read_csv_args.setdefault("index_col", False)
     enc = read_csv_args.get("encoding", "utf-8")
 
-    with path.open("rb") as f:
+    with _open_seekable_binary(path) as f:
         deque(islice(f, skiprows), maxlen=0)  # consume+discard `skiprows` lines, EAFP-safe past EOF
 
         # Head: first non-blank line within `mult` lines of the (post-skip) start
@@ -608,36 +612,27 @@ def csv_read_gen(
 
                 else:
                     # Normal loading
-
-                    for i1_chunk, df in enumerate(
-                        pd.read_csv(path, **read_csv_args, index_col=False), start=1
-                    ):
-                        _pause_point()
-                        try:
-                            df_filt, t_prev = csv_process(df, cfg_in, t_prev)
-                        except ValueError as exc:
-                            # A chunk whose *entire* payload falls outside input.time_ranges
-                            # is not fatal for the whole file — skip it (empty chunk) and
-                            # remember the cause so the loader still raises when *no* chunk
-                            # yielded in-range data (genuinely misconfigured range).
-                            # (The message fallback keeps monkeypatched/legacy callers working.)
-                            if not isinstance(exc, NoTimeSelectedError) and "No time selected" not in str(
-                                exc
-                            ):
-                                raise
-                            lf.info("Skipping empty chunk (all outside time range): {}", exc)
-                            cfg_in.setdefault("_state", {})["no_time_exc"] = exc
-                            cfg_in["n_rows"] += len(df)  # keep row offset for later chunks
-                            # Keep t_prev: it also drives diag_first (overlap exclusion);
-                            # dropping it would make the next chunk clear the accumulated
-                            # diagnostics NPZ as if it were the first chunk.
-                            continue
-                        cfg_in["n_rows"] += len(df)
-                        # Processed without an all-outside refusal → clear the marker.
-                        cfg_in.setdefault("_state", {})["no_time_exc"] = None
-                        if df_filt is None:
-                            continue
-                        yield i1_path, i1_chunk, path, df_filt
+                    with _open_binary_stream(path) as _src:
+                        for i1_chunk, df in enumerate(
+                            pd.read_csv(_src, **read_csv_args, index_col=False), start=1
+                        ):
+                            _pause_point()
+                            try:
+                                df_filt, t_prev = csv_process(df, cfg_in, t_prev)
+                            except ValueError as exc:
+                                if not isinstance(exc, NoTimeSelectedError) and "No time selected" not in str(
+                                    exc
+                                ):
+                                    raise
+                                lf.info("Skipping empty chunk (all outside time range): {}", exc)
+                                cfg_in.setdefault("_state", {})["no_time_exc"] = exc
+                                cfg_in["n_rows"] += len(df)
+                                continue
+                            cfg_in["n_rows"] += len(df)
+                            cfg_in.setdefault("_state", {})["no_time_exc"] = None
+                            if df_filt is None:
+                                continue
+                            yield i1_path, i1_chunk, path, df_filt
                 break
             except pd.errors.ParserError:  # for example NotImplementedError if bad file
                 if (
@@ -733,6 +728,47 @@ def longest_common_prefix_len(s1, s2):
     return length
 
 
+@contextmanager
+def _open_binary_stream(path: Path):
+    """Open *path* as a binary stream, including archive composites."""
+    path = Path(path)
+    if search.is_archive_composite(path):
+        from meta_finder.utils_sys import open_archive_member
+
+        sp = search.split_archive_path(path)
+        if sp is None:
+            raise ValueError(f"Not an archive composite path: {path}")
+        with open_archive_member(*sp) as f:
+            yield f
+    else:
+        with path.open("rb") as f:
+            yield f
+
+
+@contextmanager
+def _open_seekable_binary(path: Path):
+    """Open *path* as a seekable binary stream (archive members are buffered)."""
+    path = Path(path)
+    if search.is_archive_composite(path):
+        from meta_finder.utils_sys import read_archive_member_bytes
+
+        sp = search.split_archive_path(path)
+        if sp is None:
+            raise ValueError(f"Not an archive composite path: {path}")
+        with io.BytesIO(read_archive_member_bytes(*sp)) as f:
+            yield f
+    else:
+        with path.open("rb") as f:
+            yield f
+
+
+@contextmanager
+def _open_text_stream(path: Path):
+    """Open *path* as a UTF-8-SIG text stream, including archive composites."""
+    with _open_binary_stream(path) as raw, io.TextIOWrapper(raw, encoding="utf-8-sig", errors="ignore") as f:
+        yield f
+
+
 def format_parts_select_raw(
     file_path: Path, max_bad_top_rows=100, min_good_cols=12, sep=","
 ) -> tuple[list[str], int, str | None]:
@@ -765,7 +801,7 @@ def format_parts_select_raw(
     max_cols = 0
     data_cols = 0  # column count from first data line (authoritative)
     # Scan first max_bad_top_rows lines for header and first data row
-    with file_path.open("r", encoding="utf-8-sig") as f:
+    with _open_text_stream(file_path) as f:
         for skiprows, line in enumerate(islice(f, max_bad_top_rows)):
             if not (line := line.strip()):
                 continue
@@ -1002,6 +1038,19 @@ def search_csv_files(
     # resolve before is_dir/exists so Path("a,b") and B:\ drives are judged on
     # their real target and not on a relative string.
     _raw_in = Path(path_in)
+    _trigger = trigger if trigger is not None else path_in
+    # Archive composite input: a single member identity, no shallow/recursive scan.
+    if search.is_archive_composite(_raw_in):
+        sp = search.split_archive_path(_raw_in)
+        if sp is None or not sp[0].expanduser().is_file():
+            raise FileNotFoundError(f"Archive not found for {path_in} (trigger={_trigger})")
+        identity = format.probe_from_name(_raw_in.stem.lower())
+        if identity is None:
+            raise FileNotFoundError(
+                f"No input files found matching {path_in} (no probe identity) (trigger={_trigger})"
+            )
+        lf.info("Archive composite input {} → probe {}", _raw_in, identity)
+        return {identity: [Path(path_in)]}
     _resolved_in = _raw_in.expanduser().resolve() if str(_raw_in).strip() else _raw_in
     # Directory input → default regex; otherwise interpret name as glob/regex
     if _resolved_in.is_dir():
@@ -1017,7 +1066,6 @@ def search_csv_files(
         # For file-glob inputs parent may be relative — resolve for existence scan
         parent = parent.resolve() if not parent.is_absolute() else parent
 
-    _trigger = trigger if trigger is not None else path_in
     lf.debug(
         "search_csv_files trigger={} parent={} exists={} is_dir={} ptn=/{} /",
         _trigger,
@@ -1133,7 +1181,10 @@ def correct_raw_files(
     n_raw_corrected = 0
 
     for f in csv_files:
-        if f.stem.startswith("@"):
+        is_archive = search.is_archive_composite(Path(f))
+        if f.stem.startswith("@") or is_archive:
+            if is_archive:
+                lf.debug("correct_raw_files: archive composite {} passed through unchanged", f)
             paths_corrected.append(f)
             continue
 

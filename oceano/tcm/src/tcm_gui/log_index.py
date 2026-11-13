@@ -32,6 +32,7 @@ class StageLogIndex:
     def __init__(self) -> None:
         self._starts: dict[Key, str] = {}
         self._warnings: dict[Key, list[str]] = {}
+        self._dones: dict[Key, list[str]] = {}
 
     # ── feeds ──────────────────────────────────────────────────────
     def observe(self, rec: logging.LogRecord, line: str) -> None:
@@ -48,6 +49,10 @@ class StageLogIndex:
             self._warnings.setdefault((pcid, name, ""), []).append(line)
             if sub:
                 self._warnings.setdefault((pcid, name, sub), []).append(line)
+        if name and pf.get("done") is not None:
+            self._dones.setdefault((pcid, name, ""), []).append(line)
+            if sub:
+                self._dones.setdefault((pcid, name, sub), []).append(line)
 
     def add(self, line: str, text: str, level: str = "") -> None:
         """Index one raw journal line (``time|name.func:line|LEVEL|message``)."""
@@ -61,11 +66,14 @@ class StageLogIndex:
                 if mark_level == 3 and sub:
                     self._starts.setdefault((pcid, name, sub), line)
                 self._add_warning(pcid, name, sub, line, _LEVELNO.get(level.strip().upper(), 0))
+                if "done" in pf:
+                    self._add_done(pcid, name, sub, line)
 
     def clear(self) -> None:
         """Drop every indexed position (new log content)."""
         self._starts.clear()
         self._warnings.clear()
+        self._dones.clear()
 
     # ── queries ────────────────────────────────────────────────────
     def start(self, pcid: str, name: str, sub: str | None = None) -> str | None:
@@ -78,9 +86,18 @@ class StageLogIndex:
         """Ascending indices of WARNING+ lines for the item."""
         return self._warnings.get((pcid, name, sub or ""), []).copy()
 
+    def dones(self, pcid: str, name: str, sub: str | None = None) -> list[str]:
+        """Ascending indices of ``stage_ctx.done(...)`` lines for the item."""
+        return self._dones.get((pcid, name, sub or ""), []).copy()
+
     def _add_warning(self, pcid: str, name: str, sub: str, line: str, levelno: int) -> None:
         if levelno < _WARNING_LEVEL:
             return
         self._warnings.setdefault((pcid, name, ""), []).append(line)
         if sub:
             self._warnings.setdefault((pcid, name, sub), []).append(line)
+
+    def _add_done(self, pcid: str, name: str, sub: str, line: str) -> None:
+        self._dones.setdefault((pcid, name, ""), []).append(line)
+        if sub:
+            self._dones.setdefault((pcid, name, sub), []).append(line)

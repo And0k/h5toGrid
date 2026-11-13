@@ -60,6 +60,8 @@ TAG_COLORS: dict[str, str] = {
     "error": "#CC0000",
     "critical": "#CC0000",
 }
+# Stage prefix colors by hierarchy level (1=probe/Done, 2=stage, 3=sublevel).
+STAGE_COLORS: dict[int, str] = {1: "#2E7D32", 2: "#388E3C", 3: "#43A047"}
 
 
 # Dark/light palettes — single source, transparent code bg via ``_TRANSPARENT``.
@@ -88,6 +90,7 @@ _DARK: dict[str, str] = {
     "warning": "#FFB84D",
     "error": "#FF6B6B",
     "critical": "#FF6B6B",
+    "STAGE_COLORS": {1: "#81C784", 2: "#A5D6A7", 3: "#C8E6C9"},
 }
 _LIGHT: dict[str, str] = {
     "FUNC_COLOR": "#0070A0",
@@ -114,10 +117,11 @@ _LIGHT: dict[str, str] = {
     "warning": "#CC7000",
     "error": "#CC0000",
     "critical": "#CC0000",
+    "STAGE_COLORS": {1: "#2E7D32", 2: "#388E3C", 3: "#43A047"},
 }
 
 # Global keys = uppercase palette entries (TAG_COLORS are lowercase) — DRY.
-_GLOBAL_KEYS = tuple(k for k in _LIGHT if k.isupper())
+_GLOBAL_KEYS = tuple(k for k in _LIGHT if k.isupper() and k != "STAGE_COLORS")
 
 # ── theme detection ─────────────────────────────────────────────────────────
 
@@ -163,6 +167,14 @@ def _apply_ttk_dark(root: tk.Tk) -> None:
     style.configure("TButton", background=non_data, foreground=fg)
     style.map(
         "TButton",
+        background=[("active", bg), ("pressed", bg)],
+        foreground=[("disabled", "#808080")],
+    )
+    # TCheckbutton (debug-mode toggle) — keep label bg/fg in sync with TButton
+    # so hover does not leave light text on a light active background.
+    style.configure("TCheckbutton", background=non_data, foreground=fg)
+    style.map(
+        "TCheckbutton",
         background=[("active", bg), ("pressed", bg)],
         foreground=[("disabled", "#808080")],
     )
@@ -276,6 +288,7 @@ def apply_theme_defaults(root: tk.Tk) -> str:
         setattr(_self, key, palette[key])
     # Update TAG_COLORS dict.
     TAG_COLORS.update((k, palette[k]) for k in ("debug", "info", "warning", "error", "critical"))
+    STAGE_COLORS.update((int(k), v) for k, v in palette["STAGE_COLORS"].items())
     if theme == "dark":
         _apply_ttk_dark(root)
     # Opt into dark title bar unconditionally — DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -366,10 +379,18 @@ def scaled(px: int) -> int:
 def strip_palette(widget) -> dict[str, str]:
     """TabStrip colors — derived from theme + existing tokens, no new hues."""
     bg = resolved_frame_bg(widget)
+    # Hover face: move toward the frame bg in light mode (lighter) and away
+    # from it in dark mode (darker) — mirrors TButton's active state, which
+    # darkens on hover in dark mode and lightens in light mode, so the label
+    # text never ends up close to its background.
+    if THEME == "dark":
+        hover = bg
+    else:
+        hover = mix_hex(bg, "#FFFFFF", 0.60)
     return {
         "base": bg,  # strip background
         "track": mix_hex(bg, "#000000", 0.07),  # resting cell face
-        "hover": mix_hex(bg, "#FFFFFF", 0.60),  # hovered cell face
+        "hover": hover,  # hovered cell face
         "run": mix_hex(NODE_DEFAULT_VALS_FG, "#FFFFFF", 0.55),  # running fill — steel
         "done": mix_hex("#2E7D32", "#FFFFFF", 0.60),  # done fill — soft green
         "error": mix_hex(TAG_COLORS["error"], "#FFFFFF", 0.60),

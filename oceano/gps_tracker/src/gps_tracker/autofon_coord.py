@@ -37,7 +37,7 @@ from hdf5_pandas import h5
 
 # from csv2h5_vaex import argparser_files, with_prog_config
 from hdf5_pandas.gpx2h5 import h5_sort_filt_append  # df_rename_cols,
-from hdf5_pandas.h5_dask_pandas import df_to_csv  #, filter_global_minmax, filter_local
+from hdf5_pandas.h5_dask_pandas import df_to_csv  #, filter_drop_rows, filter_nan_out
 
 # import vaex
 from pandas.tseries.frequencies import to_offset
@@ -55,9 +55,9 @@ from utils.init import (
     call_with_valid_kwargs,
     set_field_if_no,
 )
+from utils.log_init import LoggingStyleAdapter
 
 from gps_tracker.mail_parse import spot_from_gmail, spot_tracker_data_from_mbox
-from utils.log_init import LoggingStyleAdapter
 
 # from inclinometer.incl_h5clc import dekart2polar_df_uv
 

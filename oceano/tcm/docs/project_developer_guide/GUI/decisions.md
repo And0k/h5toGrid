@@ -28,11 +28,11 @@ single `Config` import + `get_type_hints()` → `_SECTION_TYPES` dict; `COEFS_TY
 
 ### `QueueHandler` consecutive dedup
 
-drops equivalent records (same msg at same call site), registered by `funcName+msg` key.  **freezes** the rendered text onto the `LogRecord` (`rec.msg = text; rec.args = ()`) at emit time so deferred `drain`-time `getMessage()` cannot be corrupted by the mutable `Message` reused across log calls in `LoggingStyleAdapter`.  Mirrors Hydra's `job_logging/colorlog` formatter, which renders `record.getMessage()` once synchronously.
+drops equivalent records (same msg at same call site), registered by `funcName+msg` key.  **freezes** the rendered text onto the `LogRecord` (`rec.msg = text; rec.args = ()`) at emit time so deferred `drain`-time `getMessage()` cannot be corrupted by the mutable `Message` reused across log calls in `LoggingStyleAdapter`.  Mirrors Hydra's `job_logging/colorlog` formatter, which renders `record.getMessage()` once synchronously.  The non-standard-directory notice is emitted by `cli.call_in_raw_dir` (the Scan/Run entry), not by `paths.find_dir_raw_absolute` — the resolver runs per file/anchor and would otherwise repeat it throughout a scan.  `cli._warn_nonstandard_dir` keeps a process-level set of directories, so the first Scan/Run shows it once and later runs of the same directory stay quiet.
 
-### Stage-prefix colour never overrides message severity
+### Only stage-start lines are green; severity owns everything else
 
-`split_stage_prefix` splits a leading `[#…]` span; `drain` and restored sections tag only that span with `stage_prefix` (hierarchy colour) while the body keeps `debug/info/warning/error`.  The prefix tag is configured after the level tags so it wins only inside the span.  Tests: `test_log_bridge.py::test_only_stage_prefix_is_recoloured`
+A *stage start* is the first record after a setter below WARNING (`stage_fresh > 0`) or a clean `Done`; only that line's message body may be stage-coloured.  `drain` keeps its timestamp on the record's log-level colour, its function name on the usual `func` colour, and its prefix+body on `stage{level}` (green, bold from `theme.STAGE_COLORS`); the level tag rides along in the tuple so DEBUG elide and RTF export keep working.  A WARNING/ERROR inside a stage is **not** a stage start: its whole body — including the hashless context prefix — keeps the severity colour, and failed summaries stay red.  Restored sections use the same rule with the file's level and `split_stage_prefix` (`[#…]` only).  Tests: `test_log_bridge.py::test_stage_start_line_body_green_time_level`, `test_warning_inside_stage_is_not_green`
 
 ### **`app/` + `sheet/` per-concern mixin composition**
 
@@ -50,7 +50,7 @@ logging, resolvers, runtime state require `@hydra.main`
 
 ### Config ↔ source matching via `format.pcid_key` (pcid + comment)
 
-`process_loading_yaml` pre-filter ignores whitespace-named configs first, then compares YAML stem against `input.path` stem — raw device file names (`INKL_P05_маг.TXT`) match generated stems (`…@i_p05-маг.yaml`); a strict `-`-comment comparison would skip freshly generated configs → empty `collected` → no tabs. `save_config_to_yaml` derives the same comment (so one probe's files never collide on `@{pcid}.yaml`); generation is suppressed by **any** valid same-identity config regardless of source path, and **stale configs are never deleted** — regeneration overwrites only same-name files, other stale/copy/mismatched YAMLs stay on disk and are warned + ignored. Canonical matching contract: [io_formats — Config-file matching](/docs/reference/io_formats.md#config-file-matching). Tests: `tests/_xr/test_stale_cfgs.py::TestPcidKey`, `tests/_xr/test_run_yaml.py::TestSaveRunYaml`
+`process_loading_yaml` pre-filter ignores ignored-stem configs (missing `@`, or a whole-stem parenthesized trigger via `config_yaml.is_ignored_config_stem`) and explicit-only stems (`-calib`, `-backup…`, `-original…` via `config_yaml.is_explicit_only_stem`) first, then compares YAML stem against `input.path` stem — raw device file names (`INKL_P05_маг.TXT`) match generated stems (`…@i_p05-маг.yaml`); a strict `-`-comment comparison would skip freshly generated configs → empty `collected` → no tabs. `save_config_to_yaml` derives the same comment (so one probe's files never collide on `@{pcid}.yaml`); generation is suppressed by **any** valid same-identity config regardless of source path, and **stale configs are never deleted** — regeneration overwrites only same-name files, other stale/copy/mismatched YAMLs stay on disk and are warned + ignored. Canonical matching contract: [io_formats — Config-file matching](/docs/reference/io_formats.md#config-file-matching). Tests: `tests/_xr/test_stale_cfgs.py::TestPcidKey`, `tests/_xr/test_run_yaml.py::TestSaveRunYaml`
 
 ### YAML trigger bypasses GUI CSV discovery
 
@@ -70,7 +70,7 @@ normal pause path stays in log/tqdm (pause on next tick); `tcm.recovery.retry_re
 
 ### Instant-apply full precision
 
-`write_instant_rz` / `write_instant_shift` write the computed float64 values into the cells (number formatter supplies the rounded display) and store only `{"value": …}` in `_coef_overrides`; persistence uses it while the cells still match it. Overrides are cleared on `load()`
+`write_instant_rz` / `write_instant_shift` write the computed float64 values into the cells (number formatter supplies the rounded display) and store only `{"value": …}` in `_coef_overrides`; persistence uses it while the cells still match it. Overrides are cleared on `load()`.  The apply action starts from `current_coef()` (the live cell value, not `get_edited_coefs()`'s changed-only diff), so `coordinates`/`azimuth_add` always **add** to the loaded `azimuth_shift_deg` — the first click no longer replaces a non-default value.  Programmatic writes call `_apply_edit_value` to refresh cell/ancestor tint, and `_stamp_instant_date` records the calibration date for `azimuth_shift_deg` (no date cell) in `_date_overrides`, merged into `get_edited_dates()` for the next Run.  Each apply is one native undo step: `_calib_undo` uses `GroupUndoBridge.group_cells`, restoring cells, overrides, dates and trigger boxes together on Ctrl+Z/Ctrl+Shift+Z.  Tests: `tests/_tcm_gui/test_sheet_instant_apply.py`.
 
 ### Post-Run reload is faithful
 
@@ -86,7 +86,7 @@ The non-scan `run()` 5th result is `{old_stem: normal_yaml_path}`; `reload_tabs_
 
 ### **Scan clock + search lock**
 
-`App._begin_scan`/`_end_scan` (ref-counted by `_scan_active`) set a whole-app `watch` cursor **only** while scan results are not yet functional (`_on_scan_ok`/`_on_scan_error` finally), and lock search-path actions (`PathField.set_locked`, anchor picks muted).  The 120 ms hover-intent watch was removed — `watch` now has one meaning.  Run locks the same actions but never changes the cursor, so tabs/log/metadata stay usable; a late FocusOut commit is ignored and the field restored to `_last_scan_path`
+`App._begin_scan`/`_end_scan` (ref-counted by `_scan_active`) set a whole-app `watch` cursor **only** while scan results are not yet functional (`_on_scan_ok`/`_on_scan_error` finally), and lock search-path actions (`PathField.set_locked`, anchor picks muted).  The 120 ms hover-intent watch was removed — `watch` now has one meaning.  `_end_scan` shows the initial top browse button before releasing the cursor, so slow machines keep the clock until the button is actually visible.  Run locks the same actions but never changes the cursor, so tabs/log/metadata stay usable; a late FocusOut commit is ignored and the field restored to `_last_scan_path`
 
 ### `_write_coefs` writes changed coefficients only
 
@@ -98,7 +98,7 @@ The non-scan `run()` 5th result is `{old_stem: normal_yaml_path}`; `reload_tabs_
 
 ### **Backup suffix by config provenance**
 
-`ConfigSheet.load(..., newly_generated=True)` stores `_newly_generated_config`; `AppRunMixin._write_coefs` passes `newly_generated=True` to `update_run_yaml`, so the first persistence of a Scan-generated config backs it up as ` - original<yymmdd_HHMM>.yaml` (prefix date from the new `time_ranges[0]`), while pre-existing configs keep ` - backup<yymmdd_HHMM>.yaml`. The flag clears after the write. Contract: [Run YAML Write Path §Backups](../../reference/config_yaml.md#backups)
+`ConfigSheet.load(..., newly_generated=True)` stores `_newly_generated_config`; `AppRunMixin._write_coefs` passes `newly_generated=True` to `update_run_yaml`, so the first persistence of a Scan-generated config backs it up as ` - original<yymmdd_HHMM>.yaml` (the backup keeps the old data-edge prefix), then `_retarget_generated_yaml` renames the live config to the new `time_ranges[0]` date prefix. Pre-existing configs are never retargeted and keep ` - backup<yymmdd_HHMM>.yaml`. The flag clears after the write. Contract: [Run YAML Write Path §Backups](../../reference/config_yaml.md#backups)
 
 ### `return_="<cfg_from_args>"` for Scan
 
@@ -118,6 +118,14 @@ prevents cross-operation message accumulation in log ``tk.Text`` widget
 
 Averaging defaults are always the full-mode `schema.ConfigOut_InclProc` values (`dt_bins=[0, 2, 600, 3600, 7200]`, `dt_bins_min_save_text=1`); the base config and existing YAMLs keep those defaults for omitted keys, and Run reads the YAML or those defaults, never a mode override. Shift-less users never see the `out` rows, so **Scan** writes newly generated YAMLs with full-resolution averaging (`SIMPLE_OUT_DEFAULTS` in `cli_cfg.py` — `out.dt_bins=[0]`, `dt_bins_min_save_text=0`) used *only* in the save step. The `sys.argv[1:]` `dt_bins` guard lets launch-time CLI args win; full mode keeps schema defaults. Tests: `tests/_tcm_gui/test_full_mode.py::TestSimplifiedOutDefaults`
 
+### Rail context menu toggles simple ↔ full without losing edits
+
+`_on_rail_context` appends `rail_ctx.full_mode`/`rail_ctx.simple_mode`; both call `_switch_mode(full)`, which folds the sheet's live cells back into its config (generic patch, coefs/dates, path, metadata read-back) before `ConfigSheet.load()` renders the target builder. Full mode then runs `ensure_full_cfg` + generated `out` fill; simple mode keeps the stored sections in `_cfg`. Ctrl escalation stays one-way (`_maybe_switch_to_full_mode` → `_switch_to_full_mode`), but the menu is bidirectional by explicit user choice.
+
+### Tab switch copies expanded nodes + scroll
+
+`_select_tab` snapshots the leaving `ConfigSheet` (`capture_view_state`: open node **paths** + `yview()[0]`) and applies it to the entering sheet (`apply_view_state`), after any lazy reload. Paths survive per-tab iid churn; unknown paths (e.g. a different mode's `out.*` rows) are ignored.
+
 ### `COEF_SHAPES` auto-derived in `cli_cfg.py`
 
 `infer_coef_shapes()` walks `ConfigInCoefs_InclProc` fields: shape from default value structure (when not `None`) or `Annotated` metadata; `P_t` annotated `(3,3)` since default is `None`
@@ -134,15 +142,15 @@ Averaging defaults are always the full-mode `schema.ConfigOut_InclProc` values (
 
 ### **Header fg priority**
 
-`_node_label_fg`: `INVALID_FG` (error) > `TAG_COLORS["warning"]` (broader `time_ranges` / combine-disabled `out`, propagated from descendants) > `FG_DEFAULT` (`input` clean) > `NODE_DEFAULT_VALS_FG` (subtree at default) > `_fg_default`.  Used by load styling, edit ancestry and the bulk `_apply_node_label_colors` repaint after paste/undo and time-range sync
+`_node_label_fg`: `INVALID_FG` (error) > `TAG_COLORS["warning"]` (broader `time_ranges` / combine-disabled `out`, propagated from descendants) > `NODE_DEFAULT_VALS_FG` (subtree at default) > `_fg_default`.  Used by load styling, edit ancestry and the bulk `_apply_node_label_colors` repaint after paste/undo and time-range sync
 
 ### **Input row styling**
 
-node label: button-face bg + `_node_label_fg` (normal `FG_DEFAULT` unless error/warning; never blue/gray toggle); all data cells: button-face bg via `highlight_cells` across `total_columns()`.  Other rows: button-face bg + `NODE_DEFAULT_VALS_FG`/`_fg_default` node fg
+node label: button-face bg + `_node_label_fg` (`NODE_DEFAULT_VALS_FG` when the whole input subtree is at defaults, normal `_fg_default` otherwise, error/warning override); all data cells: button-face bg via `highlight_cells` across `total_columns()`.  Other rows: button-face bg + `NODE_DEFAULT_VALS_FG`/`_fg_default` node fg
 
 ### **Blue node labels** → subtree at default
 
-`_node_at_default(iid)`: own cells (the node's `max_col`) AND every child subtree must match its config dataclass default; `theme.NODE_DEFAULT_VALS_FG = "#0055CC"` on index canvas. `len` is array-shape metadata, NOT `max_col` — a `1d` parent (`max_col=0`+`len=n`, e.g. `kVabs`) holds date columns only and defers entirely to its child row, so it turns blue iff the child row's cells match the dataclass default
+`_node_at_default(iid)`: own cells (the node's `max_col`) AND every child subtree must match its config dataclass default; `theme.NODE_DEFAULT_VALS_FG = "#0055CC"` on index canvas. `len` is array-shape metadata, NOT `max_col` — a `1d` parent (`max_col=0`+`len=n`, e.g. `kVabs`) holds date columns only and defers entirely to its child row, so it turns blue iff the child row's cells match the dataclass default. A `NO_DEFAULT` cell (e.g. a generated `out` path the run does not need) counts as at-default only while empty; a filled value breaks the chain
 
 ### node column bg = header bg
 
@@ -156,7 +164,7 @@ value = `scan_stage.*` i18n key (display text lives only in `str.yaml`); transla
 
 ### Stage-log clicks: live scroll vs restored replacement
 
-Live items only scroll (`StageLogIndex` positions). Unindexed restored items replace the log with a one-rule `Run #…` header plus the whole latest probe span; `combine` loads all probes' combine occurrences. The source path is auto-linked (OS app) and raw journal fields are re-rendered with live tags; `End of loaded log` precedes the closing rule. First click → item start; repeats cycle WARNING/ERROR after the viewport top, then stay last. Mouse picks bind press/release because `<<TreeviewSelect>>` does not refire on the same row. Tests: `test_stage_log_nav.py`, `test_journal.py`
+Live items only scroll (`StageLogIndex` positions). Unindexed restored items replace the log with a one-rule `Run #…` header plus the whole latest probe span; `combine` loads all probes' combine occurrences. The source path is auto-linked (OS app) and raw journal fields are re-rendered with live tags; `End of loaded log` precedes the closing rule. First click → item start; repeats cycle WARNING/ERROR, then `stage_ctx.done(...)` messages, after the viewport top, then stay last. Mouse picks bind press/release because `<<TreeviewSelect>>` does not refire on the same row. Tests: `test_stage_log_nav.py`, `test_journal.py`
 
 ### `progress_overall.set()` at scan boundaries
 
@@ -190,9 +198,9 @@ per-config completion: `finally` block calls `bank.finish(stem, ok)` right after
 
 `enter_stage` / `enter_sublevel` call `_select_live`, which selects and focuses the node under the existing silent-selection guard, so Run follows the current row without invoking click navigation. Tests: `test_stage_tree_contract.py`
 
-### Stage tree hover trigger = full-height rail column ∪ Run button
+### Stage tree hover trigger = full-height rail progress column ∪ Run button
 
-`_stage_tree_trigger_rects()` returns the rail's progress column over its **entire vertical extent** (no log-panel y restriction) and the Run/Pause bbox; both use the same 600 ms show delay. A visible tree stays only while the pointer is on a trigger or on the tree widget itself; the gap between them is off-region and schedules the hide. Tests: `test_stage_tree_trigger.py`
+`_stage_tree_trigger_rects()` returns the rail's progress column over its **entire vertical extent** (no log-panel y restriction) and the Run/Pause bbox; both use the same 600 ms show delay. Each progress segment names its own tab: `_rail_progress_tab_at_screen` resolves the config under the pointer, a hidden tree waits for the delayed show, and a visible tree swaps immediately. The tab column is **not** a hover trigger. A visible tree stays only while the pointer is on a trigger or on the tree widget itself; the gap between them is off-region and schedules the hide. Clicking a tab while the tree is visible remaps it to that tab and re-arms its hide timer; a hidden tree is left untouched and the next hover opens the selected plan. Tests: `test_stage_tree_trigger.py`, `test_stage_tree_follow.py`
 
 ### Run follow is config-tagged, never retroactive
 
@@ -206,8 +214,9 @@ per-config completion: `finally` block calls `bank.finish(stem, ok)` right after
 
 stage_ctx publishes stage-owned counts to `progress_chunk`; tqdm/dask bars touch
 only `progress_stage`. The chunk leaf stays on its owner (`Binning raw`,
-`Velocity`, `Pressure`, `NC`, `TSV`) and counts survive row completion — the
-underlying stage sequence is in
+`Velocity`, `Pressure`, `NC`, `TSV`) and counts survive row completion and
+per-probe tab switches (`StageTree` caches them by pcid); only a fresh Run
+clears them — the underlying stage sequence is in
 [Processing Guide §Pipeline stages](../../user_guide/processing.md#pipeline-stages).
 The `proc` subplan is config-derived: `Binning raw` is omitted when no positive
 bin is at/below `input.dt_min_binning_proc`. Tests: `test_stage_tree_contract.py`,
@@ -215,7 +224,7 @@ bin is at/below `input.dt_min_binning_proc`. Tests: `test_stage_tree_contract.py
 
 ### Counters are 1-based passes; complete passes drop the denominator
 
-NC `1..n_bins`, TSV `1..n_tsv_bins`, Binning raw `1..n_raw_bins` (positive bins ≤ threshold), Velocity/Pressure `1..len(dt_bins)` (noAvg is pass 1); `advance` grows an estimated denominator and `finalize_work` clamps it. A plan-ready pending row shows `0/T` from `OutputPlan` totals; the tree shows `n/total` while running and `n` when a done pass reached the total. `_snap_counts` completes a counted row when its stage closes (fast passes can finish between polls) unless the pipeline logged an `incomplete` `ERROR`, which keeps the node red. Tests: `test_stage_tree_contract.py`, `test_stage_ctx.py`
+NC `1..n_bins`, TSV `1..n_tsv_bins`, Binning raw `1..n_raw_bins` (positive bins ≤ threshold), Velocity/Pressure `1..len(dt_bins)` (noAvg is pass 1); `advance` grows an estimated denominator and `finalize_work` clamps it. A plan-ready pending row shows `0/T` from `OutputPlan` totals; the tree shows `n/total` while running and `n` when a done pass reached the total. An explicit stage `done` marker is authoritative: `_complete_counts` sets every planned counted child to its total even when polling missed passes or a probe was cached before its own marker; error/disabled rows stay untouched. The same completion runs from `apply_snap` for every stage whose journal `done` marker is present, so a probe cached at `2/5` or `4/5` during Run follow restores as `5` instead of keeping the last polled index. Tests: `test_stage_tree_contract.py`, `test_stage_ctx.py`
 
 ### Hide/show never reloads an already-current tree
 
@@ -223,7 +232,7 @@ NC `1..n_bins`, TSV `1..n_tsv_bins`, Binning raw `1..n_raw_bins` (positive bins 
 
 ### Combine is planned only when the Run has multiple probes
 
-`_stage_plan_for` removes `combine` when `_run_pcids()` yields one distinct probe: the run-level combine is skipped and a planned row would stay pending forever. Multi-probe runs keep the row; the combine phase keeps/restores a probe identity so its `Write›Combine` boundary is journaled. Tests: `test_stage_tree_follow.py`
+`_stage_plan_for` removes `combine` when `_run_pcids()` yields one distinct probe: the run-level combine is skipped and a planned row would stay pending forever. Multi-probe runs keep the row; the combine phase keeps/restores a probe identity so its `Write›Combine` boundary is journaled. On restore, the explicit run-level `Combine done` marker found anywhere in the journal is propagated to every probe's planned Combine row; without that marker (failed/old run) the row stays pending rather than being fabricated green. Tests: `test_stage_tree_follow.py`
 
 ## Layout / status bar
 
@@ -237,7 +246,7 @@ rail hover → `_nb_hovering` guard + status bar full yaml path auto-linked to i
 
 ### `_log_autoscroll` flag + scroll bindings
 
-persistent flag (not `yview()` threshold — `see("end")` yields ~0.91–0.98, never 1.0); starts `True`, cleared by `<MouseWheel>`/`<Button-4/5>` when `after_idle` check finds `yview()[1] < 0.90`, restored when user scrolls back to bottom; `_poll_logs` calls `see("end")` only when flag is `True`
+persistent flag; starts `True`; every user scroll event (`<MouseWheel>`, `<Button-4/5>`, scroll keys, scrollbar click/drag) pauses follow, sets `_log_scroll_pending`, and schedules a coalesced `after_idle` check (widget bindings run before the Text class binding, so `yview()` is sampled only after the viewport moved); `_poll_logs` skips `see("end")` while pending, then the check restores follow only when `yview()[1]` is at the very end (any upward scroll, even one line, clears it)
 
 ### `_clear_status` one-shot flag (not blanket clear)
 
@@ -287,6 +296,10 @@ three MT binds + churn veto reusable by PathField and any future sheet-hover sit
 
 ## tksheet (rendering, cells & tint)
 
+### Horizontal scrollbar is overlaid, not grid-managed
+
+`tcm_gui/sheet/xscroll_overlay.py` patches `Sheet.show/hide` and `MainTable._manage_scroll_bars` so `xscroll` uses `place()` (overlay at bottom) instead of `grid()` row 2. `xscroll_showing`/`xscroll_disabled` semantics are preserved; the table viewport height no longer changes when the scrollbar appears, eliminating the scroll/resize feedback loop. Width is reduced by the vertical scrollbar when it is visible.
+
 ### `_apply_edit_value` / `_apply_default_fg` use `overwrite=False`
 
 edit-time restylers pass only `fg` to `highlight_cells`; `overwrite=False` preserves the `bg` that `_apply_styles` set (input.row data cells keep button-face after edits)
@@ -322,6 +335,10 @@ The write-tracking wrapper (`_install_write_tracking`) untracks a cell's ghost w
 ### open-state bookkeeping ; `_item_hook` wraps `sh.item()`
 
 tksheet 7.6's getter doesn't expose `"open"` key; every `open_` set call (ours + tksheet arrow toggles) is recorded in `_meta[iid]["open"]`
+
+### auto open state — all-default nodes contract, second level stays contracted
+
+`_apply_open` collapses every container whose `_node_at_default` is true — including the `input`/`metadata` roots — and contracts every second-level container even when it holds overrides. Non-default top-level sections and deeper containers expand, so expanding the second level reveals changed rows immediately; a deeper all-default container still contracts. Runs on every `load()` and metadata-subtree rebuild, so a reload contracts a section returned to defaults and expands one that gained an override. Explicit user expand/collapse is preserved until the next load or tab view-state restore
 
 ### `date` independent of `max_col`
 

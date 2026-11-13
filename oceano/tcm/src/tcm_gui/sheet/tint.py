@@ -32,6 +32,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import suppress
+from pathlib import Path
 from tkinter import TclError
 from typing import Any, Final
 
@@ -59,12 +60,16 @@ _DATE_COL = _DATE_PH_COL + 1  # meta col (1-based): 1=col0, 2=date, 3=col2...
 # _apply_placeholders().  Type-derived generics cover unseen calib vectors;
 # only hand-picked examples live here.
 _PH_BY_FIELD: dict[str, list[str]] = {
-    "input": [_S.get("path_field.placeholder", "D:/data/_raw")],
-    "input.path": [_S.get("path_field.placeholder", "D:/data/_raw")],
+    "input.path": [_S["input.path.placeholder"]],
+    "input.coefs.path": [_S["input.coefs.path.placeholder"]],
     **{
         f"metadata.{lbl.replace(', ', '_').replace('/', '_')}": ex for lbl, ex in _meta_pairs.EXAMPLES.items()
     },
 }
+
+# Node keys whose own value cell is the ``<node>.path`` leaf.  Registry keys stay
+# Hydra-leaf names while ``_meta[<iid>]["path"]`` names the row node.
+_PATH_CELL_NODE_KEYS: Final = frozenset({"input", "coefs"})
 
 # Combine-enabling ``out`` rows → warning reason when the shown value disables
 # the combined output. Guards mirror tcm.processing._combine_probes skips:
@@ -76,7 +81,7 @@ _COMBINE_ROW_WARN: Final[dict[str, Callable[[list[str]], str]]] = {
     "out.dt_bins": lambda vs: (
         ""
         if any((p := parse_float(v)) is not None and p.is_integer() and p > 0 for v in vs)
-        else "no positive out.dt_bins (noAvg is per-probe only)"
+        else "{#warning}no positive out.dt_bins (noAvg is per-probe only){/}"
     ),
 }
 
@@ -86,7 +91,27 @@ _GENERATED_OUT_PATHS: Final = frozenset(f"out.{entity}_path" for entity in tcm_p
 # Path rows whose ``None`` needs no warning when binned output itself is off:
 # with no positive live ``dt_bins`` the run cannot need them, so only the bins
 # row carries the signal (explicit disables with positive bins still warn).
+# :func:`_combine_row_reason` further treats a noh5 / nc-disabled build: an
+# empty path is the expected default, a filled hdf5 path warns as unused.
 _CONTEXT_NONE_PATHS: Final = frozenset({"out.db_path", "out.avg_db_path"})
+
+
+def _combine_row_reason(base: str, vals: list[str], *, needs_paths: bool, nc_enabled: bool) -> str:
+    """Reason the shown ``out`` row disables combined output; ``""`` when enabled.
+
+    Single resolver behind cell tint, hover detail and node-label warning — the
+    three must never disagree.  ``db_path`` / ``avg_db_path`` are needed only
+    when NC output is on *and* a positive bin exists.  In a noh5 / nc-disabled
+    build those files never exist: an empty path is the expected default, while
+    a filled (leftover) hdf5 path is flagged as unused.
+    """
+    if base in _CONTEXT_NONE_PATHS:
+        filled = any(v.strip() for v in vals)
+        if not nc_enabled:  # noh5 / nc disabled: a filled hdf5 path is unused
+            return f"{base} unused in this build" if filled else ""
+        if not needs_paths:  # run cannot need the file; only the bins row speaks
+            return ""
+    return _COMBINE_ROW_WARN[base](vals)
 
 
 # float64 round-trips decimal text exactly; 4 ULP covers serializer noise only.
@@ -104,6 +129,24 @@ def _values_equal(a: Any, b: Any) -> bool:
         return True
     fa, fb = parse_float(sa), parse_float(sb)
     return fa is not None and fb is not None and bool(np.isclose(fa, fb, rtol=_RTOL, atol=0.0))
+
+
+def _existing_path(value: Any) -> bool:
+    """True when *value* is a non-empty path resolving to an existing target.
+
+    Single gate for path-header defaults: only an existing file may read as a
+    default (``input.path`` / ``input.coefs.path`` / metadata root).  The
+    local import keeps the sheet mixin modules acyclic (``style`` imports this
+    module for the tint primitives).
+    """
+    if not isinstance(value, (str, Path)) or not str(value).strip():
+        return False
+    try:
+        from .style import _path_exists
+
+        return _path_exists(str(value))
+    except (ImportError, OSError, ValueError):
+        return False
 
 
 class SheetTintMixin:
@@ -157,11 +200,12 @@ class SheetTintMixin:
 
     def _sheet_time_ranges(self) -> list[str]:
         """Live ``input.time_ranges`` values (ghost cells excluded); cfg fallback."""
-        if (iid := self._time_ranges_iid()) is not None:
-            if cleaned := [
+        if (iid := self._time_ranges_iid()) is not None and (
+            cleaned := [
                 v for v in (self._cell_str(iid, j) for j in range(self._own_cols(self._meta[iid]))) if v
-            ]:
-                return cleaned
+            ]
+        ):
+            return cleaned
         tr = (getattr(self, "_cfg", {}).get("input", {}) or {}).get("time_ranges") or []
         return [str(v).strip() for v in tr if str(v).strip()]
 
@@ -183,7 +227,11 @@ class SheetTintMixin:
         backs the default, so deleting the row and pressing Enter restores the
         found window instead of staying blank.
         """
-        data_tr = [str(v).strip() for v in (getattr(self, "_data_time_ranges", None) or []) if v is not None and str(v).strip()]
+        data_tr = [
+            str(v).strip()
+            for v in (getattr(self, "_data_time_ranges", None) or [])
+            if v is not None and str(v).strip()
+        ]
         fallback: list[str] = []
         if not data_tr and isinstance(md := getattr(self, "_metadata", None), (list, tuple)) and len(md) >= 8:
             with suppress(Exception):
@@ -261,7 +309,7 @@ class SheetTintMixin:
         if not st:
             return ""
         key = {"equal": "kept"}.get(st, st)
-        return fmt_status(_S.get(f"time_ranges.hover.{key}", "{s} — {e}"), s=meta_tr[0], e=meta_tr[-1])
+        return fmt_status(_S[f"time_ranges.hover.{key}"], s=meta_tr[0], e=meta_tr[-1])
 
     def apply_time_ranges_sync_status(self, status: dict | None) -> None:
         """Store the info_devices window; tint the live ``time_ranges`` row.
@@ -319,19 +367,22 @@ class SheetTintMixin:
 
     def _combine_detail(self) -> str:
         """Hover detail listing the reasons combining is disabled (``""`` when enabled)."""
-        reasons: list[str] = []
         needs_paths = self._live_has_positive_bins()
-        for iid, m in self._meta.items():
-            if m.get("is_metadata"):
-                continue
-            base = _base(str(m.get("path") or ""))
-            if base not in _COMBINE_ROW_WARN:
-                continue
-            if base in _CONTEXT_NONE_PATHS and not needs_paths:
-                continue  # unneeded-by-context None carries no warning; the bins row speaks
-            vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
-            if reason := _COMBINE_ROW_WARN[base](vals):
-                reasons.append(reason)
+        nc_enabled = tcm_paths.nc_enabled_for_cfg(getattr(self, "_cfg", {}) or {})
+        reasons = [
+            reason
+            for iid, m in self._meta.items()
+            if not m.get("is_metadata")
+            and (base := _base(str(m.get("path") or ""))) in _COMBINE_ROW_WARN
+            and (
+                reason := _combine_row_reason(
+                    base,
+                    [self._cell_str(iid, j) for j in range(self._own_cols(m))],
+                    needs_paths=needs_paths,
+                    nc_enabled=nc_enabled,
+                )
+            )
+        ]
         return "; ".join(reasons)
 
     def _apply_combine_tint(self) -> None:
@@ -343,7 +394,9 @@ class SheetTintMixin:
         guards — notably a full-mode sheet showing a thin YAML auto-saved in
         simplified mode (``db_path: ~``, ``dt_bins: [0]``).  A ``None`` path
         the run cannot need (no positive live ``dt_bins``) carries no warning —
-        only the bins row does.  An enabled row is restyled back (gray at
+        only the bins row does.  In a noh5 / nc-disabled build the hdf5 paths
+        are never produced: empty is the expected default and a filled leftover
+        path warns as unused.  An enabled row is restyled back (gray at
         default, normal fg otherwise); ghost cells keep their own dim fg.
         Rows not present → no-op (simplified mode never renders them).  Log
         the reasons once per call at INFO.
@@ -352,6 +405,7 @@ class SheetTintMixin:
         ph = getattr(self, "_ph", None)
         warn_fg = tcm_gui.theme.TAG_COLORS["warning"]
         needs_paths = self._live_has_positive_bins()
+        nc_enabled = tcm_paths.nc_enabled_for_cfg(getattr(self, "_cfg", {}) or {})
         reasons: list[str] = []
         for iid, m in self._meta.items():
             if m.get("is_metadata") or (base := _base(str(m.get("path") or ""))) not in _COMBINE_ROW_WARN:
@@ -359,9 +413,8 @@ class SheetTintMixin:
             if (r := row_of.get(iid)) is None:
                 continue
             vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
-            if base in _CONTEXT_NONE_PATHS and not needs_paths:
-                reason = ""  # unneeded-by-context None carries no warning; the bins row speaks
-            elif reason := _COMBINE_ROW_WARN[base](vals):
+            reason = _combine_row_reason(base, vals, needs_paths=needs_paths, nc_enabled=nc_enabled)
+            if reason:
                 reasons.append(reason)
             for j in range(self._own_cols(m)):
                 if ph is not None and ph.has(r, j):
@@ -412,25 +465,36 @@ class SheetTintMixin:
         ``_data_time_ranges`` and an emptied cell refills on Enter.
         ``None``/empty-list defaults ⇒ every cell defaults to ``""`` — so an
         emptied ``time_ranges_*`` row reads as at-default, not as modified.
+        A blank ``input.calib.azimuth_add`` also reads as default (its schema
+        default is 0, but blank is the GUI's synced-trigger spelling).
         Generated ``out`` NC paths (``db/avg_db/not_joined_db/raw_db``) ⇒
         :func:`tcm.paths.resolve_out_default` — ``None`` when the run cannot
         need the file (no positive ``dt_bins`` / binary output off) ⇒
         :data:`NO_DEFAULT`.
-        ``is_metadata_root`` → the computed ``device_dir/info_devices.yaml`` default
-        (``""`` if input path unset — empty cells never tint).
-        ``coefs`` node's path cell → ``input.coefs.path`` dataclass default
-        (``cfg/coef/calibration.h5`` or ``yaml_export`` per ``_constants.H5_AVAILABLE``);
-        ``input`` node's path cell → the loaded run-YAML ``input.path`` (``""`` when unset);
-        containers without a path leaf → :data:`NO_DEFAULT` (state = children).
+        Path headers are defaults only when their target exists: metadata root →
+        computed ``device_dir/info_devices.yaml``; ``coefs`` path cell →
+        ``input.coefs.path`` dataclass default (``calibration.h5`` or
+        ``yaml_export`` per ``_constants.H5_AVAILABLE``); ``input`` path cell →
+        loaded run-YAML ``input.path``.  A missing target is :data:`NO_DEFAULT`
+        (normal color, still restorable by the edit path); empty/unset paths keep
+        their historical ``""`` default.  Containers without a path leaf →
+        :data:`NO_DEFAULT` (state = children).
         """
         if m.get("key") == "coefs" and col_idx == 0:
-            return default_for_path("input.coefs.path")
+            # Only an existing file counts as the default — a missing bundled
+            # coef source must not tint the cell blue (part 2).
+            dv = default_for_path("input.coefs.path")
+            return dv if _existing_path(dv) else NO_DEFAULT
         if m.get("is_metadata_root") and col_idx == 0:
-            return self._default_metadata_path()
+            # An absent metadata file is the normal "new file" case — it is
+            # not a default value, so the cell stays normal-colored (part 1/2).
+            path = self._default_metadata_path()
+            return path if _existing_path(path) else NO_DEFAULT
         if m.get("type") == "input" and m.get("key") == "input" and col_idx == 0:
             # input.path has no schema default (None) — restore the loaded run-YAML value.
-            stored = (self._cfg.get("input", {}) or {}).get("path")
-            return stored if stored else ""
+            if not (stored := (self._cfg.get("input", {}) or {}).get("path")):
+                return ""
+            return stored if _existing_path(stored) else NO_DEFAULT
         if m.get("label") == "time_ranges" and not m.get("is_metadata"):
             tr = self._default_input_time_ranges()
             return tr[col_idx] if 0 <= col_idx < len(tr) else ""
@@ -443,6 +507,10 @@ class SheetTintMixin:
             return NO_DEFAULT
         if path in _GENERATED_OUT_PATHS:
             return self._default_for_path(path)
+        if path == "input.calib.azimuth_add" and not self._cell_str(iid, col_idx):
+            # Blank trigger = synced/default; the schema 0 would otherwise make
+            # a cleared cell read as modified (focused regression).
+            return ""
         default = default_for_path(path)
         if default is NO_DEFAULT or isinstance(default, dict):
             return NO_DEFAULT
@@ -470,6 +538,15 @@ class SheetTintMixin:
         tint updates.
         """
         m = self._meta.get(iid, {})
+        # An absent/new metadata file must not read as "all defaults" (blue):
+        # the parent node is dirty and normal-colored instead (part 1).
+        if m.get("is_metadata_root"):
+            if getattr(self, "_metadata_unsaved", False):
+                return False
+            target = (self.get_metadata_path() or "").strip() if hasattr(self, "get_metadata_path") else ""
+            target = target or (self._default_metadata_path() or "").strip()
+            if target and not _existing_path(target):
+                return False
         # A broader live window is a review state, not a default state — keep
         # the label out of the blue-default group even when values equal it.
         if (
@@ -486,6 +563,13 @@ class SheetTintMixin:
             if (m.get("key") == "coefs" or m.get("is_metadata_root")) and j == 0:
                 continue  # skip locator cell — node label reflects data, not the pointer
             if (dv := self._default_for_cell(iid, m, j)) is NO_DEFAULT:
+                # NO_DEFAULT means the cell is not applicable (e.g. an unneeded
+                # generated output path).  An empty cell is then at its default;
+                # a filled one breaks the chain.
+                if str(self._cell_str(iid, j)).strip():
+                    own_ok = False
+                    break
+                has_defined = True
                 continue
             has_defined = True
             if not _values_equal(self._cell_str(iid, j), dv):
@@ -530,22 +614,25 @@ class SheetTintMixin:
         ):
             return True
         base = _base(str(m.get("path") or ""))
-        if base in _COMBINE_ROW_WARN and not m.get("is_metadata"):
-            vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
-            needs = self._live_has_positive_bins()
-            if not (base in _CONTEXT_NONE_PATHS and not needs) and _COMBINE_ROW_WARN[base](vals):
-                return True
+        if (
+            base in _COMBINE_ROW_WARN
+            and not m.get("is_metadata")
+            and _combine_row_reason(
+                base,
+                [self._cell_str(iid, j) for j in range(self._own_cols(m))],
+                needs_paths=self._live_has_positive_bins(),
+                nc_enabled=tcm_paths.nc_enabled_for_cfg(getattr(self, "_cfg", {}) or {}),
+            )
+        ):
+            return True
         return any(self._node_has_warning(k) for k, km in self._meta.items() if km.get("parent") == iid)
 
     def _node_label_fg(self, iid: Any) -> str:
-        """Header fg priority: error > warning > input-normal > default > normal."""
-        m = self._meta.get(iid, {})
+        """Header fg priority: error > warning > default > normal."""
         if self._node_has_error(iid):
             return tcm_gui.theme.INVALID_FG
         if self._node_has_warning(iid):
             return tcm_gui.theme.TAG_COLORS["warning"]
-        if m.get("type") == "input":
-            return tcm_gui.theme.FG_DEFAULT
         return tcm_gui.theme.NODE_DEFAULT_VALS_FG if self._node_at_default(iid) else self._fg_default
 
     def _apply_node_label_colors(self) -> None:
@@ -630,7 +717,7 @@ class SheetTintMixin:
                 overwrite=False,
             )
 
-        # node labels: error > warning > input-normal > default > normal,
+        # node labels: error > warning > default > normal,
         # propagated up the ancestor chain after every committed value
         node: Any = iid
         while node is not None:
@@ -690,7 +777,10 @@ class SheetTintMixin:
         if m.get("has_date") and col_idx == _DATE_PH_COL:
             return _DATE_FMT
         path = str(m.get("path") or "")
-        if exs := _PH_BY_FIELD.get(path):
+        # The ``input``/``coefs`` node's own cell is its ``path`` leaf; registry
+        # keys stay the Hydra-leaf spelling used by :file:`str.yaml`.
+        registry_key = f"{path}.path" if m.get("key") in _PATH_CELL_NODE_KEYS else path
+        if exs := _PH_BY_FIELD.get(registry_key):
             return exs[col_idx if col_idx < len(exs) else col_idx % len(exs)]
         if "time_ranges" in path:  # date lists classify as text
             return _DATE_FMT
@@ -701,9 +791,13 @@ class SheetTintMixin:
             if spec.kind == "number":
                 return "0"
             # Multi-col text lists: date placeholder only for date-like fields (time_ranges*)
-            if spec.kind == "text" and m.get("is_string") and int(m.get("max_col", 0)) > 1:
-                if "time_ranges" in path:
-                    return _DATE_FMT
+            if (
+                spec.kind == "text"
+                and m.get("is_string")
+                and int(m.get("max_col", 0)) > 1
+                and "time_ranges" in path
+            ):
+                return _DATE_FMT
         return None
 
     def _apply_placeholders(self) -> None:
@@ -760,7 +854,7 @@ class SheetTintMixin:
         if (cb := self.on_edit_end) is not None:
             try:
                 cb()
-            except Exception:
+            except Exception:  # noqa: BLE001 — a Tk callback must never escape
                 _lf.exception("on_edit_end callback failed")
         with suppress(AttributeError, TypeError, IndexError, TclError):
             r, c = self.sh.MT.text_editor.coords

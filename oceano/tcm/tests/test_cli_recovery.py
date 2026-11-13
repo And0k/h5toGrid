@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from omegaconf import DictConfig, OmegaConf
 
 import tcm.cli as _cli
@@ -98,3 +99,60 @@ def test_process_loading_yaml_skips_non_io_error(tmp_path, mocker) -> None:
     assert failed == ["i_01"], "a deterministic config error keeps the existing skip semantics"
     assert len(attempts) == 1, "non-IO errors must not be retried"
     assert sleep.call_count == 0, "non-IO errors must not trigger a backoff"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        pytest.param(FileNotFoundError("gone"), id="file-not-found"),
+        pytest.param(ValueError("bad config"), id="value-error"),
+    ],
+)
+def test_process_loading_yaml_logs_traceback_for_every_stopping_error(tmp_path, mocker, error) -> None:
+    """No exception type gets a quieter path: all stopping errors use ``exception``."""
+    base_cfg, run_dir = _write_probe(tmp_path)
+    log_exception = mocker.patch.object(_cli.lf, "exception")
+
+    def process_fun(_cfg: DictConfig) -> None:
+        raise error
+
+    processed, failed, _, _ = _cli.process_loading_yaml(
+        process_fun,
+        base_cfg,
+        run_dir,
+        {"i_01": ["@i_01"]},
+        1,
+    )
+
+    assert processed == [], f"{type(error).__name__} must not mark the probe processed"
+    assert failed == ["i_01"], f"{type(error).__name__} must mark the probe failed"
+    assert log_exception.call_count == 1, (
+        f"{type(error).__name__} must be logged with a full traceback, "
+        f"got calls: {log_exception.call_args_list}"
+    )
+
+
+@pytest.mark.parametrize(
+    "stem",
+    [
+        pytest.param("(000101_0000-i_p01)", id="trigger-parentheses"),
+        pytest.param("000101_0000-i_p01", id="missing-at"),
+        pytest.param("@i_p01-calib", id="explicit-only"),
+    ],
+)
+def test_process_loading_yaml_ignores_non_config_stem(tmp_path, stem) -> None:
+    """Trigger artifacts, no-``@`` names and backups must never reach process_fun."""
+    base_cfg, run_dir = _write_probe(tmp_path)
+    calls: list[DictConfig] = []
+
+    processed, failed, _last, collected = _cli.process_loading_yaml(
+        lambda cfg: calls.append(cfg),
+        base_cfg,
+        run_dir,
+        {"i_p01": [stem]},
+        1,
+    )
+
+    assert processed == [] and failed == [], "ignored stem must not be processed or failed"
+    assert collected == [], "ignored stem must not be collected"
+    assert calls == [], "ignored stem must never invoke process_fun"

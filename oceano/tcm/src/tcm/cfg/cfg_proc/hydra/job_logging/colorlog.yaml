@@ -7,8 +7,8 @@ formatters:
     # VSCode-clickable tracebacks, caller>callee for same-module calls
     # (the latter two also need CustomLogger — installed by tcm.cli._setup_file_handler
     # via utils.logging_config.upgrade_loggers, since dictConfig can't set logger classes)
-    '()': utils.logging_config.colored_formatter
-    fmt: '%(cyan)s%(asctime)s%(reset)s|%(blue)s%(name)s.%(funcName)s:%(lineno)d%(reset)s|%(log_color)s%(message)s'
+    '()': tcm.stage_ctx.StageColoredFormatter
+    fmt: '%(time_color)s%(asctime)s%(reset)s|%(blue)s%(name)s.%(funcName)s:%(lineno)d%(reset)s|%(stage_color)s%(stage_prefix_display)s%(reset)s%(message_color)s%(stage_body)s%(reset)s'
     datefmt: '%H:%M:%S'
     package_prefix: 'tcm.'
     caller_callee: true
@@ -18,6 +18,10 @@ formatters:
       WARNING: yellow
       ERROR: red
       CRITICAL: red
+    stage_colors:
+      1: green
+      2: light_green
+      3: fg_34
 filters:
   stage_ctx:
     (): tcm.stage_ctx.StageContextFilter

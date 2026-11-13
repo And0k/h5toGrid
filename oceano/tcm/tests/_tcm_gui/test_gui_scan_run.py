@@ -509,6 +509,42 @@ class TestScanTabs:
         app._path_field.set_error.assert_called_once_with(False)
         app.rt.progress_overall.set.assert_called_with(0, 0, "")
 
+    def test_apply_scan_result_empty_collected_delegates_to_scan_error(self, monkeypatch):
+        """An empty collected list must not destroy tabs/pages; delegates to _on_scan_error."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tcm_gui.app import App
+
+        app = App.__new__(App)
+        tab_obj = object()
+        page_obj = object()
+        app._tab_of = {"existing": tab_obj}
+        app._pages = {"existing": page_obj}
+        app._yaml_paths = {"existing": "p"}
+        app._disabled_tabs = set()
+        app._current = None
+        app._rail = MagicMock()
+        app._path_field = MagicMock()
+        app._path_field.get.return_value = "INKL_P01.TXT"
+        app._cfg_detail = ""
+        app._initial_scan = False
+        app.rt = SimpleNamespace(progress_stage=MagicMock(), progress_overall=MagicMock())
+        app._hide_tip = MagicMock()
+        app._set_status = MagicMock()
+        app._translate_scan_stage = lambda _s: ""
+        app._update_run_btn_state = MagicMock()
+        app._overall_lbl = MagicMock()
+        app._on_scan_error = MagicMock()
+
+        result = (["p"], [], None, [])
+        app._apply_scan_result(result)
+
+        app._on_scan_error.assert_called_once()
+        assert "existing" in app._tab_of, "tabs must survive an empty scan"
+        assert "existing" in app._pages, "pages must survive an empty scan"
+        app._path_field.set_error.assert_not_called()  # _on_scan_error (mocked) owns this
+
     def test_scan_error_marks_path_field_red(self, monkeypatch):
         """Failed scan → red fg on the search path field + inert cfg UI re-dim."""
         from types import SimpleNamespace

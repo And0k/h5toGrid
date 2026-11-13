@@ -34,6 +34,17 @@ class _Widget:
         return self._mapped
 
 
+class _Rail(_Widget):
+    """Rail stand-in with per-tab vertical cells for progress-column hover."""
+
+    def __init__(self, x: int, y: int, w: int, h: int, cells: list[tuple[str, int, int]]) -> None:
+        super().__init__(x, y, w, h)
+        self._cells = cells
+
+    def _at(self, y: int) -> str | None:
+        return next((name for name, y0, y1 in self._cells if y0 <= y < y1), None)
+
+
 class _Tree(_Widget):
     """Shown/hidden state via ``place_info`` like the real widget."""
 
@@ -121,6 +132,47 @@ def test_motion_over_run_arms_show():
     )
 
 
+def test_tab_column_is_not_a_hover_trigger():
+    """The tab column only acts on click; hover never arms the tree."""
+    ns = _app()
+    ns._rail = _Widget(100, 0, 40, 500)  # progress column ends near x=112–116
+
+    ns._on_stage_tree_motion(_motion(125, 50))  # tab column, outside the progress strip
+
+    assert not any(call[0] == "after" and call[2] == ns._show_stage_tree_delayed for call in ns.root.calls), (
+        f"tab-column hover must not arm the tree - {ns.root.calls!r}"
+    )
+
+
+def test_progress_hover_targets_its_own_config():
+    """Each progress segment names its tab as the tree target."""
+    ns = _app()
+    ns._rail = _Rail(100, 0, 40, 500, [("i90", 0, 250), ("i67", 250, 500)])
+
+    ns._on_stage_tree_motion(_motion(105, 300))  # i67 progress segment
+
+    assert ns._stage_tree_hover_stem == "i67", (
+        f"progress hover must target the segment's config - {ns._stage_tree_hover_stem!r}"
+    )
+    assert ("after", 600, ns._show_stage_tree_delayed) in ns.root.calls, (
+        f"hidden-tree progress hover must arm the delayed show - {ns.root.calls!r}"
+    )
+
+
+def test_progress_hover_switches_a_visible_tree_immediately():
+    """Moving along the bar swaps an already-visible tree to the next config."""
+    ns = _app(shown=True)
+    ns._rail = _Rail(100, 0, 40, 500, [("i90", 0, 250), ("i67", 250, 500)])
+    ns._stage_tree_pcid = "i90"
+    ns._pcid_of = lambda stem: str(stem)
+    ns.show_calls: list[str | None] = []
+    ns._show_stage_tree = lambda stem=None: ns.show_calls.append(stem)
+
+    ns._on_stage_tree_motion(_motion(105, 300))  # i67 segment, tree currently i90
+
+    assert ns.show_calls == ["i67"], f"visible tree must switch to the hovered segment - {ns.show_calls!r}"
+
+
 def test_shown_tree_stays_over_run():
     """A visible tree is not hidden while the pointer rests on Run/Pause."""
     ns = _app(shown=True)
@@ -132,6 +184,21 @@ def test_shown_tree_stays_over_run():
     assert not any(call[0] == "after" and call[2] == ns._hide_stage_tree_delayed for call in ns.root.calls), (
         f"no hide may be scheduled over a trigger - {ns.root.calls!r}"
     )
+
+
+def test_run_hover_returns_visible_tree_to_selected_target():
+    """Leaving the progress bar for Run/Pause restores the selected-tab target."""
+    ns = _app(shown=True)
+    ns._stage_tree_pcid = "i67"
+    ns._current = "i90"
+    ns._run_active = False
+    ns._pcid_of = lambda stem: str(stem)
+    ns.show_calls: list[tuple] = []
+    ns._show_stage_tree = lambda *a: ns.show_calls.append(a)
+
+    ns._on_stage_tree_motion(_motion(610, 610))
+
+    assert ns.show_calls == [()], f"Run hover must remap to the selected config - {ns.show_calls!r}"
 
 
 def test_shown_tree_stays_over_tree_area():

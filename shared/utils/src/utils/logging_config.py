@@ -22,11 +22,11 @@ import traceback
 from datetime import datetime
 from logging.config import dictConfig
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
 # Caller-package info cached for CustomLogger/formatter (set by setup_logging)
-_pkg_dir: Optional[Path] = None
-_pkg_prefix: Optional[str] = ""
+_pkg_dir: Path | None = None
+_pkg_prefix: str | None = ""
 
 
 class SafeStringFormatter(logging.Formatter):
@@ -39,7 +39,7 @@ class SafeStringFormatter(logging.Formatter):
     def __init__(
         self,
         fmt: str,
-        datefmt: Optional[str] = None,
+        datefmt: str | None = None,
         package_prefix: str = "",
         caller_callee: bool = False,
         clickable_tb: bool = True,
@@ -97,6 +97,9 @@ class CustomLogger(logging.Logger):
     adds same-module ``caller_function`` attr consumed by :class:`SafeStringFormatter`.
     """
 
+    # Modules that are logging/state infrastructure, never the real call site.
+    _SKIP_CALLER_FILES = frozenset({"logging_config.py", "log_init.py", "stage_ctx.py", "states.py"})
+
     @staticmethod
     def _in_pkg(frame) -> bool:
         filename = Path(frame.f_code.co_filename)
@@ -111,11 +114,12 @@ class CustomLogger(logging.Logger):
 
     def findCaller(self, stack_info=False, stacklevel=1):
         # Walk up to the first package frame — the actual callee (user code),
-        # skipping importlib/logging internals and this module itself.
+        # skipping importlib/logging internals, this module and stage-context
+        # (and other logging) wrappers that only forward the call.
         frame = sys._getframe()
         while frame:
             if self._in_pkg(frame):
-                if Path(frame.f_code.co_filename).name == "logging_config.py":
+                if Path(frame.f_code.co_filename).name in self._SKIP_CALLER_FILES:
                     frame = frame.f_back
                     continue
                 co = frame.f_code
@@ -129,7 +133,7 @@ class CustomLogger(logging.Logger):
             frame = sys._getframe(2)  # skip makeRecord and its caller
             while frame:
                 if self._in_pkg(frame):
-                    if Path(frame.f_code.co_filename).name == "logging_config.py":
+                    if Path(frame.f_code.co_filename).name in self._SKIP_CALLER_FILES:
                         frame = frame.f_back
                         continue
                     caller = frame.f_back
@@ -151,7 +155,7 @@ class CustomLogger(logging.Logger):
                 while tb.tb_next:
                     tb = tb.tb_next
                 extra = {**(extra or {}), "_original_lineno": tb.tb_lineno}
-            except Exception:
+            except (AttributeError, ValueError):
                 pass
         super()._log(level, msg, args, exc_info, extra, stack_info, 2 if stacklevel == 1 else stacklevel)
 
@@ -159,7 +163,7 @@ class CustomLogger(logging.Logger):
 def get_formatter(
     name: bool = True,
     funcName: bool = True,
-    datefmt: Optional[str] = None,
+    datefmt: str | None = None,
     msecs: bool = False,
     package_prefix: str = "",
     caller_callee: bool = False,
@@ -186,7 +190,7 @@ def get_formatter(
 _LOG_COLORS = {"DEBUG": "purple", "INFO": "green", "WARNING": "yellow", "ERROR": "red", "CRITICAL": "red"}
 
 try:
-    from colorlog import ColoredFormatter as _ColorlogFormatter  # noqa: PLC0415
+    from colorlog import ColoredFormatter as _ColorlogFormatter
 except ImportError:  # utils stays dependency-free; plain fallback below
     _ColorlogFormatter = None
 
@@ -197,7 +201,7 @@ if _ColorlogFormatter is not None:
         composed with colorlog colouring. MRO routes ``format`` through both."""
 
         def __init__(
-            self, fmt: str, datefmt: Optional[str] = None, log_colors: Optional[dict] = None, **safe_opts
+            self, fmt: str, datefmt: str | None = None, log_colors: dict | None = None, **safe_opts
         ):
             SafeStringFormatter.__init__(self, fmt, datefmt, **safe_opts)
             _ColorlogFormatter.__init__(self, fmt, datefmt=datefmt, log_colors=log_colors or _LOG_COLORS)
@@ -209,7 +213,7 @@ else:
 def colored_formatter(
     fmt: str = "%(cyan)s%(asctime)s%(reset)s|%(blue)s%(funcName)s%(reset)s|%(log_color)s%(message)s",
     datefmt: str = "%H:%M:%S",
-    log_colors: Optional[dict] = None,
+    log_colors: dict | None = None,
     **safe_opts,
 ):
     """dictConfig-ready factory ('()' key) combining colorlog colouring with
@@ -248,7 +252,7 @@ def upgrade_loggers(prefix: str = "tcm.") -> int:
 
 def load_yaml_logging(path: str | Path) -> None:
     """Apply a declarative logging YAML (e.g. hydra job_logging snippet) via dictConfig."""
-    from ruamel.yaml import YAML  # noqa: PLC0415
+    from ruamel.yaml import YAML
 
     def plain(obj):  # ruamel Commented* wrappers are rejected by dictConfig
         if isinstance(obj, dict):
@@ -263,7 +267,7 @@ def load_yaml_logging(path: str | Path) -> None:
 
 def add_file_handler(
     logger,
-    dir: Optional[Path] = None,
+    dir: Path | None = None,
     name: str = "{date}.log",
     level: int = logging.DEBUG,
 ) -> Path:
@@ -289,17 +293,17 @@ def add_file_handler(
 
 
 def setup_logging(
-    name: Optional[str] = None,
-    log_level: Optional[int] = None,
-    log_file_dir: Optional[str | Path] = "logs",
-    log_file_sfx: Optional[str] = None,
+    name: str | None = None,
+    log_level: int | None = None,
+    log_file_dir: str | Path | None = "logs",
+    log_file_sfx: str | None = None,
     console_level: int = logging.INFO,
     file_level: int = logging.INFO,
-    console_format_args: Optional[dict] = None,
-    file_format_args: Optional[dict] = None,
+    console_format_args: dict | None = None,
+    file_format_args: dict | None = None,
     force: bool = False,
     use_custom_logger: bool = False,
-    package_prefix: Optional[str] = None,
+    package_prefix: str | None = None,
 ) -> logging.Logger:
     """Configure root handlers (console + optional timestamped file) and return *name* logger.
 
@@ -358,7 +362,7 @@ def setup_logging(
         fh.setLevel(file_level)
         fh.setFormatter(
             get_formatter(
-                **{"datefmt": "%H:%M:%S", "package_prefix": package_prefix}, **(file_format_args or {})
+                datefmt="%H:%M:%S", package_prefix=package_prefix, **(file_format_args or {})
             )
         )
         root.addHandler(fh)
@@ -376,7 +380,7 @@ def init_logging(logger="", log_file=None, level_file="INFO", level_console=None
     forces UTF-8 everywhere, console gets a simple ``%(message)s`` handler at
     ``level_console`` regardless of the file level.
     """
-    from .init import dir_create_if_need, this_prog_basename  # noqa: PLC0415
+    from .init import dir_create_if_need, this_prog_basename
 
     if logger is None:
         logger = sys._getframe(1).f_back.f_globals["__name__"]  # caller's name

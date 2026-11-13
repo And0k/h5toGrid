@@ -20,6 +20,7 @@ import textwrap
 
 import pytest
 
+from tcm import _constants
 from tcm_gui._help import HelpEntry, doc_path, parse_reference, reload_cache
 
 _DOC_PATH = doc_path()
@@ -375,9 +376,8 @@ class TestParseReference:
         assert self.entries["input.path"].short == "File path, glob, or regex pattern (CLI input).", (
             "input.path short mismatch"
         )
-        assert self.entries["input.tables"].short == "HDF5 table names (regex allowed).", (
-            "input.tables short mismatch"
-        )
+        expected_tables = "HDF5 table names (regex allowed)." if _constants.H5_AVAILABLE else ""
+        assert self.entries["input.tables"].short == expected_tables, "input.tables short mismatch"
 
     def test_section_level_entries_emitted(self):
         """Section headings emit entries keyed by section name.

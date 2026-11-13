@@ -264,7 +264,7 @@ def add_tz_if_need(v, tim: pd.Index | dd.Index) -> pd.Timestamp:
     return v
 
 
-def filterGlobal_minmax(a, tim=None, cfg_filter=None, b_ok=True, not_warn_if_no_col=[]) -> pd.Series:
+def filter_drop_rows(a, tim=None, cfg_filter=None, b_ok=True, not_warn_if_no_col=[]) -> pd.Series:
     """
     Filter min/max limits
     :param a:           numpy record array or Dataframe
@@ -341,7 +341,7 @@ def filterGlobal_minmax(a, tim=None, cfg_filter=None, b_ok=True, not_warn_if_no_
     return pd.Series(b_ok, index=tim)
 
 
-def filter_global_minmax(
+def filter_drop_rows(
     a: pd.DataFrame | dd.DataFrame, cfg_filter: Mapping[str, Any] | None = None
 ) -> pd.DataFrame | dd.DataFrame:
     """
@@ -393,13 +393,13 @@ def filter_global_minmax(
     try:
         return a.query(' & '.join(qstrings)) if any(qstrings) else a
     except (TypeError, ValueError):  # Cannot compare tz-naive and tz-aware datetime-like objects
-        lf.exception('filter_global_minmax filtering "{:s}" error! Continuing...', ' & '.join(qstrings))
+        lf.exception('filter_drop_rows filtering "{:s}" error! Continuing...', ' & '.join(qstrings))
         return a
 
     # @cf['{}_{}] not works in dask
 
 
-def filter_local(
+def filter_nan_out(
     d: pd.DataFrame | dd.DataFrame | Mapping[str, pd.Series] | Mapping[str, dd.Series],
     cfg_filter: Mapping[str, Any],
     ignore_absent: set | None = None,
@@ -441,9 +441,9 @@ def filter_local(
     return d
 
 
-def filter_local_arr(d: Mapping[str, Sequence], cfg_filter: Mapping[str, Any]) -> Mapping[str, np.ndarray]:
+def filter_nan_out_arr(d: Mapping[str, Sequence], cfg_filter: Mapping[str, Any]) -> Mapping[str, np.ndarray]:
     """
-    Same as filter_local but for dict of arrays
+    Same as filter_nan_out but for dict of arrays
     Filtering values without changing output size: set to NaN if exceed limits
     :param d: dict of arrays
     :param cfg: must have field 'filter'. This is a dict with dicts "min" and "max" having fields with:

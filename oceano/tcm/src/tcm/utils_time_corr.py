@@ -1130,8 +1130,8 @@ def _correct_time(
     n_not_mono = t_ns.size - n_mono
     dt_min = dt_corr.min().item() if dt_corr.size else 0.0
     dt_max = dt_corr.max().item() if dt_corr.size else 0.0
-    msgs = [f"removed: {pct_removed:.1f}% " if (pct_removed := 100 * n_total / max(in_idx.size, 1)) else ""]
-    msgs_corr = ["correction [{dt_min:.3f}, {dt_max:.3f}]s"]
+    msgs = [f"removed: {pct_removed:.1f}%,"] if (pct_removed := 100 * n_total / max(in_idx.size, 1)) else []
+    msgs_corr = [f"correction [{dt_min:.3f}, {dt_max:.3f}]s"]
     if n_alarm or n_not_mono > in_idx.size * 0.001:
         n_in_range = b_in_range.sum().item()
         msgs += [f"not monotone: {n_not_mono}/{n_in_range},"] if n_not_mono else []
@@ -1140,7 +1140,10 @@ def _correct_time(
             if (n_not_in_range := (t_ns.size - n_in_range))
             else []
         )
-        msgs += [f"{out_stats['n_spikes']}, backward={out_stats['n_backward']};"]
+        msgs += [f"spikes: {_},"] if (_ := out_stats["n_spikes"]) else []
+        msgs += [f"backward: {_},"] if (_ := out_stats["n_backward"]) else []
+        if msgs:
+            msgs[-1] = msgs[-1][:-1] + ";"
         msgs += [f"{n_alarm} pts > alarm {alarm_thr:.2f}s:"] if n_alarm else []
         lf.warning(" ".join(msgs + msgs_corr))
     else:

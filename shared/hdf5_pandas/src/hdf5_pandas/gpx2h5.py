@@ -1,31 +1,39 @@
 #!/usr/bin/env python
-# coding:utf-8
 """
   Author:  Andrey Korzh --<ao.korzh@gmail.com>
   Purpose: Convert gpx files to PyTables hdf5 file
   Created: 27.05.2015
 """
-#
 
 import logging
 from codecs import open
+from collections.abc import Mapping, MutableMapping, Sequence
 from pathlib import PurePath
 from sys import stdout as sys_stdout
-from typing import Any, Dict, Mapping, MutableMapping, Sequence, Union
+from typing import Any
 
 import gpxpy
 import numpy as np
 import pandas as pd
 from gpxpy.gpx import GPX
+
 # my
 from utils.init import (
-    cfg_from_args, my_argparser_common_part, init_file_names, Ex_nothing_done, set_field_if_no, this_prog_basename, standard_error_info, call_with_valid_kwargs
-    )
-from hdf5_pandas.h5_dask_pandas import filterGlobal_minmax  # filter_global_minmax
-from hdf5_pandas import h5
+    Ex_nothing_done,
+    call_with_valid_kwargs,
+    cfg_from_args,
+    init_file_names,
+    my_argparser_common_part,
+    set_field_if_no,
+    standard_error_info,
+    this_prog_basename,
+)
 from utils.log_init import init_logging
-from utils.time import multiindex_timeindex, multiindex_replace
+from utils.time import multiindex_replace, multiindex_timeindex
 from utils.time_corr import time_corr
+
+from hdf5_pandas import h5
+from hdf5_pandas.h5_dask_pandas import filter_drop_rows  # filter_drop_rows
 
 dt64_1s = np.int64(1e9)
 df_names = ['waypoints', 'tracks', 'segments', 'routes']
@@ -127,8 +135,8 @@ def df_rename_cols(df: pd.DataFrame, col_in: Sequence[str], col_index: str, *col
 
 
 def gpxConvert(cfg: Mapping[str, Any],
-               fileInF: Union[GPX, PurePath, str]
-               ) -> Dict[str, pd.DataFrame]:
+               fileInF: GPX | PurePath | str
+               ) -> dict[str, pd.DataFrame]:
     """
     Fill dataframes 'tracks', 'segments' and 'waypoints' with corresponding gpx objects data
     :param cfg: dict with keys
@@ -167,7 +175,7 @@ def gpxConvert(cfg: Mapping[str, Any],
             cols_list = []
             for a in sg_cols:
                 if a not in set_atr_tr_seg:
-                    print('no such segment data col: "{}"'.format(a))
+                    print(f'no such segment data col: "{a}"')
                 else:
                     cols_list.append(a)
         else:
@@ -235,10 +243,10 @@ def gpxConvert(cfg: Mapping[str, Any],
 def h5_sort_filt_append(
         df, input, out: MutableMapping,
         filter=None,
-        process: Union[str, bool, None] = None
-        ) -> Union[str, int]:
+        process: str | bool | None = None
+        ) -> str | int:
     """
-    If specified then sorts index of df and filters by filterGlobal_minmax(),
+    If specified then sorts index of df and filters by filter_drop_rows(),
     then appends to hdf5 store:
     - df to out['table'] in opened out['db'], and
     - corresponded row to out['table_log'] table
@@ -254,7 +262,7 @@ def h5_sort_filt_append(
       - adds field 'tables_written': Set[Tuple[str, str]]
       - out['log']: fields 'Date0', 'DateEnd' if not cfg_out.get('b_log_ready')
 
-    See also: filterGlobal_minmax
+    See also: filter_drop_rows
     """
     df_t_index, itm = multiindex_timeindex(df.index)
     # sorting will break multiindex?
@@ -263,7 +271,7 @@ def h5_sort_filt_append(
 
     if filter:
         rows_in = len(df)
-        bGood = filterGlobal_minmax(df, df.index, filter)
+        bGood = filter_drop_rows(df, df.index, filter)
         df = df[bGood & b_ok & df.notna().any(axis=1)]
         out['log']['rows'] = len(df)
         print('filtered out {} from {}.'.format(rows_in - out['log']['rows'], rows_in))
@@ -340,7 +348,7 @@ def main(new_arg=None):
         # ## Cumulate all data in cfg['out']['path_temp'] ##################
         ## Main circle ############################################################
         for i1_file, path_gpx in h5.dispenser_and_names_gen(cfg_out=cfg["out"], **cfg["in"]):
-            l.info('{}. {}: '.format(i1_file, path_gpx.name))
+            l.info(f'{i1_file}. {path_gpx.name}: ')
             # Loading data
             dfs = gpxConvert(cfg, path_gpx)
             print('write', end=': '); sys_stdout.flush()
@@ -376,8 +384,8 @@ def main(new_arg=None):
                         except KeyError:
                             continue
                         # redefine saving parameters
-                        cfg['out']['table'] = tables_pattern.format(trackers_numbers[sn])
-                        cfg['out']['table_log'] = tables_log_pattern.format(trackers_numbers[sn])
+                        cfg['out']['table'] = tables_pattern.format(n)
+                        cfg['out']['table_log'] = tables_log_pattern.format(n)
                         call_with_valid_kwargs(h5_sort_filt_append, df ** cfg, input=cfg['in'], procss=sort_time)
                 else:
                     cfg['out']['table'] = tables[key]

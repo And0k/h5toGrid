@@ -43,4 +43,11 @@ Ideal height = rotated label length + padding.  Three modes:
 
 Tab column click → `_on_select(stem)` → `App._select_tab` → `frame.tkraise()`.
 Progress column is display-only (`e.x >= scaled(PROG_W)` check).  Hover
-highlights cell face; `_on_hover` callback updates status bar.
+highlights cell face; `_on_hover` updates the status bar.  The tab column does
+not hover-trigger the stage tree; a click remaps an already-visible tree and
+restarts its hide timer.
+Right-click → `_on_context(name, x_root, y_root)` → `App._on_rail_context`:
+Remove, Disable/Enable, and the simplified ↔ full mode switch
+(`rail_ctx.full_mode` / `rail_ctx.simple_mode` labels; see
+[GUI Runtime Modes](modes.md)).  `App._select_tab` copies the leaving sheet's
+expanded node paths + scroll fraction onto the entering sheet.

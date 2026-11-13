@@ -16,6 +16,7 @@ import logging
 import pytest
 
 from tcm.stage_ctx import (
+    StageColoredFormatter,
     StageContextFilter,
     _build_prefix,
     _cv_work_done,
@@ -23,6 +24,7 @@ from tcm.stage_ctx import (
     _lf,
     advance,
     clear,
+    done,
     finish,
     set_probe,
     set_stage,
@@ -155,7 +157,7 @@ class TestBuildPrefix:
                     stage_num=2,
                     stage_name="coefs",
                 ),
-                f"Probe i90{HIER}Coefs",
+                f"Probe i90{HIER}Coefficients",
                 id="multi-probe-single-cfg",
             ),
             pytest.param(
@@ -230,6 +232,22 @@ class TestBuildPrefix:
         finish("2 probes: i90 ok | 0 failed ()")
         assert caplog.text.index("Combining 2 probes") < caplog.text.index(f"[# {DONE_MARK}]"), (
             "terminal boundary must be the last run record"
+        )
+
+    def test_done_emits_optional_counter_marker(self, stage_logger, caplog):
+        """Stage/substage done marks carry an optional done/total counter."""
+        set_probe("i90", 1, 1, 1, 1)
+        set_stage(4, "write")
+        set_sublevel("NC")
+        caplog.clear()
+        done("3/5", done_n=3, total=5)
+        assert caplog.text.rstrip().endswith("[# Probe i90\u203aWrite\u203aNC done 3/5] 3/5"), (
+            "substage done must keep the counter in the boundary prefix"
+        )
+        caplog.clear()
+        done("complete", sub=False)
+        assert caplog.text.rstrip().endswith("[# Probe i90\u203aWrite done] complete"), (
+            "stage-level done must omit the active sublevel"
         )
 
 
@@ -359,13 +377,13 @@ class TestStageContextFilter:
         set_stage(3, "proc")
         caplog.clear()
 
-        set_sublevel("filter_local")
-        set_sublevel("filter_local")  # same sublevel repeat — no second boundary
+        set_sublevel("filter_nan_out")
+        set_sublevel("filter_nan_out")  # same sublevel repeat — no second boundary
 
         marks = [r for r in caplog.records if getattr(r, "stage_fresh", 0) == 3]
         assert len(marks) == 1, f"one boundary per new sublevel: {[r.getMessage() for r in marks]!r}"
-        assert "Filter local" in marks[0].getMessage(), f"boundary message missing: {marks[0].getMessage()!r}"
-        assert marks[0].stage_prefix == f"Probe i90{HIER}Proc{HIER}Filter local", (
+        assert "NaN out" in marks[0].getMessage(), f"boundary message missing: {marks[0].getMessage()!r}"
+        assert marks[0].stage_prefix == f"Probe i90{HIER}Processing{HIER}NaN out", (
             f"boundary prefix wrong: {marks[0].stage_prefix!r}"
         )
 
@@ -389,7 +407,7 @@ class TestStageContextFilter:
             stage_logger.debug("debug msg")
         # Find record by original message (may have been prefixed)
         record = next(r for r in caplog.records if "debug msg" in r.getMessage())
-        assert getattr(record, "stage_prefix", None) == f"Probe i90{HIER}Coefs", (
+        assert getattr(record, "stage_prefix", None) == f"Probe i90{HIER}Coefficients", (
             f"stage_prefix attribute missing or wrong: {getattr(record, 'stage_prefix', None)!r}"
         )
 
@@ -794,3 +812,77 @@ class TestTickProgressBarCompletion:
             )
         finally:
             pb.set_runtime(old_rt), pb.set_cfg(old_cfg)
+
+
+class TestStageColoredFormatter:
+    """Console formatter: stage starts are green by level; severity wins elsewhere."""
+
+    @staticmethod
+    def _fmt() -> StageColoredFormatter:
+        assert StageColoredFormatter is not None, "colorlog must be installed for this test"
+        return StageColoredFormatter(
+            fmt=(
+                "%(time_color)s%(asctime)s%(reset)s|"
+                "%(stage_color)s%(stage_prefix_display)s%(reset)s%(message_color)s%(stage_body)s"
+            ),
+            log_colors={"DEBUG": "purple", "INFO": "green", "WARNING": "yellow", "ERROR": "red"},
+            stage_colors={1: "green", 2: "light_green", 3: "fg_34"},
+        )
+
+    @staticmethod
+    def _run(level: int, text: str) -> logging.LogRecord:
+        rec = logging.LogRecord("t", level, "p.py", 1, text, (), None, "run")
+        assert StageContextFilter().filter(rec), "filter must accept the record"
+        return rec
+
+    def test_stage_start_green_with_level_time(self):
+        """Stage start (INFO): level-coloured timestamp, green prefix and body."""
+        set_probe("i70", 1, 1, 1, 1)
+        set_stage(1, "load")
+        out = self._fmt().format(self._run(logging.INFO, "[2/2] probe i70"))
+        assert out.startswith("\x1b[32m"), f"stage timestamp must follow log level - {out!r}"
+        assert "\x1b[92m[## Probe i70\u203aLoad] " in out, f"prefix must be stage-green - {out!r}"
+        assert "\x1b[92m[2/2] probe i70" in out, f"stage body must be stage-green - {out!r}"
+
+    def test_probe_stage_start_uses_its_shade(self):
+        """Probe boundary (level 1) uses the level-1 green."""
+        set_probe("i70", 1, 1, 1, 1)
+        out = self._fmt().format(self._run(logging.INFO, "[1/1] probe i70"))
+        assert "\x1b[32m[# Probe i70] " in out, f"probe prefix must be level-1 green - {out!r}"
+
+    def test_sublevel_stage_start_uses_its_shade(self):
+        """Sublevel boundary (level 3) uses its own green shade."""
+        # Build the record directly: set_sublevel() emits its own boundary and
+        # would consume the armed mark before this record is formatted.
+        rec = logging.LogRecord("t", logging.DEBUG, "p.py", 1, "chunk 1/2", (), None, "run")
+        rec.stage_fresh = 3
+        rec.stage_shown = True
+        rec.stage_level = 3
+        rec.stage_prefix_display = "[### Probe i70\u203aLoad\u203aRead] "
+        rec.stage_body = "chunk 1/2"
+        out = self._fmt().format(rec)
+        assert "\x1b[38;5;34m[### Probe i70\u203aLoad\u203aRead] " in out, (
+            f"sublevel prefix must use its green shade - {out!r}"
+        )
+
+    def test_warning_inside_stage_keeps_severity_on_prefix_and_body(self):
+        """WARNING after a stage start: level-coloured time, yellow prefix AND body, no green."""
+        set_probe("i70", 1, 1, 1, 1)
+        set_stage(1, "load")
+        self._run(logging.INFO, "Loading i70")  # consumes the stage boundary mark
+        out = self._fmt().format(self._run(logging.WARNING, "not monotone"))
+        assert out.startswith("\x1b[33m"), f"warning time must follow log level - {out!r}"
+        assert "\x1b[33m[Probe i70\u203aLoad] not monotone" in out, (
+            f"warning prefix+body must be yellow, never green - {out!r}"
+        )
+
+    def test_plain_info_record_keeps_level_colour(self):
+        """No stage context: INFO body stays green, no stage colour."""
+        out = self._fmt().format(self._run(logging.INFO, "ordinary message"))
+        assert "[##" not in out, f"no stage prefix expected - {out!r}"
+        assert "\x1b[32mordinary message" in out, f"plain INFO body must be green - {out!r}"
+
+    def test_plain_debug_record_keeps_its_level_colour(self):
+        """No stage context: DEBUG stays purple (current colour, not the INFO baseline)."""
+        out = self._fmt().format(self._run(logging.DEBUG, "hidden detail"))
+        assert "\x1b[35mhidden detail" in out, f"plain DEBUG body must stay purple - {out!r}"

@@ -1,6 +1,6 @@
 """Tests for _xr/filters.py — centralised load/process filtering and sugar expansion.
 
-Covers: filter_global_minmax (nested dict read), filter_local (nested dict read),
+Covers: filter_drop_rows (nested dict read), filter_nan_out (nested dict read),
 expand_m_shorthand, apply_load_time_ranges, warn_on_holes.
 """
 from __future__ import annotations
@@ -32,62 +32,62 @@ def _ds(n: int = 10, *, start: str = "2024-01-01") -> xr.Dataset:
 
 
 # --------------------------------------------------------------------------- #
-# filter_global_minmax — reads nested cfg['min']/cfg['max'] dicts
+# filter_drop_rows — reads nested cfg['min']/cfg['max'] dicts
 # --------------------------------------------------------------------------- #
 
 class TestFilterGlobalMinMax:
     def test_basic_drop_rows_outside_bounds(self):
-        """filter_global_minmax drops rows where column value exceeds bounds."""
+        """filter_drop_rows drops rows where column value exceeds bounds."""
         ds = _ds(10)
         # All Mx=0.5 → drop rows where Mx > 0.3 should drop all rows
         cfg = {"max": {"Mx": 0.3}}
-        result = filters.filter_global_minmax(ds, cfg)
+        result = filters.filter_drop_rows(ds, cfg)
         assert result.sizes["time"] == 0, (
             f"Expected 0 rows (all Mx=0.5 > max 0.3), got {result.sizes['time']}"
         )
 
     def test_noop_when_empty(self):
-        """filter_global_minmax returns ds unchanged when min/max empty."""
+        """filter_drop_rows returns ds unchanged when min/max empty."""
         ds = _ds(5)
-        result = filters.filter_global_minmax(ds, {"min": {}, "max": {}})
+        result = filters.filter_drop_rows(ds, {"min": {}, "max": {}})
         assert result.sizes["time"] == 5, "No-op should preserve all rows"
 
     def test_none_cfg_returns_unchanged(self):
-        """filter_global_minmax returns ds unchanged when cfg_in is None."""
+        """filter_drop_rows returns ds unchanged when cfg_in is None."""
         ds = _ds(5)
-        result = filters.filter_global_minmax(ds, None)
+        result = filters.filter_drop_rows(ds, None)
         assert result.sizes["time"] == 5
 
 
 # --------------------------------------------------------------------------- #
-# filter_local — reads nested cfg_filter['min']/cfg_filter['max'] dicts
+# filter_nan_out — reads nested cfg_filter['min']/cfg_filter['max'] dicts
 # --------------------------------------------------------------------------- #
 
 class TestFilterLocal:
     def test_nan_out_on_threshold(self):
-        """filter_local NaN-out values exceeding threshold in nested dict."""
+        """filter_nan_out NaN-out values exceeding threshold in nested dict."""
         ds = _ds(10)
         # All Mx=0.5, My=3.0 → NaN-out My where |My| > 2.0
         cfg = {"max": {"My": 2.0}}
-        result = filters.filter_local(ds, cfg)
+        result = filters.filter_nan_out(ds, cfg)
         assert result["My"].isnull().all(), (
             "My=3.0 should be NaN-out (|3.0| > 2.0 threshold)"
         )
         assert not result["Mx"].isnull().any(), "Mx=0.5 should NOT be NaN-out (< 2.0)"
 
     def test_noop_when_empty(self):
-        """filter_local returns ds unchanged when cfg_filter min/max empty."""
+        """filter_nan_out returns ds unchanged when cfg_filter min/max empty."""
         ds = _ds(5)
-        result = filters.filter_local(ds, {"min": {}, "max": {}})
+        result = filters.filter_nan_out(ds, {"min": {}, "max": {}})
         for col in result.data_vars:
             assert not result[col].isnull().any(), f"{col} should have no NaN from no-op"
 
     def test_ignore_absent(self):
-        """filter_local skips keys in ignore_absent when column is missing."""
+        """filter_nan_out skips keys in ignore_absent when column is missing."""
         ds = _ds(5)
         cfg = {"max": {"g_minus_1": 0.5, "h_minus_1": 5.0}}
         # g_minus_1 and h_minus_1 are absent from ds — should be skipped silently
-        result = filters.filter_local(ds, cfg, ignore_absent={"g_minus_1", "h_minus_1"})
+        result = filters.filter_nan_out(ds, cfg, ignore_absent={"g_minus_1", "h_minus_1"})
         for col in result.data_vars:
             assert not result[col].isnull().any(), f"{col} should not be affected by absent keys"
 

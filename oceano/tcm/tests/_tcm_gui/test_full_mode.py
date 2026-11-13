@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from tcm import config_yaml, schema
+from tcm import _constants, config_yaml, schema
 from tcm_gui.cli_cfg import SIMPLE_OUT_DEFAULTS, default_cfg, ensure_full_cfg, full_default_cfg
 from tcm_gui.runtime import Runtime
 from tcm_gui.worker import Worker
@@ -249,6 +249,125 @@ class TestFullTree:
             sheet.sh.set_cell_data(sheet._internal_row(iid), 0, "custom_out", redraw=False)
             patch = sheet.get_edited_full()
             assert patch == {"out": {"text_path": "custom_out"}}, f"unexpected patch: {patch}"
+        finally:
+            sheet.sh.destroy()
+
+
+class TestDefaultOnlyOpenState:
+    """All-default containers contract; overrides expand except at level two."""
+
+    @staticmethod
+    def _iid(sheet, path: str):
+        return next(i for i, m in sheet._meta.items() if m.get("path") == path)
+
+    @pytest.mark.parametrize(
+        ("section", "test_description"),
+        [
+            pytest.param("input", "all-default input root", id="input-default-only"),
+            pytest.param("metadata", "all-default metadata root", id="metadata-default-only"),
+            pytest.param("out", "all-default out section", id="out-default-only"),
+            pytest.param("filter", "all-default filter section", id="filter-default-only"),
+            pytest.param("program", "all-default program section", id="program-default-only"),
+        ],
+    )
+    def test_default_only_sections_start_contracted(self, _session_tk_root, section, test_description):
+        """Defaults-only section roots start contracted — {test_description}."""
+        import tkinter as tk
+
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        root = _session_tk_root
+        try:
+            root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        sheet = _load_full_sheet(root, full_default_cfg())
+        try:
+            iid = self._iid(sheet, section)
+            assert not sheet._is_open(iid), (
+                f"{test_description}: section root must start contracted, open={sheet._is_open(iid)!r}"
+            )
+        finally:
+            sheet.sh.destroy()
+
+    def test_non_default_section_starts_expanded(self, _session_tk_root):
+        """A section with an override starts expanded on first show."""
+        import tkinter as tk
+
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        root = _session_tk_root
+        try:
+            root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        cfg = full_default_cfg()
+        cfg["out"]["text_path"] = "custom_out"
+        sheet = _load_full_sheet(root, cfg)
+        try:
+            iid = self._iid(sheet, "out")
+            assert sheet._is_open(iid), "out section with a non-default value must start expanded"
+        finally:
+            sheet.sh.destroy()
+
+    def test_second_level_contracts_while_deeper_override_stays_expanded(self, _session_tk_root):
+        """A deep override expands its own container but leaves level two contracted."""
+        import tkinter as tk
+
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        root = _session_tk_root
+        try:
+            root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        cfg = full_default_cfg()
+        cfg["input"]["coefs"]["kVabs"][0] = 99.0
+        sheet = _load_full_sheet(root, cfg)
+        try:
+            coefs = self._iid(sheet, "input.coefs")
+            kvabs = next(
+                iid for iid, m in sheet._meta.items() if m.get("type") == "1d" and m.get("key") == "kVabs"
+            )
+            assert not sheet._is_open(coefs), (
+                "second-level coefs must stay contracted even when a deep value is non-default"
+            )
+            assert sheet._is_open(kvabs), (
+                "third-level kVabs must stay expanded so expanding coefs reveals the override"
+            )
+            assert kvabs not in sheet._vis, "contracted coefs must hide its subtree"
+            sheet.sh.item(coefs, open_=True, undo=False)
+            assert kvabs in sheet._vis, "expanding coefs must reveal the already-expanded override"
+        finally:
+            sheet.sh.destroy()
+
+    def test_reload_contracts_default_and_expands_non_default(self, _session_tk_root):
+        """Reload follows the new subtree state: default contracts, override expands."""
+        import tkinter as tk
+
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        root = _session_tk_root
+        try:
+            root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        sheet = _load_full_sheet(root, full_default_cfg())
+        try:
+            out = self._iid(sheet, "out")
+            assert not sheet._is_open(out), "default out section must start contracted"
+
+            cfg = full_default_cfg()
+            cfg["out"]["text_path"] = "custom_out"
+            sheet.load(cfg, full=True, config_root=schema.Config, return_enum=schema.Return)
+            root.update_idletasks()
+            out = self._iid(sheet, "out")
+            assert sheet._is_open(out), "out section must expand after a non-default reload"
+
+            sheet.load(full_default_cfg(), full=True, config_root=schema.Config, return_enum=schema.Return)
+            root.update_idletasks()
+            out = self._iid(sheet, "out")
+            assert not sheet._is_open(out), "out section must contract after returning to defaults"
         finally:
             sheet.sh.destroy()
 
@@ -548,158 +667,117 @@ class TestContainerNotEditable:
             sheet.sh.destroy()
 
 
+@pytest.fixture
+def instant_sheet(_session_tk_root):
+    """Loaded full-mode sheet factory for instant-apply box states."""
+    import tkinter as tk
+
+    if _session_tk_root is None:
+        pytest.skip("Tk not available")
+    try:
+        _session_tk_root.deiconify()
+    except tk.TclError:
+        pytest.skip("Tk not available")
+
+    sheets = []
+
+    def _load(cfg):
+        sheet = _load_full_sheet(_session_tk_root, cfg)
+        sheets.append(sheet)
+        return sheet
+
+    yield _load
+    for sheet in sheets:
+        sheet.sh.destroy()
+
+
 class TestInstantApplyBoxes:
-    def test_boxes_synced_on_defaults(self, _session_tk_root):
-        """Default calib (no triggers) renders boxes, all synced."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
-        sheet = _load_full_sheet(root, full_default_cfg())
-        try:
-            boxes = sheet._apply_boxes
-            assert set(boxes) == {"g0xyz", "coordinates", "azimuth_add"}, f"boxes={sorted(boxes)}"
-            assert boxes["g0xyz"]["pending"] is False, "empty g0xyz must be synced"
-            assert boxes["coordinates"]["pending"] is False, "empty coords must be synced"
-            assert boxes["azimuth_add"]["pending"] is False, "default add must be synced"
-        finally:
-            sheet.sh.destroy()
-
-    def test_boxes_pending_on_trigger_data(self, _session_tk_root):
-        """g0xyz values flip only its own box to pending; others stay synced."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
+    @pytest.mark.parametrize(
+        ("calib", "expected"),
+        [
+            pytest.param(
+                {},
+                {"g0xyz": ("empty", False), "coordinates": ("empty", False), "azimuth_add": ("empty", False)},
+                id="defaults-synced",
+            ),
+            pytest.param(
+                {"g0xyz": [1.0, 2.0, 3.0]},
+                {"g0xyz": ("ready", True), "coordinates": ("empty", False), "azimuth_add": ("empty", False)},
+                id="g0xyz-ready-only",
+            ),
+            pytest.param(
+                {"azimuth_add": 2.5},
+                {"g0xyz": ("empty", False), "coordinates": ("empty", False), "azimuth_add": ("ready", True)},
+                id="add-ready-only",
+            ),
+            pytest.param(
+                {"g0xyz": ["", "", "1"]},
+                {
+                    "g0xyz": ("incomplete", False),
+                    "coordinates": ("empty", False),
+                    "azimuth_add": ("empty", False),
+                },
+                id="g0xyz-incomplete",
+            ),
+            pytest.param(
+                {"coordinates": [54.7, ""]},
+                {
+                    "g0xyz": ("empty", False),
+                    "coordinates": ("incomplete", False),
+                    "azimuth_add": ("empty", False),
+                },
+                id="coordinates-incomplete",
+            ),
+            pytest.param(
+                {"azimuth_add": "abc"},
+                {
+                    "g0xyz": ("empty", False),
+                    "coordinates": ("empty", False),
+                    "azimuth_add": ("incomplete", False),
+                },
+                id="add-incomplete",
+            ),
+        ],
+    )
+    def test_box_state_matrix(self, instant_sheet, calib, expected):
+        """Each trigger owns its box state: empty | ready | incomplete."""
         cfg = full_default_cfg()
-        cfg["input"]["calib"] = {**cfg["input"]["calib"], "g0xyz": [1.0, 2.0, 3.0]}
-        sheet = _load_full_sheet(root, cfg)
-        try:
-            assert sheet._apply_boxes["g0xyz"]["pending"] is True, "g0xyz data must pend"
-            assert sheet._apply_boxes["coordinates"]["pending"] is False, "coords must stay synced"
-            assert sheet._apply_boxes["azimuth_add"]["pending"] is False, "add must stay synced"
-        finally:
-            sheet.sh.destroy()
+        cfg["input"]["calib"] = {**cfg["input"]["calib"], **calib}
+        sheet = instant_sheet(cfg)
+        actual = {kind: (box["state"], box["pending"]) for kind, box in sheet._apply_boxes.items()}
+        assert actual == expected, f"box state mismatch: {actual!r} != {expected!r}"
+        blocking = any(state == "incomplete" for state, _ in expected.values())
+        assert sheet.calib_blocking() is blocking, f"blocking should be {blocking}"
+        for kind, (state, _) in expected.items():
+            if state == "incomplete":
+                iid = sheet._calib_iid(f"input.calib.{kind}")
+                assert sheet._node_has_error(iid) is True, f"{kind} trigger row must flag error"
+                assert sheet._node_has_error(sheet._calib_iid("input.calib")) is True, (
+                    "error must propagate to input.calib"
+                )
 
-    def test_add_box_independent_of_coordinates(self, _session_tk_root):
-        """azimuth_add flips only its own box; coordinates stay synced."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
-        cfg = full_default_cfg()
-        cfg["input"]["calib"] = {**cfg["input"]["calib"], "azimuth_add": 2.5}
-        sheet = _load_full_sheet(root, cfg)
-        try:
-            assert sheet._apply_boxes["azimuth_add"]["pending"] is True, "add data must pend"
-            assert sheet._apply_boxes["coordinates"]["pending"] is False, "coords must stay synced"
-            assert sheet._apply_boxes["g0xyz"]["pending"] is False, "g0xyz must stay synced"
-        finally:
-            sheet.sh.destroy()
-
-    def test_boxes_render_without_calib_key(self, _session_tk_root):
+    def test_boxes_render_without_calib_key(self, instant_sheet):
         """Consumed YAML (no input.calib) still renders triggers + synced boxes."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
         cfg = full_default_cfg()
         cfg["input"].pop("calib", None)
-        sheet = _load_full_sheet(root, cfg)
-        try:
-            assert sheet._calib_iid("input.calib.g0xyz") is not None, "g0xyz row must render"
-            assert set(sheet._apply_boxes) == {"g0xyz", "coordinates", "azimuth_add"}, "boxes must exist"
-        finally:
-            sheet.sh.destroy()
+        sheet = instant_sheet(cfg)
+        assert sheet._calib_iid("input.calib.g0xyz") is not None, "g0xyz row must render"
+        assert set(sheet._apply_boxes) == {"g0xyz", "coordinates", "azimuth_add"}, "boxes must exist"
 
-    def test_each_box_anchors_on_own_row(self, _session_tk_root):
+    def test_each_box_anchors_on_own_row(self, instant_sheet):
         """Every apply box lives on its own trigger row."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
-        sheet = _load_full_sheet(root, full_default_cfg())
-        try:
-            for kind, path in (
-                ("g0xyz", "input.calib.g0xyz"),
-                ("coordinates", "input.calib.coordinates"),
-                ("azimuth_add", "input.calib.azimuth_add"),
-            ):
-                iid = sheet._calib_iid(path)
-                assert iid is not None, f"{path} row must render"
-                assert sheet._apply_boxes[kind]["iid"] == iid, f"{kind} box must anchor on own row"
-        finally:
-            sheet.sh.destroy()
-
-    def test_partial_trigger_stays_disabled(self, _session_tk_root):
-        """Partial g0xyz is incomplete — box disabled, no misleading apply."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
-        cfg = full_default_cfg()
-        cfg["input"]["calib"] = {**cfg["input"]["calib"], "g0xyz": ["", "", "1"]}
-        sheet = _load_full_sheet(root, cfg)
-        try:
-            box = sheet._apply_boxes["g0xyz"]
-            assert box["state"] == "incomplete", f"partial must be incomplete: {box}"
-            assert box["pending"] is False, "partial must not enable"
-            assert sheet.calib_blocking() is True, "partial must block Run"
-            g0 = sheet._calib_iid("input.calib.g0xyz")
-            assert sheet._node_has_error(g0) is True, "trigger row must flag error"
-            assert sheet._node_has_error(sheet._calib_iid("input.calib")) is True, "error propagates up"
-        finally:
-            sheet.sh.destroy()
-
-    def test_clean_triggers_not_blocking(self, _session_tk_root):
-        """Empty or complete triggers never block Run."""
-        import tkinter as tk
-
-        if _session_tk_root is None:
-            pytest.skip("Tk not available")
-        root = _session_tk_root
-        try:
-            root.deiconify()
-        except tk.TclError:
-            pytest.skip("Tk not available")
-        sheet = _load_full_sheet(root, full_default_cfg())
-        try:
-            assert sheet.calib_blocking() is False, "defaults must not block"
-            assert sheet._node_has_error(sheet._calib_iid("input.calib")) is False
-        finally:
-            sheet.sh.destroy()
+        sheet = instant_sheet(full_default_cfg())
+        for kind, path in (
+            ("g0xyz", "input.calib.g0xyz"),
+            ("coordinates", "input.calib.coordinates"),
+            ("azimuth_add", "input.calib.azimuth_add"),
+        ):
+            iid = sheet._calib_iid(path)
+            assert iid is not None, f"{path} row must render"
+            assert sheet._apply_boxes[kind]["iid"] == iid, f"{kind} box must anchor on own row"
 
 
+@pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
 class TestFillGeneratedOutPaths:
     """Page-level fill of missing ``out`` NC paths — resolve-only, no hardcoded paths.
 

@@ -14,7 +14,7 @@ Usage::
 
     p = plan.resolve(cfg)
     p.logical_stages  # ("load", "coefs", "proc", "write")
-    p.proc_subplan  # ("filter_local", "binning_raw", "velocity", "pressure")
+    p.proc_subplan  # ("filter_nan_out", "binning_raw", "velocity", "pressure")
     p.write_subplan  # ("NC", "TSV", "combine")
     p.tick_stages  # ("load", "coefs", "proc", "NC", "NC", ...)
 """
@@ -114,7 +114,7 @@ class OutputPlan:
     def proc_subplan(self) -> tuple[str, ...]:
         """Concrete process sublevels; ``binning_raw`` only when it will run."""
         return (
-            "filter_local",
+            "filter_nan_out",
             *(("binning_raw",) if self.n_raw_bins else ()),
             "velocity",
             "pressure",

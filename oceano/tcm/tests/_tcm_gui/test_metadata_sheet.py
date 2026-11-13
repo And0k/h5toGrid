@@ -922,9 +922,54 @@ def test_write_metadata_dedup_by_values(_session_tk_root, tmp_path):
         sh_b.sh.destroy()
 
 
-def test_append_calculated_fs_idempotent() -> None:
+def test_higher_fs_only_raises() -> None:
+    from tcm_gui.app.pages import higher_fs
+
+    assert higher_fs(5.0, 4.99) == 5.0
+    assert higher_fs(5.0, 5.0) is None
+    assert higher_fs(4.99, 5.0) is None
+    assert higher_fs(5.0, None) == 5.0
+    assert higher_fs(None, 5.0) is None
+
+
+def test_append_calculated_fs_updates_latest_state() -> None:
     from tcm_gui.sheet.metadata_node import append_calculated_fs
 
-    assert append_calculated_fs(None, 5.0) == "calculated fs=5.0"
-    assert append_calculated_fs("note", 5.0) == "note, calculated fs=5.0"
-    assert append_calculated_fs("note, calculated fs=5.0", 5.01) == "note, calculated fs=5.0"
+    assert append_calculated_fs(None, 5.0, 4.99) == "Calculated fs=5.000, processed fs=4.990"
+    assert append_calculated_fs("note", 5.0, 5.0) == "note. Calculated fs=processed fs=5.000"
+    assert (
+        append_calculated_fs("note. Calculated fs=5.000, processed fs=4.990", 5.01, 5.0)
+        == "note. Calculated fs=5.010, processed fs=5.000"
+    )
+
+
+def test_update_input_fs_marks_run_config_dirty(tmp_path) -> None:
+    import tkinter as tk
+
+    from tcm_gui.sheet import ConfigSheet
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        pytest.skip("Tk not available")
+        return
+    try:
+        sh = ConfigSheet(root)
+        sh.sh.pack(fill="both", expand=True)
+        sh.load(
+            {"input": {"path": "D:/x/_raw/dummy.txt", "coefs": {}, "fs": None}},
+            full=False,
+            config_root=Config,
+            return_enum=Return,
+            metadata=[[0, [None] * 11]],
+            metadata_path=str(tmp_path / "info.yaml"),
+        )
+        root.update_idletasks()
+        root.update()
+        assert not sh.is_dirty, "clean load must not be dirty"
+        assert sh.update_input_value("fs", 5.0), "input.fs must be inserted"
+        # Comment rebuild must not erase the config-dirty flag set above.
+        sh.update_fs_comment(5.0, 5.0)
+        assert sh.is_dirty, "input.fs change must survive the metadata comment rebuild"
+    finally:
+        root.destroy()

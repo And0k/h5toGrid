@@ -2,15 +2,18 @@
 System utility functions for working with directories and files including archives in Windows
 """
 
+import io
 import logging
-import zipfile
-from collections import deque
-from io import TextIOWrapper
+import shutil
 import subprocess
 import tempfile
-import shutil
-from typing import Optional, List, Dict, Any, Generator, Tuple
+import zipfile
+from collections import deque
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from io import TextIOWrapper
 from pathlib import Path, PurePosixPath
+from typing import Any, BinaryIO
 
 from . import config
 
@@ -32,6 +35,7 @@ def decode_bytes(data: bytes) -> str:
             continue
     return data.decode("utf-8", errors="ignore")
 
+
 # Try to import libarchive for better archive handling
 try:
     import libarchive as la
@@ -51,10 +55,10 @@ except ImportError:
 def _read_from_libarchive(
     archive_path: Path,
     target: str,
-    n_head: Optional[int] = None,
+    n_head: int | None = None,
     skip_header: int = 0,
     n_tail: int = 10,
-) -> Tuple[List[str], List[str], Optional[str]]:
+) -> tuple[list[str], list[str], str | None]:
     """
     Stream lines of one archive member in a single pass (no extraction).
 
@@ -68,7 +72,7 @@ def _read_from_libarchive(
     Returns:
         Tuple of (head lines, tail lines, last line)
     """
-    head_lines: List[str] = []
+    head_lines: list[str] = []
     tail: deque = deque(maxlen=n_tail)
     last_line = None
     buf = b""
@@ -112,10 +116,10 @@ def _read_from_libarchive(
 
 
 def read_zip_member_head_tail(
-    archive_path: Path, inner_file: str | PurePosixPath, n_head: Optional[int] = None, n_tail: int = 10
-) -> Tuple[List[str], List[str]]:
+    archive_path: Path, inner_file: str | PurePosixPath, n_head: int | None = None, n_tail: int = 10
+) -> tuple[list[str], list[str]]:
     """Stream one ZIP member in a single pass, returning (head lines, tail lines) without extraction."""
-    head: List[str] = []
+    head: list[str] = []
     tail: deque = deque(maxlen=n_tail)
     with zipfile.ZipFile(archive_path) as zf, zf.open(str(inner_file)) as f:
         for i, raw in enumerate(f):
@@ -126,7 +130,7 @@ def read_zip_member_head_tail(
     return head, list(tail)
 
 
-def _list_libarchive_contents(archive_path: Path) -> Generator[Dict[str, Any], None, None]:
+def _list_libarchive_contents(archive_path: Path) -> Generator[dict[str, Any], None, None]:
     """
     List contents of an archive using libarchive.
 
@@ -143,7 +147,7 @@ def _list_libarchive_contents(archive_path: Path) -> Generator[Dict[str, Any], N
 
 def _read_sample_lines_from_file(
     dir_archive: Path, rel_path: PurePosixPath, num_lines: int, skip_header: int = 0
-) -> List[str]:
+) -> list[str]:
     """
     Read a sample of lines from a file (directory or archive).
 
@@ -183,7 +187,7 @@ def _read_sample_lines_from_file(
 
 
 def get_sampling_dt(
-    lines: List[str], parse_datetime_func, is_raw, sample_shift: int, msg_add=""
+    lines: list[str], parse_datetime_func, is_raw, sample_shift: int, msg_add=""
 ) -> float | None:
     """
     Calculate seconds per line
@@ -236,8 +240,8 @@ def calculate_lines_for_burst_time(
     parse_datetime_func,
     skip_header: int = 1,
     is_raw: bool = False,
-    seconds_per_line: Optional[int | float] = None,
-) -> Optional[int]:
+    seconds_per_line: float | None = None,
+) -> int | None:
     """
     Calculate the number of lines needed to read to cover max_burst_time_detection seconds.
 
@@ -334,18 +338,17 @@ def read_first_last_lines(archive_path: Path, inner_file: str | PurePosixPath, s
     # --- ZIP case ---
     if archive_path.suffix.lower() in config.extensions_archive:
         if archive_path.suffix.lower() == ".zip":
-            with zipfile.ZipFile(archive_path) as zf:
-                with zf.open(target) as f:
-                    reader = TextIOWrapper(f, encoding="utf-8-sig", errors="ignore")
-                    first = None
-                    for _ in range(skip_header + 1):
-                        first = reader.readline().rstrip("\n")
-                    f.seek(0, 2)  # конец файла
-                    # читаем последние 10 MB (или меньше)
-                    size = f.tell()
-                    f.seek(max(0, size - chunk_size), 0)
-                    chunk = decode_bytes(f.read())
-                    last = chunk.strip().splitlines()[-1] if chunk else first
+            with zipfile.ZipFile(archive_path) as zf, zf.open(target) as f:
+                reader = TextIOWrapper(f, encoding="utf-8-sig", errors="ignore")
+                first = None
+                for _ in range(skip_header + 1):
+                    first = reader.readline().rstrip("\n")
+                f.seek(0, 2)  # конец файла
+                # читаем последние 10 MB (или меньше)
+                size = f.tell()
+                f.seek(max(0, size - chunk_size), 0)
+                chunk = decode_bytes(f.read())
+                last = chunk.strip().splitlines()[-1] if chunk else first
             return first, last
 
         # --- 7z case ---
@@ -387,7 +390,7 @@ def read_first_last_lines(archive_path: Path, inner_file: str | PurePosixPath, s
         raise ValueError(f"Unsupported archive format, only {config.extensions_archive} supported")
 
 
-def gen_from_archive(archive_path: Path) -> Generator[Dict[str, Any], None, None]:
+def gen_from_archive(archive_path: Path) -> Generator[dict[str, Any], None, None]:
     """
     Recursively lists files/folders in ZIP or 7z archive.
     Returns a flat list of all items in the archive:
@@ -430,7 +433,7 @@ def gen_from_archive(archive_path: Path) -> Generator[Dict[str, Any], None, None
         raise ValueError(f"Unsupported archive format, only {config.extensions_archive} supported")
 
 
-def list_archive_recursive(archive_path: Path) -> List[Dict[str, Any]]:
+def list_archive_recursive(archive_path: Path) -> list[dict[str, Any]]:
     """
     Recursively lists files/folders in ZIP or 7z archive.
     Returns a flat list of all items in the archive:
@@ -542,7 +545,7 @@ def list_archive_recursive(archive_path: Path) -> List[Dict[str, Any]]:
 
 
 def read_archive_file_lines(
-    archive_path: Path, inner_file: str | PurePosixPath, max_lines: Optional[int] = None
+    archive_path: Path, inner_file: str | PurePosixPath, max_lines: int | None = None
 ):
     """
     Reads lines from a file inside a ZIP or 7z archive.
@@ -570,30 +573,29 @@ def read_archive_file_lines(
 
     # --- ZIP case ---
     if archive_path.suffix.lower() == ".zip":
-        with zipfile.ZipFile(archive_path) as zf:
-            with zf.open(str(inner_file)) as f:
-                if max_lines is not None:
-                    # Read first max_lines lines
-                    for i in range(max_lines):
-                        line = f.readline()
-                        if not line:
-                            break
-                        lines.append(decode_bytes(line).rstrip("\n"))
+        with zipfile.ZipFile(archive_path) as zf, zf.open(str(inner_file)) as f:
+            if max_lines is not None:
+                # Read first max_lines lines
+                for i in range(max_lines):
+                    line = f.readline()
+                    if not line:
+                        break
+                    lines.append(decode_bytes(line).rstrip("\n"))
 
-                    # Read the rest to get the last line
-                    remaining_lines = []
-                    for line in f:
-                        remaining_lines.append(decode_bytes(line).rstrip("\n"))
-                    if remaining_lines:
-                        last_line = remaining_lines[-1]
-                    elif lines:
-                        last_line = lines[-1]
-                else:
-                    # Read all lines
-                    for line in f:
-                        lines.append(decode_bytes(line).rstrip("\n"))
-                    if lines:
-                        last_line = lines[-1]
+                # Read the rest to get the last line
+                remaining_lines = []
+                for line in f:
+                    remaining_lines.append(decode_bytes(line).rstrip("\n"))
+                if remaining_lines:
+                    last_line = remaining_lines[-1]
+                elif lines:
+                    last_line = lines[-1]
+            else:
+                # Read all lines
+                for line in f:
+                    lines.append(decode_bytes(line).rstrip("\n"))
+                if lines:
+                    last_line = lines[-1]
 
     # --- 7z case ---
     elif archive_path.suffix.lower() == ".7z":
@@ -718,7 +720,7 @@ def extract_7z_archive(src: Path, dst: Path) -> bool:
     return extract_archive_with_command_line(src, dst, "7z")
 
 
-def create_temp_directory(base_dir: Optional[Path] = None) -> Path:
+def create_temp_directory(base_dir: Path | None = None) -> Path:
     """Create a temporary directory.
 
     Args:
@@ -798,3 +800,99 @@ def extract_archive_entry(archive_path: Path, rel: PurePosixPath) -> Path:
         logger.exception("Failed to extract %s from %s", rel, archive_path)
         raise
     return out_path
+
+
+class _LibarchiveMemberReader(io.RawIOBase):
+    """Non-seekable raw reader over one libarchive entry's blocks."""
+
+    def __init__(self, entry) -> None:
+        self._blocks = iter(entry.get_blocks())
+        self._buf = b""
+        self._eof = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b: bytearray | memoryview | bytes) -> int:
+        mv = memoryview(b)
+        total = 0
+        while total < len(mv) and not self._eof:
+            if not self._buf:
+                try:
+                    self._buf = next(self._blocks)
+                except StopIteration:
+                    self._eof = True
+                    break
+            n = min(len(mv) - total, len(self._buf))
+            mv[total : total + n] = self._buf[:n]
+            self._buf = self._buf[n:]
+            total += n
+        return total
+
+
+@contextmanager
+def open_archive_member(archive_path: Path, inner_file: str | PurePosixPath) -> Iterator[BinaryIO]:
+    """Yield a binary stream for one archive member without unpacking the archive."""
+    archive_path = Path(archive_path)
+    inner = str(inner_file)
+    suffix = archive_path.suffix.lower()
+    if suffix not in config.extensions_archive:
+        raise ValueError(f"Unsupported archive format {suffix!r} for {archive_path}")
+
+    # libarchive first — streams without extraction.  Keep the yield OUTSIDE the
+    # setup try/except: an exception raised by the consumer must not be mistaken
+    # for an archive-open failure and retried through the fallback.
+    if HAS_LIBARCHIVE:
+        entries_cm = None
+        entries = None
+        try:
+            entries_cm = la.file_reader(str(archive_path))
+            entries = entries_cm.__enter__()
+            entry = next((e for e in entries if e.pathname == inner), None)
+        except Exception as exc:
+            if entries is not None:
+                entries_cm.__exit__(type(exc), exc, exc.__traceback__)
+            logger.debug("libarchive open failed for %s: %s — falling back", archive_path, exc)
+        else:
+            if entry is None:
+                entries_cm.__exit__(None, None, None)
+                raise FileNotFoundError(f"{inner} not found in {archive_path}")
+            try:
+                yield io.BufferedReader(_LibarchiveMemberReader(entry))
+            finally:
+                entries_cm.__exit__(None, None, None)
+            return
+
+    # ZIP fallback
+    if suffix == ".zip":
+        with zipfile.ZipFile(archive_path) as zf:
+            try:
+                zf.getinfo(inner)
+            except KeyError as exc:
+                raise FileNotFoundError(f"{inner} not found in {archive_path}") from exc
+            with zf.open(inner) as src:
+                yield src
+        return
+
+    # 7z fallback — extract only the requested member to a temp dir
+    if suffix == ".7z":
+        if py7zr is None:
+            raise ImportError(f"py7zr required to read {archive_path}")
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            with py7zr.SevenZipFile(archive_path, mode="r") as archive:
+                archive.extract(path=td, targets=[inner])
+            extracted = td_path / PurePosixPath(inner)
+            if not extracted.is_file():
+                raise FileNotFoundError(f"{inner} not found in {archive_path}")
+            with extracted.open("rb") as src:
+                yield src
+        return
+
+    raise ValueError(f"Unsupported archive format {suffix!r} for {archive_path}")
+
+
+def read_archive_member_bytes(archive_path: Path, inner_file: str | PurePosixPath) -> bytes:
+    """Read all bytes of one archive member through :func:`open_archive_member`."""
+    with open_archive_member(archive_path, inner_file) as src:
+        return src.read()

@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from inspect import currentframe
 
 # Setup API implementation lives in logging_config; re-exported for legacy call sites
-from .logging_config import init_logging as init_logging
+from .logging_config import init_logging  # noqa: F401
 
 
 @dataclass(repr=False)  # , slots=True
@@ -35,6 +35,41 @@ class Message:
             raise
 
 
+# Logging/adapter/stage-context frames that must never be reported as the
+# call site: the real caller sits below them in the stack.
+_SKIP_FRAME_NAMES = frozenset(
+    {
+        "set_probe",
+        "finish",
+        "done",
+        "set_stage_plan",
+        "stage_plan",
+        "probe_id",
+        "_logical_num",
+        "set_stage",
+        "set_sublevel",
+        "set_work",
+        "advance",
+        "finalize_work",
+        "set_substep",
+        "tick",
+        "reset_progress",
+        "clear",
+        "snapshot",
+        "process",
+        "_log",
+        "log",
+        "filter",
+        "emit",
+        "handle",
+        "format",
+        "makeRecord",
+        "findCaller",
+    }
+)
+_SKIP_FRAME_FILES = ("stage_ctx", "logging", "log_init", "logging_config", "states")
+
+
 class LoggingContextFilter(logging.Filter):
     # https://docs.python.org/3/howto/logging-cookbook.html
 
@@ -42,17 +77,22 @@ class LoggingContextFilter(logging.Filter):
         # First frame is the file in which this class is defined.
         frame = currentframe().f_back
         try:
-            # Walk back through multiple levels of logging.
-            while "logging" in frame.f_code.co_filename or frame.f_code.co_name.startswith(
-                (
-                    "log",
-                    "<module>",
+            # Walk back through logging/adapter/stage-context frames so the
+            # reported funcName/lineno point at the actual call site.
+            while (
+                frame is not None
+                and frame.f_back is not None
+                and (
+                    any(tok in frame.f_code.co_filename for tok in _SKIP_FRAME_FILES)
+                    or frame.f_code.co_name.startswith(("log", "<module>"))
+                    or frame.f_code.co_name in _SKIP_FRAME_NAMES
                 )
             ):
-                # print(frame.f_code.co_filename, frame.f_code.co_name)
                 frame = frame.f_back
-        except Exception:  # any frame-walk failure → keep last valid frame
+        except (AttributeError, ValueError):  # frame-walk failure → keep last valid frame
             pass
+        if frame is None:
+            frame = currentframe().f_back
         # Create the overrides
         # record.filename = full_name
         record.funcName = frame.f_code.co_name
@@ -164,7 +204,12 @@ class LoggingFilter_DuplicatesOption(logging.Filter):
         return not cnt % log_interval
 
 
-def my_logging(name, logger=None):
-    logger = logging.getLogger(name)
-    logger.addFilter(LoggingFilter_DuplicatesOption())
-    return LoggingStyleAdapter(logger)
+def my_logging(name: str, logger: logging.Logger | None = None) -> LoggingStyleAdapter:
+    """Adapter with duplicate suppression — ``lf = my_logging(__name__)``.
+
+    The explicit *logger* wins over *name*, so both module loggers and ad-hoc
+    loggers share one setup call.
+    """
+    lg = logger if logger is not None else logging.getLogger(name)
+    lg.addFilter(LoggingFilter_DuplicatesOption())
+    return LoggingStyleAdapter(lg)

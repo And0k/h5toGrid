@@ -33,9 +33,9 @@ def _auto_use_h5_set():
     token = policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, _constants.H5_AVAILABLE))
     yield
     policy._io.reset(token)
-    import gc
-
-    gc.collect()  # force HDF5 C-object cleanup while handles are still valid
+    # NOTE: gc.collect() intentionally omitted — it dominated runtime (~3x
+    # slower) and full suites stay green; HDF5 handles are released by their
+    # owning context managers/fixture teardown.
 
 
 # --------------------------------------------------------------------------- #

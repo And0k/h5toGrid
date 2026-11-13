@@ -72,7 +72,7 @@ the hint in the GUI status bar; on `<Leave>` it calls
 
 | Site | `on_status` source | `status_hint` / `status_hint_files` |
 |------|-------------------|--------------------------------------|
-| `PathField` (§1 data path) | `App._on_browse_status` | dir: `STR["browse_btn.status"]`, files: `STR["browse_btn.status_files"]` |
+| `PathField` (§1 data path) | `App._on_browse_status` | files (default): `STR["browse_btn.status_files"]`, dir (Shift): `STR["browse_btn.status_dir"]` |
 | `BrowseButtonManager` (in-sheet edit) | `App._on_browse_status` | `STR["browse_btn.status"]` (dir-mode hint) |
 | `ConfigSheet._ensure_hover_field` (hover-edit) | `lambda text: self.on_hover_status(text, True)` | files-only: `STR["browse_btn.status_files"]` |
 

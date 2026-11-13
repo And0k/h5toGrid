@@ -251,6 +251,23 @@ def safe_cfg_dir(path: Path) -> Path:
 
 _result: Any = None  # stores fun(cfg) return — @hydra.main doesn't propagate it
 
+# Non-standard-dir notice: one per directory per process, emitted at the
+# pipeline entry (Scan/Run) where the GUI log is guaranteed to be listening.
+_fallback_notice_dirs: set[Path] = set()
+
+
+def _warn_nonstandard_dir(data_dir: Path) -> None:
+    """Emit the fallback-anchor notice once per non-standard directory."""
+    key = data_dir.expanduser().absolute()
+    if data_dir.name.lower() == _constants.RAW_DIR_NAME.lower() or key in _fallback_notice_dirs:
+        return
+    _fallback_notice_dirs.add(key)
+    lf.warning(
+        "Not standard input path {}: raw data should be in {} subdirectory. Using deepest dir as anchor…",
+        key,
+        _constants.RAW_DIR_NAME,
+    )
+
 
 def hydra_main(
     fun,
@@ -579,7 +596,7 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     path_in = path_in.resolve()
 
     # Reject repo-internal paths BEFORE anchor resolution — otherwise
-    # find_dir_raw_absolute logs a misleading "Not standard input path"
+    # _warn_nonstandard_dir would report a misleading "Not standard input path"
     # warning for what is really a project-tree violation (a pasted repo
     # path, or a relative one while cwd is the repo — dev or distributive).
     # Otherwise cfg_proc/, Hydra outputs and logs would pollute the code
@@ -593,6 +610,9 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
 
     # Resolve the nearest `_raw/` ancestor.
     data_dir = paths.find_dir_raw_absolute(path_in)
+    # One user-facing notice per directory — the resolver itself is called from
+    # many places and must not log (a scan would repeat it per file).
+    _warn_nonstandard_dir(data_dir)
 
     # Verify the anchor directory exists — find_dir_raw may return a `_raw/`
     # path whose name matches but doesn't exist on disk (e.g. from DEFAULT_GLOB
@@ -633,14 +653,13 @@ def process_loading_yaml(
     **Pre-filtering**: before processing, all YAML stems are validated against
     ``input.path`` by comparing canonical identities (see :func:`tcm.format.pcid_key`) —
     permissive across pcid formatting variants and comment separators
-    (``i_p05-маг`` ≡ ``INKL_P05_маг``).  Whitespace anywhere in the YAML stem
-    → the config is ignored (normally excluded upstream in
-    :func:`tcm.config_yaml.get_existed_cfgs` — a lone backup triggers
-    regeneration instead of an empty run).  Full matching contract (what is
-    ignored and why): :doc:`io_formats — Config-file matching
+    (``i_p05-маг`` ≡ ``INKL_P05_маг``).  Non-config names (missing ``@`` /
+    whole-stem parentheses) and explicit-only stems (``-calib`` / ``-backup…`` /
+    ``-original…``) are ignored unless explicitly selected.  Full matching
+    contract (what is ignored and why): :doc:`io_formats — Config-file matching
     </docs/reference/io_formats.md>`.
-    One WARNING summarises all skips; the remaining valid configs drive the
-    ``[idx/n_cfgs]`` numbering and GUI progress totals.
+    Skips are summarised in one message per reason; the remaining valid configs
+    drive the ``[idx/n_cfgs]`` numbering and GUI progress totals.
 
     :param process_fun: Callable(merged config)
     :param base_cfg: Hydra-composed config (from ``@hydra.main``).
@@ -648,7 +667,7 @@ def process_loading_yaml(
     :param cfgs: map of pcid to its config stem from `dir_cfgs` dir
     :param n_cfgs_existed: number of existed configs for logging
     :param explicit_stems: stems explicitly selected by the caller; their
-        stem↔path check is skipped (``-calib`` configs are explicit-only).
+        stem↔path check is skipped and explicit-only configs are allowed.
     :return: processed_pcids, failed_pcids, last_cfg, collected
         where ``collected`` is ``[(stem, yaml_path_str, result), ...]``
     """
@@ -661,20 +680,29 @@ def process_loading_yaml(
         return processed_pcids, failed_pcids, last_cfg, collected
 
     # ── Pre-filter: validate YAML stems against input.path ──────────────
-    # Exclude backup copies and missing files BEFORE the processing loop so
-    # that [idx/n_cfgs] numbering and GUI progress totals are correct.
+    # Exclude non-config / explicit-only copies and missing files BEFORE the
+    # processing loop so that [idx/n_cfgs] numbering and GUI progress totals are correct.
     valid_cfgs: dict[str, list[str]] = {}  # pcid → [valid stems]
     loaded_cfgs: dict[str, DictConfig] = {}  # stem → merged DictConfig (cached)
     skipped_cfgs: list[tuple[str, str, str]] = []  # (stem, yaml_core, input_core)
-    copied_cfgs: list[str] = []  # whitespace in stem → ignored
+    ignored_cfgs: list[str] = []  # non-config / trigger stem → ignored
+    explicit_cfgs: list[str] = []  # explicit-only stem not selected by the caller
     missing_cfgs: list[tuple[str, str]] = []  # (stem, pcid)
 
     for pcid, stems in cfgs.items():
         valid_stems: list[str] = []
         for stem in stems:
-            # Whitespace in the name → ignored (io_formats.md#config-file-matching)
-            if any(ch.isspace() for ch in stem):
-                copied_cfgs.append(stem)
+            # Ignored stem (missing @ / whole-stem parentheses) → skipped
+            # (io_formats.md#config-file-matching)
+            if config_yaml.is_ignored_config_stem(stem):
+                ignored_cfgs.append(stem)
+                continue
+            # Explicit-only stem (-calib / -backup… / -original…): skipped unless
+            # the caller selected it explicitly.
+            if config_yaml.is_explicit_only_stem(stem) and (
+                explicit_stems is None or stem not in explicit_stems
+            ):
+                explicit_cfgs.append(stem)
                 continue
             yaml_path = dir_cfgs / f"{stem}.yaml"
             if not yaml_path.is_file():
@@ -729,12 +757,19 @@ def process_loading_yaml(
             "" if len(skipped_cfgs) == 1 else "s",
             details,
         )
-    if copied_cfgs:
+    if ignored_cfgs:
         lf.warning(
-            "Ignoring {} config{} (whitespace in name): {}",
-            len(copied_cfgs),
-            "" if len(copied_cfgs) == 1 else "s",
-            "; ".join(f'"{s}.yaml"' for s in copied_cfgs),
+            "Ignoring {} config{} (ignored stem: missing @ or whole-stem parentheses): {}",
+            len(ignored_cfgs),
+            "" if len(ignored_cfgs) == 1 else "s",
+            ", ".join(ignored_cfgs),
+        )
+    if explicit_cfgs:
+        lf.info(
+            "Skipping {} explicit-only config{} (-calib / -backup / -original) not selected: {}",
+            len(explicit_cfgs),
+            "" if len(explicit_cfgs) == 1 else "s",
+            ", ".join(explicit_cfgs),
         )
     for stem, pcid in missing_cfgs:
         lf.warning("Config missing for {}: {}", pcid, dir_cfgs / f"{stem}.yaml")
@@ -802,16 +837,9 @@ def process_loading_yaml(
                 if result is not None:
                     # CFG_FROM_ARGS (scan): result=DictConfig — no data processed
                     collected.append((stem, str(yaml_path), result))
-            except FileNotFoundError as e:
-                lf.warning(
-                    "[{}/{}] {}: source file missing ({}). Delete stale YAML",
-                    stem_idx,
-                    n_cfgs,
-                    pcid,
-                    e.filename or e,
-                )
-                failed_pcids.append(pcid)
             except Exception:
+                # Every stopping error is logged with its full traceback; no
+                # exception type gets a quieter, more specific message.
                 lf.exception("[{}/{}] Processing failed for {}", stem_idx, n_cfgs, pcid)
                 failed_pcids.append(pcid)
             finally:

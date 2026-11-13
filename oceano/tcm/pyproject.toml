@@ -47,6 +47,11 @@ markers = [
     "gui: tests for tcm_gui (tests/_tcm_gui/)",
     "calibration: tests for calibration math (tests/_calibration/)",
     "core: tests for tcm top-level modules (tests/ root)",
+    "gui_workflow: GUI scan/run/reload/stage/log workflow tests",
+    "gui_sheet: GUI sheet/metadata/path editing tests",
+    "gui_docs: GUI help/markdown/status/docs tests",
+    "gui_window: GUI window/close/full-mode tests",
+    "gui_other: GUI tests not yet assigned to a subgroup",
     "comparison: cross-pipeline validation",
     "clipboard: writes the REAL OS clipboard (pollutes clipboard-manager history); deselected by default, run explicitly with -m clipboard",
 ]

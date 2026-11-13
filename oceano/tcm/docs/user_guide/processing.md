@@ -49,7 +49,7 @@ for field definitions, [CLI Internals](../project_developer_guide/CLI.md) for im
 
 Inside `physical.process()`:
 
-1. **Filter local** — NaN-out above `filter.min`/`max` (rows kept), unlike
+1. **NaN out** — NaN-out above `filter.min`/`max` (rows kept), unlike
    `input.min`/`max` which DROP rows at load.
 2. **Velocity** — apply `Ag`/`Cg`/`Ah`/`Ch`; velocity from inclination (`kVabs`);
    polar → Cartesian. Order: `Rz` → `fG(Ag,Cg)` → `fInclination` →
@@ -166,6 +166,8 @@ outside, no reprocess), `"export"` (TSV only). Decision matrix:
   logged: `Combine disabled — …`. A merely absent path is not a disable: full
   mode pre-fills it with the generated default (`*.proc.nc` / `*.proc_Avg.nc`)
   whenever the run can need the file (positive `dt_bins`, binary output on).
+  In noh5 builds binary output is off, so empty `db_path`/`avg_db_path` rows are
+  expected and carry no warning; a filled (leftover) hdf5 path warns as unused.
   `dt_bins=[0]` needs no combined/avg file, so those rows stay empty by design
   and only the bins row warns; an explicit `null` with needed files keeps the
   warning. Clearing an `out.*_path` cell writes that `null` (disable), while a

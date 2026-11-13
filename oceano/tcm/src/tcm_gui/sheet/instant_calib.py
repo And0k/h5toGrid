@@ -16,12 +16,12 @@ they need ``ds_raw`` windows and stay Run-time only.
 Pending semantics mirror the sheet. Three states per trigger:
 
 * ``empty`` — no data (box disabled ☑, synced);
-* ``ready`` — complete + numeric (box enabled ☐, click applies);
-* ``incomplete`` — partial or non-numeric (box disabled ☐, no misleading
-  error — fill or clear to proceed).
+* ``ready`` — complete + finite numeric (box enabled ☐, click applies);
+* ``incomplete`` — partial, non-numeric or non-finite (box disabled ☐, no
+  misleading error — fill or clear to proceed).
 
-``g0xyz`` is ready with 3 numerics, ``coordinates`` with 2 numerics,
-``azimuth_add`` with a numeric non-zero value (schema default 0 counts as
+``g0xyz`` is ready with 3 finite values, ``coordinates`` with 2,
+``azimuth_add`` with a finite non-zero value (schema default 0 counts as
 empty). Each trigger applies and clears fully on its own: the pipeline
 layering is additive, so split application commutes with the combined one.
 """
@@ -44,12 +44,18 @@ G0XYZ_N: Final = 3
 COORDS_N: Final = 2
 
 
+def _finite(s: str) -> float | None:
+    """Parse a finite float; blank, text, NaN and infinity read as invalid."""
+    value = parse_float(s)
+    return value if value is not None and np.isfinite(value) else None
+
+
 def g0xyz_state(cells: Sequence[str]) -> State:
     """Completeness of the g0xyz cells."""
     strs = [(c or "").strip() for c in list(cells)[:G0XYZ_N]]
     if not any(strs):
         return "empty"
-    vals = [parse_float(c) for c in strs]
+    vals = [_finite(c) for c in strs]
     if len(vals) < G0XYZ_N or any(v is None for v in vals):
         return "incomplete"
     return "ready"
@@ -60,7 +66,7 @@ def coords_state(cells: Sequence[str]) -> State:
     strs = [(c or "").strip() for c in list(cells)[:COORDS_N]]
     if not any(strs):
         return "empty"
-    vals = [parse_float(c) for c in strs]
+    vals = [_finite(c) for c in strs]
     if len(vals) < COORDS_N or any(v is None for v in vals):
         return "incomplete"  # partial/non-numeric pair never applies
     return "ready"
@@ -71,7 +77,7 @@ def add_state(s: str | None) -> State:
     t = (s or "").strip()
     if not t:
         return "empty"
-    v = parse_float(t)
+    v = _finite(t)
     if v is None:
         return "incomplete"  # non-numeric add never applies
     return "empty" if v == 0 else "ready"
@@ -93,8 +99,8 @@ def is_add_pending(s: str | None) -> bool:
 
 
 def parse_g0xyz(cells: Sequence[str]) -> list[float]:
-    """Strict g0xyz parse of ``G0XYZ_N`` floats; raises :exc:`ValueError`."""
-    vals = [parse_float(c) for c in list(cells)[:G0XYZ_N]]
+    """Strict g0xyz parse of ``G0XYZ_N`` finite floats; raises :exc:`ValueError`."""
+    vals = [_finite(c) for c in list(cells)[:G0XYZ_N]]
     if len(vals) < G0XYZ_N or any(v is None for v in vals):
         raise ValueError(
             f"input.calib.g0xyz needs [Ax, Ay, Az] floats (e.g. [100.5, 50.2, 980.1]); got {list(cells)!r}"
@@ -107,7 +113,7 @@ def parse_coords(cells: Sequence[str]) -> list[float] | None:
     strs = [(c or "").strip() for c in list(cells)[:COORDS_N]]
     if not any(strs):
         return None
-    vals = [parse_float(c) for c in strs]
+    vals = [_finite(c) for c in strs]
     if len(vals) < COORDS_N or any(v is None for v in vals):
         lat, lon = (strs + ["", ""])[:COORDS_N]
         raise ValueError(
@@ -122,7 +128,7 @@ def parse_add(s: str | None) -> float | None:
     t = (s or "").strip()
     if not t:
         return None
-    v = parse_float(t)
+    v = _finite(t)
     if v is None:
         raise ValueError(f"input.calib.azimuth_add must be numeric degrees; got {s!r}")
     return None if v == 0 else float(v)

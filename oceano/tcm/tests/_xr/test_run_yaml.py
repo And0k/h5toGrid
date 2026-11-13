@@ -9,7 +9,14 @@ import pytest
 import yaml
 
 from tcm._constants import RAW_DIR_NAME
-from tcm.config_yaml import _ry, find_stale_cfgs, gen_metadata, get_existed_cfgs, save_config_to_yaml
+from tcm.config_yaml import (
+    _ry,
+    find_stale_cfgs,
+    gen_metadata,
+    get_existed_cfgs,
+    is_ignored_config_stem,
+    save_config_to_yaml,
+)
 
 
 class TestSaveRunYaml:
@@ -584,18 +591,18 @@ class TestSaveRunYaml:
         assert "@i_p05-маг" in stems, f"{stems=!r}"  # correctly-named config generated
         assert "260624_1255@i_p05" in stems, f"{stems=!r}"  # old mismatched kept (never deleted)
 
-    def test_whitespace_name_ignored_everywhere(self, tmp_path, mocker):
-        """Whitespace in a YAML stem → ignored: it neither suppresses
-        regeneration nor counts as a valid config."""
+    def test_space_named_copies_do_not_suppress_generation(self, tmp_path, mocker):
+        """A space-named copy neither suppresses regeneration nor gets deleted;
+        it is skipped at use time because its comment differs."""
         raw_dir = tmp_path / RAW_DIR_NAME
         raw_dir.mkdir()
         src_file = raw_dir / "INKL_P05_маг.TXT"
         src_file.write_text("dummy\n")
         run_dir = raw_dir / "cfg_proc" / "run"
         run_dir.mkdir(parents=True)
-        # whitespace-named with a VALID path — must still be ignored for dedup
+        # Space-named copy with a VALID path: its comment differs, so it must not suppress generation.
         (run_dir / "@i_p05-маг - Copy.yaml").write_text(f"input:\n  path: {src_file.as_posix()}\n")
-        # whitespace-named with a MISSING path — ignored, not tracked as stale either
+        # Space-named copy with a MISSING path: skipped at use, not tracked as stale either.
         (run_dir / "@i_p05-маг — копия.yaml").write_text("input:\n  path: D:/nonexistent/x.TXT\n")
 
         cfg = {
@@ -693,9 +700,9 @@ class TestGetExistedCfgs:
         cfgs = get_existed_cfgs(run_dir)
         assert len(cfgs) >= expected_count
 
-    def test_whitespace_stems_excluded(self, tmp_path):
-        """Whitespace-named stems (GUI backups) are invisible to discovery —
-        a lone backup does not count as an existing config."""
+    def test_explicit_only_backup_excluded(self, tmp_path):
+        """Explicit-only backups are invisible to discovery — a lone backup
+        does not count as an existing config."""
         run_dir = tmp_path / "cfg_proc" / "run"
         run_dir.mkdir(parents=True)
         (run_dir / "@i_01.yaml").write_text("input:\n  path: test.txt\n")
@@ -703,7 +710,36 @@ class TestGetExistedCfgs:
 
         cfgs = get_existed_cfgs(run_dir)
         stems = [s for ss in cfgs.values() for s in ss]
-        assert "@i_01" in stems and not any(" " in s for s in stems), f"{cfgs=!r}"
+        assert stems == ["@i_01"], f"explicit-only backup leaked into discovery: {cfgs!r}"
+
+    def test_trigger_stems_excluded(self, tmp_path):
+        """GUI Run-trigger artifacts like ``(000101_0000-i_p01).yaml`` are not configs."""
+        run_dir = tmp_path / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "@i_p01.yaml").write_text("input:\n  path: test.txt\n", encoding="utf-8")
+        (run_dir / "(000101_0000-i_p01).yaml").write_text("input:\n  path: test.txt\n", encoding="utf-8")
+        # Missing the documented ``@`` delimiter → not a generated run config.
+        (run_dir / "000101_0000-i_p01.yaml").write_text("input:\n  path: test.txt\n", encoding="utf-8")
+
+        cfgs = get_existed_cfgs(run_dir)
+        stems = [s for ss in cfgs.values() for s in ss]
+        assert stems == ["@i_p01"], f"ignored stems leaked into discovery: {cfgs!r}"
+
+    @pytest.mark.parametrize(
+        ("stem", "expected"),
+        [
+            pytest.param("@i_p01", False, id="plain"),
+            pytest.param("i_p01", True, id="missing-at"),
+            pytest.param("000101_0000-i_p01", True, id="missing-at-dated"),
+            pytest.param("@i_p01 - Copy", False, id="whitespace-not-ignored"),
+            pytest.param("(000101_0000-i_p01)", True, id="trigger-parentheses"),
+            pytest.param("(a|b)", True, id="trigger-pipe"),
+            pytest.param("260625_1708@i_p05-zeroing(tube)", False, id="comment-parentheses"),
+            pytest.param("@i_p05-(tube)", False, id="trailing-comment-parentheses"),
+        ],
+    )
+    def test_is_ignored_config_stem(self, stem, expected):
+        assert is_ignored_config_stem(stem) is expected
 
     def test_calib_stems_explicit_only(self, tmp_path):
         """Retired ``-calib`` configs are invisible unless explicitly requested."""
@@ -756,23 +792,3 @@ class TestGetExistedCfgs:
 
         cfgs = get_existed_cfgs(run_dir)
         assert expected_pcid in cfgs, f"Expected pcid {expected_pcid} from {fname}, got {list(cfgs)}"
-
-
-def test_persist_fs_only_when_unset(tmp_path) -> None:
-    """Determined fs is written once; an existing input.fs is never overwritten."""
-    from tcm.processing import _persist_fs_to_yaml
-
-    yaml_path = tmp_path / "run.yaml"
-    yaml_path.write_text("input:\n  path: probe.txt\n", encoding="utf-8")
-
-    assert _persist_fs_to_yaml({"_yaml_path": str(yaml_path), "input": {}}, 5.0)
-    assert yaml.safe_load(yaml_path.read_text(encoding="utf-8"))["input"]["fs"] == 5.0
-
-    assert not _persist_fs_to_yaml({"_yaml_path": str(yaml_path), "input": {"fs": 5.0}}, 5.01)
-    assert yaml.safe_load(yaml_path.read_text(encoding="utf-8"))["input"]["fs"] == 5.0
-
-
-def test_persist_fs_no_yaml_target() -> None:
-    from tcm.processing import _persist_fs_to_yaml
-
-    assert not _persist_fs_to_yaml({"input": {}}, 5.0)

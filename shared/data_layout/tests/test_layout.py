@@ -1,6 +1,5 @@
 """Smoke tests for shared/data_layout primitives."""
 
-
 import pytest
 
 from data_layout import constants as dlc
@@ -57,11 +56,37 @@ def test_resolve_cruise_dir_container(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("device_id", "group", "expected"),
+    [
+        pytest.param("i_b27", "model", "b", id="incl-model"),
+        pytest.param("i_b27", "number", "27", id="incl-number"),
+        pytest.param("i_03", "zeros", "0", id="leading-zero"),
+        pytest.param("i_03", "number", "3", id="number-after-zeros"),
+        pytest.param("w01", "type", "w", id="wave-gauge"),
+    ],
+)
+def test_parse_device_id(device_id, group, expected):
+    parts = dli.parse_device_id(device_id, fullmatch=True)
+    assert parts is not None, f"{device_id=!r}: fullmatch must parse"
+    assert parts[group] == expected, (
+        f"{device_id=!r}: group {group!r} mismatch - {expected=!r}, {parts[group]!r}"
+    )
+
+
+def test_parse_device_id_prefix_vs_fullmatch():
+    """Default ``re.match`` accepts a valid prefix; ``fullmatch`` rejects trailing junk."""
+    assert dli.parse_device_id("i_01junk") is not None, "prefix match must succeed"
+    assert dli.parse_device_id("i_01junk", fullmatch=True) is None, "fullmatch must reject trailing junk"
+
+
+@pytest.mark.parametrize(
     ("device_id", "expected"),
     [("i_03", "i3"), ("i_b27", "ib27"), ("w01", "w1")],
 )
 def test_normalize_device_id(device_id, expected):
-    assert dli.normalize_device_id(device_id) == expected
+    assert dli.normalize_device_id(device_id) == expected, (
+        f"{device_id=!r}: normalized id mismatch - expected {expected!r}"
+    )
 
 
 def test_constants_roles():

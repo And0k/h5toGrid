@@ -117,6 +117,7 @@ class PathField(ttk.Frame):
         on_browse_end: Callable[[], None] | None = None,
         on_browse_pick: Callable[[bool], None] | None = None,
         on_ctrl: Callable[[bool], None] | None = None,
+        shift_selects_dir: bool = False,
         placeholder: str = _S.get("path_field.placeholder", ""),
         placeholder_shift: str = _S.get("path_field.placeholder_files", ""),
         shift_swap: bool = True,  # False for floated fields in ConfigSheet
@@ -134,12 +135,22 @@ class PathField(ttk.Frame):
         self._expand_once = False  # label/Up-Down expand bypasses the pointer-band check once
         self._hovering = False
         self._btn_w: int | None = None
+        # One-shot startup browse button show: after loading protect
+        # from hides until the user first hovers the field.
+        self._browse_initial = False
+        self._initial_browse_pending = True
         # Hover status: doc-driven from the config_reference ``path_field``
         # section — ``dir`` mode short body (changes to ``files`` on Shift-held).
-        self._path_status = _status_body("dirs")
-        self._shift_status = _status_body("files")
+        if shift_selects_dir:
+            # Default (no Shift) = files; Shift = directory.
+            self._path_status = _status_body("files")
+            self._shift_status = _status_body("dirs")
+        else:
+            self._path_status = _status_body("dirs")
+            self._shift_status = _status_body("files")
         self._browse_hint = status_hint
         self._browse_hint_files = status_hint_files
+        self._shift_selects_dir = shift_selects_dir
 
         self._mouse_in = False  # True when pointer is inside PathField frame
         self._shift_swap = shift_swap
@@ -248,6 +259,7 @@ class PathField(ttk.Frame):
             filetypes=filetypes,
             dir_title=dir_title,
             files_title=files_title,
+            shift_selects_dir=shift_selects_dir,
             leave_hides=True,
             on_status=on_status,
             status_hint=status_hint,
@@ -363,9 +375,48 @@ class PathField(ttk.Frame):
         if locked:
             # An open Entry must not commit into the phase that just started.
             self.cancel_edit()
+            # Locking hides the button but keeps the one-shot pending state:
+            # a scan that ends before the first hover must show it again.
+            self._clear_initial_browse()
             self._ov.hide()
 
+    def _dropdown_open(self) -> bool:
+        """True while the anchor list owns the cell (no browse layout changes)."""
+        try:
+            return bool(self.sh.MT.dropdown.open)
+        except Exception:
+            return False
+
+    def _clear_initial_browse(self) -> None:
+        """Drop active initial-show protection without consuming the one-shot state."""
+        self._browse_initial = False
+
+    def _consume_initial_browse(self) -> None:
+        """First field hover/edit permanently consumes the startup browse affordance."""
+        self._initial_browse_pending = False
+        self._clear_initial_browse()
+
+    def show_browse_initially(self) -> None:
+        """Show the one-shot startup button and protect it until the first hover.
+
+        The initial show bridges slow startup, where the hover-intent path may
+        not fire yet.  Hides are ignored until the pointer first enters the
+        field; that hover consumes the affordance permanently, so a later scan
+        cannot re-arm it.
+        """
+        if not self._initial_browse_pending:
+            return
+        if self._locked or self._editing or self._dropdown_open():
+            return
+        self._clear_initial_browse()
+        # Make room for the button (same shrink as a hover show).
+        self._switch_to_hover_shrink()
+        self._ov.show(**self._place_kw())
+        self._browse_initial = True
+
     def _patched_schedule_show(self, *a: Any, **kw: Any) -> None:
+        self._switch_to_hover_shrink()
+        self._orig_ss(*a, **kw)
         self._switch_to_hover_shrink()
         self._orig_ss(*a, **kw)
 
@@ -373,14 +424,14 @@ class PathField(ttk.Frame):
         self._orig_do_show()
 
     def _patched_hide(self) -> None:
+        # The one-shot startup button ignores hides until the first hover.
+        # Forced teardowns clear the flag first, so they hide immediately.
+        if self._browse_initial:
+            return
         # Frozen while the dropdown list is open — restoring would scroll
         # the canvas under it (the overflow list is positioned once, at open).
         # Edit-start always lands here list-closed.
-        try:
-            dd_open = bool(self.sh.MT.dropdown.open)
-        except Exception:
-            dd_open = False
-        if not dd_open:
+        if not self._dropdown_open():
             self._restore_default_layout()
         self._orig_hide()
 
@@ -645,6 +696,7 @@ class PathField(ttk.Frame):
             # left edge — re-scroll once it is open so the right-aligned tail
             # stays visible (same post-open step as ``expand_dropdown``).
             self.after_idle(self._scroll_to_right)
+            self._consume_initial_browse()  # editing owns the layout now
             self._orig_hide()  # button off, layout frozen full-width
             self._pre_edit = self.get()  # baseline for the end-edit commit check
             with suppress(Exception):
@@ -681,6 +733,7 @@ class PathField(ttk.Frame):
             self._pre_edit = ""
         else:
             self._pre_edit = self.get()
+        self._consume_initial_browse()  # editing owns the layout now
         self._ov.hide()
         if self._on_begin_edit_cb is not None:
             self._on_begin_edit_cb()
@@ -893,13 +946,13 @@ class PathField(ttk.Frame):
         commit/cancel/close; the next motion re-shows.
         `SheetHoverBinder` hides on None.
         """
+        # Any pointer motion over the field consumes the one-shot startup
+        # affordance, even while locked, so a later scan cannot re-arm it.
+        self._consume_initial_browse()
         if self._editing or self._locked:
             return None
-        try:
-            if self.sh.MT.dropdown.open:
-                return None
-        except Exception:
-            pass
+        if self._dropdown_open():
+            return None
         return self._place_kw()
 
     def _place_kw(self) -> dict[str, Any]:

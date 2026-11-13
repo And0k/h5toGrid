@@ -1,15 +1,17 @@
-"""YAML config management for probe-specific processing parameters.
-
+"""
+YAML config management for probe-specific processing parameters.
 Saves, loads, and validates per-file YAML configs in ``cfg_proc/run/``.
 """
 
+import contextlib
 import copy
 import dataclasses
+import functools
 import io
 import os
 import tempfile
 import time
-from collections.abc import Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime
 from pathlib import Path, PurePath, PurePosixPath
 from typing import Any
@@ -22,6 +24,28 @@ from tcm.incl_calc.coefs import get_coefs_from_cfg
 from tcm.utils_time_corr import drop_inverted_pairs
 
 lf = log_init.LoggingStyleAdapter(__name__)
+
+_RETRY_DELAY_S = 0.1
+
+
+def _retry_permission(action: Callable[[], None], *, attempts: int = 3) -> bool:
+    """Run *action*, retrying brief Windows sharing violations.
+
+    Rename/replace operations can transiently fail with ``PermissionError``
+    while antivirus or a lingering reader holds the target.  A short bounded
+    retry keeps normal writes robust without hiding a permanent lock.
+
+    :returns: True when *action* completed, False after the final attempt.
+    """
+    for attempt in range(attempts):
+        try:
+            action()
+            return True
+        except PermissionError:
+            if attempt == attempts - 1:
+                return False
+            time.sleep(_RETRY_DELAY_S)
+    return False
 
 
 def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: str) -> list[str] | None:
@@ -46,6 +70,28 @@ def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: st
             src,
         )
     return norm
+
+
+def date_prefix(edges: Sequence[Any]) -> str:
+    """``yymmdd_hhmm`` prefix from the first edge of a time window ("" if absent)."""
+    if isinstance(edges, str):
+        edges = [edges]
+    if not edges or not (edge := edges[0]):
+        return ""
+    dt = edge if isinstance(edge, datetime) else datetime.fromisoformat(str(edge).replace(" ", "T"))
+    return dt.strftime("%y%m%d_%H%M")
+
+
+def dated_run_yaml_stem(stem: str, time_ranges: Sequence[Any]) -> str:
+    """Return *stem* (suffix excluded) with its ``date@`` prefix replaced.
+
+    The prefix comes from ``time_ranges[0]``; an empty window drops the date but
+    keeps the ``@`` delimiter (``@pcid``).  The pcid/comment text after ``@`` is
+    preserved, so a renamed config keeps its identity.
+    """
+    rest = stem.split("@", 1)[-1]
+    prefix = date_prefix(time_ranges)
+    return f"{prefix}@{rest}" if prefix else f"@{rest}"
 
 
 def has_run_yamls(dir_run: Path) -> bool:
@@ -172,37 +218,36 @@ def _write_run_yaml(
     if current == text:
         lf.debug("No change in {} — write skipped", path.name)
         return False
-    if backup and current is not None:
-        _backup_before_write(
-            path,
-            current,
-            newly_generated=newly_generated,
-            backup_name=backup if isinstance(backup, str) else None,
-        )
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.stem}.", suffix=".tmp")
+    backup_path: Path | None = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as fp:
             fp.write(text)
             fp.flush()
             os.fsync(fp.fileno())
+        # Back up the pre-write file only after the replacement text is safely
+        # on disk: the backup is created by renaming the original file, so its
+        # modification/creation dates survive (a write_text copy would reset them).
+        if backup and current is not None:
+            backup_path = _backup_before_write(
+                path,
+                current,
+                newly_generated=newly_generated,
+                backup_name=backup if isinstance(backup, str) else None,
+            )
         # Windows: os.replace can fail with PermissionError when the target
         # is briefly locked (antivirus, lingering handle). Retry, then fall
         # back to a direct in-place overwrite.
-        replaced = False
-        for _attempt in range(3):
-            try:
-                os.replace(tmp_name, path)
-                replaced = True
-                break
-            except PermissionError:
-                if _attempt == 2:
-                    break
-                time.sleep(0.1)
-        if not replaced:
+        if not _retry_permission(functools.partial(os.replace, tmp_name, path)):
             path.write_text(text, encoding="utf-8", newline="")
             Path(tmp_name).unlink(missing_ok=True)
     except Exception:
+        # Restore the original file when the backup step renamed it away and
+        # the write did not complete.
+        if backup_path is not None and backup_path.exists() and not path.exists():
+            if not _retry_permission(functools.partial(backup_path.rename, path)):
+                lf.warning("Could not restore {} from backup {}", path.name, backup_path.name)
         Path(tmp_name).unlink(missing_ok=True)
         raise
     lf.debug("Wrote {}", path.name)
@@ -219,7 +264,9 @@ def _backup_before_write(
     newly generated ones.  Backup names keep the load-bearing whitespace so
     discovery ignores them.  The timestamp is minute-precision
     (``yymmdd_HHMM``); the latest existing backup is reused when it equals
-    the pre-write text.
+    the pre-write text.  A new backup is made by renaming *path* so the
+    original timestamps survive; a locked file falls back to a content copy
+    with its modification time restored.
     """
     label = backup_name or ("original" if newly_generated else "backup")
     backups = sorted(path.parent.glob(f"{path.stem} - {label}*.yaml"))
@@ -237,7 +284,16 @@ def _backup_before_write(
         if not backup.exists():
             break
         backup = path.with_stem(f"{path.stem} - {label}{ts}_{_n}")
-    backup.write_text(current_text, encoding="utf-8", newline="")
+    # Prefer a pure rename so the backup keeps the original file's
+    # modification/creation timestamps.  Windows may briefly lock the file
+    # (antivirus, lingering handle); retry, then fall back to a content copy
+    # with restored mtime so backup creation never fails.
+    original_stat = path.stat()
+    if not _retry_permission(functools.partial(path.rename, backup), attempts=5):
+        lf.debug("Backup rename failed for {} — copying content instead", path.name)
+        backup.write_text(current_text, encoding="utf-8", newline="")
+        with contextlib.suppress(OSError):
+            os.utime(backup, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
     lf.info("Backup created: {}", backup.name)
     return backup
 
@@ -387,7 +443,7 @@ def find_normal_cfgs(
     for yaml_file in dir_cfgs.glob("*.yaml"):
         if exclude is not None and yaml_file == exclude:
             continue
-        if any(ch.isspace() for ch in yaml_file.stem) or format.is_calibration_stem(yaml_file.stem):
+        if is_ignored_config_stem(yaml_file.stem) or format.is_explicit_only_stem(yaml_file.stem):
             continue
         if format.pcid_key(yaml_file.stem) != identity:
             continue
@@ -431,6 +487,29 @@ def retire_calib_file(calib_path: Path) -> Path:
     return target
 
 
+def is_explicit_only_stem(stem: str) -> bool:
+    """Whether *stem* is an explicit-only config (``-calib`` / ``-backup…`` / ``-original…``).
+
+    Thin wrapper over :func:`tcm.format.is_explicit_only_stem`; lives here so
+    callers can use a single ``config_yaml`` predicate alongside
+    :func:`is_ignored_config_stem`.
+    """
+    return format.is_explicit_only_stem(stem)
+
+
+def is_ignored_config_stem(stem: str) -> bool:
+    """True for non-config names / trigger artifacts that must never be run configs.
+
+    Discovery-level ignore (see ``io_formats.md#config-file-matching``).  Valid
+    generated configs always use ``{yymmdd_hhmm}@{probe}[-{comment}]``; therefore a
+    stem is ignored when it lacks ``@`` or is fully wrapped in parentheses — the
+    shape of a GUI Run trigger ``(stem1|stem2)``.  Whitespace is **not** a
+    criterion: accidental spaces do not hide a file.  Parentheses *inside* a
+    probe comment (``i_p05-zeroing(tube)``) stay legitimate.
+    """
+    return "@" not in stem or (stem.startswith("(") and stem.endswith(")"))
+
+
 def get_existed_cfgs(
     dir_cfgs: Path,
     glob: str = "*.yaml",
@@ -441,30 +520,38 @@ def get_existed_cfgs(
     Each YAML file's stem is used directly (no timestamp extraction).
     Across different source files for the same probe (pcid), **all** are
     kept — multirun processes each independently.
-    Whitespace-named stems (GUI timestamped backups ``… - backup…``) are
-    excluded — user copies only: not counted as existing, never processed,
-    never deleted (io_formats.md#config-file-matching); a lone backup does
-    not suppress regeneration.  Retired calibration configs (``…-calib``) are
-    explicit-only: excluded unless *include_temporary* is True.
+    Stems matching :func:`is_ignored_config_stem` (missing ``@``, whole-stem
+    parenthesized GUI triggers) or :func:`is_explicit_only_stem` (``-calib`` /
+    ``-backup…`` / ``-original…``, unless *include_temporary*) are excluded —
+    user copies / trigger artifacts only: not counted as existing, never
+    processed, never deleted (io_formats.md#config-file-matching); a lone copy
+    does not suppress regeneration.
 
     :param dir_cfgs: directory containing YAML config files (``cfg_proc/run/``).
     :param glob: glob pattern for YAML files.
-    :param include_temporary: include ``-calib`` configs (explicit selection only).
+    :param include_temporary: include explicit-only configs (explicit selection only).
     :returns: ``{pcid: [stem_sorted, …]}``.
     """
+    # Lazy import keeps the tcm ↔ meta_finder boundary optional at import time.
+    from meta_finder.parse_data_file_name import extract_device_ids_from_prefixed_name
+
     result: dict[str, list[str]] = {}
     for f in dir_cfgs.glob(glob):
         stem = f.stem
-        if any(ch.isspace() for ch in stem):
-            continue  # user backup — invisible to matching (io_formats.md#config-file-matching)
-        if not include_temporary and format.is_calibration_stem(stem):
-            continue  # retired calibration config — explicit-only
-        # Derive pcid from stem via probe_from_name (strips @ prefix and -comment suffix)
-        identity = format.probe_from_name(format.stem_to_pcid(stem).lower())
-        if identity:
-            pcid = format.pcid_from_parts(model=identity[0], number=identity[1])
-        else:
-            pcid = format.stem_to_pcid(stem)  # fallback: raw stem without @ or -comment
+        if is_ignored_config_stem(stem):
+            continue  # non-config name / trigger artifact
+        # `@{probe}` must name a real probe/group per meta_finder's grammar.
+        if not extract_device_ids_from_prefixed_name(stem):
+            continue
+        if not include_temporary and is_explicit_only_stem(stem):
+            continue  # -calib / -backup… / -original… are explicit-only
+        # Derive TCM pcid from stem; skip when no non-empty probe number
+        # (group-only stems have no single probe identity).
+        parts = format.parse_name(format.stem_to_pcid(stem))
+        if not parts or not parts.get("number"):
+            lf.debug("Skipping group-only/non-probe config stem {!r}", stem)
+            continue
+        pcid = format.pcid_from_parts(model=parts.get("model") or parts.get("type"), number=parts["number"])
         result.setdefault(pcid, []).append(stem)
     # Sort stems within each pcid for deterministic order
     for stems in result.values():
@@ -554,12 +641,11 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
         when no metadata file / no records. ``status`` in ``written, kept, broader``.
     """
     lf.info('Loading date range from "info_devices" metadata file')
-    all_stems = [s for stems in cfgs.values() for s in stems]
-    pcids = [
-        format.pcid_from_parts(**format.parse_name(format.stem_to_pcid(v))).replace("_", "")
-        for v in all_stems
-    ]
-    devmeta_ranges = _load_devmeta_time_ranges(dev_dir, pcids)
+    # ``cfgs`` keys are already canonical pcids (get_existed_cfgs normalizes via
+    # probe_from_name and falls back to the raw stem). Reuse them instead of
+    # re-parsing stems: parse_name() returns None for non-probe YAMLs and
+    # _load_devmeta_time_ranges already strips underscores.
+    devmeta_ranges = _load_devmeta_time_ranges(dev_dir, cfgs)
     if devmeta_ranges is None:
         return None
     if not devmeta_ranges:
@@ -582,8 +668,8 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
             kept_stems: list[str] = []
             broader_stems: dict[str, list[str]] = {}
             for stem in stems:
-                if format.is_calibration_stem(stem):
-                    continue  # retired calibration configs are explicit-only
+                if format.is_explicit_only_stem(stem):
+                    continue  # explicit-only configs (calib/backup/original) are not synced
                 cfg_path = (dir_cfgs / stem).with_suffix(".yaml")
                 try:
                     cfg_cur = ry.load(cfg_path)
@@ -731,9 +817,13 @@ def prep_cfg_for_probe(
     # The yaml_export fallback lets ``dist/tcm_proc`` packaging (without the
     # bundled ``calibration.h5`` file) load coefs silently from exported YAMLs.
     loaded_coefs = get_coefs_from_cfg(cfg_in, pcid)
-    # Restore source path (write-only attribute for external use, not part of loaded coefs)
+    # Keep the source locator so it does not vanish after Run: explicit path
+    # wins, otherwise the class-default source (calibration.h5 / yaml_export)
+    # is recorded, matching where the shown coefs were actually loaded from.
     if _coefs_path is not None:
         loaded_coefs["path"] = _coefs_path
+    else:
+        loaded_coefs["path"] = schema.ConfigInCoefs_InclProc.__dataclass_fields__["path"].default
     cfg_in["coefs"] = loaded_coefs
 
     # Override path with corrected CSV path if provided
@@ -1257,16 +1347,17 @@ def save_config_to_yaml(
     # Identities that already have a non-stale config.  Generation is suppressed
     # for every identity present here regardless of source path: an existing
     # config is loaded; a genuinely different file of the same probe must carry
-    # its own comment in the data filename.  Whitespace stems and calibration
-    # (-calib) stems are invisible to discovery.
+    # its own comment in the data filename.  Ignored stems (see
+    # is_ignored_config_stem) and explicit-only (-calib / -backup… / -original…)
+    # stems are invisible to discovery.
     valid_idents: set[tuple[str, str]] = set()
     _undated: list[tuple[Path, str]] = []
     if dir_cfg_proc.is_dir():
         for yaml_file in dir_cfg_proc.glob("*.yaml"):
-            if any(ch.isspace() for ch in yaml_file.stem):
-                continue  # whitespace in name → ignored (io_formats.md#config-file-matching)
-            if format.is_calibration_stem(yaml_file.stem):
-                continue  # -calib configs are explicit-only
+            if is_ignored_config_stem(yaml_file.stem):
+                continue  # non-config / trigger artifact in name → ignored (io_formats.md#config-file-matching)
+            if format.is_explicit_only_stem(yaml_file.stem):
+                continue  # -calib / -backup… / -original… configs are explicit-only
             try:
                 with yaml_file.open(encoding="utf-8") as fp:
                     _inp = (ry.load(fp) or {}).get("input", {}) or {}
@@ -1301,13 +1392,6 @@ def save_config_to_yaml(
         kind = 0 if suffix in _constants.EXT_NC else 1 if suffix in _constants.EXT_HDF5 else 2
         return kind, len(src_path.parts), len(src_path.as_posix())
 
-    def _date_of(edges: list) -> str:
-        """``yymmdd_hhmm`` date prefix from a window's first edge."""
-        if not edges or not (edge := edges[0]):
-            return ""
-        dt = edge if isinstance(edge, datetime) else datetime.fromisoformat(str(edge))
-        return dt.strftime("%y%m%d_%H%M")
-
     # One-time migration: valid binary-sourced configs generated before binary
     # time edges existed carry undated stems (``@pcid.yaml``) while their
     # content already has ``time_ranges`` (metadata sync).  Stamp the date
@@ -1316,9 +1400,8 @@ def save_config_to_yaml(
     # and no backup.  Skipped when the dated name already exists.
     for _yf, _first in _undated:
         try:
-            _dated_name = f"{_date_of([_first])}@{_yf.stem[1:]}.yaml" if _first else ""
-            _target = dir_cfg_proc / _dated_name if _dated_name else None
-            if _target is not None and not _target.exists():
+            _target = dir_cfg_proc / f"{dated_run_yaml_stem(_yf.stem, [_first])}.yaml"
+            if not _target.exists():
                 _yf.rename(_target)
                 lf.info("Renamed {} -> {} (date prefix from stored time_ranges)", _yf.name, _target.name)
         except Exception:
@@ -1368,10 +1451,9 @@ def save_config_to_yaml(
                 identity,
                 ", ".join(str(item[1]["input"]["path"]) for item in group[1:]),
             )
-        _date_prefix = _date_of(cfg1["input"].get("time_ranges") or [])
-        file_name = (
-            f"{_date_prefix + '@' if _date_prefix else '@'}{pcid}{'-' + comment if comment else ''}.yaml"
-        )
+        _stem = f"{pcid}{'-' + comment if comment else ''}"
+        _prefix = date_prefix(cfg1["input"].get("time_ranges") or [])
+        file_name = f"{_prefix + '@' if _prefix else '@'}{_stem}.yaml"
 
         # OmegaConf schema expects str for path — convert Path (posix for archive composites)
         if isinstance(cfg1["input"].get("path"), Path):
@@ -1419,8 +1501,8 @@ def find_stale_cfgs(
     stale: dict[str, list[str]] = {}
     for pcid, stems in cfgs_existed.items():
         for stem in stems:
-            if format.is_calibration_stem(stem):
-                continue  # explicit-only retired config
+            if format.is_explicit_only_stem(stem):
+                continue  # explicit-only config (calib/backup/original)
             yaml_path = dir_cfgs / f"{stem}.yaml"
             if not yaml_path.is_file():
                 stale.setdefault(pcid, []).append(stem)
@@ -1541,7 +1623,7 @@ def filter_default_coefs(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
     dropped: set[str] = set()
     result: dict[str, Any] = {}
     for k, v in coefs.items():
-        if k in ("dates", "date"):
+        if k in ("dates", "date", "path"):
             continue
         if is_default_coef(k, v):
             dropped.add(k)

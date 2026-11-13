@@ -500,7 +500,7 @@ density_noise = 0.003, col_p = "Pressure (Decibar)", col_den = "Sigma (kg/m3)", 
 
 # todo: use these functions from h5toGrid\shared\hdf5_pandas\src\hdf5_pandas\csv2h5.py
 
-def filter_local_with_file_name_settings(
+def filter_nan_out_with_file_name_settings(
     d: pd.DataFrame, cfg: Mapping[str, Any], path_csv: PurePath, meta=None
 ) -> pd.DataFrame:
     """
@@ -524,7 +524,7 @@ def filter_local_with_file_name_settings(
         - Optional prefixes: 'up_' or 'down_' to filter only ascending/descending pressure rows
     """
     # General filtering
-    d = filter_local(d, cfg["filter"])
+    d = filter_nan_out(d, cfg["filter"])
 
     # File-name-based filtering
     if cfg["filter"].get("b_bad_cols_in_file_name"):

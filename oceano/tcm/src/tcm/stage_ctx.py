@@ -77,6 +77,8 @@ _cv_sub_total = contextvars.ContextVar("sub_total", default=0)
 _cv_fresh = contextvars.ContextVar("fresh", default=0)
 # Run terminal marker: ``_build_prefix`` renders it as plain ``Done`` (no probe).
 _cv_terminal = contextvars.ContextVar("terminal", default=False)
+# One-shot prefix override for stage/substage ``done`` markers.
+_cv_mark_override = contextvars.ContextVar("mark_override", default="")
 # Progress positioning — set once per config by set_probe / set_stage_plan.
 _cv_probe_base = contextvars.ContextVar("probe_base", default=0)
 _cv_probe_total = contextvars.ContextVar("probe_total", default=0)
@@ -110,6 +112,7 @@ _ALL_CVS = (
     (_cv_sub_total, 0),
     (_cv_fresh, 0),
     (_cv_terminal, False),
+    (_cv_mark_override, ""),
     (_cv_probe_base, 0),
     (_cv_probe_total, 0),
     (_cv_n_active, 0),
@@ -243,6 +246,40 @@ def finish(summary: str) -> None:
         _cv_fresh.set(0)
 
 
+def done(
+    details: str = "",
+    *args,
+    done_n: int | None = None,
+    total: int | None = None,
+    sub: bool = True,
+    probe: bool = True,
+) -> None:
+    """Emit an optional stage/substage completion marker.
+
+    ``[# …›Stage done]`` or ``[# …›Stage done done/total]`` closes the matching
+    tree row without changing progress or opening a new stage.  *details* is
+    the recommended place for final stage statistics.  *total* requires a
+    counter and lets the tree close only when ``done_n == total``.
+    """
+    stage = _cv_stage_name.get()
+    if not stage:
+        return
+    parts = [f"Probe {pid}"] if probe and (pid := _cv_probe_id.get()) else []
+    parts.append(display_name(stage))
+    if sub and (sub_name := _cv_sub.get()):
+        parts.append(display_name(sub_name))
+    suffix = " done"
+    if total is not None:
+        suffix += f" {done_n or 0}/{total}"
+    _cv_mark_override.set(HIER.join(parts) + suffix)
+    _cv_fresh.set(1)
+    try:
+        _lf.info(details, *args, stacklevel=2)
+    finally:
+        _cv_mark_override.set("")
+        _cv_fresh.set(0)
+
+
 def set_stage_plan(n_active: int, stages: list | None = None) -> None:
     """Record the active tick count and the unique logical stage plan.
 
@@ -322,7 +359,7 @@ def set_sublevel(
     reporting the binning index on the ``Binning`` row.
 
     A new sublevel always emits its own DEBUG boundary when the caller gives no
-    details: without it a tiny step (``filter_local``/``velocity``) can be
+    details: without it a tiny step (``filter_nan_out``/``velocity``) can be
     entirely absent from the journal when the next setter overwrites the mark.
     """
     prev = _cv_sub.get()
@@ -338,10 +375,13 @@ def set_sublevel(
     done, total = _chunk_now()
     _publish_stage(_cv_chunk_leaf.get() or name, done, total)
     _publish_overall()
+    # The GUI may poll progress_chunk after a fast kernel has already advanced;
+    # attach the pass counter to the boundary record so no index is lost.
+    extra = {"stage_chunk": (chunk or 0, chunk_total)} if chunk_total is not None else {}
     if details:
-        _lf.debug(details, *args, stacklevel=2)
+        _lf.debug(details, *args, stacklevel=2, extra=extra)
     elif name != prev:
-        _lf.debug("%s", display_name(name), stacklevel=2)  # boundary record for a detail-less step
+        _lf.debug("%s", display_name(name), stacklevel=2, extra=extra)  # boundary record
 
 
 def set_work(n: int) -> None:
@@ -562,6 +602,8 @@ def _build_prefix() -> str:
     """
     if _cv_terminal.get():
         return DONE_MARK
+    if override := _cv_mark_override.get():
+        return override
     pid = _cv_probe_id.get()
     if not pid:
         return ""
@@ -586,15 +628,40 @@ class StageContextFilter(logging.Filter):
     INFO/DEBUG within the scope:               untouched
 
     Record attributes for readers: stage_prefix (always), stage_fresh
-    (mark level 0-3), boundary_msg (pristine message of a marked record).
+    (mark level 0-3), boundary_msg (pristine message of a marked record),
+    stage_level (hierarchy depth 1-3, 0 outside any scope), stage_shown
+    (whether the prefix was prepended), stage_body (message without the
+    prefix), stage_prefix_display (``"[mark prefix] "`` when shown).
     The decision runs once per record: a record passes several handlers,
     the mark must be consumed exactly once.
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
         prefix = _build_prefix()
+        # Capture the pristine message before any prefix prepend so console/GUI
+        # formatters can colour the prefix independently of the body.
+        try:
+            original = record.getMessage()
+        except Exception:  # noqa: BLE001 — never crash logging on a bad record
+            original = str(record.msg)
         record.stage_prefix = prefix  # type: ignore[attr-defined]
+        # Hierarchy depth: 1 = probe/Done, 2 = stage, 3 = sublevel.
+        if _cv_terminal.get():
+            stage_level = 1
+        elif _cv_sub.get():
+            stage_level = 3
+        elif _cv_stage_name.get():
+            stage_level = 2
+        elif _cv_probe_id.get():
+            stage_level = 1
+        else:
+            stage_level = 0
+        record.stage_level = stage_level  # type: ignore[attr-defined]
         if getattr(record, "_stage_ctx_done", False):
+            # Already processed by another handler — keep attributes consistent.
+            record.stage_body = getattr(record, "stage_body", original)  # type: ignore[attr-defined]
+            record.stage_shown = getattr(record, "stage_shown", False)  # type: ignore[attr-defined]
+            record.stage_prefix_display = getattr(record, "stage_prefix_display", "")  # type: ignore[attr-defined]
             return True
         level = _cv_fresh.get() if prefix else 0
         if level:
@@ -602,9 +669,17 @@ class StageContextFilter(logging.Filter):
             record.boundary_msg = record.getMessage()  # type: ignore[attr-defined]
         record.stage_fresh = level  # type: ignore[attr-defined]
         record._stage_ctx_done = True  # type: ignore[attr-defined]
+        shown = bool(prefix and (level or record.levelno >= logging.WARNING))
+        record.stage_shown = shown  # type: ignore[attr-defined]
+        mark = f"{'#' * level} " if level else ""
+        if shown:
+            record.stage_prefix_display = f"[{mark}{prefix}] "  # type: ignore[attr-defined]
+            record.stage_body = original  # type: ignore[attr-defined]
+        else:
+            record.stage_prefix_display = ""  # type: ignore[attr-defined]
+            record.stage_body = original  # type: ignore[attr-defined]
         if not prefix or not (level or record.levelno >= logging.WARNING):
             return True
-        mark = f"{'#' * level} " if level else ""
         text = f"[{mark}{prefix}]"
         # Prepend — create a new Message copy when needed to avoid mutating
         # the shared singleton in LoggingStyleAdapter.
@@ -618,3 +693,95 @@ class StageContextFilter(logging.Filter):
 def _is_message(msg: object) -> bool:
     """True if *msg* is a :class:`utils.init.Message` instance."""
     return hasattr(msg, "fmt") and hasattr(msg, "args") and not isinstance(msg, str)
+
+
+try:  # shared utils may be absent in minimal installs
+    import colorlog.escape_codes as _escape_codes
+    from utils.logging_config import ColoredSafeFormatter as _ColoredSafeFormatter
+except Exception:  # noqa: BLE001
+    _escape_codes = None  # type: ignore[assignment]
+    _ColoredSafeFormatter = None  # type: ignore[assignment]
+
+_MISSING = object()
+_FORMATTER_FIELDS = ("stage_prefix_display", "stage_body", "stage_color", "message_color", "time_color")
+
+
+if _ColoredSafeFormatter is not None:
+
+    class StageColoredFormatter(_ColoredSafeFormatter):
+        """Colorlog formatter: stage starts are bold green; severity wins elsewhere.
+
+        A *stage start* is the first record after a setter (``stage_fresh > 0``)
+        below WARNING.  Only that record's message body (prefix + body) may take
+        the stage colour; its timestamp always follows the record's log level.
+        A WARNING+ message inside a stage keeps the level colour on the whole
+        body, including its context prefix.
+        """
+
+        def __init__(
+            self,
+            fmt: str = (
+                "%(time_color)s%(asctime)s%(reset)s|%(blue)s%(name)s.%(funcName)s:%(lineno)d%(reset)s|"
+                "%(stage_color)s%(stage_prefix_display)s%(reset)s%(message_color)s%(stage_body)s%(reset)s"
+            ),
+            datefmt: str | None = "%H:%M:%S",
+            log_colors: dict | None = None,
+            stage_colors: dict | None = None,
+            **safe_opts,
+        ) -> None:
+            super().__init__(fmt, datefmt, log_colors=log_colors, **safe_opts)
+            self.stage_colors = stage_colors or {
+                1: "green",
+                2: "light_green",
+                3: "fg_34",
+            }
+
+        def format(self, record: logging.LogRecord) -> str:
+            assert _escape_codes is not None, "colorlog must be importable here"
+            saved = {name: record.__dict__.get(name, _MISSING) for name in _FORMATTER_FIELDS}
+            try:
+                try:
+                    full_msg = record.getMessage()
+                except Exception:  # noqa: BLE001
+                    full_msg = str(record.msg)
+                # Only a genuine stage-start record (boundary mark, below
+                # WARNING) receives the stage colour; a WARNING inside a stage
+                # keeps severity on the whole body, prefix included.
+                stage_start = getattr(record, "stage_fresh", 0) > 0 and record.levelno < logging.WARNING
+                if stage_start:
+                    prefix_display = getattr(record, "stage_prefix_display", "") or ""
+                    body = getattr(record, "stage_body", full_msg)
+                    level = getattr(record, "stage_level", 0) or 1
+                    stage_name = self.stage_colors.get(level, self.stage_colors.get(1, ""))
+                    msg_name = stage_name
+                    # Timestamp always follows the record's log level; only the
+                    # message body (prefix + body) may take the stage colour.
+                    time_name = self.log_colors.get(record.levelname, "")
+                else:
+                    # Non-stage records keep their current level colours
+                    # (DEBUG purple, INFO green, WARNING yellow, …).
+                    prefix_display, body = "", full_msg
+                    stage_name = ""
+                    msg_name = self.log_colors.get(record.levelname, "")
+                    time_name = msg_name
+
+                record.stage_prefix_display = prefix_display  # type: ignore[attr-defined]
+                record.stage_body = body  # type: ignore[attr-defined]
+                if self._colorize():
+                    record.stage_color = _escape_codes.parse_colors(stage_name)  # type: ignore[attr-defined]
+                    record.message_color = _escape_codes.parse_colors(msg_name)  # type: ignore[attr-defined]
+                    record.time_color = _escape_codes.parse_colors(time_name)  # type: ignore[attr-defined]
+                else:
+                    record.stage_color = record.message_color = record.time_color = ""  # type: ignore[attr-defined]
+                return super().format(record)
+            finally:
+                # Never leak formatter-only fields into other handlers that share
+                # the record (console, file, QueueHandler filters).
+                for name, value in saved.items():
+                    if value is _MISSING:
+                        record.__dict__.pop(name, None)
+                    else:
+                        record.__dict__[name] = value
+
+else:
+    StageColoredFormatter = None  # type: ignore[assignment,misc]

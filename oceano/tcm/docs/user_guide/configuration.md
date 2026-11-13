@@ -201,7 +201,7 @@ top of the stored shift every run).
 
 `-calib` configs are explicit-only for discovery. To hide a config from a Scan,
 rename it with a `-calib` comment; rename it back to restore it. Backups use the
-whitespace form `<stem> - backup<yymmdd_HHMM>.yaml` for pre-existing configs and
+marker form `<stem> - backup<yymmdd_HHMM>.yaml` for pre-existing configs and
 `<stem> - original<yymmdd_HHMM>.yaml` for newly generated ones, and are never
 treated as configs. A write whose serialized text is unchanged produces neither
 a file change nor a backup.

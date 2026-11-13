@@ -1,20 +1,37 @@
 # GUI Runtime Modes (Simple / Full)
 
-Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.md).
+Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.md) ·
+[Rail](rail.md).
 
 When `Ctrl` is held at startup, `App._full_mode = True`; holding `Ctrl` while
 committing the search path (`_on_path_changed`), confirming any browse pick
 (`BrowseOverlay.on_pick`), or committing a typed coefs path
-(`_set_coefs_and_reload`) switches simplified → full one-way via
-`_maybe_switch_to_full_mode` (no switch back), and
-`ConfigSheet.load()` is called with `full=True`.  A browse click alone does
-**not** switch: Esc/cancel changes no config, so simplified mode and its Ctrl
-hint survive until a real commit.  A successful pick carries Ctrl held at
-click time or while confirming (`BrowseOverlay`), so interacting with the
-native dialog cannot cancel the escalation.  The switch
-repaints the visible status without the suffix
+(`_set_coefs_and_reload`) switches simplified → full via
+`_maybe_switch_to_full_mode`, and `ConfigSheet.load()` is called with
+`full=True`.  A browse click alone does **not** switch: Esc/cancel changes no
+config, so simplified mode and its Ctrl hint survive until a real commit.  A
+successful pick carries Ctrl held at click time or while confirming
+(`BrowseOverlay`), so interacting with the native dialog cannot cancel the
+escalation.  The switch repaints the visible status without the suffix
 (`_refresh_status_after_mode_switch`), so a hint rendered just before the
-commit cannot linger in full mode.  The difference:
+commit cannot linger in full mode.
+
+The **rail right-click menu** offers the same switch in both directions:
+`rail_ctx.full_mode` / `rail_ctx.simple_mode` labels call
+`_switch_to_full_mode` / `_switch_to_simple_mode`, both thin delegates to
+`_switch_mode(full)`.  `_switch_mode` rebuilds every open sheet in place
+(`_rebuild_sheets_after_mode_switch`): live cell edits are folded back into the
+sheet config first (generic patch, coefs/dates, path, metadata read-back), then
+`ConfigSheet.load()` renders the target builder.  Full-mode rebuilds run
+`ensure_full_cfg` + generated `out` path fill exactly like `_add_page`; simple
+mode keeps the stored sections in `_cfg` so switching back restores them.
+
+Tab switching keeps one shared view across pages: `_select_tab` captures the
+leaving sheet's expanded node **paths** + vertical scroll fraction
+(`ConfigSheet.capture_view_state`) and applies them to the entering sheet
+(`apply_view_state`), so expand/contract choices and scroll position follow
+the user across tabs instead of snapping back to each page's stored defaults.
+The switch to **full** differs in which rows are built:
 
 | Aspect | Simple mode (`full=False`) | Full mode (`full=True`) |
 |--------|---------------------------|------------------------|
@@ -23,7 +40,7 @@ commit cannot linger in full mode.  The difference:
 | Editing before scan | Read-only (default page) | Editable |
 | Config rail + `_overall_lbl` before scan | Dimmed + click-ignored (`set_disabled` / `_set_cfg_ui_disabled`) | Active |
 | Editing after scan | Editable | Editable |
-| Overlays before scan | Hidden (hover PathField, browse buttons) | Visible |
+| Overlays before scan | Config hover overlays hidden; top search-field browse shown initially | Visible |
 | Overlays after scan | Visible | Visible |
 
 Both modes use identical type-aware cell rendering (see above).  The only

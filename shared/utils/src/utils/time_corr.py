@@ -1,32 +1,35 @@
-from pathlib import Path
-from typing import Any, Mapping, Optional, Tuple, Union
+from collections.abc import Mapping
 from datetime import datetime, timedelta
+from pathlib import Path
+from time import sleep
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from time import sleep
+
+from utils.init import dir_create_if_need
+from utils.time import check_time_diff, datetime_fun, lf
 
 from .filters import (
     find_sampling_frequency,
     longest_increasing_subsequence_i,
-    rep2mean,
-    repeated2increased,
     make_linear,
     make_linear_with_shifts,
+    rep2mean,
     rep2mean_with_const_freq_ends,
+    repeated2increased,
 )
-from utils.init import dir_create_if_need
-from utils.time import lf, datetime_fun, check_time_diff
-# from hdf5_pandas.h5_dask_pandas import filter_global_minmax
+
+# from hdf5_pandas.h5_dask_pandas import filter_drop_rows
 
 fig_save_format_suffix: str = ".png"
 tim_min_save: pd.Timestamp     # can only decrease in time_corr(), set to pd.Timestamp('now', tz='UTC') before call
 tim_max_save: pd.Timestamp     # can only increase in time_corr(), set to pd.Timestamp(0, tz='UTC') before call
 def time_corr(
-        date: Union[pd.Series, pd.Index, np.ndarray],
+        date: pd.Series | pd.Index | np.ndarray,
         cfg_in: Mapping[str, Any],
-        process: Union[str, bool, None] = None,
-        path_save_image='corr_time_mode') -> Tuple[pd.Series, np.bool_]:
+        process: str | bool | None = None,
+        path_save_image='corr_time_mode') -> tuple[pd.Series, np.bool_]:
     """
     Correct time values:
     increases resolution (i.e. adds trend to repeated values) and
@@ -73,7 +76,7 @@ def time_corr(
                     "Hours",
                 )
             tim = pd.to_datetime(
-                (date.astype(np.object) + "{:+03d}".format(Hours_from_UTC)).astype("datetime64[ns]"), utc=True
+                (date.astype(np.object) + f"{Hours_from_UTC:+03d}").astype("datetime64[ns]"), utc=True
             )
         elif isinstance(date, pd.Index):
             tim = date
@@ -82,7 +85,6 @@ def time_corr(
                 tim = tim.tz_localize('UTC')
             except TypeError:  # "Already tz-aware, use tz_convert to convert." - not need localize
                 lf.warning('subtracted {} from input (already) UTC data!', dt_from_utc)
-                pass
 
             # if Hours_from_UTC != 0:
             # tim.tz= tzoffset(None, -Hours_from_UTC*3600)   #invert localize
@@ -377,7 +379,7 @@ def time_corr(
                 n_decrease,
                 '\n' if n_decrease > 1 else ' ',
                 '\n'.join(' follows '.join(
-                    '{:%y.%m.%d %H:%M:%S.%f}'.format(_) for _ in tim.iloc[se].to_numpy()
+                    f'{_:%y.%m.%d %H:%M:%S.%f}' for _ in tim.iloc[se].to_numpy()
                     ) for se in np.flatnonzero(b_decrease)[:3, None] + np.int32([0, 1])),  # [-1, 0]
                 '...' if n_decrease > 3 else ''
             )
@@ -451,8 +453,8 @@ def get_version_via_com(filename):
 
 
 def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
-                            tim: Union[pd.Series, pd.Index, np.ndarray, None] = None,
-                            tim_range: Optional[Tuple[Any, Any]] = None, path_save_image=None, msg='') -> None:
+                            tim: pd.Series | pd.Index | np.ndarray | None = None,
+                            tim_range: tuple[Any, Any] | None = None, path_save_image=None, msg='') -> None:
     """
     Used instead of plt that can hang (have UserWarning: Starting a Matplotlib GUI outside of the main thread will likely fail.)
 
@@ -468,13 +470,15 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
     :return:
     """
     try:
-        from bokeh.plotting import figure, output_file, show
         from bokeh.io import export_png, export_svgs
+        from bokeh.plotting import figure, output_file, show
         from selenium import webdriver
-        from selenium.webdriver.chrome.options import Options
         from selenium.common.exceptions import (
-            SessionNotCreatedException, WebDriverException, NoSuchDriverException
+            NoSuchDriverException,
+            SessionNotCreatedException,
+            WebDriverException,
         )
+        from selenium.webdriver.chrome.options import Options
     except ImportError as e:
         print(e)
         return
@@ -512,6 +516,7 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                     try:
                         if i_try == 0:
                             import os
+
                             from selenium.webdriver.edge.service import Service as EdgeService
                             from webdriver_manager.microsoft import EdgeChromiumDriverManager
 
@@ -546,9 +551,9 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                             # Create an instance of the Edge WebDriver
                             web_driver = webdriver.Edge(service=edge_service, options=edge_options)
                         elif i_try == 1:
-                            from webdriver_manager.core.os_manager import ChromeType
                             # old version: webdriver_manager.core.utils
                             from selenium.webdriver.chrome.service import Service as ChromeService
+                            from webdriver_manager.core.os_manager import ChromeType
                             ver = "111.0.5563.41"
                             chrome_driver_path = os.path.join(
                                 os.path.expanduser("~"), "/.wdm/drivers/chromedriver/win32",
@@ -568,6 +573,7 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                             except SessionNotCreatedException as e:
                                 lf.exception('')
                                 import re
+
                                 from webdriver_manager.chrome import ChromeDriverManager
                                 from webdriver_manager.core.os_manager import PATTERN
                                 version = re.search(
@@ -607,7 +613,7 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                                     continue
                                 except Exception as e:
                                     pass
-                            except TypeError as e:
+                            except TypeError:
                                 print('old web_driver not works too')
                                 return
                             # NoSuchDriverException: Message: Unable to obtain C:\Users\and0k\.wdm\drivers\chromedriver\win32\111.0.5563.41 using Selenium Manager; Message: Unable to obtain working Selenium Manager binary; C:\Users\and0k\conda\envs\py3.11h5togrid\Lib\site-packages\selenium\webdriver\common\windows\selenium-manager.exe
@@ -620,7 +626,7 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                         break
                     except WebDriverException as e:
                         lf.exception('')
-                        msg_trace = '\n==> '.join((s for s in e.args if isinstance(s, str)))
+                        msg_trace = '\n==> '.join(s for s in e.args if isinstance(s, str))
                         sleep(1)
                         lf.error(f'{i_try}/{len(range(n_tries))}. {e.__class__}: {msg_trace}')
                         web_driver = None
@@ -676,11 +682,11 @@ def plot_bad_time_in_thread(cfg_in, t: np.ndarray, b_ok=None, idel=None,
                         p, filename=fig_name.with_suffix(fig_save_format_suffix), webdriver=web_driver)
                     # export_svgs(p, filename=fig_name.with_suffix('.svg'), webdriver=web_driver)
                     # output_file(fig_name.with_suffix('.html'), title=msg)
-                except Exception as e:
+                except Exception:
                     lf.exception('Can not save figure of bad source time detected')
                 try:
                     web_driver.quit()
-                except Exception as e:  # ConnectionResetError: [WinError 10054] Удаленный хост принудительно разорвал существующее подключение
+                except Exception:  # ConnectionResetError: [WinError 10054] Удаленный хост принудительно разорвал существующее подключение
                     lf.exception('Can not close web driver')
             else:
                 # To static HTML file: big size but with interactive zoom, datashader?

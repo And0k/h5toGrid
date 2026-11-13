@@ -1,4 +1,5 @@
 """Tests for format_loaded.py (pure pandas/numpy; no dask)."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,18 +13,18 @@ from tcm.format_loaded import (
     chars_array_to_datetimeindex,
     concat_to_iso8601,
     correct_txt,
-    fill0,
     f_repl_by_dict,
+    fill0,
     loaded_corr,
     loaded_tcm,
     mod_name,
     param_funs_closure,
 )
 
-
 # --------------------------------------------------------------------------- #
 # fill0 — pads byte arrays with leading zeros to a fixed width
 # --------------------------------------------------------------------------- #
+
 
 @pytest.mark.parametrize(
     "values, width, expected",
@@ -36,25 +37,25 @@ from tcm.format_loaded import (
 def test_fill0_pads_bytes(values, width, expected):
     """fill0 zero-pads byte strings to fixed *width* on the left."""
     actual = fill0(np.array(values), width)
-    assert list(actual) == expected, (
-        f"width={width}, values={values!r}: {expected=!r}, {list(actual)=!r}"
-    )
+    assert list(actual) == expected, f"width={width}, values={values!r}: {expected=!r}, {list(actual)=!r}"
 
 
 # --------------------------------------------------------------------------- #
 # chars_array_to_datetimeindex — ISO byte-string → DatetimeIndex
 # --------------------------------------------------------------------------- #
 
+
 def test_chars_array_to_datetimeindex_keeps_good_strings():
     """PDF: byte strings → ISO 8601 → datetime64[ns] DatetimeIndex."""
     arr = np.array([b"2020-01-01T10:00:00", b"2020-01-02T10:00:00"])
     actual = chars_array_to_datetimeindex(arr, "datetime64[ns]")
-    expected = pd.DatetimeIndex([
-        "2020-01-01 10:00:00", "2020-01-02 10:00:00",
-    ])
-    assert list(actual) == list(expected), (
-        f"Good bytes → DatetimeIndex: {list(actual)=!r}"
+    expected = pd.DatetimeIndex(
+        [
+            "2020-01-01 10:00:00",
+            "2020-01-02 10:00:00",
+        ]
     )
+    assert list(actual) == list(expected), f"Good bytes → DatetimeIndex: {list(actual)=!r}"
 
 
 def test_chars_array_to_datetimeindex_fills_bad_strings():
@@ -65,25 +66,26 @@ def test_chars_array_to_datetimeindex_fills_bad_strings():
     actual = chars_array_to_datetimeindex(arr, "datetime64[ns]")
     assert len(actual) == 3, f"len mismatch: {len(actual)}"
     # idx 1 should be filled with idx 0's value
-    assert actual[1] == actual[0], (
-        f"bad entry not forward-filled: idx 0={actual[0]!r}, idx 1={actual[1]!r}"
-    )
+    assert actual[1] == actual[0], f"bad entry not forward-filled: idx 0={actual[0]!r}, idx 1={actual[1]!r}"
 
 
 # --------------------------------------------------------------------------- #
 # concat_to_iso8601 — byte-string date columns → ISO 8601 strings
 # --------------------------------------------------------------------------- #
 
+
 def test_concat_to_iso8601_builds_iso_strings():
     """Concat Date+Time byte columns → ISO 8601 strings (zfill on mm..SS)."""
-    df = pd.DataFrame({
-        "yyyy": [b"2017", b"2018"],
-        "mm": [b"10", b"1"],
-        "dd": [b"14", b"2"],
-        "HH": [b"59", b"3"],
-        "MM": [b"59", b"4"],
-        "SS": [b"59", b"5"],
-    })
+    df = pd.DataFrame(
+        {
+            "yyyy": [b"2017", b"2018"],
+            "mm": [b"10", b"1"],
+            "dd": [b"14", b"2"],
+            "HH": [b"59", b"3"],
+            "MM": [b"59", b"4"],
+            "SS": [b"59", b"5"],
+        }
+    )
     actual = concat_to_iso8601(df).tolist()
     expected = ["2017-10-14T59:59:59", "2018-01-02T03:04:05"]
     assert actual == expected, f"ISO 8601 concat: {expected=!r}, {actual=!r}"
@@ -92,6 +94,7 @@ def test_concat_to_iso8601_builds_iso_strings():
 # --------------------------------------------------------------------------- #
 # f_repl_by_dict — last named group wins
 # --------------------------------------------------------------------------- #
+
 
 def test_f_repl_by_dict_preserves_named_match():
     """Matches with named groups survive; unmatched bytes deleted."""
@@ -110,21 +113,28 @@ def test_f_repl_by_dict_preserves_named_match():
 # mod_name — filename normalisation; leading zeros dropped (old behaviour)
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "stem, expect_model, expect_stem",
     [
         pytest.param("i_056", "i", "@i_56", id="i_056 -> model=i, stem normalised"),
         pytest.param("voln_v12", "w", "@w_12", id="voln_v12 -> model=w"),
         pytest.param(
-            "INKL_P05_0_v_trube", "p", "@i_p5-0_v_trube",
+            "INKL_P05_0_v_trube",
+            "p",
+            "@i_p5-0_v_trube",
             id="INKL_P05_0_v_trube -> model=p, comment preserved",
         ),
         pytest.param(
-            "i_p02_test", "p", "@i_p2-test",
+            "i_p02_test",
+            "p",
+            "@i_p2-test",
             id="i_p02_test -> model=p, comment stripped of leading _",
         ),
         pytest.param(
-            "i_p5-маг", "p", "@i_p5-маг",
+            "i_p5-маг",
+            "p",
+            "@i_p5-маг",
             id="i_p5-маг -> model=p, leading - stripped from comment (idempotent)",
         ),
     ],
@@ -133,9 +143,7 @@ def test_mod_name_returns_model_and_prefixed_stem(stem, expect_model, expect_ste
     """mod_name identifies model and adds '@' prefix to canonical name."""
     model, path_out = mod_name(Path(f"{stem}.txt"), add_prefix="@")
     assert model == expect_model, f"stem={stem!r}: {expect_model=!r}, {model=!r}"
-    assert path_out.stem == expect_stem, (
-        f"stem={stem!r}: {expect_stem=!r}, got {path_out.stem!r}"
-    )
+    assert path_out.stem == expect_stem, f"stem={stem!r}: {expect_stem=!r}, got {path_out.stem!r}"
 
 
 def test_mod_name_parse_false_only_adds_prefix():
@@ -168,6 +176,7 @@ def test_mod_name_idempotent(name):
 # stem_to_pcid — strip @ prefix and -comment suffix
 # --------------------------------------------------------------------------- #
 
+
 @pytest.mark.parametrize(
     "stem, expected",
     [
@@ -181,14 +190,14 @@ def test_mod_name_idempotent(name):
 def test_stem_to_pcid_stem(stem, expected):
     """stem_to_pcid strips @ prefix and -comment suffix."""
     from tcm.format import stem_to_pcid
-    assert stem_to_pcid(stem) == expected, (
-        f"stem={stem!r}: {expected=!r}, got {stem_to_pcid(stem)!r}"
-    )
+
+    assert stem_to_pcid(stem) == expected, f"stem={stem!r}: {expected=!r}, got {stem_to_pcid(stem)!r}"
 
 
 # --------------------------------------------------------------------------- #
 # param_funs_closure — per-column fun/add suffix dispatcher
 # --------------------------------------------------------------------------- #
+
 
 def test_param_funs_closure_add_constant():
     """Suffixed ``_add`` adds a constant; assigns to a new column."""
@@ -205,6 +214,7 @@ def test_param_funs_closure_add_constant():
 # loaded_corr — apply _add / _fun suffixes to df
 # --------------------------------------------------------------------------- #
 
+
 def test_loaded_corr_add_constant_assignment():
     """loaded_corr adds a constant to a column when ``col_add`` is set."""
     df = pd.DataFrame({"ax": [1.0, 2.0]})
@@ -218,17 +228,20 @@ def test_loaded_corr_add_constant_assignment():
 # loaded_tcm — Time conversion from byte-string date columns
 # --------------------------------------------------------------------------- #
 
+
 def test_loaded_tcm_assigns_Time_column():
     """loaded_tcm assigns a DatetimeIndex `Time` column from yyyy..SS bytes."""
-    df = pd.DataFrame({
-        "yyyy": [b"2020", b"2020"],
-        "mm": [b"01", b"01"],
-        "dd": [b"01", b"01"],
-        "HH": [b"10", b"11"],
-        "MM": [b"00", b"00"],
-        "SS": [b"00", b"00"],
-        "Ax": [0.1, 0.2],
-    })
+    df = pd.DataFrame(
+        {
+            "yyyy": [b"2020", b"2020"],
+            "mm": [b"01", b"01"],
+            "dd": [b"01", b"01"],
+            "HH": [b"10", b"11"],
+            "MM": [b"00", b"00"],
+            "SS": [b"00", b"00"],
+            "Ax": [0.1, 0.2],
+        }
+    )
     cfg_in: dict = {}
     out = loaded_tcm(df, cfg_in)
     assert "Time" in out.columns, f"'Time' missing — got columns: {list(out.columns)}"
@@ -243,9 +256,35 @@ def test_loaded_tcm_assigns_Time_column():
     )
 
 
+def test_loaded_tcm_bad_date_component_falls_back_and_ffills():
+    """A malformed component must use the legacy parser and forward-fill the bad row."""
+    test_description = "bad date component fallback"
+    df = pd.DataFrame(
+        {
+            "yyyy": [b"2020", b"BAD", b"2020"],
+            "mm": [b"01", b"01", b"01"],
+            "dd": [b"01", b"01", b"01"],
+            "HH": [b"10", b"11", b"12"],
+            "MM": [b"00", b"00", b"00"],
+            "SS": [b"00", b"00", b"00"],
+            "Ax": [0.1, 0.2, 0.3],
+        }
+    )
+    out = loaded_tcm(df, {})
+    assert out["Time"].iloc[1] == out["Time"].iloc[0], (
+        f"{test_description}: bad row was not forward-filled — "
+        f"{out['Time'].iloc[0]!r} → {out['Time'].iloc[1]!r}"
+    )
+    assert out["Time"].iloc[2] == pd.Timestamp("2020-01-01 12:00:00"), (
+        f"{test_description}: parser did not resume after the bad row — "
+        f"expected 2020-01-01 12:00:00, got {out['Time'].iloc[2]!r}"
+    )
+
+
 # --------------------------------------------------------------------------- #
 # correct_txt — raw-file regex replacement
 # --------------------------------------------------------------------------- #
+
 
 def test_correct_txt_writes_filtered_output():
     """correct_txt filters bad lines and writes to dir_out."""

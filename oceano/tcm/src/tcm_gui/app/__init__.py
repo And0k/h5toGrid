@@ -12,10 +12,13 @@ import logging
 import os
 import sys
 import tkinter as tk
+import tkinter.font as tkfont
 from collections.abc import Sequence
+from contextlib import suppress
 from datetime import timedelta
 from itertools import chain
 from pathlib import Path
+from queue import Queue
 from tkinter import ttk
 
 from utils import log_init
@@ -46,7 +49,7 @@ from ..const import (
     nudge_window,
 )
 from ..keyboard import LayoutIndependentShortcuts
-from ..log_bridge import LogText, install, split_stage_prefix
+from ..log_bridge import LogText, install, split_stage_prefix, stage_level
 from ..log_index import StageLogIndex
 from ..md_label import MarkdownLabel, bind_link_hover
 from ..runtime import Runtime
@@ -82,6 +85,21 @@ def _schedule_pending(root: tk.Misc, holder: object, attr: str, delay: int, call
     """Replace the pending *attr* job with *callback* after *delay* milliseconds."""
     _cancel_pending(root, holder, attr)
     setattr(holder, attr, root.after(delay, callback))
+
+
+def _rail_progress_tab_at_screen(app: object, x_root: int, y_root: int) -> str | None:
+    """Stem of the rail tab whose progress segment is under a screen point."""
+    rail = getattr(app, "_rail", None)
+    if rail is None:
+        return None
+    try:
+        x0, y0 = rail.winfo_rootx(), rail.winfo_rooty()
+        progress_x1 = x0 + tcm_gui.theme.scaled(TabRail.PROG_W)
+        if not (x0 <= x_root <= progress_x1 and y0 <= y_root <= y0 + rail.winfo_height()):
+            return None
+        return rail._at(y_root - y0)
+    except Exception:
+        return None
 
 
 # Log context-menu commands backed by the same virtual events as the
@@ -156,6 +174,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
     POLL = 300  # ms
 
+    _CTRL_TAB_SEQUENCES = ("<Control-Tab>", "<Control-Shift-Tab>", "<Control-ISO_Left_Tab>")
+
     _LOG_DEBUG_HOT_W = 130  # logical px — hover target at the log's top-right
     _LOG_DEBUG_HOT_H = 30
     _LOG_DEBUG_PAD = 5
@@ -193,6 +213,10 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
         self.rt = Runtime()
         self._current: str | None = None  # currently selected page stem
+        self._pending_tab_switch: int = 0  # coalesced Ctrl+Tab steps
+        self._tab_switch_job: str | None = None
+        self._lazy_fill_queue: Queue = Queue()  # worker → main-thread lazy-fill results
+        self._plan_memo: dict[str, object] | None = None  # one tab-switch plan cache
         # Install the QueueHandler on the root logger once, for the lifetime
         # of the app, so log calls from the GUI main thread (e.g.
         # ``_reload_coefs`` triggered by treeview/cell interactions) reach
@@ -248,6 +272,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._stage_tree: StageTree | None = None
         self._stage_tree_pcid: str | None = None
         self._stage_tree_source: str | None = None  # "live" | "restore"
+        self._stage_tree_hover_stem: str | None = None  # progress-column hover target
         self._stage_tree_error_pcid: str | None = None
         self._stage_tree_show_job: str | None = None
         self._stage_tree_hide_job: str | None = None
@@ -300,6 +325,11 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         fit_to_workarea(self.root, *self.GEOMETRY)
         _lf.debug("Root geometry {} after work-area clamp", self.root.geometry())
         self._capture_split_default()
+        # Show the top search-field browse button on first paint when there is no
+        # pending scan, so it is visible immediately (not only on hover).
+        if not self._initial_scan:
+            with suppress(Exception):
+                self._path_field.show_browse_initially()
         self._poll()
 
     def _log_min_h(self) -> int:
@@ -360,6 +390,11 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         nudge_window(self.root, d[0] * step, d[1] * step)
         return "break"
 
+    def _bind_ctrl_tab(self, widget: tk.Misc) -> None:
+        """Bind Ctrl+Tab on *widget* so tksheet's plain ``<Tab>`` cannot consume it."""
+        for sequence in self._CTRL_TAB_SEQUENCES:
+            widget.bind(sequence, self._on_ctrl_tab, add="+")
+
     def _build(self) -> None:
         r = self.root
         r.grid_rowconfigure(2, weight=1)  # §3+§5 PanedWindow (main + log panes)
@@ -396,9 +431,10 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             on_browse_end=self._unfreeze_status,
             on_browse_pick=self._maybe_switch_to_full_mode,
             filetypes=SEARCH_FILETYPES,
+            shift_selects_dir=True,
             on_status=self._on_browse_status,
-            status_hint=_S["browse_btn.status"],
-            status_hint_files=_S["browse_btn.status_files"],
+            status_hint=_S["browse_btn.status_dirs"],
+            status_hint_files=_S["browse_btn.status_dir"],
             on_shift=self._on_top_shift,
             on_ctrl=self._on_top_ctrl,
         )
@@ -444,6 +480,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         f1.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 0))
         f1.columnconfigure(0, weight=1)
         self._status_hovering = False  # pointer on _status_lbl — hold the dwell tip
+        self._status_leaving = False  # Leave in progress — clears the hover row
         self._status_lbl_f1_anchor: str | None = None  # F1 anchor for what's shown in _status_lbl
         self._stage_hovering = False  # pointer over the stage widgets — keep them hidden
         self._prog_show_job: str | None = None  # after() id for delayed show
@@ -532,6 +569,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             highlightthickness=0,
         )
         self.ui.set_font(self._log)  # same scaled font as status label
+        # Bold face for stage-start lines; kept on self so Tk does not drop it.
+        self._log_stage_font = tkfont.Font(self._log, self._log.cget("font"))
+        self._log_stage_font.configure(weight="bold")
         self._log.grid(row=0, column=0, sticky="nsew")
         self._log.bind("<Configure>", lambda _e: self._place_stage_tree(), add="+")
         self._log_vbar = ttk.Scrollbar(
@@ -544,9 +584,27 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._log.configure(yscrollcommand=self._log_vbar.set)
         # Auto-scroll: follow new log lines unless user scrolled up manually.
         self._log_autoscroll: bool = True
-        self._log.bind("<MouseWheel>", self._on_log_scroll, add="+")
-        self._log.bind("<Button-4>", self._on_log_scroll, add="+")  # Linux scroll up
-        self._log.bind("<Button-5>", self._on_log_scroll, add="+")  # Linux scroll down
+        self._log_scroll_pending: bool = False  # a user scroll is still settling
+        self._log_scroll_job: str | None = None
+        for seq in (
+            "<MouseWheel>",
+            "<Button-4>",  # Linux scroll up
+            "<Button-5>",  # Linux scroll down
+            "<Prior>",
+            "<Next>",
+            "<Up>",
+            "<Down>",
+            "<Home>",
+            "<End>",
+            "<Control-Home>",
+            "<Control-End>",
+        ):
+            self._log.bind(seq, self._on_log_scroll, add="+")
+        # Scrollbar dragging / clicking must also toggle auto-follow: otherwise a
+        # user who scrolls up with the bar keeps auto-scroll on and new lines
+        # drag the viewport back down.
+        for seq in ("<ButtonPress-1>", "<B1-Motion>", "<ButtonRelease-1>", "<MouseWheel>"):
+            self._log_vbar.bind(seq, self._on_log_scroll, add="+")
         # Log status: show only while mouse is actively moving over the log.
         # A short timer clears the text when motion stops or pointer leaves.
         self._log_status_job: str | None = None
@@ -556,11 +614,13 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._log.bind("<Leave>", self._on_log_leave, add="+")
         for lvl, clr in tcm_gui.theme.TAG_COLORS.items():
             self._log.tag_configure(lvl, foreground=clr)
-        self._log.tag_configure("done", foreground=tcm_gui.theme.DONE_FG)
+        for lvl, clr in tcm_gui.theme.STAGE_COLORS.items():
+            # Body+prefix of a stage-start line: green and bold.
+            self._log.tag_configure(f"stage{lvl}", foreground=clr, font=self._log_stage_font)
+            # Its timestamp: green but normal weight (function name stays `func`).
+            self._log.tag_configure(f"stage{lvl}_time", foreground=clr)
+        self._log.tag_configure("done", foreground=tcm_gui.theme.DONE_FG, font=self._log_stage_font)
         self._log.tag_configure("func", foreground=tcm_gui.theme.FUNC_COLOR)
-        # Only the stage-boundary span is recoloured; message bodies keep the
-        # level tag (warning stays orange, error stays red, …).
-        self._log.tag_configure("stage_prefix", foreground=tcm_gui.theme.FUNC_COLOR)
         self._log.tag_configure("restored_header", foreground=tcm_gui.theme.FUNC_COLOR)
         self._log.tag_configure("restored_rule", foreground=tcm_gui.theme.TAG_COLORS["debug"])
         # DEBUG records remain in the text buffer (copy/export and restored
@@ -603,6 +663,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # (selection first) / readme fallback.  One root binding — pages
         # bind nothing (per-sheet F1 bindings fired once per opened tab).
         self.root.bind("<F1>", self._on_f1_help, add="+")
+        # Ctrl+Tab / Ctrl+Shift+Tab — cycle config tabs (page stack, no Notebook).
+        self._bind_ctrl_tab(self.root)
 
         # §6 GUI status — MarkdownLabel overlaid bottom-left, dynamic width.
         self._status_lbl = MarkdownLabel(
@@ -630,11 +692,13 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # Hovering the status text itself: pause the dwell auto-close so the
         # user can keep reading / click a link; the countdown resumes on leave.
         self._status_lbl.bind("<Enter>", self._on_status_enter, add="+")
+        # Leave runs first: it flags a real leave so the link-hover handler
+        # clears the row instead of arming the error tip's "Esc to close" hint.
+        self._status_lbl.bind("<Leave>", self._on_status_leave, add="+")
         # Link hover → the full target in a row below the status text.  The row
         # persists for any in-widget motion (it is not itself a link) — only a
         # real Leave clears it, same persistence as the status text.
         bind_link_hover(self._status_lbl, self._show_link_hover, clear_on_off_link=False)
-        self._status_lbl.bind("<Leave>", self._on_status_leave, add="+")
 
         # Esc dismisses the error detail tooltip shown in _status_lbl.
         r.bind("<Escape>", lambda _e: (self._hide_tip(), self._cancel_dwell(force=True)), add="+")
@@ -747,20 +811,31 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         (``out.text_path``, generated NC paths).  Backfill a copy exactly like
         :meth:`_add_page` so the tree plan matches what the pipeline will
         actually produce instead of greying a live output as "disabled".
+
+        ``_plan_memo`` is a per-operation cache (set by :meth:`_select_tab`):
+        plan/subs/totals/proc all ask for the same tab during one remap, and
+        re-resolving the config for each of them dominated the switch cost.
         """
+        memo = getattr(self, "_plan_memo", None)
+        if memo is not None and stem in memo:
+            return memo[stem]
         try:
             from tcm import plan as _plan
 
             if (cs := self._pages.get(stem)) is None:
-                return None
-            cfg = copy.deepcopy(cs._cfg)
-            ensure_full_cfg(cfg)
-            _fill_generated_out_paths(
-                cfg, _explicit_out_path_disables(getattr(self, "_yaml_paths", {}).get(stem))
-            )
-            return _plan.resolve(cfg)
+                result = None
+            else:
+                cfg = copy.deepcopy(cs._cfg)
+                ensure_full_cfg(cfg)
+                _fill_generated_out_paths(
+                    cfg, _explicit_out_path_disables(getattr(self, "_yaml_paths", {}).get(stem))
+                )
+                result = _plan.resolve(cfg)
         except Exception:
-            return None
+            result = None
+        if memo is not None:
+            memo[stem] = result
+        return result
 
     def _run_pcids(self) -> set[str]:
         """Distinct probe ids that a Run would process (muted tabs excluded)."""
@@ -817,6 +892,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 pcid=str(pcid),
                 on_pick=self._on_tree_pick,
                 on_layout=self._place_stage_tree,
+                on_header_click=self._cycle_stage_tree_config,
             )
             st.place_forget()
             self._stage_tree = st
@@ -881,6 +957,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 totals,
                 proc_subs=proc_subs,
                 dt_min_proc=dt_min_proc,
+                preserve_counts=True,
             )
         if restore and not fresh:
             self._restore_stage_tree(
@@ -891,24 +968,32 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 dt_min_proc=dt_min_proc,
             )
 
-    def _show_stage_tree(self) -> None:
+    def _show_stage_tree(self, stem: str | None = None) -> None:
+        """Show the tree, optionally for the progress segment under the pointer.
+
+        A progress-column hover names its config explicitly; Run/Pause and the
+        selected-tab rules apply only when no progress target is active.
+        """
         self._cancel_stage_tree_job("_stage_tree_show_job")
         self._cancel_stage_tree_job("_stage_tree_hide_job")
-        if getattr(self, "_stage_tree_shown", False):
-            return
         if not getattr(self, "_yaml_paths", {}):
             return
-        run_active = bool(getattr(self, "_run_active", False))
-        stem = (
-            getattr(self, "_run_followed_cfg", None) or getattr(self, "_current", None)
-            if run_active
-            else getattr(self, "_current", None)
-        )
-        pcid = (
-            self._pcid_of(stem)
-            if run_active
-            else (getattr(self, "_stage_tree_pcid", None) or self._pcid_of(stem))
-        )
+        hover_stem = stem if stem is not None else getattr(self, "_stage_tree_hover_stem", None)
+        known = {
+            key for attr in ("_tab_of", "_pages", "_yaml_paths") for key in getattr(self, attr, {}) or ()
+        }
+        if hover_stem is not None and known and hover_stem not in known:
+            hover_stem = None
+        if hover_stem is not None:
+            run_active, stem, pcid = False, hover_stem, self._pcid_of(hover_stem)
+        else:
+            run_active = bool(getattr(self, "_run_active", False))
+            stem = (
+                getattr(self, "_run_followed_cfg", None) or getattr(self, "_current", None)
+                if run_active
+                else getattr(self, "_current", None)
+            )
+            pcid = self._pcid_of(stem)
         if (st := self._ensure_stage_tree(str(pcid))) is None:
             return
         plan, subs = self._stage_plan_for(stem)
@@ -1013,6 +1098,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     totals,
                     proc_subs=proc_subs,
                     dt_min_proc=dt_min_proc,
+                    preserve_counts=True,
                 )
             elif pcid not in getattr(rd, "probes", {}):
                 known = ", ".join(rd.probes) or "none"
@@ -1030,9 +1116,19 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     totals,
                     proc_subs=proc_subs,
                     dt_min_proc=dt_min_proc,
+                    preserve_counts=True,
                 )
             else:
                 ps = rd.probes[pcid]
+                # Combine is journaled once, under the probe active after the
+                # loop; its explicit done marker is the run-level truth for
+                # every probe's planned Combine row.
+                run_combine_done = any(
+                    seg.done and str(seg.name).lower() == Stage.COMBINE
+                    for probe in rd.probes.values()
+                    for ssegs in probe.subs.values()
+                    for seg in ssegs
+                )
                 st.apply_snap(
                     ps,
                     rd.ended,
@@ -1042,6 +1138,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     active=busy,
                     proc_subs=proc_subs,
                     dt_min_proc=dt_min_proc,
+                    preserve_counts=True,
+                    run_combine_done=run_combine_done,
                 )
                 _lf.log(
                     log_level,
@@ -1125,12 +1223,39 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         if not rects:
             return
         delay = getattr(self, "_log_status_fade_ms", 600)
+        # The progress column is the only hover surface that changes the
+        # shown config: each segment belongs to its own tab.
+        progress_stem = _rail_progress_tab_at_screen(self, event.x_root, event.y_root)
+        if progress_stem is not None:
+            self._stage_tree_hover_stem = progress_stem
+            self._cancel_stage_tree_job("_stage_tree_hide_job")
+            if not self._stage_tree_shown:
+                _schedule_pending(
+                    self.root, self, "_stage_tree_show_job", delay, self._show_stage_tree_delayed
+                )
+            elif str(getattr(self, "_stage_tree_pcid", "")) != str(self._pcid_of(progress_stem)):
+                # Moving along the bar must swap the visible tree immediately.
+                self._show_stage_tree(progress_stem)
+            return
+        self._stage_tree_hover_stem = None
         if self._pointer_in_rects(event.x_root, event.y_root):
             self._cancel_stage_tree_job("_stage_tree_hide_job")
             if not self._stage_tree_shown:
                 _schedule_pending(
                     self.root, self, "_stage_tree_show_job", delay, self._show_stage_tree_delayed
                 )
+            elif (pcid_of := getattr(self, "_pcid_of", None)) is not None and callable(
+                show := getattr(self, "_show_stage_tree", None)
+            ):
+                # Run/Pause and empty progress area restore the default target.
+                run_active = bool(getattr(self, "_run_active", False))
+                stem = (
+                    getattr(self, "_run_followed_cfg", None) or getattr(self, "_current", None)
+                    if run_active
+                    else getattr(self, "_current", None)
+                )
+                if stem and str(getattr(self, "_stage_tree_pcid", "")) != str(pcid_of(stem)):
+                    show()
             return
         self._cancel_stage_tree_job("_stage_tree_show_job")
         if not self._stage_tree_shown:
@@ -1151,9 +1276,16 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 pass
         _schedule_pending(self.root, self, "_stage_tree_hide_job", delay, self._hide_stage_tree_delayed)
 
+    def _arm_stage_tree_hide(self) -> None:
+        """Restart the auto-hide timer for a visible tree (tab selection)."""
+        if not getattr(self, "_stage_tree_shown", False):
+            return
+        delay = getattr(self, "_log_status_fade_ms", 600)
+        _schedule_pending(self.root, self, "_stage_tree_hide_job", delay, self._hide_stage_tree_delayed)
+
     def _show_stage_tree_delayed(self) -> None:
         self._stage_tree_show_job = None
-        if not self._stage_tree_shown:
+        if not self._stage_tree_shown or getattr(self, "_stage_tree_hover_stem", None):
             self._show_stage_tree()
 
     def _hide_stage_tree_delayed(self) -> None:
@@ -1317,6 +1449,48 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             except Exception:
                 pass
 
+    def _cycle_stage_tree_config(self) -> None:
+        """Cycle the visible stage tree to the next config's tab (wraps around)."""
+        try:
+            stems = list(getattr(self, "_tab_of", {}) or getattr(self, "_yaml_paths", {}) or {})
+            if not stems:
+                return
+            st = getattr(self, "_stage_tree", None)
+            current = None
+            if st is not None:
+                try:
+                    current = str(st.heading("#0")["text"])
+                except Exception:
+                    current = str(getattr(st, "pcid", ""))
+            if current not in stems:
+                pcid = getattr(self, "_stage_tree_pcid", None)
+                if pcid is not None:
+                    for stem in stems:
+                        try:
+                            if str(self._pcid_of(stem)) == str(pcid):
+                                current = stem
+                                break
+                        except Exception:
+                            pass
+            if current not in stems:
+                current = getattr(self, "_current", None)
+            idx = stems.index(current) if current in stems else -1
+            nxt = stems[(idx + 1) % len(stems)]
+            show = getattr(self, "_show_stage_tree", None)
+            if callable(show):
+                show(nxt)
+            else:
+                pcid = self._pcid_of(nxt) if hasattr(self, "_pcid_of") else nxt
+                self._point_stage_tree(nxt, str(pcid))
+        except Exception:
+            _lf.exception("Stage tree config cycle failed")
+
+    _on_stage_tree_header_click = _cycle_stage_tree_config
+    _on_stage_tree_heading_click = _cycle_stage_tree_config
+    _on_stage_tree_config_click = _cycle_stage_tree_config
+    _next_stage_tree_config = _cycle_stage_tree_config
+    _stage_tree_next_config = _cycle_stage_tree_config
+
     def _on_tree_pick(self, pcid, num, sub) -> None:
         """Stage-tree click: scroll to the item start, repeat-click cycles warnings."""
         try:
@@ -1344,14 +1518,26 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
     def _target_index(
         self, pcid: str, name: str, sub: str | None, start: str | None, first: bool
     ) -> str | None:
-        """First click → item start; repeated → next WARNING+ after the viewport top."""
+        """First click → item start; repeated → next WARNING/ERROR, then done message."""
         if first or not start or not name:
             return start
-        warnings = self._log_index.warnings(pcid, name, sub)
-        if not warnings:
-            return start
         top = self._log.index("@0,0")
-        return next((idx for idx in warnings if self._log.compare(idx, ">", top)), warnings[-1])
+        warnings = self._log_index.warnings(pcid, name, sub)
+        nxt = next((idx for idx in warnings if self._log.compare(idx, ">", top)), None)
+        if nxt is not None:
+            return nxt
+        if warnings:
+            # Nothing below the current viewport in warnings; fall through to done.
+            pass
+        dones = self._log_index.dones(pcid, name, sub)
+        nxt = next((idx for idx in dones if self._log.compare(idx, ">", top)), None)
+        if nxt is not None:
+            return nxt
+        if dones:
+            return dones[-1]
+        if warnings:
+            return warnings[-1]
+        return start
 
     def _jump_log(self, index: str | None) -> None:
         """Scroll to *index* and pause auto-scroll until the bottom is reached again."""
@@ -1415,13 +1601,19 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 tag = level.strip().lower()
                 if tag not in {"debug", "info", "warning", "error", "critical"}:
                     tag = "info"
-                insert(f"{ts}\u2502", tag)
-                insert(f"{func}\u2502", ("func", tag) if tag == "debug" else "func")
                 prefix, body = split_stage_prefix(msg)
-                if prefix:
-                    insert(prefix, ("stage_prefix", tag))
-                    insert(f"{body}\n", tag)
+                stage_start = bool(prefix) and tag in ("debug", "info")
+                if stage_start:
+                    stag = f"stage{stage_level(prefix)}"
+                    # Timestamp keeps the record's level colour; only the message
+                    # body may take the stage colour.
+                    insert(f"{ts}\u2502", tag)
+                    insert(f"{func}\u2502", ("func", tag) if tag == "debug" else "func")
+                    insert(prefix, (stag, tag))
+                    insert(f"{body}\n", (stag, tag))
                 else:
+                    insert(f"{ts}\u2502", tag)
+                    insert(f"{func}\u2502", ("func", tag) if tag == "debug" else "func")
                     insert(f"{msg}\n", tag)
             else:
                 insert(raw, "info")
@@ -1491,7 +1683,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     count_key = f"stage_tree.count_hover.{bare.lower()}"
                     if count_tmpl := _S.get(count_key):
                         dt_min = getattr(tree, "dt_min_proc", None)
-                        dt_min_s = f"{int(dt_min.total_seconds())} s" if dt_min else "?"
+                        dt_min_s = f"{int(dt_min.total_seconds())}s" if dt_min else "?"
                         status = count_tmpl.format(n=n, total=total, dt_min=dt_min_s)
                     else:
                         status = _S.get("stage_tree.sub_hover", "Sublevel within this stage: {name}").format(

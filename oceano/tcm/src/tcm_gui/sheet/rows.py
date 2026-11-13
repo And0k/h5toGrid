@@ -4,14 +4,17 @@ Row-space caches, selection residency, column geometry.
 """
 
 from __future__ import annotations
-from utils import log_init
+
 import operator
 from collections.abc import Mapping
 from contextlib import nullcontext, suppress
 from tkinter import TclError
 from typing import Any
-from .tint import _DATE_COL, _DATE_FMT, _DATE_PH_COL
+
+from utils import log_init
+
 from .resize import _safe_select
+from .tint import _DATE_COL, _DATE_FMT, _DATE_PH_COL
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -282,6 +285,48 @@ class SheetRowsMixin:
         with suppress(AttributeError, KeyError, TypeError, TclError):
             return bool(self.sh.MT.treeview[iid]["open"])
         return bool(self._meta.get(iid, {}).get("open"))
+
+    def capture_view_state(self) -> tuple[tuple[str, ...], float]:
+        """Open node paths + vertical scroll fraction — tab-switch view snapshot.
+
+        Paths survive per-tab iid churn; the scroll value is tksheet's fraction
+        of the total data height, not a row index.
+        """
+        open_paths = tuple(
+            path
+            for iid, m in self._meta.items()
+            if m.get("open") and (path := m.get("path")) and self.sh.get_children(iid)
+        )
+        with suppress(AttributeError, IndexError, TclError, TypeError, ValueError):
+            return open_paths, float(self.sh.get_yview()[0])
+        return open_paths, 0.0
+
+    def apply_view_state(self, view_state: tuple[tuple[str, ...], float]) -> None:
+        """Restore open node paths + scroll fraction; paths absent here are ignored.
+
+        Applies the shared view across tabs: containers whose path was open on
+        the leaving sheet open here, all other containers close.  Setting
+        ``_item_lock`` keeps the item hook out of the bookkeeping loop — the
+        ``open`` flags are written explicitly.
+        """
+        open_paths, yview = view_state
+        wanted = set(open_paths)
+        for iid, m in self._meta.items():
+            if not (path := m.get("path")) or not self.sh.get_children(iid):
+                continue
+            target = path in wanted
+            if m.get("open") == target:
+                continue
+            with suppress(TclError):
+                self._item_lock = True
+                try:
+                    self.sh.item(iid, open_=target, undo=False)
+                finally:
+                    self._item_lock = False
+                m["open"] = target
+        self._rebuild_row_caches()
+        with suppress(AttributeError, IndexError, TclError, TypeError, ValueError):
+            self.sh.set_yview(yview)
 
     def _rebuild_row_caches(self) -> None:
         self._int_row_of = {iid: r for r, iid in enumerate(self._walk()) if iid in self._meta}

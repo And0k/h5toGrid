@@ -11,7 +11,7 @@
 
 # ── Window chrome ──────────────────────────────────────────────────────────
 window.title: "TCM"
-default_page.stem: "Default values"
+default_page.stem: "Configuration not initialized"
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Search path"
@@ -25,8 +25,10 @@ path_field.tooltip: "Edit by Enter or double-clicking or select using the browse
 path_field.placeholder: "D:/data/_raw/*i*.txt"
 path_field.placeholder_files: "D:/data/_raw/(i*raw_file1[.]txt|i*raw_file2[.]txt)"
 path_field.placeholder_probe: "i_01_measurement.txt"
-path_field.status.dirs: "**(Re)loads configurations into tabs**. The `Browse` button opens a *directory* picker (to search for data with default mask `*i*.txt`): hold `Shift` to select *files*."
-path_field.status.files: "**(Re)loads configurations into tabs**. The `Browse` button opens a picker for individual *files*: data or their configs `{pcid}*.yaml` (the data path is already inside them)."
+path_field.status.dirs: "**(Re)loads configurations into tabs**. The `Browse` button opens a *directory* picker (to search for data with default mask `*i*.txt`)."
+path_field.status.files: "**(Re)loads configurations into tabs**. The `Browse` button opens a picker for individual *files*: data or their configs `{pcid}*.yaml` (the data path is already inside them). Hold `Shift` to select a *directory* instead."
+input.path.placeholder: "D:/data/_raw/@i_p5.txt"
+input.coefs.path.placeholder: "D:/cfg_proc/run/@i.yaml"
 input.coefs.path.status.dirs: "The `Browse` button opens a dialog to select a directory of YAML files. Hold `Shift` to select files."
 input.coefs.path.status.files: "The `Browse` button opens a dialog to select individual *files*."
 # Coefs node date suffix — appended to the doc-driven short when hovering the coefs node.
@@ -63,20 +65,22 @@ prog_stage.status: "Current stage progress within the active configuration"
 tab.status: "Configuration {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Hold `Shift` to select files instead of directory"
 browse_btn.status_files: "Browse files"
+browse_btn.status_dir: "Hold `Shift` to select a directory instead of files"
+browse_btn.status_dirs: "Browse directory"
 full_mode.ctrl_hint: "{#warning}`Ctrl` — confirming engages full editing mode (one-way){/}"
 empty_area.synced: |-
   Edit the table (changes will be saved on Run).
-  
+
   {#sheet_default}default{/}/{#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/{#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
 empty_area.unsaved: |-
   **Table of parameters and metadata empty**. Values: {#sheet_default}default{/}/
   {#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/{#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
-  
+
   Please enter the path to the data above to begin: mode requiring sequential filling is on
   (switching to advanced — hold down `Ctrl` while opening the file browser)
 empty_area.unsaved_full: |-
   Edit or provide a data search path above to reload parameters.
-  
+
   Values: {#sheet_default}default{/}/{#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/
   {#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
 rail.status: "Configuration rail — click a tab to switch; vertical fill = processing progress (top→down)"
@@ -105,7 +109,13 @@ about.meta.company: "Atlantic Branch of Shirshov Institute of Oceanology, Russia
 # ── Close guard (WM_DELETE_WINDOW) ────────────────────────────────────────
 dialog.close.title: "Close TCM"
 dialog.close_busy.text: "Processing is running. Close anyway?"
-dialog.close_dirty.text: "Unsaved changes will be lost. Save configs and metadata before closing?"
+dialog.close_dirty.text: "Save the following changes before closing?\n\n{items}"
+dialog.close_dirty.group: "{kind}: {tabs}"
+dialog.close_dirty.group_join: "\n"
+dialog.close_dirty.tabs_join: ", "
+dialog.close_dirty.configs: "configs"
+dialog.close_dirty.metadata: "metadata"
+dialog.close_dirty.both: "configs and metadata"
 
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Browse data path"
@@ -145,6 +155,8 @@ status.default: "Ready"
 status.ready: "Loaded"
 status.loading: "Loading\u2026"
 status.starting: "Starting\u2026"
+# Error-tooltip hover row — reminds the user how to dismiss the persistent tip.
+status.esc_close: "*`Esc` to close*"
 
 # ── Error prefixes (log queue) ────────────────────────────────────────────
 error.scan: "Scan: {p}"
@@ -181,14 +193,15 @@ scan_stage.done: "Data processing configurations, deployment metadata"
 stage_tree.heading.stage: "Stage"
 stage_tree.heading.status: "Status"
 stage_tree.status: "Stage journal: {pcid}"
-stage_tree.tooltip: "Hover the progress rail over the log or the Run/Pause button to open the stage tree. Click a stage or sublevel to scroll to its start; click again to cycle its warnings and errors."
+stage_tree.tooltip: "Click a stage or sublevel to scroll to its start; click again to cycle its warnings, errors, and done messages."
 stage_tree.stage_hover: "Processing stage: {name}"
 stage_tree.sub_hover: "Sublevel within this stage: {name}"
-stage_tree.count_hover.binning_raw: "Raw-data binning: {n}/{total} bins with dt ≤ {dt_min}. Processed-data binning is counted under Velocity/Pressure."
+stage_tree.count_hover.binning_raw: "Raw-data binning: {n}/{total} bins with dt\u2009≤\u2009{dt_min}. Processed-data binning is counted under Velocity/Pressure."
 stage_tree.count_hover.velocity: "Velocity pass: {n}/{total} output bins (noAvg and both binning paths)."
 stage_tree.count_hover.pressure: "Pressure pass: {n}/{total} output bins; processed-data binning is charged to this pass."
 stage_tree.count_hover.nc: "NetCDF write: {n}/{total} bins."
 stage_tree.count_hover.tsv: "Text (TSV) write: {n}/{total} bins."
+stage_tree.count_hover.read: "CSV read: {n}/{total} chunks merged. NetCDF/HDF5 sources load in one pass, so no chunk counter is shown."
 stage_tree.disabled_hover: "Historical stage not produced by the current configuration — click to open its log."
 stage_tree.disabled_hover.nc: "Binary (NC) output is off in the current configuration — historical stage only; click to open its log."
 stage_tree.disabled_hover.tsv: "Text (TSV) output is off in the current configuration — historical stage only; click to open its log."
@@ -203,6 +216,7 @@ stage_tree.pending: "\u2014"
 stage_tree.done: "\u2714"
 stage_tree.running: "\u2026"
 stage_tree.interrupted: "interrupted"
+stage_tree.unclosed: "unclosed"
 
 # ── Device metadata sync ───────────────────────────────────────────────────
 time_ranges.hover.broader: "broader than info_devices [{s}, {e}] — {#sheet_warning}review{/}"
@@ -236,5 +250,12 @@ prog_status.tooltip: "Current processing stage"
 rail_ctx.remove: "Remove"
 rail_ctx.disable: "Disable"
 rail_ctx.enable: "Enable"
-
-
+rail_ctx.full_mode: "Full mode"
+rail_ctx.simple_mode: "Simple mode"
+# Alternate spellings kept as one-value aliases (menu lookup + tests).
+rail_ctx.mode_full: "Full mode"
+rail_ctx.mode_simple: "Simple mode"
+rail_ctx.switch_to_full: "Full mode"
+rail_ctx.switch_to_simple: "Simple mode"
+rail_ctx.switch_full: "Full mode"
+rail_ctx.switch_simple: "Simple mode"

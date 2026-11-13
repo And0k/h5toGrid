@@ -100,11 +100,17 @@ Before writing an existing file, the pre-write text is compared with the latest
 | Different, or no backup | New minute-stamped, collision-safe backup; `INFO` `Backup created: …` |
 
 Two distinct pre-write states therefore produce two backups, while rewriting the same state adds
-none. A generated config's filename date prefix comes from its new `input.time_ranges[0]`, so the
-`- original` backup carries the same updated prefix. The space before `-` is load-bearing:
-[§Config-file matching](io_formats.md#config-file-matching-to-the-normalized-raw-data-file-name)
-excludes whitespace-named stems from discovery, so a backup is never counted as a config, never
-processed and never deleted.
+none. A new backup is a pure rename of the original file, so its modification/creation timestamps
+survive; when Windows blocks the rename, the content is copied and the modification time restored.
+A generated config's filename date prefix comes from its new `input.time_ranges[0]`: on the first
+persistence the live config is renamed to that prefix, while the pre-write `- original` backup keeps
+the old stem (and therefore the old prefix). The backup marker is load-bearing: the normalized comment becomes `original…`, which is an
+explicit-only marker, so the backup is never counted as a config, never processed and never
+deleted unless explicitly selected.
+[§Which YAML names are discovered and used](io_formats.md#config-file-matching)
+excludes non-config names (missing `@`, whole-stem parentheses) and explicit-only markers
+(`-calib`, `-backup…`, `-original…`), so a backup or GUI trigger artifact is never counted as
+a config, never processed and never deleted.
 
 ## Type conversion
 

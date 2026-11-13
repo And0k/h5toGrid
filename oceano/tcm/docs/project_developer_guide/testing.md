@@ -1,34 +1,150 @@
 # Testing the tcm Suites
 
-Suite layout, marker contract, conftest rules, and the workflow→test map.
+Suite layout, marker contract, conftest rules, and per-suite workflow coverage.
 Companion pages: [CLI Internals](CLI.md) (pipeline stages under test) ·
 [GUI Internals](GUI/_index.md) (GUI behavior under test).
 
-## Suite map
+`tests/` mirrors the source tree — directory membership **is** the suite.
+Each suite below carries its marker, package under test, typical Windows
+`bin-optim-tcm` run time, and workflow coverage; Tk availability and machine
+load cause noticeable variance (headless runs skip display tests).
 
-`tests/` mirrors the source tree — directory membership **is** the suite:
+## Test suites
 
-| Directory | Package under test | Marker | usul |
-|---|---|---|---|
-| `tests/` (root) | `tcm` top-level modules | `core` | `test_format.py`, `test_policy.py`, `test_anchors.py`, `test_bursts.py`, `test_csv_columns.py`, `test_search.py`, `test_time_corr.py` |
-| `tests/_xr/` | `tcm._xr` + `tcm.processing`/`cli`/`config_yaml` pipeline | `xr` | storage, physical, orchestrator, entry point |
-| `tests/_calibration/` | `tcm.calibration` | `calibration` | math kernels + `run` entry point |
-| `tests/_tcm_gui/` | `tcm_gui` | `gui` | widgets, sheet, bridges, workflow |
+### Core (`tests/`)
 
-## Markers
+**Marker:** `core` · **Typical run:** ~7 s · **Package:** `tcm` top-level modules.
 
-Applied automatically by `tests/conftest.py::pytest_collection_modifyitems`
-from the test's directory — **per-file suite `pytestmark` is forbidden**
-(it drifted: `-m gui` once selected 5 of 33 files). Feature markers stay
-manual: `comparison` (cross-pipeline validation), `clipboard` (writes the
-real OS clipboard — deselected by default via `addopts = '-m "not clipboard"'`).
+- discovery → `test_search.py`
+- CSV correction/columns → `test_csv_columns.py`
+- identity core → `test_format.py`
+- anchors → `test_anchors.py`
+- bursts → `test_bursts.py`
+- time correction → `test_time_corr.py`
+- policy → `test_policy.py`
+- IO recovery → `test_recovery.py`, `test_cli_recovery.py`
+- processing plan → `test_plan.py`
+
+### Pipeline (`tests/_xr/`)
+
+**Marker:** `xr` · **Typical run:** ~55 s · **Package:** `tcm._xr` +
+`tcm.processing`/`cli`/`config_yaml` pipeline.
+
+- entry/parse → `test_entry_point.py`, `test_cli_args_and_return.py`
+- discovery + orchestrator → `test_run_pipeline.py`
+- CSV correction/columns → `test_format_loaded.py`
+- chunked load → `test_estimate_n_chunks.py`, `test_io.py`
+- time correction → `test_time_ranges_sanitize.py`
+- config gen/stale → `test_run_yaml.py`, `test_stale_cfgs.py`, `test_integration.py`
+- calibration retirement → `test_calibration_retirement.py`
+- device sync → `test_config_sync.py`
+- coefs → `test_coefs.py`
+- batch → `test_processing.py::TestLoadBatchReal`
+- fast paths → `test_raw_nc_fastpath.py`, `test_overwrite_db.py`
+- process/physics → `test_physical_io.py`, `test_comparison_velocity.py`, `test_filters.py`
+- storage → `test_storage.py`, `test_storage_nc.py`, `test_roundtrip.py`,
+  `test_ensure_dim_scales_idempotent.py`, `test_combine_probes.py`
+- paths → `test_path_resolution.py`, `test_pipeline_output.py`
+- schema → `test_config.py`, `test_config_store.py`, `test_cfg_dataclasses.py`
+- progress → `test_stage_ctx.py`
+- vsz → `test_vsz_gen.py`
+
+### Calibration (`tests/_calibration/`)
+
+**Marker:** `calibration` · **Typical run:** ~80 s · **Package:** `tcm.calibration`.
+
+- calibration entry → `test_run.py`
+
+### GUI (`tests/_tcm_gui/`)
+
+**Marker:** `gui` · **Typical run:** ~75 s · **Package:** `tcm_gui`.
+Behavior reference: [GUI Internals](GUI/_index.md).
+
+- startup/placement → `test_window_placement.py`, `test_full_mode.py`, `test_entry_streams.py`
+- scan→run→reload → `test_gui_scan_run.py`, `test_reload.py`
+- pause/log → `test_log_bridge.py`, `test_progress_bridge.py`, `test_pause_gate.py`
+- sheet → `test_sheet.py`, `test_sheet_defaults.py`, `test_dirty_revision.py`,
+  `test_sheet_patch.py`, `test_sheet_resize.py`
+- validations → `test_path_validation.py`
+- instant-apply → `test_instant_calib.py` (pure trigger state), `test_sheet_instant_apply.py` (real sheet/App add semantics, tint, dirty state, dates)
+- metadata → `test_metadata_setup_split.py`, `test_metadata_sheet.py`
+- undo/popup → `test_sheet_popup_undo.py`
+- path field → `test_numbered_dropdown_expand.py`
+- dates → `test_sheet_date_display.py`, `test_date_placeholder_edit.py`
+- hover → `test_hover_hide.py`
+- help → `test_help_parser.py`, `test_help_important_nested_tdd.py`, `test_f1_status_label.py`
+- markdown → `test_md_parse.py`, `test_status_bar.py`
+- i18n → `test_i18n_fmt.py`
+- const/theme → `test_const_meta.py`
+- about/browser → `test_about_build_meta.py`, `test_documentation_browser.py`
+- links → `test_allowed_paths.py`
+- clipboard → `test_rtf_clipboard.py`
+- keyboard → `test_layout_independent_copy.py`
+- lazy fill → `test_lazy_fill.py`
+- rail → `test_tab_rail_disable.py`
+- stage tree → `test_stage_tree_contract.py` (widget contract, plan union, disabled rows,
+  repeated mouse pick), `test_stage_tree_trigger.py` (rail ∪ Run/Pause hover),
+  `test_stage_tree_follow.py` (`rec.cfg` follow + editing guard),
+  `test_stage_log_nav.py` (live scroll, warning cycling, restored replacement),
+  `test_journal.py` (probe spans and concrete segment ranges)
+
+## Test selection
+
+Suite markers are applied automatically by
+`tests/conftest.py::pytest_collection_modifyitems` from the test's directory —
+**per-file suite `pytestmark` is forbidden** (it drifted: `-m gui` once selected
+5 of 33 files). Feature markers stay manual: `comparison` (cross-pipeline
+validation), `clipboard` (writes the real OS clipboard — deselected by default
+via `addopts = '-m "not clipboard"'`).
+
+Suite selectors use the markers named in [Test suites](#test-suites):
 
 ```bash
-pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests/_xr/ -q   # fast, no GUI
-pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q         # full suite
-pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q -m "xr or core"
-pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q -m clipboard  # opt-in
+# Disjoint suite markers (directory-derived; each test has exactly one suite):
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "core and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "xr and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "calibration and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "gui and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q   # full, ~3.2-3.7 min
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q -m clipboard   # opt-in, OS clipboard
 ```
+
+GUI subgroup markers are derived from filenames in
+`_tcm_gui/conftest.py::_GUI_GROUP_MARKERS`: `gui_workflow`, `gui_sheet`,
+`gui_docs`, `gui_window`, with `gui_other` as the fallback. They partition the
+GUI suite (each test gets exactly one), so the parts can be run independently
+(each invocation includes its own Tk session startup; the `clipboard` tests in
+`gui_sheet` stay opt-in):
+
+| Marker | Tests | Typical run |
+|---|---|---|
+| `gui_workflow` | scan/run/reload/stage/log workflow | ~21 s |
+| `gui_sheet` | sheet/metadata/path editing | ~39 s |
+| `gui_docs` | help/markdown/status/docs | ~13 s |
+| `gui_window` | window/close/full-mode | ~18 s |
+
+```bash
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests/_tcm_gui -m "gui_workflow and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests/_tcm_gui -m "gui_sheet and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests/_tcm_gui -m "gui_docs and not clipboard" -q
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests/_tcm_gui -m "gui_window and not clipboard" -q
+```
+
+### Lightweight (noh5) run
+
+`noh5-tcm-gui` carries the `test` feature but deliberately omits `h5py`,
+`h5netcdf`, and `scipy` — the same optional stack the noh5 distribution does
+not need. The root conftest's `collect_ignore_glob` skips H5/NC-only modules
+and the whole `_calibration` suite, while mixed modules gate individual tests
+on `H5_AVAILABLE` / `NC4_AVAILABLE`:
+
+```bash
+pixi run -e noh5-tcm-gui python -m pytest oceano/tcm/tests -q
+```
+
+Expected result: core, CSV/TSV, GUI, and schema/path tests pass; HDF5/NC and
+calibration tests are reported as skipped. Add `h5py`/`scipy` only when
+running those suites — they are not distribution dependencies.
 
 ## Conftest contracts
 
@@ -37,6 +153,13 @@ pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q -m clipboard  # o
   restores the prior value via the ContextVar token on teardown. Resetting
   to a forced value instead leaked `use_h5=False` into later suites and
   broke H5 discovery order-dependently — never do that.
+- **GC policy**: `_auto_use_h5_set` no longer calls `gc.collect()` (it cost
+  ~3x runtime); HDF5 handles are released by their owners. Full suites stay
+  green without it.
+- **GUI subgroup markers** (`_tcm_gui/conftest.py::_GUI_GROUP_MARKERS`):
+  filename patterns assign exactly one of `gui_workflow` / `gui_sheet` /
+  `gui_docs` / `gui_window`; unknown files fall back to `gui_other`. Add new
+  files to the mapping instead of per-file `pytestmark`.
 - **Tk session root** (`_tcm_gui/conftest.py::_session_tk_root`): one
   interpreter per session (plus a dummy `Sheet` to bind tksheet images);
   per-test roots `try/except TclError → pytest.skip`. No virtual display —
@@ -59,6 +182,10 @@ pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q -m clipboard  # o
   alone is order-dependent (an earlier import leaves the package attribute
   set and `from pkg import sub` succeeds). Delete the package attribute
   too — see `test_bursts._hide_submodule`.
+- **Optional suites** (root `conftest.py`): `collect_ignore_glob` skips
+  H5/NC-only modules when `h5py`/`h5netcdf` are absent and `_calibration`
+  when `scipy` is absent; mixed modules use `H5_AVAILABLE`/`NC4_AVAILABLE`
+  skip marks instead of importing the optional package unconditionally.
 
 ## Data policy
 
@@ -80,56 +207,6 @@ cross-cutting behavior (`test_overwrite_db.py`, `test_log_bridge.py`,
 (`test_gui_actions.py` was split into `test_gui_scan_run.py` /
 `test_log_bridge.py` / `test_rtf_clipboard.py`).
 
-## Workflow → test map
+## Deliberately untested
 
-tcm pipeline stages ([CLI Internals](CLI.md)):
-entry/parse → `test_entry_point.py`, `test_cli_args_and_return.py`;
-discovery → `test_search.py`, `test_run_pipeline.py`;
-CSV correction/columns → `test_csv_columns.py`, `test_format_loaded.py`;
-chunked load → `test_estimate_n_chunks.py`, `test_io.py`;
-time correction → `test_time_corr.py`, `test_time_ranges_sanitize.py`;
-identity core → `test_format.py`; anchors → `test_anchors.py`;
-bursts → `test_bursts.py`; config gen/stale → `test_run_yaml.py`,
-`test_stale_cfgs.py`, `test_integration.py`; calibration retirement →
-`test_calibration_retirement.py`; device sync → `test_config_sync.py`;
-policy → `test_policy.py`; IO recovery → `test_recovery.py`,
-`test_cli_recovery.py`; coefs → `test_coefs.py`; orchestrator →
-`test_run_pipeline.py`;
-batch → `test_processing.py::TestLoadBatchReal`;
-fast paths → `test_raw_nc_fastpath.py`, `test_overwrite_db.py`;
-process/physics → `test_physical_io.py`, `test_comparison_velocity.py`,
-`test_filters.py`; storage → `test_storage.py`, `test_storage_nc.py`,
-`test_roundtrip.py`, `test_ensure_dim_scales_idempotent.py`,
-`test_combine_probes.py`; paths → `test_path_resolution.py`,
-`test_pipeline_output.py`; schema → `test_config.py`,
-`test_config_store.py`, `test_cfg_dataclasses.py`; progress →
-`test_stage_ctx.py`; vsz → `test_vsz_gen.py`; calibration entry →
-`_calibration/test_run.py`.
-
-tcm_gui ([GUI Internals](GUI/_index.md)): startup/placement →
-`test_window_placement.py`, `test_full_mode.py`, `test_entry_streams.py`;
-scan→run→reload → `test_gui_scan_run.py`, `test_reload.py`; pause/log →
-`test_log_bridge.py`, `test_progress_bridge.py`, `test_pause_gate.py`; sheet →
-`test_sheet.py`, `test_sheet_defaults.py`, `test_dirty_revision.py`,
-`test_sheet_patch.py`, `test_sheet_resize.py`;
-validations → `test_path_validation.py`; instant-apply →
-`test_instant_calib.py`; metadata → `test_metadata_setup_split.py`,
-`test_metadata_sheet.py`; undo/popup → `test_sheet_popup_undo.py`;
-path field → `test_numbered_dropdown_expand.py`; dates →
-`test_sheet_date_display.py`, `test_date_placeholder_edit.py`; hover →
-`test_hover_hide.py`; help →
-`test_help_parser.py`, `test_help_important_nested_tdd.py`,
-`test_f1_status_label.py`; markdown → `test_md_parse.py`,
-`test_status_bar.py`; i18n → `test_i18n_fmt.py`; const/theme →
-`test_const_meta.py`; about/browser → `test_about_build_meta.py`,
-`test_documentation_browser.py`; links → `test_allowed_paths.py`;
-clipboard → `test_rtf_clipboard.py`; keyboard →
-`test_layout_independent_copy.py`; lazy fill → `test_lazy_fill.py`;
-rail → `test_tab_rail_disable.py`; stage tree → `test_stage_tree_contract.py`
-(widget contract, plan union, disabled rows, repeated mouse pick),
-`test_stage_tree_trigger.py` (rail ∪ Run/Pause hover), `test_stage_tree_follow.py`
-(`rec.cfg` follow + editing guard), `test_stage_log_nav.py` (live scroll,
-warning cycling, restored replacement), `test_journal.py` (probe spans and
-concrete segment ranges); processing plan → `tests/test_plan.py`.
-
-Deliberately untested: `tcm/utils_time.py` legacy helpers.
+`tcm/utils_time.py` legacy helpers.

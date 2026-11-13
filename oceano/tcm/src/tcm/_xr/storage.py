@@ -725,7 +725,7 @@ def _fresh_write(ds_new: xr.Dataset, nc_path: Path, tbl: str, reason: str) -> bo
     """Write *ds_new* as a brand-new group — shared by every "nothing to compare against" guard."""
     ds_new = strip_tz_datetime(ds_new)
     _write_dataset_to_nc_group(ds_new, nc_path, tbl)
-    lf.debug("{} {}//{}: fresh write {:d} time steps", reason, nc_path, tbl, ds_new.sizes.get("time", 0))
+    lf.debug("fresh write {:d} rows to {}//{}: {}", ds_new.sizes.get("time", 0), nc_path, tbl, reason)
     return True
 
 
@@ -759,29 +759,29 @@ def append_to_nc(
 
     # Read existing time range using h5py (avoids netCDF4 cache conflicts). FileNotFoundError/KeyError
     # are routine — first write for this file/table; a bare OSError means something's actually wrong.
-    needs_fresh_write = None  # reason string, or None
+    fresh_write_reason = None  # not going to fresh write without reason
     try:
         with _h5py.File(nc_path, "r") as f:
             if tbl not in f or "time" not in f[tbl]:
-                needs_fresh_write = "No group —"
+                fresh_write_reason = "was no group"
             elif (time_dset := f[tbl]["time"]).shape[0] == 0:
-                needs_fresh_write = "Empty existing group —"
+                fresh_write_reason = "empty existing group"
             else:
                 ex_ns = cf_to_dt_ns(time_dset[:], time_dset.attrs.get("units", "")).astype(np.int64)
                 # Diagnostic: log shapes of all datasets in group (detects transposition/corruption)
                 shapes = {n: f[tbl][n].shape for n in f[tbl] if isinstance(f[tbl][n], _h5py.Dataset)}
                 lf.debug("Existing {}//{} shapes: {}", nc_path, tbl, shapes)
     except FileNotFoundError:
-        needs_fresh_write = "No file —"
+        fresh_write_reason = "was no file"
     except KeyError:
-        needs_fresh_write = "No existing group/time —"
+        fresh_write_reason = "was no existing group/time"
     except OSError:
-        lf.exception("{}//{}: existing file unreadable — falling back to fresh write", nc_path, tbl)
-        needs_fresh_write = "Unreadable —"
+        fresh_write_reason = "existing file unreadable"
+        lf.exception("{}//{}: {} — falling back to fresh write", nc_path, tbl, fresh_write_reason)
 
     # Call _fresh_write OUTSIDE the h5py read block to avoid Windows HDF5 mandatory locking
-    if needs_fresh_write is not None:
-        return _fresh_write(ds_new, nc_path, tbl, needs_fresh_write)
+    if fresh_write_reason is not None:
+        return _fresh_write(ds_new, nc_path, tbl, fresh_write_reason)
 
     new_ns = ds_new["time"].values.astype("datetime64[ns]").astype(np.int64)
     ov = _Overlap.of(new_ns, ex_ns[0], ex_ns[-1])

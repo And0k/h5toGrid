@@ -67,7 +67,7 @@ class ScanStage(StrEnum):
 SUBPLAN: Final[dict[str, tuple[str, ...]]] = {
     Stage.LOAD: ("read", "time_correction", "merge"),
     Stage.COEFS: ("prepare", "save"),
-    Stage.PROC: ("filter_local", "binning_raw", "velocity", "pressure"),
+    Stage.PROC: ("filter_nan_out", "binning_raw", "velocity", "pressure"),
     Stage.WRITE: (Stage.NC, Stage.TSV, Stage.COMBINE),
 }
 # Repeated persistence passes collapse into one logical stage for display.
@@ -98,7 +98,7 @@ def cap(name: str) -> str:
 # ``cap(name.replace("_", " "))`` so new stages never leak underscores.
 _DISPLAY: Final[dict[str, str]] = {
     "time_correction": "Time correction",
-    "filter_local": "Filter local",
+    "filter_nan_out": "NaN out",
     "binning_raw": "Binning raw",
     "velocity": "Velocity",
     "pressure": "Pressure",
@@ -107,8 +107,8 @@ _DISPLAY: Final[dict[str, str]] = {
     "prepare": "Prepare",
     "save": "Save",
     Stage.LOAD: "Load",
-    Stage.COEFS: "Coefs",
-    Stage.PROC: "Proc",
+    Stage.COEFS: "Coefficients",
+    Stage.PROC: "Processing",
     Stage.WRITE: "Write",
     Stage.NC: "NC",
     Stage.TSV: "TSV",
@@ -141,7 +141,7 @@ def display_name(name: str, *, dt_min: object | None = None) -> str:
     if name == "binning_raw" and dt_min is not None:
         total_seconds = getattr(dt_min, "total_seconds", None)
         seconds = total_seconds() if callable(total_seconds) else float(dt_min)
-        base = f"{base} \u2264 {int(seconds)} s"
+        base = f"{base}\u2009\u2264\u2009{int(seconds)}s"
     return base
 
 

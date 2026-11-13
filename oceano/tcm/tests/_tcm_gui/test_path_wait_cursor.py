@@ -64,6 +64,69 @@ def test_hover_intent_never_flashes_watch(root):
     f.destroy()
 
 
+def test_initial_browse_stays_until_first_hover(root):
+    """A post-load browse button survives hide requests until the pointer enters the field."""
+    f = _field(root)
+    f.show_browse_initially()
+    assert f._ov.visible, "initial browse button must be visible without hover"
+    f._ov.hide()
+    assert f._ov.visible, "initial browse button must not hide before the first hover"
+    f._hover_place_kw(None)  # first hover ends the protection
+    f._ov.hide()
+    assert not f._ov.visible, "browse button must hide after the first hover"
+    f.destroy()
+
+
+def test_initial_browse_survives_without_hover(root):
+    """Startup shows the button and keeps it there until the user hovers."""
+    from time import monotonic
+
+    f = _field(root)
+    f._INITIAL_BROWSE_SETTLE_MS = 1  # any settle timer must not hide the initial button
+    f.show_browse_initially()
+    deadline = monotonic() + 0.05
+    while monotonic() < deadline:
+        root.update()
+    assert f._ov.visible, "initial browse button must not disappear before the first hover"
+    f.destroy()
+
+
+def test_first_hover_consumes_initial_browse_across_scans(root):
+    """Once hovered, a later scan must not bring back the initial-show protection."""
+    f = _field(root)
+    f.show_browse_initially()
+    f._hover_place_kw(None)  # user hovers — initial protection is consumed
+    f._ov.hide()
+    f.set_locked(True)  # scan starts
+    f.set_locked(False)  # scan ends
+    f.show_browse_initially()
+    assert not f._ov.visible, "scan end must not re-arm the initial show after the first hover"
+    f.destroy()
+
+
+def test_hover_during_scan_consumes_initial_browse(root):
+    """Hovering the locked field still counts as the first hover."""
+    f = _field(root)
+    f.set_locked(True)
+    assert f._hover_place_kw(None) is None, "locked hover must not show the button"
+    f.set_locked(False)
+    f.show_browse_initially()
+    assert not f._ov.visible, "scan end must not re-arm the initial show after a locked hover"
+    f.destroy()
+
+
+def test_scan_end_shows_initial_browse_when_never_hovered(root):
+    """A first scan ending without any hover still gets the initial browse affordance."""
+    f = _field(root)
+    f.set_locked(True)
+    f.set_locked(False)
+    f.show_browse_initially()
+    assert f._ov.visible, "scan end must show the initial button when the field was never hovered"
+    f._ov.hide()
+    assert f._ov.visible, "that initial button must survive hides until the first hover"
+    f.destroy()
+
+
 def test_locked_hides_browse_and_vetoes_entry(root):
     """Locked field: no browse anchor and no Entry editor."""
     f = _field(root)
@@ -126,6 +189,28 @@ def test_scan_begin_locks_search_and_shows_clock():
     app._path_field.set_busy.assert_called_with(False)
     app._anchor_dropdown.set_selectable.assert_called_with(True)
     app.root.configure.assert_any_call(cursor="")
+
+
+def test_scan_end_shows_browse_before_clearing_clock():
+    """The clock cursor persists until the initial browse button is shown."""
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    for attr in ("root", "_log", "_status_lbl", "_path_field", "_anchor_dropdown", "_path_lbl"):
+        setattr(app, attr, MagicMock())
+    app._scan_active = True
+    app._search_locked = False
+    app._restore_path_lbl = lambda: None
+    events: list[object] = []
+    app._path_field.show_browse_initially.side_effect = lambda: events.append("show")
+    app._set_search_locked = lambda locked: events.append(("lock", locked))
+    app._set_busy_cursor = lambda on: events.append(("cursor", on))
+
+    app._end_scan()
+
+    assert events == [("lock", False), "show", ("cursor", False)], (
+        f"scan end must show browse before clearing clock: {events=!r}"
+    )
 
 
 def test_dropdown_pick_muted_while_locked():

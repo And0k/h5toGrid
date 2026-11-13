@@ -5,7 +5,10 @@ from __future__ import annotations
 import warnings
 from pathlib import Path
 
-import h5py
+try:
+    import h5py
+except ImportError:  # noh5 distribution/test env
+    h5py = None  # type: ignore[assignment]
 import numpy as np
 import pandas as pd
 import pytest
@@ -23,6 +26,9 @@ from tcm._xr.storage import (
 from tcm._xr.coefs import prepare_coefs, coef_zeroing_rotation_from_data, coef_azimuth_from_data
 from tcm.config_yaml import _discover_tables
 
+_requires_h5 = pytest.mark.skipif(h5py is None, reason="h5py unavailable")
+_requires_nc = pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
+
 
 def _sample_ds(n: int = 10, *, start: str = "2024-01-01") -> xr.Dataset:
     """Build a minimal Dataset for storage tests."""
@@ -33,6 +39,7 @@ def _sample_ds(n: int = 10, *, start: str = "2024-01-01") -> xr.Dataset:
     )
 
 
+@_requires_nc
 class TestStoreRaw:
     def test_creates_file(self, tmp_path):
         """store_raw writes a .nc file."""
@@ -59,6 +66,7 @@ class TestStoreRaw:
             assert loaded.attrs["version"] == 1
 
 
+@_requires_nc
 class TestStoreProcessed:
     def test_write_and_append_mode(self, tmp_path):
         """mode='w' creates file; mode='a' appends variables."""
@@ -135,6 +143,7 @@ class TestStoreProcessed:
             assert "v" in proc.data_vars
 
 
+@_requires_nc
 class TestStoreProcessedH5pyFallback:
     """After h5py resize fallback, netCDF4 reads/writes must still work."""
 
@@ -208,6 +217,7 @@ class TestStoreProcessedH5pyFallback:
             assert loaded.sizes["time"] == n_before + 3
 
 
+@_requires_nc
 class TestOpenProcessed:
     """xr.open_dataset roundtrip on stored files (ensure_dim_scales: test_ensure_dim_scales_idempotent.py)."""
 
@@ -251,6 +261,7 @@ class TestIncrementalSkip:
         assert incremental_skip(Path("/nonexistent/file.nc"), 0.0) is False
 
 
+@_requires_nc
 class TestStoreProcessedGrouped:
     """store_processed with group= writes per-probe groups."""
 
@@ -268,6 +279,7 @@ class TestStoreProcessedGrouped:
             assert g2.sizes["time"] == 20
 
 
+@_requires_nc
 class TestOpenProcessedGrouped:
     """open_processed_grouped reads per-probe groups from shared file."""
 
@@ -436,6 +448,7 @@ class TestCoefAzimuthFromData:
         assert np.isfinite(result)
 
 
+@_requires_nc
 class TestDiscoverTables:
     """_discover_tables finds groups in HDF5/NC files."""
 
@@ -532,6 +545,7 @@ class TestStripTzDatetime:
         np.testing.assert_array_equal(result_ns, expected_ns)
 
 
+@_requires_nc
 class TestStoreWithTzAwareDatetime:
     """store_raw / store_processed handle tz-aware datetime64[ns, UTC]."""
 
@@ -573,6 +587,7 @@ class TestStoreWithTzAwareDatetime:
 # ---------------------------------------------------------------------------
 
 
+@_requires_nc
 class TestRunParamsAttr:
     """store_processed_incremental stores param_spans on NC file."""
 
@@ -674,6 +689,7 @@ class TestRunParamsAttr:
 # ---------------------------------------------------------------------------
 
 
+@_requires_nc
 class TestEnsureDimScalesOSError:
     """ensure_dim_scales catches OSError (Windows file lock) gracefully."""
 

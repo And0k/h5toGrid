@@ -15,6 +15,7 @@ User-facing summary: [Organizing TCM data and metadata per setup](../user_guide/
 | `parse_datetime_from_row` | `data_proc_funcs.py` | Row timestamp parsing for edges, interval estimate, burst gaps (raw 6-col / ISO / `+HHMM` fix / serial fallback) | via `extract_time_info_…` |
 | `_run_edge` / `_validated_tail_line` | `data_proc_funcs.py` | Timestamp-validated edge tolerance: top-50 window scanned in reverse, bottom-10 forward, contiguous-run semantics | via `extract_time_info_…` |
 | `read_zip_member_head_tail` / `decode_bytes` | `utils_sys.py` | Single-pass ZIP member streaming without extraction; `utf-8-sig` → `cp1251` → `utf-8` decode order | via archive tail/head reads |
+| `open_archive_member` / `read_archive_member_bytes` | `utils_sys.py` | Non-extracting binary stream / bytes for one archive member (libarchive → ZIP → py7zr) | `tcm/csv_load.py` |
 | `read_metadata_file` / `write_metadata_file` | `io_info_files.py` | `info_devices.yaml`/`.json` I/O | `tcm/bursts.py` |
 | `_merge_device_metadata` | `create_info_files.py` | Non-destructive merge of burst autofill into existing metadata | `tcm/bursts.py` |
 | `gen_from_archive` | `utils_sys.py` | Archive member listing without extraction | via `find_raw_files_recursive` |

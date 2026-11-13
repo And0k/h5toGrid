@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 from omegaconf import OmegaConf
 
+from tcm import _constants
 from tcm._constants import RAW_DIR_NAME
 from tcm.paths import find_dir_raw, find_dir_raw_absolute
 
@@ -90,6 +91,15 @@ class TestFindDirRawAbsolute:
     def test_fallback_when_no_raw_ancestor(self, tmp_path):
         f = _touch_inside(tmp_path, "experiment/i_01.txt")
         assert find_dir_raw_absolute(f) == tmp_path / "experiment"
+
+    def test_resolver_is_silent_for_nonstandard_dir(self, tmp_path, caplog):
+        """The resolver is pure — the pipeline entry owns the single user notice."""
+        f1 = _touch_inside(tmp_path, "incoming/i_01.txt")
+        f2 = _touch_inside(tmp_path, "incoming/i_02.txt")
+        with caplog.at_level("WARNING"):
+            assert find_dir_raw_absolute(f1) == tmp_path / "incoming"
+            assert find_dir_raw_absolute(f2) == tmp_path / "incoming"
+        assert "Not standard input path" not in caplog.text, caplog.text
 
     @pytest.mark.parametrize(
         ("rel_path", "is_dir"),
@@ -210,6 +220,7 @@ class TestResolveOutDefault:
             pytest.param("raw_db", ".raw.nc", "raw cache", id="raw-db"),
         ],
     )
+    @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_all_entities_resolve_with_positive_bins(self, tmp_path, entity, suffix, test_description):
         """Every NC entity resolves with positive bins — {test_description}."""
         from tcm.paths import resolve_out_default

@@ -88,7 +88,8 @@ def merge_existed_cfgs(
 ) -> tuple[dict[str, list[str]], Path]:
     """Merge ``{pcid: [stems]}`` from all *anchors*' ``cfg_proc/run`` + primary ``dir_cfgs``.
 
-    :param include_temporary: include retired ``-calib`` configs (explicit selection only).
+    :param include_temporary: include explicit-only configs (``-calib`` / ``-backup…`` /
+        ``-original…``; explicit selection only).
     """
     if not anchors:
         raise ValueError("anchors must not be empty")

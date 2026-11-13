@@ -213,6 +213,22 @@ class TestApplyValidations:
         )
 
 
+class TestArchivePathValidation:
+    def test_archive_composite_input_not_red_and_valid(self, tmp_path):
+        """Archive members validate through the archive file and keep Run enabled."""
+        import zipfile
+
+        archive = tmp_path / "data.zip"
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr("@i_05.TXT", "dummy")
+        composite = f"{archive.as_posix()}/@i_05.TXT"
+
+        cs, mock_sh = _make_sheet(composite, str(tmp_path))
+        cs._apply_validations(_iid(cs, type="input"))
+        assert _red_calls(mock_sh) == [], "archive composite input.path must not be red"
+        assert cs.is_path_valid() is True, "archive composite input.path must keep Run enabled"
+
+
 class TestIsPathValidGating:
     def test_bad_coefs_path_does_not_gate_run(self, tmp_path):
         """Run stays enabled when only coefs_path is missing (manual coef entry)."""

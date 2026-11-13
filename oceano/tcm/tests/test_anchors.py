@@ -110,8 +110,8 @@ class TestMergeExistedCfgs:
         with pytest.raises(ValueError, match="anchors must not be empty"):
             anchors.merge_existed_cfgs([])
 
-    def test_whitespace_stem_ignored(self, tmp_path):
-        """Backup yamls (whitespace stems) stay invisible to matching."""
+    def test_explicit_only_backup_ignored(self, tmp_path):
+        """Explicit-only backup yamls stay invisible to matching."""
         r1 = _device_dir(tmp_path, "251201_ABP64@i,t-chain")
         self._run_dir(r1, "@i_01", "@i_01 - backup251201_120000")
         merged, _ = anchors.merge_existed_cfgs([r1])

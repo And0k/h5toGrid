@@ -420,19 +420,22 @@ def test_drain_on_line_receives_pre_insert_index():
     assert ("line", "7.0") in events, f"line index mismatch - {events!r}"
 
 
-def test_only_stage_prefix_is_recoloured():
-    """Stage boundary span gets the hierarchy tag; the body keeps its level tag."""
-    from tcm_gui.log_bridge import QueueHandler, drain, split_stage_prefix
-    from tcm_gui.runtime import PauseGate
+def test_split_stage_prefix_only_matches_marked_boundaries():
+    """The regex split applies to ``[#…]`` boundaries, never hashless warnings."""
+    from tcm_gui.log_bridge import split_stage_prefix
 
-    prefix, body = split_stage_prefix("[### Probe i90\u203aProc\u203aFilter local] Filter local")
-    assert prefix == "[### Probe i90\u203aProc\u203aFilter local]", f"prefix split wrong: {prefix!r}"
-    assert body == " Filter local", f"body split wrong: {body!r}"
+    prefix, body = split_stage_prefix("[### Probe i90\u203aProc\u203aNaN out] NaN out")
+    assert prefix == "[### Probe i90\u203aProc\u203aNaN out]", f"prefix split wrong: {prefix!r}"
+    assert body == " NaN out", f"body split wrong: {body!r}"
     assert split_stage_prefix("plain body") == ("", "plain body"), "ordinary records must not split"
+    warn = "[Probe i90\u203aProc] not monotone"
+    assert split_stage_prefix(warn) == ("", warn), f"hashless warning prefix must not split - {warn!r}"
 
-    q: Queue = Queue()
-    h = QueueHandler(q, PauseGate())
-    h.emit(logging.LogRecord("test", logging.WARNING, "", 0, f"{prefix}{body}", (), None, "run"))
+
+def _drain_chunks(h, q):
+    """Drain *q* into a list of ``(text, tag)`` chunks."""
+    from tcm_gui.log_bridge import drain
+
     chunks: list[tuple[str, object]] = []
 
     class W:
@@ -440,13 +443,86 @@ def test_only_stage_prefix_is_recoloured():
             chunks.append((text, tag))
 
     drain(q, W())
+    return chunks
+
+
+def test_stage_start_line_body_green_time_level():
+    """Stage start: level-coloured timestamp, usual function colour, green body+prefix."""
+    from tcm import stage_ctx
+    from tcm_gui.log_bridge import QueueHandler, stage_level
+    from tcm_gui.runtime import PauseGate
+
+    assert stage_level("[# Done]") == 1, "probe/Done mark is level 1"
+    assert stage_level("[## Probe i70\u203aLoad]") == 2, "stage mark is level 2"
+    assert stage_level("[### Probe i70\u203aLoad\u203aRead]") == 3, "sublevel mark is level 3"
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    stage_ctx.clear()
+    try:
+        stage_ctx.set_probe("i70", 1, 1, 1, 1)
+        stage_ctx.set_stage(1, "load")  # arms the stage boundary (no emit)
+        # handle(), not emit(): only handle() runs the handler filters.
+        h.handle(logging.LogRecord("test", logging.INFO, "", 0, "[2/2] probe i70", (), None, "run"))
+    finally:
+        stage_ctx.clear()
+    chunks = _drain_chunks(h, q)
 
     assert any(
-        text == prefix and isinstance(tag, tuple) and "stage_prefix" in tag and "warning" in tag
+        text == "[## Probe i70\u203aLoad] " and isinstance(tag, tuple) and "stage2" in tag
         for text, tag in chunks
-    ), f"stage prefix must carry its own tag plus the level tag - {chunks!r}"
-    assert any(text == f"{body}\n" and tag == "warning" for text, tag in chunks), (
-        f"body must keep the severity tag, not become uncolored - {chunks!r}"
+    ), f"stage prefix must carry the stage2 tag - {chunks!r}"
+    assert any(
+        text == "[2/2] probe i70\n" and isinstance(tag, tuple) and "stage2" in tag and "info" in tag
+        for text, tag in chunks
+    ), f"stage body must stay stage-green (keeping info for elide) - {chunks!r}"
+    assert any(text.endswith("\u2502") and tag == "info" for text, tag in chunks), (
+        f"stage timestamp must follow the log level - {chunks!r}"
+    )
+    assert any(text == "run\u2502" and tag == "func" for text, tag in chunks), (
+        f"stage function name must keep the usual func colour - {chunks!r}"
+    )
+
+
+def test_warning_inside_stage_is_not_green():
+    """A WARNING inside a stage keeps the warning colour on prefix and body.
+
+    Regression for the user-visible bug: ``[Probe i66›Load›Time correction]
+    not monotone: …`` was green; only stage-start messages may be green.
+    """
+    from tcm import stage_ctx
+    from tcm_gui.log_bridge import QueueHandler
+    from tcm_gui.runtime import PauseGate
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    stage_ctx.clear()
+    try:
+        stage_ctx.set_probe("i66", 1, 1, 1, 1)
+        stage_ctx.set_stage(1, "load")
+        # First record consumes the boundary mark; the next is a warning.
+        h.handle(logging.LogRecord("test", logging.INFO, "", 0, "Loading i66", (), None, "run"))
+        q.queue.clear()  # inspect only the warning record below
+        h.handle(
+            logging.LogRecord("test", logging.WARNING, "", 0, "not monotone: 7830/492170", (), None, "run")
+        )
+    finally:
+        stage_ctx.clear()
+    chunks = _drain_chunks(h, q)
+
+    stage_tags = [
+        tag
+        for _text, tag in chunks
+        if (isinstance(tag, tuple) and any("stage" in str(t) for t in tag))
+        or (isinstance(tag, str) and "stage" in tag)
+    ]
+    assert not stage_tags, f"warning inside a stage must not be green - {chunks!r}"
+    assert any(
+        text == "[Probe i66\u203aLoad] not monotone: 7830/492170\n" and tag == "warning"
+        for text, tag in chunks
+    ), f"warning body+prefix must be warning-coloured - {chunks!r}"
+    assert any(text.endswith("\u2502") and tag == "warning" for text, tag in chunks), (
+        f"warning timestamp must be warning-coloured - {chunks!r}"
     )
 
 

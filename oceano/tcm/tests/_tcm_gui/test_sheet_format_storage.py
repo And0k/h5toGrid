@@ -163,7 +163,14 @@ class TestHeaderPriority:
     def test_warning_beats_input_normal(self):
         assert self._sheet()._node_label_fg("inp") == theme.TAG_COLORS["warning"]
 
-    def test_input_clean_is_normal_not_blue(self):
+    def test_input_default_is_blue(self):
+        """``input`` follows the same default-blue rule as every other node."""
+        cs = self._sheet()
+        cs._node_has_warning = lambda _iid: False  # type: ignore[method-assign]
+        cs._node_at_default = lambda iid: iid == "inp"  # type: ignore[method-assign]
+        assert cs._node_label_fg("inp") == theme.NODE_DEFAULT_VALS_FG
+
+    def test_input_edited_is_normal(self):
         cs = self._sheet()
         cs._node_has_warning = lambda _iid: False  # type: ignore[method-assign]
         assert cs._node_label_fg("inp") == theme.FG_DEFAULT
