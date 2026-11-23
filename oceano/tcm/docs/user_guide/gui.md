@@ -259,10 +259,19 @@ processed set.
   one that did not emit its boundary. `Combine` is not shown for a single-probe
   Run (it never runs); multi-probe Runs show it when it completes. Hiding and
   re-showing the tree keeps its finished state. Click a stage or sublevel to
-   scroll to its start; click the same row again to cycle its warnings/errors and done messages.
-  After a run, a click loads that item's historical section under a one-rule `Run #… · [processing.log] ·
-  part` header; the file name opens the journal in its default app, the raw lines keep the live
-  time/function/level formatting, and `End of loaded log` closes the section above the final rule. Stages that
+  scroll to its start; click the same row again to cycle its warnings/errors and done messages.
+  After a scan restores a probe from its journal, `Load.Read`, `Write.NC`, and `Write.TSV` rows
+  show one icon per file. The icon encodes two facts — whether the path is planned by the current
+  configuration and whether it exists: `📄`/`🧊`/`📈` for an existing planned text/NetCDF/Veusz
+  file, `💠` for a planned file named by the journal but not yet on disk, `◇` for a planned file
+  that is missing and absent from the journal, and `▪` for an existing historical file that the
+  current configuration does not plan. Hovering an icon shows its full path plus a localized
+  comma-separated description after `—` (file kind, existence, plan status, and journal provenance);
+  clicking opens the file. A missing planned file turns its row warning-coloured and is reported in
+  the log.
+  After a run, a click loads that item's historical section under a one-rule `Loaded [processing.log]›part (Run #…)`
+  header; the file name opens the journal in its default app, the raw lines keep the live
+  time/function/level formatting, and `End of loaded …` closes the section above the final rule. Stages that
   the current configuration no longer produces stay visible in gray. The log reports whether journal history
   was found (or why not) right after Scan.
 - **Status bar**: hover/help and surfaced errors; "Ready" at idle. The final
@@ -294,6 +303,20 @@ shown inline in the `coefs` row) to load coefficients from a different file
 You can also leave `path` empty or pointing to a missing file and type
 coefficients manually in the `input.coefs` section — the Run button stays
 available (only `input.path` gates it).
+
+## Export to Excel calculator
+
+Right-click the empty area below/right of the sheet rows, or a disabled (out of
+used range) empty cell, and choose **Export to Excel calculator**. The command
+uses the current tab's `input.path`, the coefficients
+from the current YAML, and the current interface language. When coefficients
+have unsaved edits, a dialog asks whether to use the edited values or the YAML
+values.
+
+The exported workbook uses Power Query when `input.path` points to a concrete
+TXT/CSV file, so it stays small and loads rows when opened. See
+[Excel Calculator Workbook](excel_calculator.md) for the CLI options, the slow
+embed mode, and the row-range option.
 
 ## Help
 

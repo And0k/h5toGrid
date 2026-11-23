@@ -9,12 +9,13 @@ from functools import wraps
 
 from utils import log_init
 
-from tcm.paths import anchor_for_fs_path
+from tcm.paths import anchor_for_fs_path, split_path_pattern
 from tcm.search import is_archive_composite, split_archive_path
 
 from ._i18n import STRINGS as _S
 from .cli_cfg import SIMPLE_OUT_DEFAULTS
 from .progress_bridge import GuiTqdm, set_cfg, set_runtime, set_tqdm_class
+from .results import RunResult, ScanList, ScanResult, WorkerEventKind
 from .runtime import Runtime
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -132,25 +133,37 @@ class Worker:
                 logging.getLogger().setLevel(logging.INFO)
         except Exception:
             pass
-        # Trace input path for every scan
+        # Trace input path and split the pattern from its filesystem root before
+        # any Path() call (pattern backslashes from re.escape are not separators).
+        raw_input = str(data_path)
         try:
-            p = Path(str(data_path)).expanduser()
-            p_resolved = p.absolute() if p.is_absolute() else (Path.cwd() / p).absolute()
-            # Absolute selections already identify themselves — append the
-            # resolved path only when it adds information (relative input).
-            _lf.info("Worker scan input={}{}", data_path, "" if p == p_resolved else f" abspath={p_resolved}")
+            p = Path(raw_input).expanduser()
+            archive = is_archive_composite(p)
+            if archive:
+                root, rel_pattern = p.parent, p.name
+                concrete = p
+            else:
+                root, rel_pattern = split_path_pattern(raw_input)
+                concrete = p if (p.is_file() or p.is_dir()) else None
+            p_resolved_probe = (concrete or root).expanduser().absolute()
+            _is_abs = (concrete or root).is_absolute()
+            _lf.info(
+                "Worker scan input={}{} root={}",
+                data_path,
+                "" if _is_abs else f" abspath={p_resolved_probe}",
+                root,
+            )
         except Exception:
-            p_resolved = Path(str(data_path))
-            _lf.info("Worker scan input={} (abspath resolve failed)", data_path)
+            archive = False
+            root, rel_pattern, concrete = Path.cwd(), raw_input, None
+            p_resolved_probe = Path(raw_input)
+            _lf.info("Worker scan input={} (root resolve failed)", data_path)
 
         # Data-driven parent detection: shallow hit → single-anchor,
         # shallow miss → filtered recursive via meta_finder → scan_list if >1 valid anchor.
         # No unfiltered rglob; anchor discovery lives in csv_load/search via find_device_dirs.
         try:
-            p_probe = Path(str(data_path)).expanduser()
-            p_resolved_probe = (
-                p_probe.absolute() if p_probe.is_absolute() else (Path.cwd() / p_probe).absolute()
-            )
+            input_is_dir = bool(concrete is not None and p_resolved_probe.is_dir())
             # Probe shallow without full processing: csv_load.search_csv_files will do
             # shallow first, then filtered recursive only on miss.
             from tcm import csv_load as _cl
@@ -158,18 +171,17 @@ class Worker:
             # A YAML trigger is a run-config selection, not a data path: processing.run
             # resolves it via its yaml_path branch.  Probing it as data would search for
             # a file named like the config (e.g. ``*.yaml``) and fail before that branch.
-            if is_yaml_trigger := (p_resolved_probe.suffix.lower() == ".yaml"):
+            if is_yaml_trigger := (raw_input.lower().endswith(".yaml")):
                 _lf.debug("Worker scan: YAML trigger {} — CSV discovery skipped", data_path)
 
+            search_target = concrete if archive else (root, rel_pattern)
             # Use input path for logging traceability
             try:
-                discovered = (
-                    {} if is_yaml_trigger else _cl.search_csv_files(p_resolved_probe, trigger=data_path)
-                )
+                discovered = {} if is_yaml_trigger else _cl.search_csv_files(search_target, trigger=data_path)
             except FileNotFoundError as exc:
                 # No files at all → surface as scan_error with input path in message
                 _lf.info("Worker scan: no files for input={} → {}", data_path, exc)
-                self.rt.result_queue.put(("scan_error", exc))
+                self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
                 return
             # discovered is {(model,num):[paths,...]} grouped over all valid anchors
             # Derive distinct anchors from composite paths
@@ -197,7 +209,7 @@ class Worker:
             # Cruise root shallow miss → anchors are child _raw(s) != input → list (even single).
             is_parent_list = False
             try:
-                if p_resolved_probe.is_dir() and p_resolved_probe.name.lower() != "_raw":
+                if input_is_dir and p_resolved_probe.name.lower() != "_raw":
                     # Parent-list mode only when the selected dir is a genuine
                     # parent of the discovered anchor(s) (cruise / device root).
                     # A subfolder inside a single _raw must stay scoped to
@@ -223,7 +235,7 @@ class Worker:
                     ", ".join(str(a) for a in anchors),
                 )
                 # Pass parent explicitly so App can log it before field replacement
-                self.rt.result_queue.put(("scan_list", (data_path, anchors)))
+                self.rt.result_queue.put((WorkerEventKind.SCAN_LIST, ScanList(data_path, anchors)))
                 return
             # Single-anchor or file input with shallow hit — fall through to full processing on that anchor
             # (processing.run will reuse shallow result and not re-scan parent)
@@ -249,17 +261,15 @@ class Worker:
                 exit_on_error=False,
                 enable_file_logging=False,
             )
-            self.rt.result_queue.put(("scan_ok", res))
+            self.rt.result_queue.put((WorkerEventKind.SCAN_OK, ScanResult.from_raw(res)))
         except SystemExit as exc:
             _lf.error("scan exited: code {}", exc.code)
-            self.rt.result_queue.put(("scan_error", exc))
+            self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
         except Exception as exc:
             _lf.exception(_S.get("error.log.scan", "scan failed"))
-            self.rt.result_queue.put(("scan_error", exc))
+            self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
 
     def _run(self, data_path: str, stems: list[str], overwrite_db=None) -> None:
-        from pathlib import Path
-
         from tcm import _constants, cli, paths, processing
 
         # Minimal argv: no original CLI overrides.  YAML files (edited by user)
@@ -277,13 +287,14 @@ class Worker:
         # separators on Windows); the matching side in processing.run compares
         # the composite alternatives literally, so file-name specials
         # ("(tube)") are safe.
-        dir_raw = paths.find_dir_raw_absolute(Path(data_path).absolute())
+        root, _ = paths.split_path_pattern(data_path)
+        dir_raw = paths.find_dir_raw_absolute(root.expanduser().absolute())
         stem_path = str(dir_raw / _constants.CFG_PROC_DIR_NAME / "run" / f"({'|'.join(stems)}).yaml")
-        call_kw: dict = dict(
-            config_name="config",
-            input={"path": stem_path},
-            exit_on_error=False,
-        )
+        call_kw: dict = {
+            "config_name": "config",
+            "input": {"path": stem_path},
+            "exit_on_error": False,
+        }
         if overwrite_db:
             call_kw["out"] = {"overwrite_db": overwrite_db}
         try:
@@ -291,10 +302,10 @@ class Worker:
                 self._wrap(processing.run),
                 **call_kw,
             )
-            self.rt.result_queue.put(("run_ok", res))
+            self.rt.result_queue.put((WorkerEventKind.RUN_OK, RunResult.from_raw(res)))
         except SystemExit as exc:
             _lf.error("run exited: code {}", exc.code)
-            self.rt.result_queue.put(("run_error", exc))
+            self.rt.result_queue.put((WorkerEventKind.RUN_ERROR, exc))
         except Exception as exc:
             _lf.exception(_S.get("error.log.run", "run failed"))
-            self.rt.result_queue.put(("run_error", exc))
+            self.rt.result_queue.put((WorkerEventKind.RUN_ERROR, exc))

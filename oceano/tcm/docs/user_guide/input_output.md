@@ -93,7 +93,9 @@ processed/binned outputs and TSV exports** — they live in ``*.raw.nc`` only.  
 
 ## Veusz entry-points (opt-in via `out.vsz_targets`)
 
-449 B `*.vsz` stubs (behaviour in `veusz_helpers` loader/drawers, names carry the options):
+`out.vsz_targets` is a boolean group (`raw`/`proc`/`diagnostics`, all `false` = off); the
+GUI renders it as one row of checkboxes. 449 B `*.vsz` stubs (behavior in
+`veusz_helpers` loader/drawers, names carry the options):
 
 - `vsz/@{pcids}.vsz` — full-range combined `*.proc.nc` (drawer draws all `*_bin{N}s` groups found).
 - `_raw/vsz(range=1D)/{yymmdd_HHMM}@{pcid}.vsz` — 1D window at start/end of each input file, per probe
@@ -107,5 +109,6 @@ GUI-saved (large) `*.vsz` are never overwritten. Field contract:
 ## See also
 
 - [Input / Output Format Specification](../reference/io_formats.md) — full format contracts
+- [Excel Calculator Workbook](excel_calculator.md) — XLSX formula workbook, Power Query defaults, slow embed warning
 - [Configuration Guide](configuration.md) — config system, YAML editing
 - [Processing Guide](processing.md) — pipeline stages, binning, combined output

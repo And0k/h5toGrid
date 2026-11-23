@@ -19,7 +19,18 @@ from typing import Any
 from omegaconf import OmegaConf
 from utils import log_init
 
-from tcm import _constants, csv_load, format, metadata, paths, policy, schema, to_omegaconf
+from tcm import (
+    _constants,
+    csv_load,
+    format,
+    format_loaded,
+    metadata,
+    paths,
+    policy,
+    schema,
+    search,
+    to_omegaconf,
+)
 from tcm.incl_calc.coefs import get_coefs_from_cfg
 from tcm.utils_time_corr import drop_inverted_pairs
 
@@ -782,6 +793,54 @@ def _discover_tables(path: Path, table_pattern: str) -> list[str]:
     return []
 
 
+def corrected_source_path(path: str | PurePath | None, pcid: str | None = None) -> Path | None:
+    """Return *path* or its corrected ``@``-prefixed counterpart when available.
+
+    Raw (non-``@``) text inputs are corrected into an ``@``-prefixed sibling by
+    :func:`tcm.csv_load.correct_raw_files`; generated configs must reference that
+    corrected file.  Binary / archive / already-corrected inputs are returned
+    unchanged.  Correction failures (or unavailable text type) fall back to *path*.
+    """
+    if path is None:
+        return None
+    p = Path(str(path))
+    if p.stem.startswith("@") or search.is_archive_composite(p):
+        return p
+    if p.suffix.lower() in _constants.EXT_BINARY:
+        return p
+    # Reuse an already-corrected sibling without rewriting it; the name is
+    # produced by the same ``mod_name`` call that ``correct_raw_files`` uses.
+    _, corrected_name = format_loaded.mod_name(p.name, parse=True, add_prefix="@")
+    if (existing := p.with_name(corrected_name.name)).is_file():
+        return existing
+    # Correction needs a model letter; the per-probe identity or the source stem
+    # carries it.  An unusable letter still falls back to the raw path below.
+    text_type = ""
+    for candidate in (pcid, format.stem_to_pcid(p.stem)):
+        if isinstance(candidate, str) and (letter := candidate.strip()[:1]):
+            text_type = letter.lower()
+            break
+    if not text_type:
+        return p
+    try:
+        corrected, _ = csv_load.correct_raw_files([p], text_type)
+    except Exception:  # noqa: BLE001 — unreadable raw text must not abort Scan
+        lf.debug("corrected_source_path: correction failed for {} — keeping original", p, exc_info=True)
+        return p
+    return cp if corrected and (cp := Path(str(corrected[0]))).is_file() else p
+
+
+def _apply_corrected_input_path(cfg1: Any, pcid: str | None = None) -> Any:
+    """Mutate ``cfg1['input']['path']`` to its corrected counterpart in place."""
+    if not isinstance(cfg1, MutableMapping):
+        return cfg1
+    inp = cfg1.get("input")
+    if not isinstance(inp, MutableMapping) or "path" not in inp:
+        return cfg1
+    inp["path"] = corrected_source_path(inp.get("path"), pcid if pcid is not None else inp.get("text_type"))
+    return cfg1
+
+
 def prep_cfg_for_probe(
     pcid: str,
     cfg_in_for_probes: Mapping[str, Any],
@@ -795,7 +854,8 @@ def prep_cfg_for_probe(
     :param cfg_in_for_probes: per-probe overrides keyed by pcid.
     :param cfg_in_common: input config common to all probes.
     :param cfg: top-level config dict (``cfg["input"]``, ``cfg["out"]``, ``cfg["filter"]``).
-    :param path_csv: if set, overrides ``cfg1["input"]["path"]`` with the corrected CSV path.
+    :param path_csv: if set, overrides ``cfg1["input"]["path"]``; :func:`gen_metadata`
+        later resolves it to the corrected ``@``-prefixed counterpart when available.
     :return: ``cfg1`` dict with keys ``input``, ``out``, ``filter``, and loaded coefs.
     """
 
@@ -826,7 +886,7 @@ def prep_cfg_for_probe(
         loaded_coefs["path"] = schema.ConfigInCoefs_InclProc.__dataclass_fields__["path"].default
     cfg_in["coefs"] = loaded_coefs
 
-    # Override path with corrected CSV path if provided
+    # Override path with the selected source path if provided.
     if path_csv is not None:
         cfg_in["path"] = path_csv
 
@@ -841,9 +901,9 @@ def prep_cfg_for_probe(
     }
 
 
-def gen_metadata(
+def _gen_metadata(
     cfg: MutableMapping[str, Any],
-    input_paths: Sequence[Path],
+    input_paths: Sequence[Path | paths.PathPattern],
     cfg_in_for_probes: dict = {},
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
@@ -861,7 +921,7 @@ def gen_metadata(
 
     :param cfg: top-level configuration dict.  ``cfg["input"]`` must contain ``path``,
         ``tables``, etc.  ``cfg["out"]["dt_bins"]`` and ``cfg["filter"]`` are also read.
-    :param input_paths: resolved list of input paths (from :func:`init_file_names`).
+    :param input_paths: concrete paths or ``(root, rel_pattern)`` selections.
     :param discovered: precomputed :func:`csv_load.search_csv_files` mapping;
         when supplied, the second discovery scan is skipped.
     :param incl_calc_kwargs: forwarded (unused in metadata-only mode).
@@ -1273,9 +1333,28 @@ def gen_metadata(
                 )
 
 
+def gen_metadata(
+    cfg: MutableMapping[str, Any],
+    input_paths: Sequence[Path | paths.PathPattern],
+    cfg_in_for_probes: Mapping[str, Any] | None = None,
+    eager: bool = True,
+    discovered: Mapping[tuple, Sequence[Path]] | None = None,
+) -> Iterator[tuple[dict[str, dict[str, Any]], tuple[bool, str, None]]]:
+    """Yield per-probe metadata with ``input.path`` resolved to the corrected text file.
+
+    Thin wrapper over :func:`_gen_metadata`; see that function for parameters and
+    yield shape.  Resolving here keeps the corrected-path policy identical across
+    every source branch (loose text, archive, binary, deferred stubs).
+    """
+    for cfg1, meta in _gen_metadata(
+        cfg, input_paths, cfg_in_for_probes or {}, eager=eager, discovered=discovered
+    ):
+        yield _apply_corrected_input_path(cfg1, meta[1]), meta
+
+
 def save_config_to_yaml(
     cfg: Mapping[str, Any],
-    input_paths: Sequence[Path],
+    input_paths: Sequence[Path | paths.PathPattern],
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
     out_overrides: Mapping[str, Any] | None = None,
@@ -1290,7 +1369,8 @@ def save_config_to_yaml(
     separators stripped (``INKL_P05_маг`` → ``-маг``) — multiple files of one
     probe therefore get distinct, collision-free names.
     Each YAML starts with ``# @package _global_`` so it merges into the
-    top-level :class:`Config`.
+    top-level :class:`Config`.  Text sources store the precorrected
+    ``@``-prefixed sibling in ``input.path`` when correction succeeds.
 
     **Deduplication**: before writing, checks if an existing YAML of the same
     canonical identity (:func:`format.pcid_key` of its stem) already
@@ -1319,7 +1399,7 @@ def save_config_to_yaml(
     in :func:`tcm.processing.run`).
 
     :param cfg: top-level config dict.
-    :param input_paths: resolved list of input paths (from :func:`init_file_names`).
+    :param input_paths: concrete paths or ``(root, rel_pattern)`` selections.
     :param discovered: precomputed :func:`csv_load.search_csv_files` mapping
         from the caller's new-source check; reused by :func:`gen_metadata`.
     :param out_overrides: optional ``out`` section values applied **only** to
@@ -1329,7 +1409,7 @@ def save_config_to_yaml(
     """
     out_dicts: dict[str, dict[str, Any]] = {}
     # Single-anchor: dir_cfg_proc derived from trigger (processing.run enforces one _raw)
-    in_path = Path(cfg["input"]["path"])
+    in_path, _ = paths.split_path_pattern(cfg["input"]["path"])
     lf.info("save_config_to_yaml trigger={} input_paths={}", in_path, input_paths)
     dir_cfg_proc = paths.find_dir_raw_absolute(in_path) / _constants.CFG_PROC_DIR_NAME / "run"
 
@@ -1415,6 +1495,7 @@ def save_config_to_yaml(
     for cfg1, (probe_continues, pcid, _) in gen_metadata(
         cfg, input_paths, eager=eager, discovered=discovered
     ):
+        _apply_corrected_input_path(cfg1, pcid)
         src_path = Path(str(cfg1["input"]["path"]))
         out_dicts[str(cfg1["input"]["path"])] = cfg1
         if any(part.lower() == "diagnostics" for part in src_path.parts):
@@ -1644,6 +1725,7 @@ def update_run_yaml(
     *,
     backup: bool | str = True,
     newly_generated: bool = False,
+    target_path: Path | None = None,
 ) -> bool:
     """Deep-merge *patch* into the run YAML at *yaml_path* (round-trip safe).
 
@@ -1658,8 +1740,17 @@ def update_run_yaml(
         a string selects the backup suffix word (see :func:`_write_run_yaml`).
     :param newly_generated: Newly generated configs use the ``- original``
         backup suffix by default.
+    :param target_path: Write the merged result here instead of *yaml_path*
+        (the backup still captures *yaml_path*).  Used to retarget a freshly
+        generated config to its edited date prefix without a second rename of
+        the locked destination.
     :returns: True when the file was written, False for a no-op.
     """
+    yaml_path = Path(yaml_path)
+    target_path = Path(target_path) if target_path is not None else yaml_path
+    if target_path != yaml_path and target_path.exists():
+        lf.warning("Retarget target {} exists — keeping {}", target_path.name, yaml_path.name)
+        return False
     ry = _ry(write=False)
     existing: dict[str, Any] = {}
     if yaml_path.exists():
@@ -1675,9 +1766,36 @@ def update_run_yaml(
         patch["input"]["coefs"] = filter_default_coefs(patch["input"]["coefs"])
     _deep_merge(existing, _compat_with_reset(patch))
 
-    written = _write_run_yaml(yaml_path, existing, backup=backup, newly_generated=newly_generated)
+    if target_path == yaml_path:
+        written = _write_run_yaml(yaml_path, existing, backup=backup, newly_generated=newly_generated)
+    else:
+        # Back up the source before writing the retargeted live config; the
+        # backup keeps the old stem (see _backup_before_write).
+        current = yaml_path.read_text(encoding="utf-8") if yaml_path.is_file() else None
+        backup_path = (
+            _backup_before_write(
+                yaml_path,
+                current,
+                newly_generated=newly_generated,
+                backup_name=backup if isinstance(backup, str) else None,
+            )
+            if backup and current
+            else None
+        )
+        try:
+            written = _write_run_yaml(target_path, existing, backup=False)
+        except Exception:
+            # The backup rename may have moved the source away; restore it so a
+            # failed retarget does not lose the live config.
+            if backup_path is not None and backup_path.exists() and not yaml_path.exists():
+                _retry_permission(functools.partial(backup_path.rename, yaml_path), attempts=20)
+            raise
+        # The backup rename usually moves the source away; a content-copy
+        # fallback leaves it behind, so drop it to avoid duplicate live configs.
+        if yaml_path.exists() and not _retry_permission(functools.partial(yaml_path.unlink), attempts=20):
+            lf.warning("Could not remove retargeted source {}", yaml_path.name)
     if written:
-        lf.info("Updated {} in {}", sorted(patch), yaml_path.name)
+        lf.info("Updated {} in {}", sorted(patch), target_path.name)
     return written
 
 

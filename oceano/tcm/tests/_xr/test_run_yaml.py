@@ -16,6 +16,7 @@ from tcm.config_yaml import (
     get_existed_cfgs,
     is_ignored_config_stem,
     save_config_to_yaml,
+    update_run_yaml,
 )
 
 
@@ -792,3 +793,52 @@ class TestGetExistedCfgs:
 
         cfgs = get_existed_cfgs(run_dir)
         assert expected_pcid in cfgs, f"Expected pcid {expected_pcid} from {fname}, got {list(cfgs)}"
+
+
+class TestUpdateRunYamlRetarget:
+    """``target_path`` retargets a generated config without a second rename."""
+
+    def test_target_path_moves_live_config_and_keeps_original_backup(self, tmp_path):
+        """Merged result lands at ``target_path``; source is gone; backup keeps old stem."""
+        test_description = "update_run_yaml target_path retarget"
+        source = tmp_path / "260625_1708@i_p05.yaml"
+        target = tmp_path / "230811_1622@i_p05.yaml"
+        original = "# @package _global_\ninput:\n  path: old.txt\n"
+        source.write_text(original, encoding="utf-8")
+
+        written = update_run_yaml(
+            source,
+            {"input": {"time_ranges": ["2023-08-11T16:22:00", "2023-08-11T16:42:00"]}},
+            newly_generated=True,
+            target_path=target,
+        )
+
+        assert written, f"{test_description}: write reported no change"
+        assert target.is_file(), f"{test_description}: target missing: {target}"
+        assert not source.exists(), f"{test_description}: source still exists: {source}"
+        backups = list(tmp_path.glob("260625_1708@i_p05 - original*.yaml"))
+        assert len(backups) == 1, f"{test_description}: expected one original backup, got {backups!r}"
+        assert backups[0].read_text(encoding="utf-8") == original, (
+            f"{test_description}: backup does not hold the pre-write text"
+        )
+        data = yaml.safe_load(target.read_text(encoding="utf-8"))
+        assert data["input"]["path"] == "old.txt", f"{test_description}: untouched key lost: {data!r}"
+        assert data["input"]["time_ranges"] == ["2023-08-11T16:22:00", "2023-08-11T16:42:00"], (
+            f"{test_description}: patch not merged: {data!r}"
+        )
+
+    def test_existing_target_keeps_source_untouched(self, tmp_path):
+        """A collision must not overwrite the target or drop the source."""
+        test_description = "update_run_yaml target collision"
+        source = tmp_path / "260625_1708@i_p05.yaml"
+        target = tmp_path / "230811_1622@i_p05.yaml"
+        source.write_text("# @package _global_\ninput:\n  path: old.txt\n", encoding="utf-8")
+        target.write_text("# @package _global_\ninput:\n  path: existing.txt\n", encoding="utf-8")
+
+        written = update_run_yaml(source, {"input": {"path": "new.txt"}}, target_path=target)
+
+        assert not written, f"{test_description}: collision must be a no-op"
+        assert source.is_file(), f"{test_description}: source was removed"
+        assert "existing.txt" in target.read_text(encoding="utf-8"), (
+            f"{test_description}: target was overwritten"
+        )

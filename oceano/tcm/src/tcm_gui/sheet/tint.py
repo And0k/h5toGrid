@@ -30,7 +30,7 @@ Default semantics (single source — :meth:`SheetTintMixin._default_for_cell`):
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path
 from tkinter import TclError
@@ -71,47 +71,57 @@ _PH_BY_FIELD: dict[str, list[str]] = {
 # Hydra-leaf names while ``_meta[<iid>]["path"]`` names the row node.
 _PATH_CELL_NODE_KEYS: Final = frozenset({"input", "coefs"})
 
-# Combine-enabling ``out`` rows → warning reason when the shown value disables
-# the combined output. Guards mirror tcm.processing._combine_probes skips:
-# db_path unset → no combined file target; avg_db_path unset → no merge source;
-# no positive dt_bins → noAvg (bin 0) is per-probe and never combined.
-_COMBINE_ROW_WARN: Final[dict[str, Callable[[list[str]], str]]] = {
-    "out.db_path": lambda vs: "out.db_path unset" if not vs[0].strip() else "",
-    "out.avg_db_path": lambda vs: "out.avg_db_path unset" if not vs[0].strip() else "",
-    "out.dt_bins": lambda vs: (
-        ""
-        if any((p := parse_float(v)) is not None and p.is_integer() and p > 0 for v in vs)
-        else "{#warning}no positive out.dt_bins (noAvg is per-probe only){/}"
-    ),
-}
+# ``out`` rows whose shown values can disable the combined output.  Guards
+# mirror ``tcm.processing._combine_probes`` skips: db_path unset → no combined
+# file target; avg_db_path unset → no merge source; no positive dt_bins → noAvg
+# (bin 0) is per-probe and never combined.
+_COMBINE_ROW_WARN: Final[frozenset[str]] = frozenset({"out.db_path", "out.avg_db_path", "out.dt_bins"})
 
 # ``out`` paths that share one generated-default source (:func:`tcm.paths.resolve_out_default`).
 _GENERATED_OUT_PATHS: Final = frozenset(f"out.{entity}_path" for entity in tcm_paths.NC_DEFAULT_ENTITIES)
 
-# Path rows whose ``None`` needs no warning when binned output itself is off:
-# with no positive live ``dt_bins`` the run cannot need them, so only the bins
-# row carries the signal (explicit disables with positive bins still warn).
+# Path rows whose empty value needs no warning when binned output itself is off
+# or no data path is known yet (pre-Scan default).  With no positive live
+# ``dt_bins`` the run cannot need them, so only the bins row carries the signal.
 # :func:`_combine_row_reason` further treats a noh5 / nc-disabled build: an
 # empty path is the expected default, a filled hdf5 path warns as unused.
 _CONTEXT_NONE_PATHS: Final = frozenset({"out.db_path", "out.avg_db_path"})
 
 
-def _combine_row_reason(base: str, vals: list[str], *, needs_paths: bool, nc_enabled: bool) -> str:
+def _combine_row_reason(
+    base: str, vals: list[str], *, needs_paths: bool, nc_enabled: bool, paths_expected: bool = True
+) -> str:
     """Reason the shown ``out`` row disables combined output; ``""`` when enabled.
 
     Single resolver behind cell tint, hover detail and node-label warning — the
     three must never disagree.  ``db_path`` / ``avg_db_path`` are needed only
-    when NC output is on *and* a positive bin exists.  In a noh5 / nc-disabled
-    build those files never exist: an empty path is the expected default, while
-    a filled (leftover) hdf5 path is flagged as unused.
+    when NC output is on, a positive bin exists, *and* a target path is already
+    resolvable from the current data path.  Before Scan the generated path is
+    unknown: an empty cell is the expected default, not a disabled output.  In a
+    noh5 / nc-disabled build those files never exist: an empty path is the
+    expected default, while a filled (leftover) hdf5 path is flagged as unused.
     """
     if base in _CONTEXT_NONE_PATHS:
         filled = any(v.strip() for v in vals)
         if not nc_enabled:  # noh5 / nc disabled: a filled hdf5 path is unused
-            return f"{base} unused in this build" if filled else ""
-        if not needs_paths:  # run cannot need the file; only the bins row speaks
+            return (
+                fmt_status(_S.get("sheet.combine.unused", "{key} unused in this build"), key=base)
+                if filled
+                else ""
+            )
+        if not (needs_paths and paths_expected):
+            return ""  # no target can exist yet / only the bins row speaks
+        if filled:
             return ""
-    return _COMBINE_ROW_WARN[base](vals)
+        return fmt_status(
+            _S.get("sheet.combine.unset", "{key} is empty — the combined output file will not be written"),
+            key=base,
+        )
+    if base == "out.dt_bins":
+        if any((p := parse_float(v)) is not None and p.is_integer() and p > 0 for v in vals):
+            return ""
+        return _S.get("sheet.combine.no_bins", "no positive out.dt_bins (noAvg is per-probe only)")
+    return ""
 
 
 # float64 round-trips decimal text exactly; 4 ULP covers serializer noise only.
@@ -365,10 +375,33 @@ class SheetTintMixin:
             )
         return False
 
+    def _combine_paths_expected(self) -> bool:
+        """True when the current data path resolves a generated ``out`` NC target.
+
+        Before Scan there is no usable ``input.path``: the empty generated path
+        is the expected default, not a disabled output.  Once the data path is
+        known, an empty path cell means the user cleared it and the combined
+        output will not be produced.
+        """
+        cfg = getattr(self, "_cfg", {}) or {}
+        if any(tcm_paths.resolve_out_default(cfg, entity) for entity in ("db", "avg_db")):
+            return True
+        # The loaded cfg may still carry an empty path while the live cell (or a
+        # just-edited path) already points at data — resolve against it too.
+        live = ""
+        if hasattr(self, "get_edited_input_path"):
+            with suppress(Exception):
+                live = (self.get_edited_input_path() or "").strip()
+        if not live:
+            return False
+        probe = {**cfg, "input": {**(cfg.get("input") or {}), "path": live}}
+        return any(tcm_paths.resolve_out_default(probe, entity) for entity in ("db", "avg_db"))
+
     def _combine_detail(self) -> str:
         """Hover detail listing the reasons combining is disabled (``""`` when enabled)."""
         needs_paths = self._live_has_positive_bins()
         nc_enabled = tcm_paths.nc_enabled_for_cfg(getattr(self, "_cfg", {}) or {})
+        paths_expected = self._combine_paths_expected()
         reasons = [
             reason
             for iid, m in self._meta.items()
@@ -380,6 +413,7 @@ class SheetTintMixin:
                     [self._cell_str(iid, j) for j in range(self._own_cols(m))],
                     needs_paths=needs_paths,
                     nc_enabled=nc_enabled,
+                    paths_expected=paths_expected,
                 )
             )
         ]
@@ -394,10 +428,13 @@ class SheetTintMixin:
         guards — notably a full-mode sheet showing a thin YAML auto-saved in
         simplified mode (``db_path: ~``, ``dt_bins: [0]``).  A ``None`` path
         the run cannot need (no positive live ``dt_bins``) carries no warning —
-        only the bins row does.  In a noh5 / nc-disabled build the hdf5 paths
-        are never produced: empty is the expected default and a filled leftover
-        path warns as unused.  An enabled row is restyled back (gray at
-        default, normal fg otherwise); ghost cells keep their own dim fg.
+        only the bins row does.  Before Scan no generated target is resolvable,
+        so the default empty path is expected (no warning); after the data path
+        is known, clearing it warns that the combined file will not be written.
+        In a noh5 / nc-disabled build the hdf5 paths are never produced: empty is
+        the expected default and a filled leftover path warns as unused.  An
+        enabled row is restyled back (gray at default, normal fg otherwise);
+        ghost cells keep their own dim fg.
         Rows not present → no-op (simplified mode never renders them).  Log
         the reasons once per call at INFO.
         """
@@ -406,6 +443,7 @@ class SheetTintMixin:
         warn_fg = tcm_gui.theme.TAG_COLORS["warning"]
         needs_paths = self._live_has_positive_bins()
         nc_enabled = tcm_paths.nc_enabled_for_cfg(getattr(self, "_cfg", {}) or {})
+        paths_expected = self._combine_paths_expected()
         reasons: list[str] = []
         for iid, m in self._meta.items():
             if m.get("is_metadata") or (base := _base(str(m.get("path") or ""))) not in _COMBINE_ROW_WARN:
@@ -413,7 +451,13 @@ class SheetTintMixin:
             if (r := row_of.get(iid)) is None:
                 continue
             vals = [self._cell_str(iid, j) for j in range(self._own_cols(m))]
-            reason = _combine_row_reason(base, vals, needs_paths=needs_paths, nc_enabled=nc_enabled)
+            reason = _combine_row_reason(
+                base,
+                vals,
+                needs_paths=needs_paths,
+                nc_enabled=nc_enabled,
+                paths_expected=paths_expected,
+            )
             if reason:
                 reasons.append(reason)
             for j in range(self._own_cols(m)):
@@ -480,6 +524,10 @@ class SheetTintMixin:
         their historical ``""`` default.  Containers without a path leaf →
         :data:`NO_DEFAULT` (state = children).
         """
+        if fields := m.get("bool_fields"):
+            if 0 <= col_idx < len(fields):
+                return self._default_for_path(f"{m.get('path')}.{fields[col_idx]}")
+            return NO_DEFAULT
         if m.get("key") == "coefs" and col_idx == 0:
             # Only an existing file counts as the default — a missing bundled
             # coef source must not tint the cell blue (part 2).
@@ -622,6 +670,7 @@ class SheetTintMixin:
                 [self._cell_str(iid, j) for j in range(self._own_cols(m))],
                 needs_paths=self._live_has_positive_bins(),
                 nc_enabled=tcm_paths.nc_enabled_for_cfg(getattr(self, "_cfg", {}) or {}),
+                paths_expected=self._combine_paths_expected(),
             )
         ):
             return True

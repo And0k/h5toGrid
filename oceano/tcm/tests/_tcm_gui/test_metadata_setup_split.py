@@ -80,7 +80,6 @@ def _harness(cfg=None):
         cs._full = False
         cs._cfg = cfg
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ()
         cs._snap_meta = ()
         cs._fg_default = "#000000"

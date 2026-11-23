@@ -305,7 +305,7 @@ def store_processed_incremental(
     engine: str = nc_engine,
     filter_params: str | None = None,
     force_reprocess: bool = False,
-) -> Path:
+) -> tuple[Path, str]:  # (path, skip_reason) — skip_reason == "" means written
     """Write processed data only if group doesn't already cover this time range.
 
     Checks existing group's time range before writing.  Skips if the new data
@@ -342,12 +342,13 @@ def store_processed_incremental(
 
     Returns
     -------
-    Path
-        Written file path (or existing path if skipped).
+    tuple[Path, str]
+        ``(path, "")`` when data was written; otherwise ``(path, reason)``
+        with a human-readable skip reason (covered range or disabled NC policy).
     """
     path = Path(path)
     if not policy.io().allow_nc("NC incremental write"):
-        return path
+        return path, "policy disabled"
 
     # Strip tz early — .values on tz-aware coords returns object arrays that
     # crash .astype("datetime64[ns]") / .view(np.int64) below.
@@ -388,7 +389,7 @@ def store_processed_incremental(
                                 ex_ns.min().astype("datetime64[ns]"),
                                 ex_ns.max().astype("datetime64[ns]"),
                             )
-                            return path
+                            return path, "NC group already covered"
 
                         if (
                             not contained
@@ -408,13 +409,13 @@ def store_processed_incremental(
                         if not force_reprocess:
                             ex_cf = (ex_ns - EPOCH_NS).astype(np.float64) / 1e9
                             new_cf = (new_ns - EPOCH_NS).astype(np.float64) / 1e9
-                            if new_cf.min() >= ex_cf[0] and new_cf.max() <= ex_cf[-1]:
+                            if new_cf.min() >= ex_cf.min() and new_cf.max() <= ex_cf.max():
                                 lf.debug(
                                     "Skipping {} — data contained at CF float64 precision (Δmax={:.1f}ns)",
                                     group,
                                     (new_ns.max() - ex_ns.max()),
                                 )
-                                return path
+                                return path, "NC group covered at CF float64 precision"
         except (AttributeError, KeyError, OSError):
             pass  # group doesn't exist yet or is corrupted — fall through to write
 
@@ -456,7 +457,7 @@ def store_processed_incremental(
             new_params.sizes.get("interval", 0),
         )
 
-    return path
+    return path, ""
 
 
 def splice_group(nc_path: str | Path, tbl: str, ds_new: xr.Dataset) -> bool:
@@ -1307,7 +1308,7 @@ def nc_incremental_update(
     nc_path: str | Path,
     tbl: str,
     file_meta: dict,
-) -> bool:
+) -> str:  # "" when appended, else a skip reason
     """Check log, trim overlap if needed, then append/prepend to NC.
 
     Replaces the old read-merge-sort-rewrite cycle with position-aware
@@ -1330,11 +1331,12 @@ def nc_incremental_update(
     :param nc_path: Path to ``.raw.nc`` file.
     :param tbl: Table group name (e.g. ``"incl_p5"``).
     :param file_meta: Dict with ``fileName`` and ``fileChangeTime`` keys.
-    :return: ``True`` if data was appended, ``False`` if skipped.
+    :return: Empty string when data was appended, else the human-readable
+        reason the write was skipped (for the caller's stage summary).
     """
     nc_path = Path(nc_path)
     if not policy.io().allow_nc("NC incremental update"):
-        return False
+        return "policy disabled"
 
     # Strip tz early — .values on tz-aware coords returns object arrays that
     # crash np.datetime64(obj, "ns") and .astype("datetime64[ns]") downstream.
@@ -1348,14 +1350,15 @@ def nc_incremental_update(
 
     if decision == _LogDecision.SKIP:
         lf.debug("Skipping {} — already recorded in log", file_meta.get("fileName"))
-        return False
+        return "already recorded in log"
 
     if decision == _LogDecision.RESUME:
-        return _resume_append(ds_new, nc_path, tbl, file_meta, log, fct_ns)
+        result = _resume_append(ds_new, nc_path, tbl, file_meta, log, fct_ns)
+        return "" if result else "no new data after existing end"
 
     # Step 2: NEW_FILE — full compare against existing time range
     if not append_to_nc(ds_new, nc_path, tbl):
-        return False
+        return "data already covered"
 
     # Step 3: update log — append one row for this file
     times = ds_new["time"]
@@ -1370,7 +1373,7 @@ def nc_incremental_update(
     )
     updated = xr.concat([log, new_rec], dim="Date0") if log.sizes["Date0"] > 0 else new_rec
     write_nc_log(nc_path, tbl, updated)
-    return True
+    return ""
 
 
 def _resume_append(

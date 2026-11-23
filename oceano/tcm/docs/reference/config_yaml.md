@@ -28,7 +28,7 @@ the result with the current file text. `backup` accepts `True`/`False` or a suff
 | Header | Exactly one leading `# @package _global_` line; comments already attached to a round-trip document are preserved |
 | Generated configs | Recursively sorted keys; updated configs keep their existing order |
 
-## `update_run_yaml(yaml_path, patch, *, backup=True, newly_generated=False)` {#update-run-yaml}
+## `update_run_yaml(yaml_path, patch, *, backup=True, newly_generated=False, target_path=None)` {#update-run-yaml}
 
 Deep-merges `patch` into the run YAML and writes through the single layer. The single write path for
 every non-calibration edit.
@@ -40,6 +40,7 @@ every non-calibration edit.
 | Delete | A `RESET` patch value removes the key; an absent key is a no-op |
 | No-op | A patch that leaves the serialized text unchanged does not rewrite and does not back up |
 | Backup label | `newly_generated=True` → ` - original…`; default ` - backup…`; a string `backup` overrides the word |
+| Retarget write | `target_path=…` writes the merged result there; the backup still captures `yaml_path`, and a stale source copy is removed |
 | Log | `INFO` `Updated [<patch keys>] in <file>` on an actual change |
 
 ## `update_coefs_in_run_yaml(yaml_path, coefs_changed, dates=None, date=None, *, consume_calib=True, backup=True, newly_generated=False)` {#update-coefs-in-run-yaml}
@@ -103,8 +104,9 @@ Two distinct pre-write states therefore produce two backups, while rewriting the
 none. A new backup is a pure rename of the original file, so its modification/creation timestamps
 survive; when Windows blocks the rename, the content is copied and the modification time restored.
 A generated config's filename date prefix comes from its new `input.time_ranges[0]`: on the first
-persistence the live config is renamed to that prefix, while the pre-write `- original` backup keeps
-the old stem (and therefore the old prefix). The backup marker is load-bearing: the normalized comment becomes `original…`, which is an
+persistence the live config is written directly to that prefix (no second rename of the freshly
+written file), while the pre-write `- original` backup keeps the old stem (and therefore the old
+prefix). The backup marker is load-bearing: the normalized comment becomes `original…`, which is an
 explicit-only marker, so the backup is never counted as a config, never processed and never
 deleted unless explicitly selected.
 [§Which YAML names are discovered and used](io_formats.md#config-file-matching)

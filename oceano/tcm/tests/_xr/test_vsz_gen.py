@@ -101,3 +101,61 @@ class TestPhaseGating:
             raw_nc=None, targets=["raw", "proc"], overwrite_db="export",
         )
         assert [p.parent.name for p in out] != ["vsz"] or all("range" in p.parent.name for p in out)
+
+
+class TestSpansFromRunYamls:
+    def test_extracts_first_last_pairs(self, tmp_path):
+        d = tmp_path / "cfg_proc" / "run"
+        d.mkdir(parents=True)
+        (d / "i67.yaml").write_text(
+            "input:\n  time_ranges: ['2026-07-11T13:46:14', '2026-07-12T00:00:00', '2026-07-20T13:27:27']\n",
+            encoding="utf-8",
+        )
+        out = vsz_gen.spans_from_run_yamls(d, {"i67": ["i67"]})
+        assert out == {"i67": [("2026-07-11T13:46:14", "2026-07-20T13:27:27")]}
+        assert vsz_gen.flatten_spans(out) == {"i67": ("2026-07-11T13:46:14", "2026-07-20T13:27:27")}
+
+    def test_missing_time_ranges_skipped(self, tmp_path):
+        d = tmp_path / "cfg_proc" / "run"
+        d.mkdir(parents=True)
+        (d / "i67.yaml").write_text("input: {}\n", encoding="utf-8")
+        assert vsz_gen.spans_from_run_yamls(d, {"i67": ["i67"]}) == {}
+
+
+class TestNPointsFromRawNc:
+    def test_counts_incl_tables(self, tmp_path):
+        import h5py
+
+        f = tmp_path / "x.raw.nc"
+        with h5py.File(f, "w") as h:
+            g = h.create_group("incl01")
+            g.create_dataset("time", data=[1, 2, 3])
+            g2 = h.create_group("incl_p05")
+            g2.create_dataset("time", data=[1, 2])
+        assert vsz_gen.n_points_from_raw_nc(f) == {"i01": 3, "i_p05": 2}
+
+    def test_missing_file_returns_empty(self, tmp_path):
+        assert vsz_gen.n_points_from_raw_nc(tmp_path / "nope.nc") == {}
+
+    def test_no_h5py_returns_empty(self, monkeypatch):
+        monkeypatch.setattr(vsz_gen, "n_points_from_raw_nc", vsz_gen.n_points_from_raw_nc)
+        # Simulate h5py import failure by shadowing the lazy import via a broken module.
+        import builtins
+
+        real_import = builtins.__import__
+
+        def fake_import(name, *a, **k):
+            if name == "h5py":
+                raise ImportError("no h5py")
+            return real_import(name, *a, **k)
+
+        monkeypatch.setattr(builtins, "__import__", fake_import)
+        assert vsz_gen.n_points_from_raw_nc("/tmp/x.nc") == {}
+
+
+class TestWritePlanned:
+    def test_raw_full_dir_mapping(self, tmp_path):
+        planned = {"vsz(range=full)": ["260711_1346d8@i67.vsz"]}
+        out = vsz_gen.write_planned(tmp_path, tmp_path / "_raw", planned)
+        assert out == [tmp_path / "_raw" / "vsz(range=full)" / "260711_1346d8@i67.vsz"]
+        assert out[0].is_file() and out[0].stat().st_size == 449

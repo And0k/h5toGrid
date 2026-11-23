@@ -15,6 +15,7 @@ via :func:`load_yaml_logging`.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import sys
 import time
@@ -22,11 +23,55 @@ import traceback
 from datetime import datetime
 from logging.config import dictConfig
 from pathlib import Path
+from types import FrameType
 from typing import Any
 
 # Caller-package info cached for CustomLogger/formatter (set by setup_logging)
 _pkg_dir: Path | None = None
 _pkg_prefix: str | None = ""
+
+# Modules that are logging/state infrastructure, never the real call site.
+SKIP_CALLER_FILES = frozenset({"logging_config.py", "log_init.py", "stage_ctx.py", "states.py"})
+
+# Stdlib logging package directory — its frames are always infrastructure.
+_LOGGING_DIR: Path | None = Path(logging.__file__).resolve().parent if logging.__file__ else None
+
+
+def is_infra_frame(frame: FrameType) -> bool:
+    """True when *frame* belongs to logging/state infrastructure, not user code."""
+    path = Path(frame.f_code.co_filename)
+    if path.name in SKIP_CALLER_FILES:
+        return True
+    if _LOGGING_DIR is None:
+        return False
+    parent = path.parent
+    if parent == _LOGGING_DIR:
+        return True
+    try:
+        return parent.resolve() == _LOGGING_DIR
+    except (OSError, RuntimeError):
+        return False
+
+
+def find_caller_frame(frame: FrameType | None = None) -> FrameType | None:
+    """First non-infrastructure frame at or above *frame* (default: caller's frame)."""
+    frame = sys._getframe(1) if frame is None else frame
+    while frame is not None and is_infra_frame(frame):
+        frame = frame.f_back
+    return frame
+
+
+def apply_caller_frame(record: logging.LogRecord, frame: FrameType) -> None:
+    """Point every caller field at *frame*.
+
+    ``funcName``/``lineno`` alone are not enough: a GUI source link also needs
+    ``pathname`` (otherwise it pairs the adapter's file with the caller's line).
+    """
+    record.funcName = frame.f_code.co_name
+    record.lineno = frame.f_lineno
+    record.pathname = frame.f_code.co_filename
+    record.filename = os.path.basename(record.pathname)
+    record.module = os.path.splitext(record.filename)[0]
 
 
 class SafeStringFormatter(logging.Formatter):
@@ -97,9 +142,6 @@ class CustomLogger(logging.Logger):
     adds same-module ``caller_function`` attr consumed by :class:`SafeStringFormatter`.
     """
 
-    # Modules that are logging/state infrastructure, never the real call site.
-    _SKIP_CALLER_FILES = frozenset({"logging_config.py", "log_init.py", "stage_ctx.py", "states.py"})
-
     @staticmethod
     def _in_pkg(frame) -> bool:
         filename = Path(frame.f_code.co_filename)
@@ -113,15 +155,11 @@ class CustomLogger(logging.Logger):
         return frame.f_globals.get("__name__", "").startswith(_pkg_prefix or "\x00")
 
     def findCaller(self, stack_info=False, stacklevel=1):
-        # Walk up to the first package frame — the actual callee (user code),
-        # skipping importlib/logging internals, this module and stage-context
-        # (and other logging) wrappers that only forward the call.
+        # Walk up to the first non-infrastructure package frame — the actual
+        # caller, skipping importlib/logging internals and forwarding wrappers.
         frame = sys._getframe()
         while frame:
-            if self._in_pkg(frame):
-                if Path(frame.f_code.co_filename).name in self._SKIP_CALLER_FILES:
-                    frame = frame.f_back
-                    continue
+            if self._in_pkg(frame) and not is_infra_frame(frame):
                 co = frame.f_code
                 return (co.co_filename, frame.f_lineno, co.co_name, None)
             frame = frame.f_back
@@ -132,10 +170,7 @@ class CustomLogger(logging.Logger):
         if _pkg_dir is not None and not extra.get("caller_function"):
             frame = sys._getframe(2)  # skip makeRecord and its caller
             while frame:
-                if self._in_pkg(frame):
-                    if Path(frame.f_code.co_filename).name in self._SKIP_CALLER_FILES:
-                        frame = frame.f_back
-                        continue
+                if self._in_pkg(frame) and not is_infra_frame(frame):
                     caller = frame.f_back
                     if (
                         caller
@@ -200,9 +235,7 @@ if _ColorlogFormatter is not None:
         """:class:`SafeStringFormatter` (sanitize/prefix-strip/clickable-tracebacks)
         composed with colorlog colouring. MRO routes ``format`` through both."""
 
-        def __init__(
-            self, fmt: str, datefmt: str | None = None, log_colors: dict | None = None, **safe_opts
-        ):
+        def __init__(self, fmt: str, datefmt: str | None = None, log_colors: dict | None = None, **safe_opts):
             SafeStringFormatter.__init__(self, fmt, datefmt, **safe_opts)
             _ColorlogFormatter.__init__(self, fmt, datefmt=datefmt, log_colors=log_colors or _LOG_COLORS)
 
@@ -361,9 +394,7 @@ def setup_logging(
         fh = logging.FileHandler(log_file_dir / f"{ts}_{log_file_sfx or name}.log", encoding="utf-8")
         fh.setLevel(file_level)
         fh.setFormatter(
-            get_formatter(
-                datefmt="%H:%M:%S", package_prefix=package_prefix, **(file_format_args or {})
-            )
+            get_formatter(datefmt="%H:%M:%S", package_prefix=package_prefix, **(file_format_args or {}))
         )
         root.addHandler(fh)
 

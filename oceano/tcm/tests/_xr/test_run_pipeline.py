@@ -472,6 +472,82 @@ class TestRunPipeline:
         processing.run(cfg)
         assert mock_proc.call_count == 2, "Stem with '(tube)' dropped from composite filter"
 
+    def test_copied_file_with_new_comment_regenerates_config(self, project_dir, mocker):
+        """A copied source file (same probe, new comment) is a new source for generation."""
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        copy_file = raw_dir / "@i_p5-zeroing(tube) — копия.TXT"
+        copy_file.write_text("dummy\n", encoding="utf-8")
+        mocker.patch.object(
+            config_yaml,
+            "get_existed_cfgs",
+            return_value={"i_p05": ["@i_p05-zeroing(tube)"]},
+        )
+        mocker.patch.object(config_yaml, "find_stale_cfgs", return_value=set())
+        mock_save = mocker.patch.object(config_yaml, "save_config_to_yaml")
+        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mocker.patch.object(processing, "run_processing")
+
+        cfg = DictConfig(
+            {
+                "input": {"path": str(copy_file), "ids": None},
+                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
+                "filter": {},
+                "program": {"return_": Return.END, "verbose": "INFO"},
+            }
+        )
+
+        processing.run(cfg)
+
+        # Existing config is for the original comment; the copy must trigger
+        # generation instead of being filtered out silently.
+        mock_save.assert_called_once()
+
+    def test_data_composite_with_regex_specials(self, project_dir, mocker):
+        """Data multi-selection matches each literal relative path under root."""
+        import re
+
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        files = [
+            raw_dir / "sub1" / "INKL_P05_zeroing(tube).TXT",
+            raw_dir / "sub2" / "INKL_P06_zeroing(tube).TXT",
+        ]
+        stems = ["@i_p05-zeroing(tube)", "@i_p06-zeroing(tube)"]
+        cfg_by_stem = {stem: f for stem, f in zip(stems, files, strict=True)}
+        for stem, src in cfg_by_stem.items():
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text("dummy\n", encoding="utf-8")
+            (run_dir / f"{stem}.yaml").write_text(f"input:\n  path: {src.as_posix()}\n", encoding="utf-8")
+        _mock_config_yaml(mocker, existed={"i_p05": [stems[0]], "i_p06": [stems[1]]})
+
+        def _load(yp):
+            stem = Path(yp).stem
+            return DictConfig(
+                {
+                    "input": {"path": str(cfg_by_stem[stem])},
+                    "out": {"dt_bins": [0]},
+                    "filter": {},
+                }
+            )
+
+        mocker.patch.object(OmegaConf, "load", side_effect=_load)
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        rels = [f.relative_to(raw_dir).as_posix() for f in files]
+        composite = f"({'|'.join(re.escape(r) for r in rels)})"
+        cfg = DictConfig(
+            {
+                "input": {"path": f"{raw_dir.as_posix()}/{composite}", "ids": None},
+                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
+                "filter": {},
+                "program": {"return_": Return.END, "verbose": "INFO"},
+            }
+        )
+
+        processing.run(cfg)
+        assert mock_proc.call_count == 2
+
 
 # ---------------------------------------------------------------------------
 # Binary inputs (NC/HDF5) — skip text-file probe discovery
@@ -834,4 +910,4 @@ class TestRunDirWithoutRaw:
         assert processed == ["i_p01"], f"failed: {failed!r}"  # NOT [] — probe found and processed
         assert processed and not failed
         mock_run_processing.assert_called_once()
-        assert Path(last_cfg.input.path) == data_dir / "INKL_P01.TXT"
+        assert Path(last_cfg.input.path) == data_dir / "@i_p1.TXT"

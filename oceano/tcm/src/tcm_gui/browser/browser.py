@@ -164,18 +164,27 @@ class DocumentationBrowser:
 _EXTERNAL_SCHEME = re.compile(r"^(?:https?|mailto|ftp|ftps|file):", re.IGNORECASE)
 
 
-def _file_uri_path(uri: str) -> str:
-    """``file:`` URI → filesystem path (UNC ``//netloc`` restored)."""
-    parts = urllib.parse.urlparse(uri)
+def _uri_path(parts: urllib.parse.SplitResult) -> str:
+    """``file:`` URI parts → filesystem path (UNC ``//netloc`` restored)."""
     path = urllib.request.url2pathname(parts.path)
     return rf"\\{parts.netloc}{path}" if parts.netloc else path
 
 
+def _file_uri_path(uri: str) -> str:
+    """``file:`` URI → filesystem path."""
+    return _uri_path(urllib.parse.urlsplit(uri))
+
+
 def link_display(url: str) -> str:
     """Human-readable link target for hover/status display: ``file:`` URI → path,
-    other URIs percent-decoded (mailto mailboxes keep their display name)."""
-    if url.lower().startswith("file:"):
-        return _file_uri_path(url)
+    other URIs percent-decoded (mailto mailboxes keep their display name).  A
+    ``#L<n>`` fragment (source-line links) is rendered as ``path:n``."""
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() == "file":
+        path = _uri_path(parts)
+        if m := re.fullmatch(r"L(\d+)", parts.fragment):
+            path = f"{path}:{m.group(1)}"
+        return path
     return urllib.parse.unquote(url)
 
 

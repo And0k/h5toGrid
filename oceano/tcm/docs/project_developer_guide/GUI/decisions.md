@@ -90,7 +90,7 @@ The non-scan `run()` 5th result is `{old_stem: normal_yaml_path}`; `reload_tabs_
 
 ### `_write_coefs` writes changed coefficients only
 
-`get_edited_coefs` compares **raw stored values** with the loaded `_cfg` via `_values_equal` (exact text, else float64 round-trip `isclose(rtol=4eps, atol=0)`), so editing an unrelated field never rounds/rewrites untouched coefs. Display rounding never decides equality. Reset-to-default/cleared rows emit `RESET`. `build_patch(loaded_cfg=…)` does the same for generic sections. The YAML layer is also a no-op (no write, no backup) when text is unchanged. Tests: `test_gui_scan_run.py::TestGuiCoefWriteBack`, `test_sheet_patch.py`, `test_sheet_format_storage.py`
+`get_edited_coefs` compares **raw stored values** with the loaded `_cfg` via `_values_equal` (exact text, else float64 round-trip `isclose(rtol=4eps, atol=0)`), so editing an unrelated field never rounds/rewrites untouched coefs. Display rounding never decides equality. Reset-to-default/cleared rows emit `RESET`. `build_patch(loaded_cfg=…)` does the same for generic sections. The YAML layer is also a no-op (no write, no backup) when text is unchanged. After a real write the same patch is deep-merged into the sheet's `_cfg` baseline, so a later reload from `_cfg` (lazy fill, coefs-path refresh) reloads the persisted values instead of reviving pre-edit cells after `mark_clean()`. Lazy fill leaves dirty config/metadata rows untouched for the same reason. Tests: `test_gui_scan_run.py::TestGuiCoefWriteBack`, `test_lazy_fill.py`, `test_sheet_patch.py`, `test_sheet_format_storage.py`
 
 ### **Scan-generated endpoint overlay**
 
@@ -98,7 +98,7 @@ The non-scan `run()` 5th result is `{old_stem: normal_yaml_path}`; `reload_tabs_
 
 ### **Backup suffix by config provenance**
 
-`ConfigSheet.load(..., newly_generated=True)` stores `_newly_generated_config`; `AppRunMixin._write_coefs` passes `newly_generated=True` to `update_run_yaml`, so the first persistence of a Scan-generated config backs it up as ` - original<yymmdd_HHMM>.yaml` (the backup keeps the old data-edge prefix), then `_retarget_generated_yaml` renames the live config to the new `time_ranges[0]` date prefix. Pre-existing configs are never retargeted and keep ` - backup<yymmdd_HHMM>.yaml`. The flag clears after the write. Contract: [Run YAML Write Path §Backups](../../reference/config_yaml.md#backups)
+`ConfigSheet.load(..., newly_generated=True)` stores `_newly_generated_config`; `AppRunMixin._write_coefs` passes `newly_generated=True` to `update_run_yaml`, so the first persistence of a Scan-generated config backs it up as ` - original<yymmdd_HHMM>.yaml` (the backup keeps the old data-edge prefix), then `_retarget_generated_yaml` writes the live config directly to the new `time_ranges[0]` date prefix via `target_path` — no second rename of the freshly written file (the Windows `WinError 32` failure mode). Pre-existing configs are never retargeted and keep ` - backup<yymmdd_HHMM>.yaml`. The flag clears after the write. Contract: [Run YAML Write Path §Backups](../../reference/config_yaml.md#backups)
 
 ### `return_="<cfg_from_args>"` for Scan
 
@@ -164,7 +164,7 @@ value = `scan_stage.*` i18n key (display text lives only in `str.yaml`); transla
 
 ### Stage-log clicks: live scroll vs restored replacement
 
-Live items only scroll (`StageLogIndex` positions). Unindexed restored items replace the log with a one-rule `Run #…` header plus the whole latest probe span; `combine` loads all probes' combine occurrences. The source path is auto-linked (OS app) and raw journal fields are re-rendered with live tags; `End of loaded log` precedes the closing rule. First click → item start; repeats cycle WARNING/ERROR, then `stage_ctx.done(...)` messages, after the viewport top, then stay last. Mouse picks bind press/release because `<<TreeviewSelect>>` does not refire on the same row. Tests: `test_stage_log_nav.py`, `test_journal.py`
+Live items only scroll (`StageLogIndex` positions). Unindexed restored items replace the log with a one-rule `Loaded …›{pcid} part till {next or Done} (Run #…)` header plus the whole latest probe span; `combine` loads all probes' combine occurrences. The source path is auto-linked (OS app) and raw journal fields are re-rendered with live tags; `End of loaded …` precedes the closing rule. First click → item start; repeats cycle WARNING/ERROR, then `stage_ctx.done(...)` messages, after the viewport top, then stay last. Mouse picks bind press/release because `<<TreeviewSelect>>` does not refire on the same row. Tests: `test_stage_log_nav.py`, `test_journal.py`
 
 ### `progress_overall.set()` at scan boundaries
 
@@ -355,7 +355,7 @@ Index (row-text) edits carry only `row`, header edits only `column` — both liv
 
 ### `_apply_combine_tint` warning on combine-disabled `out` rows
 
-full mode showing a thin YAML auto-saved in simplified mode (`db_path: ~`, `dt_bins: [0]`) made the `Combining N probes` stage a silent no-op — the tint mirrors the `tcm.processing._combine_probes` skip guards per row (`_COMBINE_ROW_WARN`, live `_cell_str` reads; ghost cells keep their own dim fg), logs `Combine disabled — …` once per application, re-applied at load and via `after_idle` when one of the rows is edited
+full mode showing a thin YAML auto-saved in simplified mode (`db_path: ~`, `dt_bins: [0]`) made the `Combining N probes` stage a silent no-op — the tint mirrors the `tcm.processing._combine_probes` skip guards per row (`_COMBINE_ROW_WARN`, live `_cell_str` reads; ghost cells keep their own dim fg), logs `Combine disabled — …` once per application, re-applied at load and via `after_idle` when one of the rows is edited. `_combine_paths_expected` gates the empty-path reason: before Scan no generated target is resolvable, so the empty default carries no warning; after `input.path` is known a cleared `out.*_path` warns (localized `sheet.combine.*` text) that the combined file will not be written. `_clear_sheet_rows` drops stale `_ph` positions before every rebuild so a real path cannot be masked as an empty ghost.
 
 ### **Held `input.time_ranges` default**
 
@@ -382,6 +382,10 @@ several intervals (nested `info_devices.yaml` entry) render autonumbered `setup`
 ### **Row-mutation authorization, no silent holes**
 
 One `RowPolicy` verdict drives menu state, the `rc_add_rows` shadow and the `SheetGuard` wrappers on tksheet's real delete methods (`Sheet.del_rows`+aliases/`del_columns`+alias, `MT.delete_rows`/`delete_columns`) plus `MT.rc_add_columns` (always denied) — deny rings `bell()` and returns `None`. `Sheet.insert_rows`/`insert_row` deliberately stay open: user inserts funnel through vetted paths while programmatic tree construction (`Sheet.insert`, fixtures) keeps working. Bypass via `host._loading` or nestable `_guard_suspended` (`_rebuild_metadata_rows`, `_restore_group`, `bridge.group()`). Post-insert structure hook (`extra_end_insert_*_rc_func`) rebuilds row caches + clears hover status so the next hover can't publish a shifted row's message
+
+### **Rebuild clears rows in internal row space**
+
+`ConfigSheet.load()` and `_rebuild_metadata_rows()` rebuild the tree from scratch. `_clear_sheet_rows` (`sheet/rows.py`) forces all internal rows displayed, deletes exactly `len(MT._row_index)` data-indexed rows, then clears leftover `data`/`displayed_rows`/`_row_index`/`RI.rns`; `total_rows()` is only a size hint, never the delete bound. This closes the treeview `IndexError` when a stale data list makes `total_rows() > len(_row_index)` (simplified→full mode switch). `_rebuild_metadata_rows` also skips absent iids instead of passing `row_map.get(iid, -1)`, which would delete the last row via Python negative indexing. Tests: `tests/_tcm_gui/test_full_mode.py::TestRebuildRobustness`
 
 ### **Cross-tab metadata sync for same-identity tabs**
 

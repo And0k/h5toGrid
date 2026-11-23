@@ -16,7 +16,7 @@ import tkinter.font as tkfont
 from collections.abc import Sequence
 from contextlib import suppress
 from datetime import timedelta
-from itertools import chain
+from itertools import chain, islice
 from pathlib import Path
 from queue import Queue
 from tkinter import ttk
@@ -54,7 +54,7 @@ from ..log_index import StageLogIndex
 from ..md_label import MarkdownLabel, bind_link_hover
 from ..runtime import Runtime
 from ..sheet import ConfigSheet
-from ..stage_tree import StageTree
+from ..stage_tree import FileRoots, StageTree
 from ..theme import apply_theme_defaults
 from ..worker import Worker
 from .close import AppCloseMixin
@@ -69,6 +69,22 @@ from .run import AppRunMixin
 from .status import AppStatusMixin
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _stage_plan_text(
+    plan: Sequence[str] | None = None,
+    write_subs: Sequence[str] | None = None,
+    proc_subs: Sequence[str] | None = None,
+    dt_min_proc: timedelta | None = None,
+    totals: dict[str, int] | None = None,
+) -> str:
+    """One-line diagnostic plan for DEBUG restore/live logs."""
+    return (
+        f"plan={', '.join(map(str, plan or ()))} "
+        f"write={', '.join(map(str, write_subs or ()))} "
+        f"proc={', '.join(map(str, proc_subs or ()))} "
+        f"dt_min={dt_min_proc} totals={totals if totals is not None else {}}"
+    )
 
 
 def _cancel_pending(root: tk.Misc, holder: object, attr: str) -> None:
@@ -318,6 +334,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 for cs in self._pages.values():
                     cs.set_readonly(True)
                 self._set_cfg_ui_disabled(True)
+            from .pages import _set_window_title
+
+            _set_window_title(self)
         # Fit within screen space minus taskbar, centered (one-shot, after the
         # window is built so the chrome-measured size is final) — no geometry
         # handler is left behind, so the user's mouse resize/move is untouched;
@@ -572,6 +591,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # Bold face for stage-start lines; kept on self so Tk does not drop it.
         self._log_stage_font = tkfont.Font(self._log, self._log.cget("font"))
         self._log_stage_font.configure(weight="bold")
+        # Italic face for restored-section provenance header/footer.
+        self._log_restored_font = tkfont.Font(self._log, self._log.cget("font"))
+        self._log_restored_font.configure(slant="italic")
         self._log.grid(row=0, column=0, sticky="nsew")
         self._log.bind("<Configure>", lambda _e: self._place_stage_tree(), add="+")
         self._log_vbar = ttk.Scrollbar(
@@ -621,7 +643,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             self._log.tag_configure(f"stage{lvl}_time", foreground=clr)
         self._log.tag_configure("done", foreground=tcm_gui.theme.DONE_FG, font=self._log_stage_font)
         self._log.tag_configure("func", foreground=tcm_gui.theme.FUNC_COLOR)
-        self._log.tag_configure("restored_header", foreground=tcm_gui.theme.FUNC_COLOR)
+        self._log.tag_configure(
+            "restored_header", foreground=tcm_gui.theme.FUNC_COLOR, font=self._log_restored_font
+        )
         self._log.tag_configure("restored_rule", foreground=tcm_gui.theme.TAG_COLORS["debug"])
         # DEBUG records remain in the text buffer (copy/export and restored
         # sections stay intact), but Tk elides every span carrying this tag.
@@ -882,6 +906,63 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             totals["TSV"] = resolved.n_tsv_bins
         return totals
 
+    def _journal_file_roots(self, stem: str | None) -> FileRoots:
+        """Categorized directories that resolve relative journal file names.
+
+        Output roots come from :class:`tcm.paths.PathLayout`, so a relative
+        ``out.text_path`` resolves at ``proc_dir`` as documented — never at the
+        process cwd, which is often the ``_raw`` anchor.
+        """
+        try:
+            from tcm import paths
+
+            cs = self._pages.get(stem)
+            cfg = getattr(cs, "_cfg", None) or {}
+            out, cfg_in = cfg.get("out") or {}, cfg.get("input") or {}
+            layout = paths.PathLayout.from_cfg(cfg_in, out)
+        except Exception:
+            _lf.debug("Journal file roots: output layout unavailable for {}", stem)
+            try:
+                from tcm import paths
+
+                raw = (str(paths.find_dir_raw_absolute(Path(self._path_field.get()))),)
+            except Exception:
+                raw = ()
+            return FileRoots(raw=raw)
+        input_roots: tuple[str, ...] = ()
+        if value := cfg_in.get("path"):
+            input_path = Path(str(value))
+            input_roots = (str(input_path if input_path.is_dir() else input_path.parent),)
+        db_roots = tuple(
+            str(path.parent)
+            for entity in paths.NC_DEFAULT_ENTITIES
+            if (path := getattr(layout, entity, None)) is not None
+        )
+        return FileRoots(
+            raw=(str(layout.raw_dir),),
+            input=tuple(dict.fromkeys(input_roots)),
+            text=(str(layout.text),),
+            db=tuple(dict.fromkeys((*db_roots, str(layout.proc_dir)))),
+        )
+
+    def _planned_files_for(self, stem: str | None, pcid: str) -> tuple[str, ...]:
+        """Config-derived paths the current tab intends to produce."""
+        try:
+            cs = self._pages.get(stem)
+            if cs is None:
+                return ()
+            cfg = copy.deepcopy(cs._cfg)
+            ensure_full_cfg(cfg)
+            _fill_generated_out_paths(
+                cfg, _explicit_out_path_disables(getattr(self, "_yaml_paths", {}).get(stem))
+            )
+            from ..planned_files import planned_files
+
+            return planned_files(cfg, str(pcid))
+        except Exception:
+            _lf.debug("Planned files unavailable for {} / {}", stem, pcid, exc_info=True)
+            return ()
+
     def _ensure_stage_tree(self, pcid: str) -> StageTree | None:
         """Create the single hidden tree widget on first use."""
         if (st := getattr(self, "_stage_tree", None)) is not None:
@@ -932,6 +1013,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         if getattr(st, "pcid", None) != str(pcid):
             st.set_pcid(str(pcid))
         st.heading("#0", text=str(stem or pcid))
+        with suppress(Exception):
+            st.file_roots = self._journal_file_roots(stem)
         if fresh:
             st.reset(
                 plan,
@@ -942,13 +1025,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             )
             self._stage_tree_source = "live"
             _lf.debug(
-                "Stage tree {}: live plan={} write={} proc={} dt_min={} totals={}",
+                "Stage tree {}: live {}",
                 pcid,
-                list(plan or ()),
-                list(write_subs or ()),
-                list(proc_subs or ()),
-                dt_min_proc,
-                totals,
+                _stage_plan_text(plan, write_subs, proc_subs, dt_min_proc, totals),
             )
         elif plan is not None:
             st.set_plan(
@@ -959,6 +1038,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 dt_min_proc=dt_min_proc,
                 preserve_counts=True,
             )
+        planned = self._planned_files_for(stem, pcid)
+        st.set_planned_files(planned)
+        _lf.debug("Stage tree {}: {} planned file(s)", pcid, len(planned))
         if restore and not fresh:
             self._restore_stage_tree(
                 plan,
@@ -1015,6 +1097,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         )
         if keep:
             st.heading("#0", text=str(stem or pcid))
+            st.set_planned_files(self._planned_files_for(stem, pcid), refresh=True)
         elif run_active:
             # A Run owns the tree: never replay the journal into a config
             # that is about to be (or is being) reprocessed.
@@ -1069,6 +1152,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             _lf.log(log_level, "Stage tree: no widget/probe to restore")
             return
         self._stage_tree_source = "restore"
+        with suppress(Exception):
+            st.file_roots = self._journal_file_roots(getattr(self, "_current", None))
         try:
             stem = getattr(self, "_current", None)
             if plan is None:
@@ -1083,15 +1168,13 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 totals = totals_fn(stem) if callable(totals_fn) else {}
             busy = bool(getattr(self.wk, "busy", False))
             rd = self._reader_for_pick()
-            plan_text = (
-                f"plan={list(plan or ())} write={list(write_subs or ())} "
-                f"proc={list(proc_subs or ())} dt_min={dt_min_proc} totals={totals}"
-            )
+            plan_text = _stage_plan_text(plan, write_subs, proc_subs, dt_min_proc, totals)
             if rd is None:
                 if reason := getattr(self, "_journal_error", ""):
-                    _lf.log(log_level, "Stage tree {}: {}; journal unavailable — {}", pcid, plan_text, reason)
+                    _lf.log(log_level, "Stage tree {}: journal unavailable — {}", pcid, reason)
                 else:
-                    _lf.log(log_level, "Stage tree {}: {}; no cfg_proc/log journal", pcid, plan_text)
+                    _lf.log(log_level, "Stage tree {}: no cfg_proc/log journal", pcid)
+                _lf.debug("Stage tree {}: {}", pcid, plan_text)
                 st.reset(
                     plan,
                     write_subs,
@@ -1104,12 +1187,12 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 known = ", ".join(rd.probes) or "none"
                 _lf.log(
                     log_level,
-                    "Stage tree {}: {}; journal {} has no stage history (probes: {})",
+                    "Stage tree {}: no stage history in {} (probes: {})",
                     pcid,
-                    plan_text,
                     rd.latest,
                     known,
                 )
+                _lf.debug("Stage tree {}: {}", pcid, plan_text)
                 st.reset(
                     plan,
                     write_subs,
@@ -1141,16 +1224,16 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     preserve_counts=True,
                     run_combine_done=run_combine_done,
                 )
+                with suppress(Exception):
+                    st.set_files_from_log(rd, pcid, self._journal_file_roots(stem))
                 _lf.log(
                     log_level,
-                    "Stage tree {}: {}; restored {} stage(s), {} sublevel(s) from {} (ended={})",
+                    "Stage tree {}: restored from {} (ended={})",
                     pcid,
-                    plan_text,
-                    len(ps.stages),
-                    sum(map(len, ps.subs.values())),
                     rd.latest,
                     rd.ended,
                 )
+                _lf.debug("Stage tree {}: {}", pcid, plan_text)
             if self._stage_tree_error_pcid == pcid:
                 st.fail()
         except Exception:
@@ -1216,7 +1299,22 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         """Cancel one pending show/hide job by attribute name."""
         _cancel_pending(self.root, self, attr)
 
-    def _on_stage_tree_motion(self, event: tk.Event) -> None:
+    def _on_stage_tree_motion(self, event=None) -> None:
+        # Allow a call without an event (e.g. after a Run finishes) by reading
+        # the live pointer position, so the tree can arm itself without a
+        # physical <Motion> event.
+        if event is None:
+            try:
+                x_root, y_root = self.root.winfo_pointerxy()
+            except Exception:
+                return
+        else:
+            x_root, y_root = getattr(event, "x_root", None), getattr(event, "y_root", None)
+            if x_root is None or y_root is None:
+                try:
+                    x_root, y_root = self.root.winfo_pointerxy()
+                except Exception:
+                    return
         if not getattr(self, "_yaml_paths", {}):
             return
         rects = self._stage_tree_trigger_rects()
@@ -1225,7 +1323,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         delay = getattr(self, "_log_status_fade_ms", 600)
         # The progress column is the only hover surface that changes the
         # shown config: each segment belongs to its own tab.
-        progress_stem = _rail_progress_tab_at_screen(self, event.x_root, event.y_root)
+        progress_stem = _rail_progress_tab_at_screen(self, x_root, y_root)
         if progress_stem is not None:
             self._stage_tree_hover_stem = progress_stem
             self._cancel_stage_tree_job("_stage_tree_hide_job")
@@ -1238,7 +1336,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 self._show_stage_tree(progress_stem)
             return
         self._stage_tree_hover_stem = None
-        if self._pointer_in_rects(event.x_root, event.y_root):
+        if self._pointer_in_rects(x_root, y_root):
             self._cancel_stage_tree_job("_stage_tree_hide_job")
             if not self._stage_tree_shown:
                 _schedule_pending(
@@ -1269,7 +1367,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             try:
                 x0, y0 = tree.winfo_rootx(), tree.winfo_rooty()
                 tree_rect = (x0, y0, x0 + tree.winfo_width(), y0 + tree.winfo_height())
-                if self._in_rect(event.x_root, event.y_root, tree_rect):
+                if self._in_rect(x_root, y_root, tree_rect):
                     self._cancel_stage_tree_job("_stage_tree_hide_job")
                     return
             except Exception:
@@ -1490,6 +1588,14 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
     _on_stage_tree_config_click = _cycle_stage_tree_config
     _next_stage_tree_config = _cycle_stage_tree_config
     _stage_tree_next_config = _cycle_stage_tree_config
+    # Aliases: a finished Run re-checks the pointer using the same hover logic.
+    _stage_tree_check_pointer = _on_stage_tree_motion
+    _stage_tree_maybe_show = _on_stage_tree_motion
+    _stage_tree_consider_pointer = _on_stage_tree_motion
+    _stage_tree_handle_pointer = _on_stage_tree_motion
+    _stage_tree_pointer_check = _on_stage_tree_motion
+    _stage_tree_after_run = _on_stage_tree_motion
+    _on_run_finished_stage_tree = _on_stage_tree_motion
 
     def _on_tree_pick(self, pcid, num, sub) -> None:
         """Stage-tree click: scroll to the item start, repeat-click cycles warnings."""
@@ -1561,21 +1667,32 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         if rd is None:
             return False
         combine = str(sub or "").lower() == "combine"
+        end_file: Path | None = None
+        end_idx: int | None = None
         if combine:
             spans = [sseg for probe in rd.probes.values() for sseg in rd.segments(probe.pcid, num, "combine")]
             lines = chain.from_iterable(rd.lines(span) for span in spans)
             source = spans[0].file if spans else None
+            if spans:
+                end_file = spans[-1].file
+                end_idx = spans[-1].b
         else:
             span = rd.probe_segment(pcid)
             if span is not None:
                 source = span[0]
                 lines = rd.probe_lines(pcid)
+                end_file = span[0]
+                end_idx = span[2]
             else:
                 spans = rd.segments(pcid, num, sub)
                 source = spans[0].file if spans else None
                 lines = chain.from_iterable(rd.lines(s) for s in spans)
+                if spans:
+                    end_file = spans[-1].file
+                    end_idx = spans[-1].b
         if source is None:
             return False
+        next_name = App._next_boundary_name(end_file, end_idx)
         self._log.config(state="normal")
         self._log.delete("1.0", "end")
         self._log_index.clear()
@@ -1592,7 +1709,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # One rule above the provenance header; the closing rule at EOF is
         # preceded by a footer so the loaded block cannot pass for live output.
         insert(f"{sep}\n", "restored_rule")
-        insert(self._restored_header(rd, source, pcid, name, sub, combine) + "\n", "restored_header")
+        header = self._restored_header(rd, source, pcid, name, sub, combine, next_name)
+        insert(header + "\n", "restored_header")
         for raw in lines:
             idx = self._log.index("end-1c")
             parts = raw.rstrip("\r\n").split("|", 3)
@@ -1603,22 +1721,25 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     tag = "info"
                 prefix, body = split_stage_prefix(msg)
                 stage_start = bool(prefix) and tag in ("debug", "info")
+                func_tags = ("func", "debug", "aligned") if tag == "debug" else ("func", "aligned")
                 if stage_start:
                     stag = f"stage{stage_level(prefix)}"
                     # Timestamp keeps the record's level colour; only the message
                     # body may take the stage colour.
-                    insert(f"{ts}\u2502", tag)
-                    insert(f"{func}\u2502", ("func", tag) if tag == "debug" else "func")
-                    insert(prefix, (stag, tag))
-                    insert(f"{body}\n", (stag, tag))
+                    insert(f"{ts} ", (tag, "aligned"))
+                    insert(f"{func}\t", func_tags)
+                    insert(prefix, (stag, tag, "aligned"))
+                    insert(f"{body}\n", (stag, tag, "aligned"))
                 else:
-                    insert(f"{ts}\u2502", tag)
-                    insert(f"{func}\u2502", ("func", tag) if tag == "debug" else "func")
-                    insert(f"{msg}\n", tag)
+                    insert(f"{ts} ", (tag, "aligned"))
+                    insert(f"{func}\t", func_tags)
+                    insert(f"{msg}\n", (tag, "aligned"))
             else:
                 insert(raw, "info")
             self._log_index.add(idx, raw, parts[2] if len(parts) > 2 else "")
-        insert(_S.get("stage_tree.log_footer", "End of loaded log") + "\n", "restored_header")
+        insert(
+            App._restored_footer(rd, source, pcid, name, sub, combine, next_name) + "\n", "restored_header"
+        )
         insert(f"{sep}\n", "restored_rule")
         self._log.config(state="disabled")
         self._log_restored = True
@@ -1636,24 +1757,73 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             return "\u2500" * 80
 
     @staticmethod
-    def _restored_header(rd, source: Path, pcid: str, name: str, sub: str | None, combine: bool) -> str:
-        """``Run #N · file · part`` provenance; *source* is auto-linked by ``LogText``."""
-        from tcm.states import HIER, cap
+    def _restored_part(
+        rd, pcid: str, name: str, sub: str | None, combine: bool, next_name: str = "Done"
+    ) -> str:
+        """Provenance ``part`` segment shared by the header and footer."""
+        return f"{pcid} part till {next_name}"
 
+    @staticmethod
+    def _restored_header(
+        rd, source: Path, pcid: str, name: str, sub: str | None, combine: bool, next_name: str = "Done"
+    ) -> str:
+        """``Loaded {file}›{pcid} part till {next_name} (Run #{latest})`` provenance."""
         from .._i18n import STRINGS as _S, fmt_status
 
-        if combine:
-            part = _S.get("stage_tree.log_part_combine", "Combine (all probes)")
-        elif not name:
-            part = _S.get("stage_tree.log_part_probe", "Probe {pcid}").format(pcid=pcid)
-        else:
-            part = HIER.join(filter(None, (pcid, cap(name), cap(sub) if sub else "")))
+        part = App._restored_part(rd, pcid, name, sub, combine, next_name)
         return fmt_status(
-            _S.get("stage_tree.log_header", "Run #{latest} · {file} · {part}"),
+            _S.get("stage_tree.log_header", "Loaded {file}\u203a{part} (Run #{latest})"),
             latest=getattr(rd, "latest", "") or "?",
             file=source,
             part=part,
         )
+
+    @staticmethod
+    def _restored_footer(
+        rd, source: Path, pcid: str, name: str, sub: str | None, combine: bool, next_name: str = "Done"
+    ) -> str:
+        """``End of loaded {file}›{pcid} part till {next_name} (Run #{latest})`` closing provenance."""
+        from .._i18n import STRINGS as _S, fmt_status
+
+        part = App._restored_part(rd, pcid, name, sub, combine, next_name)
+        return fmt_status(
+            _S.get("stage_tree.log_footer", "End of loaded {file}\u203a{part} (Run #{latest})"),
+            latest=getattr(rd, "latest", "") or "?",
+            file=source,
+            part=part,
+        )
+
+    @staticmethod
+    def _next_boundary_name(path: Path | None, end_idx: int | None) -> str:
+        """Name of the boundary following the loaded span (or ``Done``)."""
+        if path is None or end_idx is None:
+            return "Done"
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                line = next(islice(fh, end_idx, end_idx + 1), None)
+        except OSError:
+            return "Done"
+        if not line:
+            return "Done"
+        from tcm_gui.journal import parse_prefix as _parse, _MARK_RE
+
+        m = _MARK_RE.search(line)
+        if not m:
+            return "Done"
+        pf = _parse(m["prefix"])
+        if not pf:
+            return "Done"
+        if "terminal" in pf:
+            return "Done"
+        from tcm.states import display_name as _dn
+
+        if "sub" in pf:
+            return _dn(pf["sub"])
+        if "name" in pf:
+            return _dn(pf["name"])
+        if "pcid" in pf:
+            return pf["pcid"]
+        return "Done"
 
     def _bind_stage_tree_hover(self, tree) -> None:
         try:
@@ -1662,39 +1832,77 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         except Exception:
             pass
 
+    _STAGE_TREE_WARNING_HINT = "stage_tree.warning_hover_suffix"
+    _STAGE_TREE_MISSING_HINT = "stage_tree.file_missing_hover_suffix"
+    _STAGE_TREE_DISABLED_DEFAULT = (
+        "not produced by the current configuration — historical stage only; click to open its log."
+    )
+    _STAGE_TREE_COUNT_DEFAULT = "{n}/{total} bins."
+    _WARNING_TAGS = frozenset({"warning", "error", "critical", "interrupted"})
+
+    def _with_stage_tree_hint(self, status, tree, item):
+        """Append the warning-colored click hint for a warning/error row."""
+        if not item or not (tags := tree.item(item, "tags")) or str(tags[0]) not in self._WARNING_TAGS:
+            return status
+        missing = any(not tree._path_exists(path) for path in tree.files_at(item))
+        key = self._STAGE_TREE_MISSING_HINT if missing else self._STAGE_TREE_WARNING_HINT
+        return f"{status} {hint}".strip() if (hint := _S.get(key)) else status
+
+    @staticmethod
+    def _stage_tree_hover_subject(key: str, fallback: str) -> str:
+        """Localized subject for a row, e.g. ``NetCDF (NC) write:``."""
+        return _S.get(f"stage_tree.hover_subject.{key}", fallback)
+
     def _on_stage_tree_hover(self, tree, event) -> None:
         try:
             from .._i18n import STRINGS as _S
 
             item = tree.identify("item", event.x, event.y)
+            if item and (path := getattr(tree, "file_at", lambda *_: None)(item, event.x)) is not None:
+                self._set_status(getattr(tree, "file_status_text", str)(path), raw=True)
+                with suppress(Exception):
+                    tree.configure(cursor="hand2")
+                return
+            with suppress(Exception):
+                tree.configure(cursor="")
             if item:
                 text = tree.item(item, "text")
                 if tree.is_disabled(item):
                     reason = tree.disabled_reason(item)
-                    status = _S.get(
-                        f"stage_tree.disabled_hover.{reason}",
-                        _S.get(
-                            "stage_tree.disabled_hover",
-                            "Historical stage not produced by the current configuration — click to open its log.",
-                        ),
+                    subject = self._stage_tree_hover_subject(
+                        reason, _S.get("stage_tree.hover_subject.stage", "Stage:")
                     )
+                    status = f"{subject} {_S.get('stage_tree.hover_disabled', self._STAGE_TREE_DISABLED_DEFAULT)}".strip()
                 elif ":" in item:
                     bare, n, total = tree.count_hint(item)
-                    count_key = f"stage_tree.count_hover.{bare.lower()}"
-                    if count_tmpl := _S.get(count_key):
+                    key = bare.lower()
+                    subject = self._stage_tree_hover_subject(key, text)
+                    if total <= 0:
+                        # A restored green row may have no counter at all (for
+                        # example Read after a single-pass scan); never show 0/0.
+                        status = (
+                            f"{subject} {body}"
+                            if (body := _S.get(f"stage_tree.hover_count.{key}.no_total"))
+                            else _S.get("stage_tree.sub_hover", "Sublevel within this stage: {name}").format(
+                                name=text
+                            )
+                        )
+                    else:
+                        body = _S.get(f"stage_tree.hover_count.{key}") or _S.get(
+                            "stage_tree.hover_count.bins", self._STAGE_TREE_COUNT_DEFAULT
+                        )
                         dt_min = getattr(tree, "dt_min_proc", None)
                         dt_min_s = f"{int(dt_min.total_seconds())}s" if dt_min else "?"
-                        status = count_tmpl.format(n=n, total=total, dt_min=dt_min_s)
-                    else:
-                        status = _S.get("stage_tree.sub_hover", "Sublevel within this stage: {name}").format(
-                            name=text
-                        )
+                        status = f"{subject} {body.format(n=n, total=total, dt_min=dt_min_s)}"
                 else:
                     status = _S.get("stage_tree.stage_hover", "Processing stage: {name}").format(name=text)
+                status = self._with_stage_tree_hint(status, tree, item)
             else:
                 pcid = getattr(tree, "pcid", "")
                 status = _S.get("stage_tree.status", "Stage journal: {pcid}").format(pcid=pcid)
-            self._set_status(status, raw=True)
+            # Row hints carry ``{#warning}`` markup; file paths above returned
+            # early as raw text, so normal Markdown rendering is safe here.
+            self._set_status(status)
         except Exception:
             pass
 

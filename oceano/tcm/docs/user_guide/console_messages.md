@@ -84,8 +84,8 @@ At INFO level:
 
 | Message pattern | Meaning |
 |----------------|---------|
-| `Worker scan trigger={path}` | Scan entry — the original path before any anchor resolution |
-| `Scan list for parent trigger={path} → N anchors` | Parent directory resolved to N `_raw` anchors (dropdown filled) |
+| `Worker scan input={path}` | Scan entry — the original path before any anchor resolution |
+| `Scan list: N anchors for {path} (first={path})` | Parent directory resolved to N `_raw` anchors; first anchor selected for tab-fill |
 | `Processing trigger={path} dir_raw={path}` | Single-anchor run entry (run handles one `_raw` only) |
 | `Config generation: regenerating N stale configs` | Source files changed; configs regenerated |
 | `Discovered N file groups from {path}` | Source files found during discovery |
@@ -100,6 +100,32 @@ At INFO level:
 | `Calibration config <old> retired as <new>; coefs written to <normal>` | **Info**: one-shot `input.calib` was applied, coefficients were written to the normal config, and the trigger config became explicit-only `-calib` |
 | `Calibration retirement failed for ... — keeping input.calib for retry` | **Warning**: normal-YAML write failed; data processing continues and the calibration config/triggers stay for the next run |
 | `Backup created: <stem> - backup<yymmdd_HHMM>.yaml` / `<stem> - original<yymmdd_HHMM>.yaml` | **Info**: distinct pre-write state backed up — `original` for a newly generated config, `backup` for a pre-existing one. A no-op write logs `No change in <file> — write skipped` at DEBUG instead |
+
+## Stage tree history messages
+
+At INFO when the GUI restores the stage tree after a scan:
+
+| Message pattern | Meaning |
+|----------------|---------|
+| `Stage tree {pcid}: restored from {run} (ended={bool})` | Journal history loaded for this probe |
+| `Stage tree {pcid}: no stage history in {run} (probes: ...)` | Latest run has no records for this probe |
+| `Stage tree {pcid}: no cfg_proc/log journal` | No run log exists yet — the tree shows the current plan only |
+| `Stage tree {pcid}: journal unavailable — {reason}` | Journal could not be opened; the reason is reported |
+
+Plan, write-subplan, processing-subplan, and totals detail is logged at DEBUG only.
+
+## Write completion messages
+
+At INFO when a probe's write stage closes. Idempotent re-run skips are normal
+behavior, so they are summarized here instead of emitted as per-bin warnings.
+
+| Message pattern | Meaning |
+|----------------|---------|
+| `Persisted {pcid} ({n} NC, {m} TSV bins); saved: {paths}` | Writes completed; only paths actually written are listed |
+| `…; skipped: {reasons}` | Existing outputs were left untouched — covered NC group, preserved TSV, or disabled NC policy |
+| `…; raw: {reason}` | Phase 4 raw-NC write skipped (already logged or NC disabled) |
+| `No new output for {pcid} ({n} NC, {m} TSV bins); skipped: …` | All requested outputs already existed; nothing was written |
+| `{source} → {raw.nc}: *nc {n} vars, {m} rows; text read and raw save skipped (raw NC covers time_ranges)` | Load fast-path used the raw NC instead of parsing the text source |
 
 ## Time correction messages
 

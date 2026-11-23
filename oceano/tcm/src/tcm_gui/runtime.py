@@ -10,6 +10,7 @@ from queue import Queue
 from tcm import _constants
 
 from .progress_bank import ProgressBank
+from .results import WorkerEvent
 
 
 class PauseGate:
@@ -86,7 +87,7 @@ class Runtime:
     """Passed to every worker thread."""
 
     log_queue: Queue = field(default_factory=Queue)
-    result_queue: Queue = field(default_factory=Queue)
+    result_queue: Queue[WorkerEvent] = field(default_factory=Queue)
     progress_overall: ProgressState = field(default_factory=ProgressState)
     progress_stage: ProgressState = field(default_factory=ProgressState)
     # Stage-owned chunk counter for the stage tree: unlike progress_stage it is

@@ -20,6 +20,9 @@ keep their dedicated write paths and are skipped here:
 * ``metadata*`` rows — owned by the metadata node mixin;
 * coef date cells (``has_date``).
 
+All-bool dataclass rows (``bool_fields`` meta) are written field-per-cell as
+``<path>.<field>`` overrides before the generic leaf logic runs.
+
 ``int`` vs ``float`` is strict: ``out.dt_bins: list[int]`` accepts only
 canonical int spellings — ``"600.0"`` skips the row instead of silently
 writing ``600.0`` (the old ``parse_float``-for-everything bug).
@@ -242,12 +245,39 @@ def row_values(cell_str: Callable[[Any, int], str], iid: Any, width: int) -> lis
     return vals
 
 
+def _patch_bool_fields(
+    patch: dict,
+    meta: Mapping[str, Any],
+    fields: tuple[str, ...] | list[str],
+    cell_str: Callable[[Any, int], str],
+    iid: Any,
+    loaded_cfg: Mapping[str, Any] | None,
+    default_for: Callable[[str], Any],
+) -> None:
+    """Write one bool-group row's cells as ``<path>.<field>`` overrides."""
+    path = meta.get("path") or ""
+    for idx, name in enumerate(fields):
+        sub = f"{path}.{name}"
+        val = as_bool(cell_str(iid, idx))
+        dflt = default_for(sub)
+        loaded = _lookup_dotted(loaded_cfg, sub) if loaded_cfg is not None else _MISSING
+        if loaded_cfg is not None:
+            if loaded is not _MISSING and _values_equal("bool", [val], loaded):
+                continue
+            if dflt is not NO_DEFAULT and _values_equal("bool", [val], dflt):
+                if loaded is not _MISSING and not _loaded_is_default(loaded, "bool", dflt):
+                    assign_dotted(patch, sub, RESET)
+                continue
+            assign_dotted(patch, sub, val)
+        elif dflt is NO_DEFAULT or not _values_equal("bool", [val], dflt):
+            assign_dotted(patch, sub, val)
+
+
 def build_patch(
     meta_items: Mapping[Any, Mapping[str, Any]],
     cell_str: Callable[[Any, int], str],
     nv: int,
     config_root: Any = None,
-    return_enum: type[Enum] | None = None,
     sections: tuple[str, ...] | None = None,
     loaded_cfg: Mapping[str, Any] | None = None,
     default_for: Callable[[str], Any] = default_for_path,
@@ -263,7 +293,6 @@ def build_patch(
     :param cell_str: ``(iid, col) → trimmed str`` (ghost-aware).
     :param nv: fallback row width.
     :param config_root: Hydra structured-config dataclass for typing.
-    :param return_enum: ``program.return_`` StrEnum override (unused — enums verbatim).
     :param sections: top-level sections to cover (None = all non-skipped).
     :param loaded_cfg: config as loaded into the sheet (``ConfigSheet._cfg``).
     :param default_for: ``base path → default`` resolver; defaults to the schema
@@ -277,6 +306,9 @@ def build_patch(
         if is_skipped(path, m):
             continue
         if sections is not None and path.split(".", 1)[0] not in sections:
+            continue
+        if fields := m.get("bool_fields"):
+            _patch_bool_fields(patch, m, fields, cell_str, iid, loaded_cfg, default_for)
             continue
         base = _base(path)
         leaf = path.rsplit(".", 1)[-1]

@@ -40,6 +40,7 @@ configurations, depending on the environment:
 - [GUI Guide](docs/user_guide/gui.md)
 - [CLI Guide](docs/user_guide/cli.md)
 - [Input / Output Guide](docs/user_guide/input_output.md)
+- [Excel Calculator Workbook](docs/user_guide/excel_calculator.md)
 - [Configuration Guide](docs/user_guide/configuration.md)
 - [Processing Guide](docs/user_guide/processing.md)
 - [Organizing TCM data and metadata per setup](docs/user_guide/meta_finder.md)

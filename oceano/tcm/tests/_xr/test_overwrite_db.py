@@ -269,7 +269,7 @@ class TestRunParamsAttr:
         path = tmp_path / "test.nc"
         store_processed_incremental(ds, path, group="g", filter_params=_RUN_A)
         result = store_processed_incremental(ds, path, group="g", filter_params=_RUN_A)
-        assert result == path
+        assert result[0] == path
         with xr.open_dataset(path, group="g", engine=_constants.nc_engine) as existing:
             assert existing.sizes["time"] == 50
 
@@ -288,7 +288,7 @@ class TestRunParamsAttr:
         path = tmp_path / "test.nc"
         _write_dataset_to_nc_group(ds, path, "g")
         result = store_processed_incremental(ds, path, group="g", filter_params=_RUN_A)
-        assert result == path
+        assert result[0] == path
 
     def test_no_error_when_only_time_ranges_differ(self, tmp_path):
         """Same coefs but different time_ranges → skip (no error)."""
@@ -299,7 +299,7 @@ class TestRunParamsAttr:
         store_processed_incremental(ds, path, group="g", filter_params=run_old)
         # Only time_ranges changed → should skip without error
         result = store_processed_incremental(ds, path, group="g", filter_params=run_new)
-        assert result == path
+        assert result[0] == path
 
     def test_no_error_scalar_vs_size1_array(self, tmp_path):
         """Scalar and 1-element array renderings of one coefficient compare equal.
@@ -320,7 +320,7 @@ class TestRunParamsAttr:
         scalar = "filter.min.Ax=-5\ncoef.azimuth_shift_deg=180"
         store_processed_incremental(ds, path, group="g", filter_params=bracketed)
         result = store_processed_incremental(ds, path, group="g", filter_params=scalar)
-        assert result == path
+        assert result[0] == path
         with xr.open_dataset(path, group="g", engine=_constants.nc_engine) as existing:
             assert existing.sizes["time"] == 50
 

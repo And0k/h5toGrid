@@ -141,12 +141,9 @@ class SheetEditMixin:
             self._mgr.detach()
         iid = self._iid_at_row(event.row)
         m = self._meta.get(iid, {})
-        # Determine editable column limit: explicit max_col > len > scalar=1 > _nv.
-        raw = m.get("max_col", m.get("len"))
-        max_col = int(raw) if raw is not None else (1 if m.get("type") == "scalar" else self._nv)
         # Date cell is always editable (handled by _on_edit validation).
         is_date = event.column == _DATE_COL - self.DATA_COL_BASE and m.get("has_date")
-        if not is_date and event.column >= max_col:
+        if not is_date and event.column >= self._editable_cols(m):
             return None
         # Typing over selection: tksheet's replace-on-type passes the char as key —
         # returning it keeps the 1st keystroke (any cell-data return would swallow it;

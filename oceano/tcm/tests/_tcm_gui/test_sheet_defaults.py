@@ -104,7 +104,6 @@ class TestDefaultForCell:
         cs._full = False
         cs._cfg = {}
         cs._config_root = None
-        cs._return_enum = None
         cs._snap = ()
         return cs
 
@@ -256,7 +255,6 @@ class TestArrayChildPaths:
         cs._full = False
         cs._cfg = {}
         cs._config_root = None
-        cs._return_enum = None
         cs._snap = ()
         return cs
 
@@ -353,7 +351,6 @@ class TestOnEndEditGrayToggle:
         cs._full = False
         cs._cfg = cfg
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ()
         cs._fg_default = "#000000"  # normally resolved in _apply_styles
         # __new__ bypasses __init__ — set row-cache fields manually
@@ -673,7 +670,6 @@ class TestNodeAtDefault:
         cs._full = False
         cs._cfg = cfg
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ()
         cs._fg_default = "#000000"
         cs._int_row_of = {}

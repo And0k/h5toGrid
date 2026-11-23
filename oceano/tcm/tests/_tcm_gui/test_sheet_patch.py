@@ -42,18 +42,18 @@ def _rd(iid, j):
 class TestSheetPatch:
     def test_int_list_stays_int(self):
         """``out.dt_bins: list[int]`` edits round-trip as ``int``, never ``float``."""
-        patch = sp.build_patch({"dt": _META["dt"]}, _rd, 6, schema.Config, None, ("out",))
+        patch = sp.build_patch({"dt": _META["dt"]}, _rd, 6, schema.Config, ("out",))
         assert patch["out"]["dt_bins"] == [0, 600], patch
         assert all(type(x) is int for x in patch["out"]["dt_bins"]), patch
 
     def test_strict_int_rejects_float_spelling(self):
         """``"600.0"`` for an int field drops the row (no silent ``600.0`` in YAML)."""
-        assert sp.build_patch({"dt_bad": _META["dt_bad"]}, _rd, 6, schema.Config, None, None) == {}
+        assert sp.build_patch({"dt_bad": _META["dt_bad"]}, _rd, 6, schema.Config) == {}
 
     def test_calib_generic(self):
         """``input.calib`` vectors/scalar/date-lists go through the generic reader."""
         patch = sp.build_patch(
-            {"g0": _META["g0"], "az": _META["az"], "trz": _META["trz"]}, _rd, 6, schema.Config, None, None
+            {"g0": _META["g0"], "az": _META["az"], "trz": _META["trz"]}, _rd, 6, schema.Config
         )
         assert patch == {
             "input": {
@@ -66,7 +66,7 @@ class TestSheetPatch:
         }, patch
 
     def test_bool_scalar(self):
-        patch = sp.build_patch({"bl": _META["bl"]}, _rd, 6, schema.Config, None, None)
+        patch = sp.build_patch({"bl": _META["bl"]}, _rd, 6, schema.Config)
         assert patch == {"out": {"b_split_by_time_ranges": True}}, patch
 
     def test_skips_dedicated_and_containers(self):
@@ -87,7 +87,7 @@ class TestSheetPatch:
 
     def test_legacy_sections_filter_kept(self):
         """Default ``get_edited_full()`` sections still exclude ``input.*`` for old callers."""
-        patch = sp.build_patch(_META, _rd, 6, schema.Config, None, ("out", "filter", "proc", "program"))
+        patch = sp.build_patch(_META, _rd, 6, schema.Config, ("out", "filter", "proc", "program"))
         assert "input" not in patch, patch
         assert patch["out"]["dt_bins"] == [0, 600], patch
 
@@ -102,7 +102,7 @@ class TestSheetPatch:
         """Rows matching dataclass defaults stay out (minimal-override contract)."""
         dflt_cells = {"tp": ["text_output"]}
         rd = lambda iid, j: dflt_cells.get(iid, [""])[j] if j < len(dflt_cells.get(iid, [])) else ""
-        assert sp.build_patch({"tp": _META["tp"]}, rd, 6, schema.Config, None, None) == {}
+        assert sp.build_patch({"tp": _META["tp"]}, rd, 6, schema.Config) == {}
 
 
 class TestGeneratedPathDefaults:
@@ -123,8 +123,6 @@ class TestGeneratedPathDefaults:
             rd,
             1,
             schema.Config,
-            None,
-            None,
             loaded_cfg=loaded,
             default_for=lambda _base: dflt,
         )
@@ -164,7 +162,7 @@ class TestDateRows:
             "tr2": {"path": "input.calib.time_ranges_azimuth", "max_col": 6, "check": "sorted"},
         }
         rd = lambda iid, j: cells.get(iid, [""])[j] if j < len(cells.get(iid, [])) else ""
-        patch = sp.build_patch(meta, rd, 6, schema.Config, None, None)
+        patch = sp.build_patch(meta, rd, 6, schema.Config)
         assert patch == {
             "input": {
                 "time_ranges": ["2026-01-02T03:04:05", "2026-01-02T00:00:00"],
@@ -176,4 +174,4 @@ class TestDateRows:
         """A row holding an unparseable cell is dropped — the stored YAML value survives."""
         meta = {"tr": {"path": "input.time_ranges", "max_col": 6, "check": "sorted"}}
         rd = lambda iid, j: ["2026-01-02T00:00:00", "oops"][j] if j < 2 else ""
-        assert sp.build_patch(meta, rd, 6, schema.Config, None, None) == {}
+        assert sp.build_patch(meta, rd, 6, schema.Config) == {}

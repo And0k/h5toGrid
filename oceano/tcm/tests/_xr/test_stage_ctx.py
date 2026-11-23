@@ -12,6 +12,7 @@ Verifies:
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
@@ -459,6 +460,56 @@ class TestStageContextFilter:
         assert f"[## Probe i90{HIER}Load] Loading @i90.TXT" in caplog.text, (
             f"set_stage details not logged: {caplog.text!r}"
         )
+
+    def test_sublevel_boundary_uses_caller_module(self, stage_logger, caplog):
+        """Boundary record is attributed to the caller module/function, not stage_ctx."""
+        set_probe("i90", 1, 1, 1, 1)
+        set_stage(1, "load")
+        caplog.clear()
+
+        def caller():
+            set_sublevel("read", "chunk %d/%d", 1, 3)
+
+        caller()
+
+        record = next(r for r in caplog.records if getattr(r, "stage_fresh", 0) == 3)
+        assert record.name == __name__, f"logger name must be the caller module: {record.name!r}"
+        assert record.funcName == "caller", f"funcName must be the caller: {record.funcName!r}"
+        assert record.stage_prefix == f"Probe i90{HIER}Load{HIER}Read", (
+            f"stage prefix must remain unchanged: {record.stage_prefix!r}"
+        )
+
+    def test_done_boundary_uses_caller_module(self, stage_logger, caplog):
+        """done() boundary is attributed to the caller module/function."""
+        set_probe("i90", 1, 1, 1, 1)
+        set_stage(1, "load")
+        caplog.clear()
+
+        def caller():
+            done("complete")
+
+        caller()
+
+        record = caplog.records[-1]
+        assert record.name == __name__, f"logger name must be the caller module: {record.name!r}"
+        assert record.funcName == "caller", f"funcName must be the caller: {record.funcName!r}"
+        assert Path(record.pathname).name == Path(__file__).name, (
+            f"pathname must be the caller file: {record.pathname!r}"
+        )
+        assert "Probe i90" in record.stage_prefix and "done" in record.stage_prefix, (
+            f"stage identity must remain in the prefix: {record.stage_prefix!r}"
+        )
+
+    def test_stage_formatter_strips_caller_module_prefix(self):
+        """The formatter drops the top-level package prefix from caller modules."""
+        if StageColoredFormatter is None:
+            pytest.skip("colorlog not installed")
+        record = logging.LogRecord("tcm.processing", logging.INFO, "p.py", 42, "msg", (), None)
+        record.funcName = "run_processing"
+        fmt = StageColoredFormatter(fmt="%(name)s.%(funcName)s:%(lineno)d", package_prefix="tcm.")
+        out = fmt.format(record)
+        assert "processing.run_processing:42" in out, f"caller module prefix must be stripped: {out!r}"
+        assert "tcm.processing" not in out, f"top package prefix must not be displayed: {out!r}"
 
 
 # ── Intra-stage sub-step progress ────────────────────────────────────────

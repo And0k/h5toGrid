@@ -393,15 +393,20 @@ def _build_hydra_argv(data_dir: Path) -> list[str]:
     return ["--config-dir", str(cfg_dir)] if cfg_dir.is_dir() else []
 
 
-def _prepare_overrides(path_in: Path, overrides: dict) -> dict:
+def _prepare_overrides(path_in: Path, overrides: dict, input_path: str | None = None) -> dict:
     """Inject ``input.path`` into *overrides* for OmegaConf merge after composition.
 
     This bypasses Hydra's CLI override parser entirely — the path string
     never passes through the ANTLR grammar, so commas, backslashes, quotes,
     and other special characters are handled correctly.
+
+    :param path_in: filesystem target used as fallback.
+    :param input_path: exact string to inject.  Patterns are passed verbatim
+        because their relative part is regex text, not a filesystem path.
     """
+    injected = input_path if input_path is not None else path_in.as_posix()
     return OmegaConf.to_container(
-        OmegaConf.merge(OmegaConf.create(overrides), {"input": {"path": path_in.as_posix()}}),
+        OmegaConf.merge(OmegaConf.create(overrides), {"input": {"path": injected}}),
         resolve=True,
     )
 
@@ -557,11 +562,12 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
         overrides = OmegaConf.to_container(OmegaConf.merge(yaml_cfg, overrides_cfg), resolve=True)
 
     # Extract input.path: from overrides dict or from sys.argv.
+    raw_input: str
     try:
-        path_in = Path(overrides["input"]["path"])
+        raw_input = str(overrides["input"]["path"])
     except KeyError:
         try:
-            path_in = Path(hydra_main_kwargs["overrides"]["input"]["path"])
+            raw_input = str(hydra_main_kwargs["overrides"]["input"]["path"])
         except (KeyError, AttributeError, TypeError):
             # If any '-' prefixed arg is present, it's a Hydra/argparse flag.
             # Delegate to Hydra directly without consuming positional args
@@ -572,17 +578,11 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
                 lf.debug("Flags detected — delegating to Hydra directly")
                 return hydra_main(fun, overrides=overrides or None, **hydra_main_kwargs)
 
-            path_in, remaining_argv = parse_data_path(sys.argv)
-            if path_in is None:
+            parsed_path, remaining_argv = parse_data_path(sys.argv)
+            if parsed_path is None:
                 # No positional path and no flags → user error.
                 _print_usage_error(data_dir=None, path_in=None)
-            # if str(path_in) in ("", "."):
-            #    # Positional ""/"." — Path("") normalizes to "."; same
-            #    # verdict as an empty override (see _require_nonempty_path).
-            #    raise FileNotFoundError(
-            #        "Empty data path: the current directory is not a data anchor. "
-            #        "Enter the path to your data — a directory, glob, or regex."
-            #    )
+            raw_input = str(parsed_path)
         else:
             # overrides dict provided path — keep sys.argv as-is (Worker
             # sets it to [script] + hydra_args before each call).
@@ -590,10 +590,17 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     else:
         remaining_argv = list(sys.argv)
 
-    # Resolve relative inputs against the real cwd so the anchor check
-    # below judges the actual target, and overrides-branch paths get the
-    # same treatment the argv branch always had.
-    path_in = path_in.resolve()
+    # Split before filesystem access: the relative pattern may contain regex
+    # backslashes from re.escape and must never be parsed by Path.
+    concrete = Path(raw_input).expanduser()
+    if concrete.is_file() or concrete.is_dir():
+        path_in = concrete.resolve()
+        injected_path = path_in.as_posix()
+    else:
+        root, rel_pattern = paths.split_path_pattern(raw_input)
+        root = root.expanduser().resolve()
+        path_in = root
+        injected_path = root.as_posix() if not rel_pattern else f"{root.as_posix()}/{rel_pattern}"
 
     # Reject repo-internal paths BEFORE anchor resolution — otherwise
     # _warn_nonstandard_dir would report a misleading "Not standard input path"
@@ -617,12 +624,12 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     # Verify the anchor directory exists — find_dir_raw may return a `_raw/`
     # path whose name matches but doesn't exist on disk (e.g. from DEFAULT_GLOB
     # glob pattern embedded in the path), causing a cryptic FileNotFoundError
-    # from os.chdir.  Give a user-friendly message instead.
+    # from os.chdir.  Give the user a friendly message instead.
     if not data_dir.is_dir():
         _print_usage_error(data_dir=data_dir, path_in=path_in)
 
     # Inject input.path into overrides dict (bypasses Hydra's ANTLR parser).
-    overrides = _prepare_overrides(path_in, overrides)
+    overrides = _prepare_overrides(path_in, overrides, input_path=injected_path)
 
     # Build sys.argv for @hydra.main: script name + searchpath + user options.
     # input.path is in overrides — never touches Hydra's override parser.

@@ -1,19 +1,22 @@
 """Tests for tcm/_xr/storage.py — NC log table, incremental append, tz stripping."""
+
 from __future__ import annotations
 
 from datetime import datetime
+from types import SimpleNamespace
 
 import h5py
 import numpy as np
 import pytest
-from tcm._xr.nc_utils import strip_tz_datetime
 import xarray as xr
 
 from tcm import _constants
+from tcm._xr import storage
+from tcm._xr.nc_utils import strip_tz_datetime
 from tcm._xr.storage import (
+    _LogDecision,
     _read_nc_group_as_dataset,
     _write_dataset_to_nc_group,
-    _LogDecision,
     append_to_nc,
     check_file_vs_log,
     keep_recorded_nc,
@@ -23,10 +26,10 @@ from tcm._xr.storage import (
     write_nc_log,
 )
 
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
 
 def _dt_ns(*strings: str) -> np.ndarray:
     """Convenience: ISO date strings → datetime64[ns] array."""
@@ -37,8 +40,7 @@ def _make_ds(n: int = 50, start: str = "2024-01-01", seed: int = 42) -> xr.Datas
     """Small time-series Dataset for testing."""
     rng = np.random.default_rng(seed)
     return xr.Dataset(
-        {"Ax": ("time", rng.normal(0, 1, n)),
-         "Ay": ("time", rng.normal(0, 1, n))},
+        {"Ax": ("time", rng.normal(0, 1, n)), "Ay": ("time", rng.normal(0, 1, n))},
         coords={"time": xr.date_range(start, periods=n, freq="s")},
     )
 
@@ -46,6 +48,7 @@ def _make_ds(n: int = 50, start: str = "2024-01-01", seed: int = 42) -> xr.Datas
 # ---------------------------------------------------------------------------
 # Log table I/O
 # ---------------------------------------------------------------------------
+
 
 class TestNcLogTable:
     """read_nc_log / write_nc_log round-trip."""
@@ -78,8 +81,9 @@ class TestNcLogTable:
         np.testing.assert_array_equal(result["Date0"].values, sample_log["Date0"].values)
         np.testing.assert_array_equal(result["fileName"].values, sample_log["fileName"].values)
         for col in ("fileChangeTime", "DateEnd", "DateProc"):
-            np.testing.assert_array_equal(result[col].values, sample_log[col].values), (
-                f"Round-trip: {col} mismatch"
+            (
+                np.testing.assert_array_equal(result[col].values, sample_log[col].values),
+                (f"Round-trip: {col} mismatch"),
             )
 
     def test_round_trip_partial_columns(self, empty_nc):
@@ -136,8 +140,8 @@ class TestNcLogTable:
 # keep_recorded_nc
 # ---------------------------------------------------------------------------
 
-class TestKeepRecordedNc:
 
+class TestKeepRecordedNc:
     @pytest.fixture()
     def log(self, tmp_path) -> xr.Dataset:
         nc_path = tmp_path / "log.nc"
@@ -192,8 +196,8 @@ class TestKeepRecordedNc:
 # check_file_vs_log — new 3-way decision logic
 # ---------------------------------------------------------------------------
 
-class TestCheckFileVsLog:
 
+class TestCheckFileVsLog:
     @pytest.fixture()
     def log(self) -> xr.Dataset:
         return xr.Dataset(
@@ -236,8 +240,8 @@ class TestCheckFileVsLog:
 # Incremental append
 # ---------------------------------------------------------------------------
 
-class TestNcIncrementalAppend:
 
+class TestNcIncrementalAppend:
     def test_append_creates_file(self, tmp_path):
         """append_to_nc creates NC file when absent."""
         ds = _make_ds(50)
@@ -365,9 +369,9 @@ class TestNcIncrementalAppend:
         ds2 = _make_ds(30, start="2024-01-01 00:00:50", seed=43)
         nc_path = tmp_path / "test.raw.nc"
         meta1 = {"fileName": "raw/@i_01", "fileChangeTime": np.datetime64("2024-01-01", "ns")}
-        assert nc_incremental_update(ds1, nc_path, "incl_01", meta1) is True
+        assert nc_incremental_update(ds1, nc_path, "incl_01", meta1) == ""
         meta2 = {"fileName": "raw/@i_02", "fileChangeTime": np.datetime64("2024-01-02", "ns")}
-        assert nc_incremental_update(ds2, nc_path, "incl_01", meta2) is True
+        assert nc_incremental_update(ds2, nc_path, "incl_01", meta2) == ""
         log = read_nc_log(nc_path, "incl_01")
         assert log.sizes["Date0"] == 2
 
@@ -376,29 +380,29 @@ class TestNcIncrementalAppend:
         ds = _make_ds(50)
         nc_path = tmp_path / "test.raw.nc"
         meta = {"fileName": "raw/@i_01", "fileChangeTime": np.datetime64("2024-01-01", "ns")}
-        assert nc_incremental_update(ds, nc_path, "incl_01", meta) is True
-        assert nc_incremental_update(ds, nc_path, "incl_01", meta) is False
+        assert nc_incremental_update(ds, nc_path, "incl_01", meta) == ""
+        assert nc_incremental_update(ds, nc_path, "incl_01", meta) != ""
 
     def test_incremental_skip_older_file(self, tmp_path):
         """nc_incremental_update skips same fileName with older fileChangeTime."""
         ds = _make_ds(50)
         nc_path = tmp_path / "test.raw.nc"
         meta_new = {"fileName": "raw/@i_01", "fileChangeTime": np.datetime64("2024-06-01", "ns")}
-        assert nc_incremental_update(ds, nc_path, "incl_01", meta_new) is True
+        assert nc_incremental_update(ds, nc_path, "incl_01", meta_new) == ""
         meta_old = {"fileName": "raw/@i_01", "fileChangeTime": np.datetime64("2024-01-01", "ns")}
-        assert nc_incremental_update(ds, nc_path, "incl_01", meta_old) is False
+        assert nc_incremental_update(ds, nc_path, "incl_01", meta_old) != ""
 
     def test_incremental_resume_same_file_newer(self, tmp_path):
         """RESUME: same fileName but newer fileChangeTime → only tail appended."""
-        ds1 = _make_ds(50, start="2024-01-01", seed=42)      # t=0..49s
-        ds2 = _make_ds(80, start="2024-01-01", seed=99)       # t=0..79s (same file, longer)
+        ds1 = _make_ds(50, start="2024-01-01", seed=42)  # t=0..49s
+        ds2 = _make_ds(80, start="2024-01-01", seed=99)  # t=0..79s (same file, longer)
         nc_path = tmp_path / "test.raw.nc"
         meta1 = {"fileName": "raw/@i_01", "fileChangeTime": np.datetime64("2024-01-01", "ns")}
         nc_incremental_update(ds1, nc_path, "incl_01", meta1)
         # Same file, newer mtime → resume: append only t=50s..79s
         meta2 = {"fileName": "raw/@i_01", "fileChangeTime": np.datetime64("2024-06-01", "ns")}
         result = nc_incremental_update(ds2, nc_path, "incl_01", meta2)
-        assert result is True
+        assert result == ""
         # Should have 80 total (50 original + 30 tail appended)
         with h5py.File(nc_path, "r") as f:
             assert f["incl_01"]["time"].shape[0] == 80
@@ -423,13 +427,14 @@ class TestNcIncrementalAppend:
         ds = _make_ds(20)
         nc_path = tmp_path / "test.raw.nc"
         meta = {"fileName": "raw/@i_01", "fileChangeTime": datetime(2024, 6, 15, 12, 0, 0)}
-        assert nc_incremental_update(ds, nc_path, "incl_01", meta) is True
+        assert nc_incremental_update(ds, nc_path, "incl_01", meta) == ""
         # Duplicate with same datetime → skip
-        assert nc_incremental_update(ds, nc_path, "incl_01", meta) is False
+        assert nc_incremental_update(ds, nc_path, "incl_01", meta) != ""
 
     def test_incremental_overlap_emits_warning(self, tmp_path, caplog):
         """Overlapping new file triggers warning and trim."""
         import logging
+
         ds1 = _make_ds(50, start="2024-01-01", seed=42)
         ds2 = _make_ds(60, start="2024-01-01 00:00:30", seed=43)  # overlap
         nc_path = tmp_path / "test.raw.nc"
@@ -488,20 +493,31 @@ class TestNcIncrementalAppend:
 # store_processed_incremental
 # ---------------------------------------------------------------------------
 
-class TestStoreProcessedIncremental:
 
+class TestStoreProcessedIncremental:
     def test_skip_when_data_covered(self, tmp_path):
         """Skip write when existing group already covers the time range."""
         ds = _make_ds(50)
         path = tmp_path / "test.proc.nc"
         # First write
         store_processed_incremental(ds, path, group="i_p01")
-        # Same data again — should skip (return existing path)
+        # Same data again — should skip and explain why
         result = store_processed_incremental(ds, path, group="i_p01")
-        assert result == path
+        assert result == (path, "NC group already covered"), (
+            f"covered incremental write: expected skip tuple, got {result!r}"
+        )
         # Verify only one group's worth of data
         with xr.open_dataset(path, group="i_p01", engine=_constants.nc_engine) as existing:
             assert existing.sizes["time"] == 50
+
+    def test_policy_disabled_returns_skip_tuple(self, tmp_path, monkeypatch):
+        """NC-disabled policy reports a reason instead of silently returning a bare path."""
+        monkeypatch.setattr(storage.policy, "io", lambda: SimpleNamespace(allow_nc=lambda _: False))
+        path = tmp_path / "test.proc.nc"
+        result = store_processed_incremental(_make_ds(5), path, group="i_p01")
+        assert result == (path, "policy disabled"), (
+            f"policy-disabled incremental write: expected skip tuple, got {result!r}"
+        )
 
     def test_write_when_new_group(self, tmp_path):
         """Write when group doesn't exist yet."""
@@ -548,6 +564,7 @@ class TestStoreProcessedIncremental:
 # h5py read/write round-trip (low-level)
 # ---------------------------------------------------------------------------
 
+
 class TestNcGroupRoundTrip:
     """_write_dataset_to_nc_group / _read_nc_group_as_dataset round-trip."""
 
@@ -580,8 +597,8 @@ class TestNcGroupRoundTrip:
 # _strip_tz_datetime
 # ---------------------------------------------------------------------------
 
-class TestStripTzDatetime:
 
+class TestStripTzDatetime:
     def test_strips_tz_from_coord(self):
         """tz-aware time coordinate → tz-naive datetime64[ns]."""
         import pandas as pd

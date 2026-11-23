@@ -18,12 +18,18 @@ import logging
 from tkinter import messagebox
 
 from .._i18n import STRINGS as _S
+from ..results import DirtyTab
 
 _lf = logging.getLogger(__name__)
 
 
-def _dirty_flags(cs) -> tuple[bool, bool]:
-    """``(config_dirty, metadata_dirty)`` for one page, tolerant of test doubles."""
+def dirty_flags(cs) -> tuple[bool, bool]:
+    """``(config_dirty, metadata_dirty)`` for one page, tolerant of test doubles.
+
+    Shared by the close guard, post-Run reload and lazy fill: every consumer
+    must see the same verdict so an edit is never discarded by one path after
+    another path already treated it as dirty.
+    """
     try:
         config_dirty = bool(cs.is_dirty)
     except Exception:
@@ -36,16 +42,16 @@ def _dirty_flags(cs) -> tuple[bool, bool]:
     return config_dirty, metadata_dirty
 
 
-def _dirty_tabs_of(pages) -> list[tuple[str, bool, bool]]:
+def _dirty_tabs_of(pages) -> list[DirtyTab]:
     """``(stem, config_dirty, metadata_dirty)`` for every page needing persistence."""
     tabs = []
     for stem, cs in (pages or {}).items():
-        if any(flags := _dirty_flags(cs)):
-            tabs.append((stem, *flags))
+        if any(flags := dirty_flags(cs)):
+            tabs.append(DirtyTab(stem, *flags))
     return tabs
 
 
-def _describe_dirty_tabs(tabs: list[tuple[str, bool, bool]]) -> str:
+def _describe_dirty_tabs(tabs: list[DirtyTab]) -> str:
     """Group dirty tabs by what needs saving, compacting identical kind sets.
 
     Identical config and metadata tab sets render once as
@@ -54,8 +60,8 @@ def _describe_dirty_tabs(tabs: list[tuple[str, bool, bool]]) -> str:
     group_fmt = _S.get("dialog.close_dirty.group", "{kind}: {tabs}")
     group_join = _S.get("dialog.close_dirty.group_join", "\n")
     tabs_join = _S.get("dialog.close_dirty.tabs_join", ", ")
-    config_names = [stem for stem, config_dirty, _ in tabs if config_dirty]
-    metadata_names = [stem for stem, _, metadata_dirty in tabs if metadata_dirty]
+    config_names = [tab.stem for tab in tabs if tab.config]
+    metadata_names = [tab.stem for tab in tabs if tab.metadata]
 
     def _group(label_key: str, default: str, names: list[str]) -> str:
         return group_fmt.format(kind=_S.get(label_key, default), tabs=tabs_join.join(names))
@@ -78,22 +84,23 @@ class AppCloseMixin:
 
     def _dirty_kinds(self) -> tuple[bool, bool]:
         """Whether closing needs to persist config edits and/or metadata edits."""
+
         tabs = _dirty_tabs_of(getattr(self, "_pages", {}))
-        return any(c for _, c, _ in tabs), any(m for _, _, m in tabs)
+        return any(tab.config for tab in tabs), any(tab.metadata for tab in tabs)
 
     def _dirty_stems(self) -> list[str]:
         """Stems with unsaved coefs or metadata edits (same call pattern as ``_poll_dirty_tabs``)."""
-        return [stem for stem, _, _ in _dirty_tabs_of(getattr(self, "_pages", {}))]
+        return [tab.stem for tab in _dirty_tabs_of(getattr(self, "_pages", {}))]
 
     def _save_dirty_and_close(self, stems: list[str]) -> bool:
         """Persist only what is actually dirty (configs and/or metadata); True = written."""
         tabs = _dirty_tabs_of(getattr(self, "_pages", {}))
-        config_stems = {stem for stem, config_dirty, _ in tabs if config_dirty}
+        config_stems = {tab.stem for tab in tabs if tab.config}
         try:
             for stem in stems or []:
                 if stem in config_stems:
                     self._write_coefs(stem, self._pages[stem])
-            if any(metadata_dirty for _, _, metadata_dirty in tabs):
+            if any(tab.metadata for tab in tabs):
                 self._write_metadata()
         except Exception as exc:
             _lf.exception("Close pre-write failed")
@@ -122,7 +129,7 @@ class AppCloseMixin:
             )
             if ans is None:
                 return
-            if ans and not self._save_dirty_and_close([stem for stem, _, _ in tabs]):
+            if ans and not self._save_dirty_and_close([tab.stem for tab in tabs]):
                 return
             self.root.destroy()
             return

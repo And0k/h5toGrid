@@ -132,3 +132,27 @@ def test_get_path_in_parents(tmp_path):
 def test_bool2ranges_basic():
     b_ok = np.array([True, True, False, False, True, True, True])
     assert np.array_equal(vsz_func.bool2ranges(b_ok, min_range=1), np.array([0, 2, 4, 7]))
+
+
+class TestParseParentTolerance:
+    @pytest.mark.parametrize(
+        "folder",
+        [
+            "vsz(range=full)",
+            "vsz(dir=text_output)",
+            "vsz(range=full,dir=text_output)",
+        ],
+    )
+    def test_unparseable_folder_info_ignored(self, tmp_path, folder):
+        parent = tmp_path / "260711_1200@i67" / "_raw" / folder
+        tr, dt, probes = vsz_names.parse_parent(parent)
+        assert tr == [] or tr is None or tr == []
+        assert int(dt.astype("m8[s]").astype(int)) == 0 if hasattr(dt, "astype") else dt == 0
+        assert probes in ({}, None) or not probes.get("devices")
+
+    def test_parse_parent_returns_tuple(self, tmp_path):
+        parent = tmp_path / "vsz(range=1D)"
+        tr, dt, probes = vsz_names.parse_parent(parent)
+        assert isinstance(tr, list)
+        assert hasattr(dt, "astype")
+        assert isinstance(probes, dict)

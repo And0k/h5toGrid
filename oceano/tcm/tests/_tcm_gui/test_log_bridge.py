@@ -357,7 +357,10 @@ def test_completion_summary_is_green_only_without_failures():
         h.emit(logging.LogRecord("test", logging.INFO, "", 0, message, (), None, "run"))
         w = _TagText()
         drain(q, w)
-        return w.tags
+        out: list[str] = []
+        for tag in w.tags:
+            out.extend(tag if isinstance(tag, tuple) else (tag,))
+        return out
 
     assert "done" in _tag_for("[# Done] 1 probes: i66 ok"), "clean run summary must be green"
     assert "error" in _tag_for("[# Done] 1 probes: i66 ok | 3 failed (i70, i72, i75)"), (
@@ -476,10 +479,10 @@ def test_stage_start_line_body_green_time_level():
         text == "[2/2] probe i70\n" and isinstance(tag, tuple) and "stage2" in tag and "info" in tag
         for text, tag in chunks
     ), f"stage body must stay stage-green (keeping info for elide) - {chunks!r}"
-    assert any(text.endswith("\u2502") and tag == "info" for text, tag in chunks), (
+    assert any(text.endswith(" ") and tag == ("info", "aligned") for text, tag in chunks), (
         f"stage timestamp must follow the log level - {chunks!r}"
     )
-    assert any(text == "run\u2502" and tag == "func" for text, tag in chunks), (
+    assert any(text == "run\t" and tag == ("func", "aligned") for text, tag in chunks), (
         f"stage function name must keep the usual func colour - {chunks!r}"
     )
 
@@ -518,12 +521,33 @@ def test_warning_inside_stage_is_not_green():
     ]
     assert not stage_tags, f"warning inside a stage must not be green - {chunks!r}"
     assert any(
-        text == "[Probe i66\u203aLoad] not monotone: 7830/492170\n" and tag == "warning"
+        text == "[Probe i66\u203aLoad] not monotone: 7830/492170\n" and tag == ("warning", "aligned")
         for text, tag in chunks
     ), f"warning body+prefix must be warning-coloured - {chunks!r}"
-    assert any(text.endswith("\u2502") and tag == "warning" for text, tag in chunks), (
+    assert any(text.endswith(" ") and tag == ("warning", "aligned") for text, tag in chunks), (
         f"warning timestamp must be warning-coloured - {chunks!r}"
     )
+
+
+def test_func_name_links_to_source_line(tmp_path):
+    """The short func name stays visible but links to ``pathname:lineno``."""
+    from tcm_gui.log_bridge import QueueHandler
+    from tcm_gui.runtime import PauseGate
+
+    src = tmp_path / "module.py"
+    src.write_text("x = 1\n", encoding="utf-8")
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    h.emit(logging.LogRecord("test", logging.INFO, str(src), 42, "hello", (), None, "_extract"))
+    chunks = _drain_chunks(h, q)
+
+    text, tags = next((text, tags) for text, tags in chunks if text.startswith("_extract"))
+    assert text == "_extract\t", f"func column must keep the short visible name: {text!r}"
+    assert isinstance(tags, tuple) and {"srclink", "aligned"} <= set(tags), (
+        f"func column must carry source-link and alignment tags: {tags!r}"
+    )
+    target = next(t.removeprefix("link:") for t in tags if str(t).startswith("link:"))
+    assert target.endswith("#L42"), f"source link must point at the record line: {target!r}"
 
 
 def test_debug_record_marks_every_chunk_for_elide():

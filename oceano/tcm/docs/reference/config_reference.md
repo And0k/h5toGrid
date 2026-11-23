@@ -306,7 +306,7 @@ Magnetic declination° is calculated for the station location at the current dat
 | `dt_bins` = `[0, 2, 600, 3600, 7200]` | Time averaging bins (seconds). `0` = full resolution. Multiple values produce separate outputs (e.g. `[0, 600, 3600]` = full + 10 min + 1 h). |
 | `dt_bins_min_save_text` = `1` | Minimum averaging bin (s) for the text export (`*.TSV`). Full-resolution data is saved only when this is 0 or None. |
 | `split_period` = `''` | Split output into time blocks (e.g. `'1D'` = daily files). Empty = single continuous output. |
-| `vsz_targets` = `[]` | Veusz entry-point stub names to auto-generate (`raw` → `_raw/vsz(range=1D)/{yymmdd_HHMM}@{pcid}.vsz` start/end windows + `vsz(range=full)/…d{N}.vsz` when >500k pts; `proc` → `vsz/@{pcids}.vsz` combined full-range; `diagnostics` → `…_diagnostics.vsz` siblings for `~drawer@i_diagnostics.vsz`). `[]` = disabled. Binning/drawing stays in `veusz_helpers` loader/drawers. |
+| `vsz_targets` = `{raw: false, proc: false, diagnostics: false}` | Boolean opt-in group for Veusz entry-point stub generation (`raw` → `_raw/vsz(range=1D)/{yymmdd_HHMM}@{pcid}.vsz` start/end windows + `vsz(range=full)/…d{N}.vsz` when >500k pts; `proc` → `vsz/@{pcids}.vsz` combined full-range; `diagnostics` → `…_diagnostics.vsz` siblings for `~drawer@i_diagnostics.vsz`). All `false` = disabled; the GUI renders one checkbox per field in a single row. Binning/drawing stays in `veusz_helpers` loader/drawers. |
 | `text_path` = `'text_output'` | Directory for TSV output files. Created automatically if missing. |
 | `text_date_format` = `'%Y-%m-%d %H:%M:%S.%f'` | Date format string for TSV timestamps. |
 | `text_columns` = `[]` | Filter which columns appear in TSV output. Empty = all available. Columns listed but absent from a particular output are silently skipped. |
@@ -394,7 +394,7 @@ typed despike overrides:
 |-----------------|---------|
 | `b_interact` = `False` | Confirmation prompt before creating directories; when disabled, proceeds without prompting. |
 | `log` = `''` | Log file path base (without extension); empty = auto-named under `cfg_proc/log/`. |
-| `verbose` = `'INFO'` | Console log verbosity. `'DEBUG'` for troubleshooting, `'INFO'` for normal runs. |
+| `verbose` = `'INFO'` | Console log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. |
 | `use_h5` = `'auto'` | Binary I/O policy. `auto` = use if available, skip silently. `off` = disable NC/HDF5. `require` = error if unavailable. `prefer` = warn and fall back. |
 | `return_` = `'<end>'` | How far to run the processing (e.g. `'<saved_raw>'` — to verify the raw data ingestion). See [Phase-stopping](config_tuning.md#phase-stopping). |
 

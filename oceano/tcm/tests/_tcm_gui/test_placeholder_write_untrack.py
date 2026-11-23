@@ -89,7 +89,6 @@ def _make_sheet(
             cfg,
             full=False,
             config_root=Config,
-            return_enum=Return,
             metadata=metadata,
             metadata_path=str(metadata_path),
             newly_generated=newly_generated,
@@ -457,7 +456,7 @@ class TestNewlyGeneratedMetadataOverlay:
     def test_reload_without_metadata_keeps_overlay(self, newly_generated_sheet):
         """A coefs-path reload (no metadata arg) must not drop the overlay."""
         sheet = newly_generated_sheet
-        sheet.load(sheet._cfg, full=False, config_root=Config, return_enum=Return)
+        sheet.load(sheet._cfg, full=False, config_root=Config)
         iid = self._iid(sheet)
         assert [sheet._cell_str(iid, c) for c in (0, 1)] == [
             "2026-07-11 12:24:52",
@@ -477,7 +476,6 @@ class TestNewlyGeneratedMetadataOverlay:
             sheet._cfg,
             full=False,
             config_root=Config,
-            return_enum=Return,
             metadata=getattr(sheet, "_setups", None),
             sync_status={"newly_generated": True, "meta_tr": None},
         )

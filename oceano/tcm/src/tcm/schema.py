@@ -27,6 +27,25 @@ class Return(StrEnum):
     END = "<end>"  # full pipeline (default)
 
 
+class OverwriteDb(StrEnum):
+    """NC overwrite strategies for ``out.overwrite_db``."""
+
+    NONE = ""  # append-only (schema default is ``None``)
+    SPLICE = "splice"
+    TRIM = "trim"
+    EXPORT = "export"
+
+
+class Verbose(StrEnum):
+    """Console log verbosity levels for ``program.verbose``."""
+
+    DEBUG = "DEBUG"
+    INFO = "INFO"
+    WARNING = "WARNING"
+    ERROR = "ERROR"
+    CRITICAL = "CRITICAL"
+
+
 class UseH5(StrEnum):
     """Binary-I/O policy for ``program.use_h5`` — see ``config_reference.md#program--runtime-flags``."""
 
@@ -145,6 +164,15 @@ class ConfigFilter_InclProc:
 
 
 @dataclass
+class VszTargets:
+    """Veusz entry-point opt-ins — one bool per target; all ``False`` = disabled."""
+
+    raw: bool = False
+    proc: bool = False
+    diagnostics: bool = False
+
+
+@dataclass
 class ConfigOut_InclProc:
     """``out`` — see ``config_reference.md#out--output-configuration``; tuning: ``config_tuning.md``."""
 
@@ -155,16 +183,14 @@ class ConfigOut_InclProc:
     raw_db_path: Path | None = None
     table: str = ""  # UNUSED in xr-native (legacy h5 single-table name)
     tables_log: list[str] = field(default_factory=lambda: ["{}/logFiles"])  # UNUSED in xr-native (legacy h5)
-    overwrite_db: str | None = None  # modes: config_tuning.md#overwrite_db-behavior
+    overwrite_db: Annotated[str, OverwriteDb] | None = None  # modes: config_tuning.md#overwrite_db-behavior
 
     # ── binning ──
     dt_bins: list[int] | None = field(default_factory=lambda: [0, 2, 600, 3600, 7200])
     dt_bins_min_save_text: int | None = 1
 
     # ── Veusz entry-points (stub *.vsz names auto-generation) ──
-    vsz_targets: list[str] | None = field(
-        default_factory=list
-    )  # e.g. ["raw","proc","diagnostics"]; []=disabled
+    vsz_targets: VszTargets = field(default_factory=VszTargets)  # bool group; all False=disabled
 
     # ── text output ──
     split_period: str = ""
@@ -181,11 +207,11 @@ class ConfigOut_InclProc:
 class ConfigProgram:
     """``program`` — see ``config_reference.md#program--runtime-flags``; tuning: ``config_tuning.md#phase-stopping``."""
 
-    return_: str = Return.END  # see config_tuning.md#phase-stopping
+    return_: Annotated[str, Return] = Return.END  # see config_tuning.md#phase-stopping
     b_interact: bool = False  # UNUSED in xr-native (legacy csv_load.cfg_default only)
     log: str = ""  # UNUSED in xr-native (never read; log path derives from program.return_)
-    verbose: str = "INFO"  # Hydra verbosity only (cli.main_init); see config_reference table
-    use_h5: str = UseH5.AUTO
+    verbose: Annotated[str, Verbose] = Verbose.INFO  # Hydra verbosity only (cli.main_init)
+    use_h5: Annotated[str, UseH5] = UseH5.AUTO
 
 
 # ---------------------------------------------------------------------------

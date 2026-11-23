@@ -16,21 +16,18 @@ Key integration points tested:
 
 from __future__ import annotations
 
-import logging
 import sys
 from pathlib import Path
-from queue import Empty, Queue
 
 import pytest
-from omegaconf import OmegaConf
 
 from tcm import cli, config_yaml, processing
 from tcm._constants import RAW_DIR_NAME
 from tcm.schema import Return
 from tcm_gui.app.pages import AppPagesMixin
+from tcm_gui.results import ScanList, ScanResult
 from tcm_gui.runtime import Runtime
 from tcm_gui.worker import Worker
-import utils.log_init
 
 
 # --------------------------------------------------------------------------- #
@@ -332,6 +329,56 @@ class TestGuiCoefWriteBack:
         app._write_coefs("@i_01", _FakeSheet(dirty=False))
         mock_update.assert_not_called()
 
+    def test_write_coefs_persists_input_time_ranges(self, gui_project, _session_tk_root):
+        """A sheet edit of ``input.time_ranges`` reaches the run YAML on Run."""
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        import tkinter as tk
+
+        from tcm.schema import Config
+        from tcm_gui.app import App
+        from tcm_gui.sheet import ConfigSheet
+
+        try:
+            _session_tk_root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        _tmp_path, _raw_dir, _csv_file, run_dir = gui_project
+        yp = run_dir / "@i_01.yaml"
+        old = ["2023-08-11T16:22:33", "2023-08-11T17:50:35"]
+        new = ["2024-06-13T12:00:00", "2024-06-13T12:00:01"]
+        config_yaml.update_run_yaml(yp, {"input": {"time_ranges": old}})
+        cfg = config_yaml.load_run_cfg(yp)
+        sheet = ConfigSheet(_session_tk_root)
+        sheet.sh.pack(fill="both", expand=True)
+        try:
+            sheet.load(cfg, full=False, config_root=Config)
+            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "input.time_ranges")
+            row = sheet._internal_row(iid)
+            sheet.sh.set_cell_data(row, 0, new[0].replace("T", " "), redraw=False)
+            sheet.sh.set_cell_data(row, 1, new[1].replace("T", " "), redraw=True)
+            test_description = "Run must persist an edited input.time_ranges window"
+            assert sheet.is_dirty, f"{test_description}: edit did not mark the sheet dirty"
+            app = App.__new__(App)
+            app._yaml_paths = {"@i_01": yp}
+            app._pages = {"@i_01": sheet}
+            app._full_mode = False
+            app._write_coefs("@i_01", sheet)
+            data = config_yaml.load_run_cfg(yp)
+            assert data["input"]["time_ranges"] == new, (
+                f"{test_description}: YAML carries {data['input']['time_ranges']!r}, expected {new!r}"
+            )
+            assert not sheet.is_dirty, f"{test_description}: sheet stayed dirty after write"
+            # A lazy fill queued before the edit may land after Run marked the
+            # sheet clean; it must reload the just-written baseline, not old _cfg.
+            app._apply_lazy_fill("@i_01", old, None, None)
+            cells = [sheet._cell_str(iid, c) for c in (0, 1)]
+            assert cells == [v.replace("T", " ") for v in new], (
+                f"{test_description}: late lazy fill reverted cells - {cells!r}"
+            )
+        finally:
+            sheet.sh.destroy()
+
 
 # --------------------------------------------------------------------------- #
 # Step 2b: Run — user clicks Run button
@@ -501,13 +548,43 @@ class TestScanTabs:
         app._select_tab = _fake_select
 
         cfg = OmegaConf.create({"input": {"path": "x"}, "program": {"return_": str(Return.END)}})
-        result = (["p"], [], None, [(s, f"{s}.yaml", cfg) for s in ("b", "a", "c")])
+        result = ScanResult(["p"], [], None, [(s, f"{s}.yaml", cfg) for s in ("b", "a", "c")])
         app._on_scan_ok(result)
 
         assert added == ["b", "a", "c"]  # tabs follow collected order
         assert events == [("b", ("b", "a", "c"))]  # ONE select, first tab, after all pages
         app._path_field.set_error.assert_called_once_with(False)
         app.rt.progress_overall.set.assert_called_with(0, 0, "")
+
+    def test_on_scan_list_uses_named_payload(self):
+        """The scan-list handler consumes ``ScanList`` fields and starts the first anchor."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tcm_gui.app import App
+
+        app = App.__new__(App)
+        app._run_forced_during_scan = False
+        app._run_btn = MagicMock()
+        app._anchor_dropdown = MagicMock()
+        app._sync_path_lbl_cursor = MagicMock()
+        app._path_field = MagicMock()
+        app._set_overall_text = MagicMock()
+        app._set_status = MagicMock()
+        app._on_scan_error = MagicMock()
+        app._last_scan_path = ""
+        app._original_argv = ["prog"]
+        app.wk = SimpleNamespace(scan=MagicMock())
+
+        anchors = [Path("a/_raw"), Path("b/_raw")]
+        app._on_scan_list(ScanList("parent", anchors))
+
+        app._set_status.assert_called_once_with("Found 2 anchors, loading a…", raw=True)
+        app._anchor_dropdown.set_paths.assert_called_once_with([str(a) for a in anchors])
+        app._path_field.set.assert_called_once_with(str(anchors[0]))
+        app.wk.scan.assert_called_once_with(["prog"], str(anchors[0]))
+        app._on_scan_error.assert_not_called()
+        assert app._last_scan_path == str(anchors[0])
 
     def test_apply_scan_result_empty_collected_delegates_to_scan_error(self, monkeypatch):
         """An empty collected list must not destroy tabs/pages; delegates to _on_scan_error."""
@@ -537,7 +614,7 @@ class TestScanTabs:
         app._overall_lbl = MagicMock()
         app._on_scan_error = MagicMock()
 
-        result = (["p"], [], None, [])
+        result = ScanResult(["p"], [], None, [])
         app._apply_scan_result(result)
 
         app._on_scan_error.assert_called_once()

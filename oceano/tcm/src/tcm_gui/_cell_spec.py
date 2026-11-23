@@ -6,7 +6,9 @@ dropdown, ``str``/``Path`` → left-aligned text, ``int``/``float`` →
 right-aligned number, ``date``/``datetime`` → right-aligned date.
 
 Resolution walks the dataclass tree along a dotted path (e.g.
-``"program.return_"``) via :func:`resolve_dataclass_field`.
+``"program.return_"``) via :func:`resolve_dataclass_field`.  An all-bool
+dataclass is detected by :func:`bool_fields_for_path` and rendered as one row
+of sequential checkboxes instead of child rows.
 """
 
 from __future__ import annotations
@@ -71,12 +73,43 @@ def _unwrap(tp: Any) -> Any:
             return tp
 
 
+def _unwrap_optional(tp: Any) -> Any:
+    """Unwrap ``Optional`` but keep ``Annotated`` metadata for variant detection."""
+    while True:
+        origin = get_origin(tp)
+        if origin is Union or isinstance(origin, types.UnionType):
+            args = tuple(a for a in get_args(tp) if a is not type(None))
+            if len(args) == 1:
+                tp = args[0]
+                continue
+            return args[0] if args else tp
+        return tp
+
+
 # ── classification ───────────────────────────────────────────────────────────
 
 
+def _annotated_enum(args: tuple[Any, ...]) -> type[Enum] | None:
+    """First ``Enum`` subclass in ``Annotated`` metadata (schema variant declaration)."""
+    return next((a for a in args if isinstance(a, type) and issubclass(a, Enum)), None)
+
+
 def classify_type(tp: Any) -> CellSpec:
-    """Map a (possibly wrapped) Python type → ``CellSpec``."""
-    tp = _unwrap(tp)
+    """Map a (possibly wrapped) Python type → ``CellSpec``.
+
+    ``Annotated[T, SomeEnum]`` declares the closed variant set for a field whose
+    storage type stays ``T`` (Hydra keeps accepting plain strings); the GUI
+    renders it as a dropdown without any path table.
+    """
+    origin = get_origin(tp)
+    if origin is Annotated:
+        (base, *meta) = get_args(tp)
+        if (enum := _annotated_enum(tuple(meta))) is not None:
+            return CellSpec("enum", enum)
+        return classify_type(base)
+    if origin is Union or isinstance(origin, types.UnionType):
+        args = tuple(a for a in get_args(tp) if a is not type(None))
+        return classify_type(args[0]) if args else TEXT_SPEC
     if isinstance(tp, type):
         if issubclass(tp, bool):
             return BOOL_SPEC
@@ -89,7 +122,6 @@ def classify_type(tp: Any) -> CellSpec:
         if issubclass(tp, (date, datetime, time)):
             return DATE_SPEC
     # List[T] → classify by inner type (calib vectors like list[float] → number, list[str]→text)
-    origin = get_origin(tp)
     if origin is list:
         inner = get_args(tp)[0] if get_args(tp) else None
         if inner is not None:
@@ -115,21 +147,31 @@ def resolve_dataclass_field(root: Any, path: str) -> Any:
         if part not in hints:
             return Any
         tp = hints[part]
-    return _unwrap(tp)
+    return _unwrap_optional(tp)
+
+
+def bool_fields_for_path(root: type | None, path: str) -> tuple[str, ...] | None:
+    """Field names when *path* resolves to an all-bool dataclass (bool-group row)."""
+    if root is None:
+        return None
+    tp = _unwrap(resolve_dataclass_field(root, path))
+    if not (isinstance(tp, type) and is_dataclass(tp)):
+        return None
+    with suppress(NameError, TypeError):
+        hints = get_type_hints(tp, include_extras=True)
+    names: list[str] = []
+    for f in fields(tp):
+        ft = _unwrap(hints.get(f.name, f.type))
+        if not (isinstance(ft, type) and issubclass(ft, bool)):
+            return None
+        names.append(f.name)
+    return tuple(names) or None
 
 
 @functools.lru_cache(maxsize=4096)
-def spec_for_path(
-    root: type | None,
-    path: str,
-    return_enum: type[Enum] | None,
-) -> CellSpec:
-    """Resolve *path* against *root* dataclass, with ``program.return_`` override."""
-    if path == "program.return_" and return_enum is not None:
-        return CellSpec("enum", return_enum)
-    if root is None:
-        return TEXT_SPEC
-    return classify_type(resolve_dataclass_field(root, path))
+def spec_for_path(root: type | None, path: str) -> CellSpec:
+    """Resolve *path* against the Hydra dataclass *root* → :class:`CellSpec`."""
+    return TEXT_SPEC if root is None else classify_type(resolve_dataclass_field(root, path))
 
 
 # ── OmegaConf → dataclass type ──────────────────────────────────────────────

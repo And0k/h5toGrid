@@ -27,13 +27,16 @@ library imports can never hijack a host app's colorlog console or queue handlers
 - `colored_formatter()` — single colorlog-based colored formatter (plain fallback)
 - `load_yaml_logging(path)` — apply a declarative logging YAML via `dictConfig`, hydra optional
 - `add_file_handler(logger, dir, name)` — attach-only file logging (never touches console handlers)
+- `find_caller_frame()` / `is_infra_frame()` — shared frame resolver for `CustomLogger`
+  and `LoggingContextFilter` (infra-only skip; no generic function-name filtering)
 - `init_logging()` — legacy basicConfig-based script logging (moved from log_init.py)
 
 ### `log_init.py` — message-style layer
 Used at call sites: `lf = LoggingStyleAdapter(__name__)`.
 - `Message` — lazy `{}`-style (str.format) records
 - `LoggingStyleAdapter` — `{}`-style logging over stdlib `%`-style core
-- `LoggingContextFilter` — correct caller funcName/lineno through adapter layers
+- `LoggingContextFilter` — caller `funcName`/`lineno`/`pathname` through adapter layers via
+  `logging_config.find_caller_frame()` + `apply_caller_frame()`
 - `LoggingFilter_DuplicatesOption` — suppress repeats (`{"filter_same": n}`) or append repeat counters (`{"add_same_counter": n}`)
 - `my_logging(name, logger=None)` — adapter + duplicate filter in one call; explicit `logger` wins
 

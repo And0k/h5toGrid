@@ -138,16 +138,24 @@ python scripts/tcm_proc.py "_raw" input.yaml_path="*@i_p5*" program.return_=<cfg
 | Valid regex with `|` or `(...)` wrapper | regex | `(a\|b).txt` | `(a\|b).txt` |
 | Valid regex, extension dot **escaped** (`\.`) | regex | `i.*\.txt` | `i.*\.txt` |
 | `path` is a directory | default regex `i.*\.txt` | `_raw/` | `i.*\.txt` |
+| Existing concrete file | literal | `_raw/INKL_P05_zeroing(tube).TXT` | `INKL_P05_zeroing\(tube\)\.TXT` |
+| Multi-file composite | literal alternatives over relative paths | `_raw/(sub1/a.TXT\|sub2/b.TXT)` | `(?:sub1/a\.TXT\|sub2/b\.TXT)` |
 
 The "extension dot" is the last `.` before a suffix containing no further dots.
 Glob conversion: `*` → `.*?`, `?` → `.`, all dots → `\.` (all case-insensitive).
+
+Discovery uses `(root, rel_pattern)`: the root is the filesystem directory and the
+pattern is matched against `rel.as_posix()`, so it may include subdirectories.
+The pattern is never passed through `Path`; concrete files and GUI multi-selections
+use `re.escape` for each literal relative path.
 
 **Directory mode**: when `path` points to a directory, the default regex `i.*\.txt`
 matches any inclinometer `.txt` file. Corrected `@`-prefixed files are always found
 independently — `@?i.*\.txt` and `i.*\.txt` produce identical results because the
 `@` prefix is stripped before pattern matching.
 
-See [§Discovery](../project_developer_guide/CLI.md#discovery) for the implementation in `csv_load._pattern_to_regex()`.
+See [§Discovery](../project_developer_guide/CLI.md#discovery) for the implementation in
+`paths.split_path_pattern()` and `csv_load._pattern_to_regex()`.
 
 ## Column order
 
@@ -155,8 +163,17 @@ Output columns follow this ordering:
 
 ```text
 v, u, inclination                          ← persisted in NC (velocity/direction group)
-Pressure, Temp, Battery, ...               ← remaining sensor variables
+Temp, Pressure, Battery, ...               ← remaining sensor variables
 ```
+
+Per-probe TSV appends `Vabs`/`Vdir` on the fly after the persisted variables:
+
+```text
+Time, v, u, inclination, Temp, Pressure, Vabs, Vdir
+```
+
+`Battery` and `TempP` are removed before processed NC and TSV writes; combined
+TSV keeps only `v` and `u` per probe.
 
 **Vabs/Vdir save policy**:
 
@@ -218,6 +235,10 @@ differently:
 | `*.proc.nc` (binned) | `store_processed_incremental` (time-range containment) | **SKIP** — new range ⊂ existing → no write |
 | `*.proc_noAvg.nc` | `store_processed_incremental` (time-range containment) | **SKIP** — new range ⊂ existing → no write |
 | Combined groups | `_combine_probes` → `store_processed(mode="a")` | **Overwrite** — always rewrites from per-probe groups |
+
+Skip outcomes are reported once per probe in the `Write` stage-done line
+(`saved`/`skipped`/`raw`), not as per-bin warnings
+([write completion messages](../user_guide/console_messages.md#write-completion-messages)).
 
 Time-range containment uses `ex_ns.min()`/`ex_ns.max()` (not `[0]`/`[-1]`)
 because time may be unsorted when multiple stems are appended in discovery order.

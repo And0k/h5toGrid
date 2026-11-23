@@ -8,7 +8,9 @@ dict carried, leaking internal keys (``_page_stem``) as rows. Edits to
 
 from __future__ import annotations
 
+import copy
 import sys
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -144,7 +146,7 @@ def _load_full_sheet(root, cfg):
 
     sheet = ConfigSheet(root)
     sheet.sh.pack(fill="both", expand=True)
-    sheet.load(cfg, full=True, config_root=schema.Config, return_enum=schema.Return)
+    sheet.load(cfg, full=True, config_root=schema.Config)
     root.update_idletasks()
     return sheet
 
@@ -359,15 +361,81 @@ class TestDefaultOnlyOpenState:
 
             cfg = full_default_cfg()
             cfg["out"]["text_path"] = "custom_out"
-            sheet.load(cfg, full=True, config_root=schema.Config, return_enum=schema.Return)
+            sheet.load(cfg, full=True, config_root=schema.Config)
             root.update_idletasks()
             out = self._iid(sheet, "out")
             assert sheet._is_open(out), "out section must expand after a non-default reload"
 
-            sheet.load(full_default_cfg(), full=True, config_root=schema.Config, return_enum=schema.Return)
+            sheet.load(full_default_cfg(), full=True, config_root=schema.Config)
             root.update_idletasks()
             out = self._iid(sheet, "out")
             assert not sheet._is_open(out), "out section must contract after returning to defaults"
+        finally:
+            sheet.sh.destroy()
+
+
+class TestRebuildRobustness:
+    """Mode-switch / metadata rebuild must tolerate stale tksheet row space."""
+
+    def test_mode_switch_reload_tolerates_stale_rows(self, _session_tk_root):
+        """A second ``load`` must not crash when the sheet has stale data rows.
+
+        Regression: ``del_rows(range(total_rows()))`` indexed past
+        ``len(_row_index)`` and raised ``IndexError`` inside tksheet's
+        treeview path during a simplified→full mode switch.
+        """
+        import tkinter as tk
+
+        from tcm_gui.sheet import ConfigSheet
+
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        root = _session_tk_root
+        try:
+            root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        sheet = ConfigSheet(root)
+        sheet.sh.pack(fill="both", expand=True)
+        try:
+            sheet.load(default_cfg(), full=False, config_root=schema.Config)
+            root.update_idletasks()
+            # Simulate a stale/phantom data row left by a prior mutation.
+            sheet.sh.MT.data.append(["phantom"] + [""] * (sheet._nv - 1))
+            cfg = ensure_full_cfg(copy.deepcopy(sheet._cfg))
+            sheet.load(cfg, full=True, config_root=schema.Config)
+            root.update_idletasks()
+            assert sheet.sh.total_rows() > 0
+        finally:
+            sheet.sh.destroy()
+
+    def test_metadata_rebuild_missing_row_is_noop(self, _session_tk_root):
+        """``_rebuild_metadata_rows`` must not delete row ``-1`` when a row is absent."""
+        import tkinter as tk
+
+        from tcm_gui.sheet import ConfigSheet
+
+        if _session_tk_root is None:
+            pytest.skip("Tk not available")
+        root = _session_tk_root
+        try:
+            root.deiconify()
+        except tk.TclError:
+            pytest.skip("Tk not available")
+        sheet = ConfigSheet(root)
+        sheet.sh.pack(fill="both", expand=True)
+        try:
+            sheet.load(default_cfg(), full=False, config_root=schema.Config)
+            root.update_idletasks()
+            before = sheet.sh.total_rows()
+            # Force a metadata iid that is not present in _row_map.
+            sheet._meta["__missing__"] = {"is_metadata": True}
+            with suppress(Exception):
+                sheet._rebuild_metadata_rows()
+            # Rebuild removes/recreates metadata rows; no bogus -1 delete.
+            assert sheet.sh.total_rows() == before, (
+                f"metadata rebuild changed row count: {before=}, {sheet.sh.total_rows()=}"
+            )
         finally:
             sheet.sh.destroy()
 

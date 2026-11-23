@@ -9,6 +9,8 @@ from contextlib import suppress
 from pathlib import Path
 from tcm import format, paths
 
+from ..results import DeviceMeta
+
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 
@@ -110,21 +112,21 @@ class AppMetadataMixin:
                                             merged[k][sk] = sv
                             break
                 if merged:
-                    return merged, first_ddir, first_cand
+                    return DeviceMeta(merged, first_ddir, first_cand)
                 if first_ddir is not None:
                     if first_cand is None:
                         first_cand = first_ddir / DEVICES_FILE_NAME_YAML
-                    return None, first_ddir, first_cand
+                    return DeviceMeta(None, first_ddir, first_cand)
                 # Fallback single-anchor (legacy)
                 ddir = paths.find_dir_raw_absolute(p_path).parent
                 for nm in (DEVICES_FILE_NAME_YAML, DEVICES_FILE_NAME):
                     cand = ddir / nm
                     if cand.is_file():
-                        return io_info_files.read_metadata_file(cand), ddir, cand
-                return None, ddir, ddir / DEVICES_FILE_NAME_YAML
+                        return DeviceMeta(io_info_files.read_metadata_file(cand), ddir, cand)
+                return DeviceMeta(None, ddir, ddir / DEVICES_FILE_NAME_YAML)
         except Exception:
             pass
-        return None, None, None
+        return DeviceMeta()
 
     def _write_meta_group(self, device_dir: Path, info_path: Path, group_content: dict) -> None:
         """Merge + write one device group, mark clean on success. Shared by single-file and multi-anchor paths."""
@@ -202,7 +204,7 @@ class AppMetadataMixin:
         return (
             anchor.parent
             if anchor is not None and anchor.name.lower() == "_raw"
-            else self._load_device_meta()[1]
+            else self._load_device_meta().device_dir
         )
 
     def _write_metadata(self) -> None:

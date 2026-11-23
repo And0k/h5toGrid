@@ -28,6 +28,7 @@ Usage::
 from __future__ import annotations
 
 import re
+import shutil
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -146,7 +147,19 @@ class Reader:
         self.probes: dict[str, ProbeState] = {}
         self.ended = False
         self.summary = ""  # tail of the latest processing run's terminal boundary
-        dirs = sorted(d for d in log_root.iterdir() if d.is_dir())[-self.WINDOW :]
+        all_dirs = sorted((d for d in log_root.iterdir() if d.is_dir()), key=lambda p: p.name)
+        first_valid: int | None = None
+        for i in range(len(all_dirs) - 1, -1, -1):
+            if self._has_run_content(all_dirs[i]):
+                first_valid = i
+                break
+            shutil.rmtree(all_dirs[i], ignore_errors=True)
+        if first_valid is None:
+            self.latest = ""
+            self.ended = False
+            self.summary = ""
+            return
+        dirs = all_dirs[max(0, first_valid + 1 - self.WINDOW) : first_valid + 1]
         self.latest = dirs[-1].name if dirs else ""
         last_stage_summary: str | None = None
         for d in dirs:
@@ -170,10 +183,21 @@ class Reader:
             )
 
     @staticmethod
+    def _has_run_content(d: Path) -> bool:
+        """True when *d* holds something besides dot-prefixed directories."""
+        try:
+            return any(not (c.is_dir() and c.name.startswith(".")) for c in d.iterdir())
+        except OSError:
+            return True
+
+    @staticmethod
     def open(data_dir: Path) -> Reader | None:
-        """Reader over <data_dir>/cfg_proc/log; None when the dir is absent."""
+        """Reader over <data_dir>/cfg_proc/log; None when no usable run exists."""
         root = data_dir / LOG_SUBDIR
-        return Reader(root) if root.is_dir() else None
+        if not root.is_dir():
+            return None
+        rd = Reader(root)
+        return rd if rd.latest else None
 
     def segment(self, pcid: str, num: int, sub: str | None = None) -> Iterator[str]:
         """Lines of a stage; of all occurrences of a sublevel when *sub* is given."""

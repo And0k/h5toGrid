@@ -6,11 +6,11 @@ lives in :mod:`utils.logging_config`.
 """
 
 import logging
+import sys
 from dataclasses import dataclass
-from inspect import currentframe
 
 # Setup API implementation lives in logging_config; re-exported for legacy call sites
-from .logging_config import init_logging  # noqa: F401
+from .logging_config import apply_caller_frame, find_caller_frame, init_logging  # noqa: F401
 
 
 @dataclass(repr=False)  # , slots=True
@@ -35,68 +35,14 @@ class Message:
             raise
 
 
-# Logging/adapter/stage-context frames that must never be reported as the
-# call site: the real caller sits below them in the stack.
-_SKIP_FRAME_NAMES = frozenset(
-    {
-        "set_probe",
-        "finish",
-        "done",
-        "set_stage_plan",
-        "stage_plan",
-        "probe_id",
-        "_logical_num",
-        "set_stage",
-        "set_sublevel",
-        "set_work",
-        "advance",
-        "finalize_work",
-        "set_substep",
-        "tick",
-        "reset_progress",
-        "clear",
-        "snapshot",
-        "process",
-        "_log",
-        "log",
-        "filter",
-        "emit",
-        "handle",
-        "format",
-        "makeRecord",
-        "findCaller",
-    }
-)
-_SKIP_FRAME_FILES = ("stage_ctx", "logging", "log_init", "logging_config", "states")
-
-
 class LoggingContextFilter(logging.Filter):
+    """Point ``record.funcName``/``lineno`` at the real call site through adapter layers."""
+
     # https://docs.python.org/3/howto/logging-cookbook.html
 
     def filter(self, record):
-        # First frame is the file in which this class is defined.
-        frame = currentframe().f_back
-        try:
-            # Walk back through logging/adapter/stage-context frames so the
-            # reported funcName/lineno point at the actual call site.
-            while (
-                frame is not None
-                and frame.f_back is not None
-                and (
-                    any(tok in frame.f_code.co_filename for tok in _SKIP_FRAME_FILES)
-                    or frame.f_code.co_name.startswith(("log", "<module>"))
-                    or frame.f_code.co_name in _SKIP_FRAME_NAMES
-                )
-            ):
-                frame = frame.f_back
-        except (AttributeError, ValueError):  # frame-walk failure → keep last valid frame
-            pass
-        if frame is None:
-            frame = currentframe().f_back
-        # Create the overrides
-        # record.filename = full_name
-        record.funcName = frame.f_code.co_name
-        record.lineno = frame.f_lineno
+        if (frame := find_caller_frame(sys._getframe(1))) is not None:
+            apply_caller_frame(record, frame)
         return True
 
 

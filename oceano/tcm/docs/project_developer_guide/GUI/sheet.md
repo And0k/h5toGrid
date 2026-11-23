@@ -20,7 +20,7 @@ Wires the tksheet widget (root `__init__`, incl. the `CellBoundaryColumnResize` 
 
 ### `sheet/rows.py` — row-space caches, selection residency, column geometry
 
-`SheetRowsMixin`: tree walk + caches (`_walk`/`_is_open`/`_rebuild_row_caches` → `_int_row_of`/`_vis`), row-space brokers (`_row_map`/`_iid_at_row`/`_internal_row`, `_detect_row_space`/`_raw_hit`/`_hover_resolve`/`_raw_col`), selection residency (`_on_cell_select`, overflow redirection `_redirect_overflow_*`, `_is_date_only_row`/`_is_container_row`), column geometry (`_col_widget_x`/`_col0_widget_x`/`_fit_date_cols`/`_stretch_last_col`/`_do_stretch_last_col`), tree-column extras (`_insert_col_at_end`/`_add_row_child`/`_on_tree_col_click`).
+`SheetRowsMixin`: tree walk + caches (`_walk`/`_is_open`/`_rebuild_row_caches` → `_int_row_of`/`_vis`), rebuild clearing (`_clear_sheet_rows` — delete by authoritative `MT._row_index` internal indices, never by `total_rows()` or display rows, then clear leftover data/display/tree-index state), row-space brokers (`_row_map`/`_iid_at_row`/`_internal_row`, `_detect_row_space`/`_raw_hit`/`_hover_resolve`/`_raw_col`), selection residency (`_on_cell_select`, overflow redirection `_redirect_overflow_*`, `_is_date_only_row`/`_is_container_row`), column geometry (`_col_widget_x`/`_col0_widget_x`/`_fit_date_cols`/`_stretch_last_col`/`_do_stretch_last_col`), tree-column extras (`_insert_col_at_end`/`_add_row_child`/`_on_tree_col_click`).
 
 ### `sheet/apply.py` — instant-apply trigger boxes
 
@@ -47,15 +47,21 @@ through the last `meta_date_cols` entry.
 
 `ConfigSheet.load()` always receives the full `Config` dataclass as
 `config_root` (both modes).  Each cell's type is resolved via
-`_cell_spec.spec_for_path(config_root, path, Return)`:
+`_cell_spec.spec_for_path(config_root, path)` — variant sets come from the Hydra
+dataclass itself (`Annotated[str, SomeStrEnum]`), never from a GUI path table:
 
 | CellSpec.kind | Rendering | Example fields |
 |---|---|---|
 | `"bool"` | tksheet checkbox | `program.b_interact` |
-| `"enum"` | tksheet dropdown | `program.return_` (7 `Return` values) |
+| `"enum"` | tksheet dropdown | `program.return_`, `program.verbose`, `program.use_h5`, … (fixed-set + Enum-typed fields) |
 | `"text"` | left-aligned | `input.path`, `out.text_path`, `program.log` |
 | `"number"` | right-aligned (default) | `input.calib.azimuth_add`, coefs matrices |
 | `"date"` | right-aligned | `datetime` fields |
+
+An **all-bool dataclass** (e.g. `out.vsz_targets: VszTargets`) is not expanded
+into child rows: `_cell_spec.bool_fields_for_path` returns its field order and
+the row holds one checkbox per field in sequence, each labelled with its Hydra
+field name; `sheet.patch` writes the cells as `<path>.<field>` overrides.
 
 The `path` stored in `_meta[iid]["path"]` is the dotted Hydra path (e.g.
 `"program.return_"`, `"out.dt_bins"`).  Resolution walks the dataclass

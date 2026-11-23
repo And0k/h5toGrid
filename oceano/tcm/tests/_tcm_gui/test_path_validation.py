@@ -65,7 +65,6 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     cs._cfg = cfg
     cs._data_time_ranges = list(time_ranges) if time_ranges else None
     cs._config_root = Config
-    cs._return_enum = Return
     cs._snap = ({}, {}, "")
     cs._fg_default = "#000000"
     cs._readonly = False

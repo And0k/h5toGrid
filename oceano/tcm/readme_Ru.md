@@ -34,6 +34,7 @@
 - [Пошаговый пример работы в программе `tcm_gui`](docs/user_guide/tcm_gui_walkthrough_Ru.md)
 - [CLI Guide](docs/user_guide/cli.md)
 - [Input / Output Guide](docs/user_guide/input_output.md)
+- [Excel Calculator Workbook](docs/user_guide/excel_calculator.md)
 - [Configuration Guide](docs/user_guide/configuration.md)
 - [Processing Guide](docs/user_guide/processing.md)
 - [Organizing TCM data and metadata per setup](docs/user_guide/meta_finder.md)

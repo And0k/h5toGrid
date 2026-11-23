@@ -72,6 +72,9 @@ class _Root:
     def after_idle(self, fn) -> None:
         self.calls.append(("idle", fn))
 
+    def winfo_pointerxy(self) -> tuple[int, int]:
+        return (610, 610)
+
 
 def _app(shown: bool = False) -> SimpleNamespace:
     """Minimal App host with the rail/log rect and Run button geometry."""

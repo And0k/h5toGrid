@@ -17,7 +17,7 @@ import pandas as pd
 from utils import init
 import utils.log_init
 
-from . import format, policy, search, stage_ctx, utils_time_corr
+from . import format, paths, policy, search, stage_ctx, utils_time_corr
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
@@ -997,20 +997,24 @@ def config_text_params(text_type, file_path=None) -> dict[str, Any]:
 
 
 def search_csv_files(
-    path_in: Path,
+    path_in: Path | paths.PathPattern,
     *,
     trigger: Path | str | None = None,
 ) -> dict[tuple[str, int], list[Path]]:
-    """Discover probe files by scanning directory matching *path_in* pattern.
+    """Discover probe files by scanning a root with a relative filename pattern.
 
-    ``path_in.name`` is interpreted as glob or regex per :func:`_pattern_to_regex`.
-    If *path_in* is a directory (no glob/regex in name), defaults to the
-    regex ``i.*[0-9]+\\.txt`` (case-insensitive) — matching any inclinometer file
-    with a ``.txt`` extension; corrected ``@``-prefixed files are always found
-    independently (matched with or without ``@?`` prefix in pattern).
+    *path_in* is either a concrete path / glob / regex, or the explicit
+    :data:`tcm.paths.PathPattern` ``(root, rel_pattern)``.  In both forms the
+    pattern is matched against the **relative POSIX path** of each candidate,
+    never against a :class:`Path` constructed from the pattern.
 
-    Shallow ``parent.iterdir()`` is tried first (preserves isolation).  When
-    it finds no probe, the search is delegated to
+    Concrete files are literal (``re.escape``); a directory uses the default
+    regex ``i.*[0-9]+\\.txt`` (case-insensitive).  A GUI multi-file composite
+    such as ``root/(sub1/a.TXT|sub2/b.TXT)`` keeps ``root`` as the filesystem
+    root and matches alternatives against ``sub1/a.TXT`` / ``sub2/b.TXT``.
+
+    Shallow ``root.iterdir()`` is tried first (preserves isolation).  When it
+    finds no probe, the search is delegated to
     :func:`tcm.search.search_csv_files_recursive` (filtered via
     ``meta_finder.find_device_dirs``) so a GUI path pointing at a cruise root
     still populates all tabs.  Archive members are stored as composite
@@ -1025,46 +1029,44 @@ def search_csv_files(
     If both ``@``-prefixed (corrected) and raw versions exist for the same
     probe identity, **only** the corrected version is included.
 
-    :param path_in: glob or regex pattern. ``path_in.name`` → pattern;
-        ``path_in.parent`` → directory to scan.  If *path_in* is a
-        directory, uses default regex ``i.*[0-9]+\\.txt`` (case-insensitive).
+    :param path_in: concrete path, glob/regex, or ``(root, rel_pattern)``.
     :param trigger: original user-supplied path for logging/traceability
         (shown in shallow-miss and recursive error messages).
     :return: ``{(model, number): [paths]}`` — files grouped by probe identity.
         Only corrected files are returned when duplicates exist.
     :raises FileNotFoundError: when no probe files match (shallow and deep).
     """
-    # Normalize for Windows comma-paths (cli.parse_data_path already rejoined) —
-    # resolve before is_dir/exists so Path("a,b") and B:\ drives are judged on
-    # their real target and not on a relative string.
-    _raw_in = Path(path_in)
-    _trigger = trigger if trigger is not None else path_in
-    # Archive composite input: a single member identity, no shallow/recursive scan.
-    if search.is_archive_composite(_raw_in):
-        sp = search.split_archive_path(_raw_in)
-        if sp is None or not sp[0].expanduser().is_file():
-            raise FileNotFoundError(f"Archive not found for {path_in} (trigger={_trigger})")
-        identity = format.probe_from_name(_raw_in.stem.lower())
-        if identity is None:
-            raise FileNotFoundError(
-                f"No input files found matching {path_in} (no probe identity) (trigger={_trigger})"
-            )
-        lf.info("Archive composite input {} → probe {}", _raw_in, identity)
-        return {identity: [Path(path_in)]}
-    _resolved_in = _raw_in.expanduser().resolve() if str(_raw_in).strip() else _raw_in
-    # Directory input → default regex; otherwise interpret name as glob/regex
-    if _resolved_in.is_dir():
-        parent = _resolved_in
-        ptn = re.compile(_DIR_DEFAULT_REGEX, re.IGNORECASE)
-        lf.debug("input.path is directory => default regex: {}", _DIR_DEFAULT_REGEX)
+    if isinstance(path_in, tuple):
+        root, rel_pattern = path_in
+        _trigger = trigger if trigger is not None else root
     else:
-        parent = _raw_in.expanduser().resolve().parent if str(_raw_in).strip() else _raw_in.parent
-        # Use original name for pattern (comma preserved), not resolved stem
-        regex_str = _pattern_to_regex(_raw_in.name)
-        ptn = re.compile(regex_str, re.IGNORECASE)
-        lf.debug("Pattern '{}' => regex /{}/i", _raw_in.name, regex_str)
-        # For file-glob inputs parent may be relative — resolve for existence scan
-        parent = parent.resolve() if not parent.is_absolute() else parent
+        # Normalize for Windows comma-paths (cli.parse_data_path already rejoined) —
+        # resolve before is_dir/exists so Path("a,b") and B:\ drives are judged on
+        # their real target and not on a relative string.
+        _raw_in = Path(path_in)
+        _trigger = trigger if trigger is not None else path_in
+        # Archive composite input: a single member identity, no shallow/recursive scan.
+        if search.is_archive_composite(_raw_in):
+            sp = search.split_archive_path(_raw_in)
+            if sp is None or not sp[0].expanduser().is_file():
+                raise FileNotFoundError(f"Archive not found for {path_in} (trigger={_trigger})")
+            identity = format.probe_from_name(_raw_in.stem.lower())
+            if identity is None:
+                raise FileNotFoundError(
+                    f"No input files found matching {path_in} (no probe identity) (trigger={_trigger})"
+                )
+            lf.info("Archive composite input {} → probe {}", _raw_in, identity)
+            return {identity: [Path(path_in)]}
+        root, rel_pattern = paths.split_path_pattern(path_in)
+
+    parent = root.expanduser().resolve()
+    if rel_pattern:
+        regex_str = _pattern_to_regex(rel_pattern)
+        lf.debug("Pattern '{}' => regex /{}/i", rel_pattern, regex_str)
+    else:
+        regex_str = _DIR_DEFAULT_REGEX
+        lf.debug("input.path is directory => default regex: {}", regex_str)
+    ptn = re.compile(regex_str, re.IGNORECASE)
 
     lf.debug(
         "search_csv_files trigger={} parent={} exists={} is_dir={} ptn=/{} /",

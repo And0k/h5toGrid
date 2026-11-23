@@ -35,8 +35,10 @@ from ..const import (
     get_widget_meta,
     set_widget_meta,
 )
+from ..results import MetadataIdentity, RunResult, ScanList, ScanResult
 from ..sheet import ConfigSheet
 from . import reload
+from .close import dirty_flags
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -121,6 +123,17 @@ def _deliver_lazy_fill(
         _lf.debug("Lazy fill result dropped for {} — no main-thread queue", stem)
 
 
+def _set_window_title(app: Any) -> None:
+    """Sync the OS window title with *app*'s currently selected tab."""
+    stem = getattr(app, "_current", None)
+    if stem is None and getattr(app, "_tab_of", None):
+        stem = next(iter(app._tab_of))
+    title = "TCM" if stem is None else f"TCM:{stem}"
+    if (root := getattr(app, "root", None)) is not None:
+        with suppress(Exception):
+            root.title(title)
+
+
 class AppPagesMixin:
     """Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run result handlers, lazy per-row fill."""
 
@@ -162,6 +175,7 @@ class AppPagesMixin:
         frame.tkraise()
         self._current = stem
         self._rail.set_selected(stem)
+        _set_window_title(self)
         pcid = self._pcid_of(stem)
         tree_shown = getattr(self, "_stage_tree_shown", False)
         if (
@@ -224,6 +238,16 @@ class AppPagesMixin:
             ):
                 delay = getattr(self, "_log_status_fade_ms", 600)
                 self._stage_tree_hide_job = root.after(delay, cb)
+
+    def _update_window_title(self) -> None:
+        """Sync the OS window title with the currently selected tab."""
+        stem = getattr(self, "_current", None)
+        if stem is None and getattr(self, "_tab_of", None):
+            stem = next(iter(self._tab_of))
+        title = "TCM" if stem is None else f"TCM:{stem}"
+        if (root := getattr(self, "root", None)) is not None:
+            with suppress(Exception):
+                root.title(title)
 
     def _switch_config_tab(self, reverse: bool = False, steps: int = 1) -> str:
         """Cycle the visible config tab; wraps around at either end.
@@ -292,10 +316,10 @@ class AppPagesMixin:
         # Mode toggle: simplified ↔ full editing mode (rebuilds sheets in place).
         if getattr(self, "_full_mode", False):
             mode_label = str(_S.get("rail_ctx.simple_mode", "Simple mode"))
-            mode_cmd = lambda: self._switch_to_simple_mode()  # noqa: E731
+            mode_cmd = lambda: self._switch_to_simple_mode()
         else:
             mode_label = str(_S.get("rail_ctx.full_mode", "Full mode"))
-            mode_cmd = lambda: self._switch_to_full_mode()  # noqa: E731
+            mode_cmd = lambda: self._switch_to_full_mode()
         menu.add_command(label=mode_label, command=mode_cmd)
         try:
             menu.tk_popup(x_root, y_root)
@@ -323,6 +347,7 @@ class AppPagesMixin:
             self._select_tab(nxt)
         else:
             self._current = None
+            _set_window_title(self)
         self._update_run_btn_state()  # last tab gone → Run off (also polled, but instant)
 
     def _set_tab_muted(self, stem: str, muted: bool) -> None:
@@ -469,13 +494,17 @@ class AppPagesMixin:
             # marks the read as done so the tab switch does not retry it.
             with suppress(Exception):
                 cs._data_time_ranges = [str(v).strip() for v in (time_ranges or []) if str(v).strip()]
-            if time_ranges and len(time_ranges) >= 2:
-                # Update in-memory cfg only when time_ranges was missing
+            config_dirty, metadata_dirty = dirty_flags(cs)
+            if time_ranges and len(time_ranges) >= 2 and not (config_dirty or metadata_dirty):
+                # Only a clean tab is a faithful view of _cfg: a late lazy fill
+                # landing after an input.time_ranges edit would otherwise write
+                # file edges into _cfg/YAML and reload the sheet over the fix.
+                # The held _data_time_ranges above already serves empty-cell
+                # prefill, so dirty tabs keep their cells untouched.
                 if hasattr(cs, "_cfg") and isinstance(cs._cfg, dict):
                     cur = cs._cfg.get("input", {}).get("time_ranges")
                     if not cur or len(cur) < 2 or not cur[0] or not cur[1]:
                         cs._cfg.setdefault("input", {})["time_ranges"] = time_ranges
-                # Update YAML file if exists
                 if yp := self._yaml_paths.get(stem):
                     if yp.is_file():
                         try:
@@ -489,14 +518,12 @@ class AppPagesMixin:
                                 ry.dump(cur_y, stream=yp.open(encoding="utf-8", mode="w"))
                         except Exception:
                             pass
-                # Refresh sheet display
                 try:
                     view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
                     cs.load(
                         cs._cfg,
                         full=self._full_mode,
                         config_root=schema.Config,
-                        return_enum=schema.Return,
                         metadata=getattr(cs, "_setups", None),
                         sync_status=getattr(cs, "_sync_status", None),
                         metadata_path=getattr(cs, "_metadata_path", None),
@@ -506,8 +533,10 @@ class AppPagesMixin:
                     cs.sh.redraw()
                 except Exception:
                     pass
-            # Burst autofill for metadata sheet (if missing)
-            if bdt is not None and bst is not None:
+            # Burst autofill rebuilds the metadata subtree from _setups; never do
+            # that over uncommitted metadata cell edits (they live only in the
+            # tksheet until commit, so the rebuild would silently drop them).
+            if bdt is not None and bst is not None and not metadata_dirty:
                 try:
                     if hasattr(cs, "autofill_burst") and cs.autofill_burst(bdt, bst, time_ranges=time_ranges):
                         cs._apply_metadata_dirty_label()  # type: ignore[attr-defined]
@@ -524,27 +553,31 @@ class AppPagesMixin:
                 pass
 
     @staticmethod
-    def _fmt_multi(paths: tuple[str, ...]) -> str:
-        """1 file → as-is;  N files → parent/(n1[.]ext|n2[.]ext).
+    def _fmt_multi(files: tuple[str, ...]) -> str:
+        """1 file → as-is;  N files → common-root/(rel1|rel2).
 
         Multiple YAML configs use the pipeline's canonical
         ``(stem1|stem2).yaml`` form: ``processing.run`` detects the ``.yaml``
         suffix (outside the alternation) and filters by the stems.
-        """
-        if len(paths) == 1:
-            return paths[0]
 
-        parent = PurePath(paths[0]).parent
-        if all(PurePath(p).suffix.lower() == ".yaml" for p in paths):
-            stems = (PurePath(p).stem for p in paths)
+        Data files use ``(root, rel_pattern)``: the common root is filesystem
+        only and each selected file is ``re.escape(rel.as_posix())`` in the
+        alternation.  The pattern may therefore contain literal regex specials
+        such as ``(tube)`` and may point below the root (``sub1/a.TXT``).
+        """
+        if len(files) == 1:
+            return files[0]
+
+        if all(PurePath(p).suffix.lower() == ".yaml" for p in files):
+            parent = PurePath(files[0]).parent
+            stems = (PurePath(p).stem for p in files)
             return f"{parent.as_posix()}/({'|'.join(stems)}).yaml"
 
-        names = []
-        for p in paths:
-            name = PurePath(p).name
-            stem, dot, ext = name.rpartition(".")
-            names.append(f"{stem}[.]{ext}" if dot else name)
-        return f"{parent.as_posix()}/({'|'.join(names)})"
+        root = paths.common_root(files)
+        if root is None:
+            raise ValueError("Selected files must share a common root")
+        names = [re.escape(PurePath(p).relative_to(root).as_posix()) for p in files]
+        return f"{root.as_posix()}/({'|'.join(names)})"
 
     def _on_path_changed(self, _path: str) -> None:
         """PathField committed a new path — trigger scan with immediate overlay."""
@@ -687,7 +720,6 @@ class AppPagesMixin:
             cfg,
             full=self._full_mode,
             config_root=schema.Config,
-            return_enum=schema.Return,
             metadata=metadata,
             sync_status=sync_status,
             metadata_path=metadata_path,
@@ -716,6 +748,7 @@ class AppPagesMixin:
         # resolves the key; None → no sync (indeterminate).
         cs.on_metadata_changed = lambda: self._on_metadata_changed(cs)
         cs.on_instant_apply = lambda kind, stem=stem: self._on_instant_apply(stem, kind)
+        cs.on_export_excel = lambda stem=stem: self._export_excel(stem)
 
     def _metadata_identity(self, cs: ConfigSheet) -> tuple[str, str | None] | None:
         """Key that decides whether two tabs share one ``info_devices.yaml``.
@@ -731,7 +764,7 @@ class AppPagesMixin:
             return None
         stem = getattr(cs, "_page_stem", "") or ""
         pcid = format.to_pcid_from_name(format.stem_to_pcid(stem)) if stem else None
-        return (path, pcid)
+        return MetadataIdentity(path, pcid)
 
     def _on_metadata_changed(self, src: ConfigSheet) -> None:
         """Fan out src's metadata model to every same-identity peer.
@@ -789,22 +822,19 @@ class AppPagesMixin:
         cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
         cs._cfg["input"]["coefs"].update(to_omegaconf.to_omegaconf_compatible_types(coefs))
         view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
-        cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config, return_enum=schema.Return)
+        cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config)
         if view_state is not None:
             cs.apply_view_state(view_state)
 
-    def _on_scan_list(self, payload) -> None:
-        """Parent with multiple _raw anchors — list-fill only, no meta_finder/processing.
+    def _on_scan_list(self, scan: ScanList) -> None:
+        """Parent with multiple ``_raw`` anchors — list-fill only, no processing.
 
-        Shows anchors count and auto-selects first anchor for tab-fill (no cfg_proc at parent).
-        Keeps parent trigger visible in log before field replacement.
+        Shows the anchor count and auto-selects the first anchor for tab-fill
+        (no ``cfg_proc`` at the parent).  The parent trigger is logged before
+        field replacement.
         """
         try:
-            # Unpack (parent, anchors) or legacy [anchors]
-            if isinstance(payload, tuple) and len(payload) == 2 and isinstance(payload[1], list):
-                parent, anchors = payload  # type: ignore[assignment]
-            else:
-                parent, anchors = None, payload  # type: ignore[assignment]
+            parent, anchors = scan.parent, scan.anchors
             # Reset any forced Run→Pause from the lightweight list scan
             if getattr(self, "_run_forced_during_scan", False):
                 try:
@@ -815,20 +845,16 @@ class AppPagesMixin:
             if not anchors:
                 self._on_scan_error(RuntimeError("No _raw anchors found"))
                 return
-            # Log parent trigger explicitly before field replacement — addresses "no logged B:\\Cruises\\BalticSea"
-            if parent:
-                _lf.info("Scan list for parent trigger={} → {} anchors", parent, len(anchors))
-            _lf.info(
-                "Found {} _raw anchors (list-fill, no processing): {}",
-                len(anchors),
-                ", ".join(str(a) for a in anchors[:5]) + (" …" if len(anchors) > 5 else ""),
-            )
-            self._set_overall_text(f"Found {len(anchors)} anchors — loading first…")
-            self._set_status(f"Found {len(anchors)} anchors, loading {anchors[0].parent.name}…", raw=True)
-            # Auto-select first anchor for tab-fill (no meta_finder device dirs discovery)
+            # Log the parent trigger and the selected first anchor; the full
+            # anchor list is DEBUG detail.
             first_anchor = anchors[0]
             if parent:
-                _lf.info("Parent {} → auto-select first anchor {} for tab-fill", parent, first_anchor)
+                _lf.info("Scan list: {} anchors for {} (first={})", len(anchors), parent, first_anchor)
+            else:
+                _lf.info("Scan list: {} anchors (first={})", len(anchors), first_anchor)
+            _lf.debug("Scan list anchors: {}", ", ".join(str(a) for a in anchors))
+            self._set_overall_text(f"Found {len(anchors)} anchors — loading first…")
+            self._set_status(f"Found {len(anchors)} anchors, loading {anchors[0].parent.name}…", raw=True)
             # Feed the inherent path-cell dropdown; the number appears in _path_lbl
             try:
                 self._anchor_dropdown.set_paths([str(a) for a in anchors])
@@ -906,43 +932,44 @@ class AppPagesMixin:
                     self._update_run_btn_state()
                 except Exception:
                     pass
+            with suppress(Exception):
+                motion = getattr(self, "_on_stage_tree_motion", None)
+                if callable(motion):
+                    motion()
         finally:
             self._end_scan()
+            with suppress(Exception):
+                motion = getattr(self, "_on_stage_tree_motion", None)
+                if callable(motion):
+                    motion()
 
-    def _on_scan_ok(self, result) -> None:
+    def _on_scan_ok(self, result: ScanResult | None) -> None:
         """Scan result handler — always leaves the scan phase, even on a malformed result."""
         try:
             self._apply_scan_result(result)
         finally:
             self._end_scan()
+            with suppress(Exception):
+                motion = getattr(self, "_on_stage_tree_motion", None)
+                if callable(motion):
+                    motion()
 
-    def _apply_scan_result(self, result) -> None:
-        if not result or len(result) < 4:
+    def _apply_scan_result(self, scan: ScanResult | None) -> None:
+        """Apply a typed scan payload; the worker normalises raw tuples once."""
+        if scan is None:
             return
-        collected = result[3] if len(result) >= 4 else []
-        if not collected:
+        if not scan.collected:
             # Empty scan result: do not touch tabs/pages — delegate to the
             # standard error recovery path (see _on_scan_error).
             _lf.error("Scan collected no configs for {}", self._path_field.get())
             self._on_scan_error(RuntimeError(f"No configs collected for {self._path_field.get()}"))
             return
         # Burst GET is metadata, not input — scan returns it for display only (write on Run)
-        sync_result: dict | None = None
-        bursts: dict[str, tuple[Any, Any]] | None = None
-        if len(result) >= 6 and isinstance(result[4], dict) and isinstance(result[5], dict):
-            # 5th = sync_result (dict with status), 6th = bursts {stem: (bdt,bst)}
-            sync_result, bursts = result[4], result[5]
-        elif len(result) >= 5 and isinstance(result[4], dict):
-            sample = next(iter(result[4].values()), None) if result[4] else None
-            if isinstance(sample, tuple) and len(sample) == 2:
-                bursts = result[4]
-            else:
-                sync_result = result[4]
-                if len(result) >= 6 and isinstance(result[5], dict):
-                    bursts = result[5]
         # Preload device metadata for ``metadata`` node (frozen build includes meta_finder).
         # DRY: device-dir + file lookup via App helper (also used by _write_metadata).
-        device_meta, ddir, metadata_path = self._load_device_meta()
+        device_meta_bundle = self._load_device_meta()
+        device_meta = device_meta_bundle.content
+        metadata_path = device_meta_bundle.path
 
         self._error_active = False
         self._path_field.set_error(False)
@@ -957,7 +984,7 @@ class AppPagesMixin:
         self._set_cfg_ui_disabled(False)  # scanned configs exist — active from first paint
         self._current = None
 
-        for stem, yp, cfg_dc in result[3]:
+        for stem, yp, cfg_dc in scan.collected:
             cfg = OmegaConf.to_container(cfg_dc, resolve=True)
             prog = cfg.get("program")
             if prog and prog.get("return_") == schema.Return.CFG_FROM_ARGS:
@@ -966,8 +993,8 @@ class AppPagesMixin:
             md = reload.meta_for_stem(stem, device_meta)
             # Burst GET autofill for display (scan) — missing metadata only, no file write yet
             burst_filled = False
-            if bursts and stem in bursts:
-                bdt, bst = bursts[stem]
+            if scan.bursts and stem in scan.bursts:
+                bdt, bst = scan.bursts[stem]
 
                 def _is_ph(v: Any) -> bool:
                     return v in ("?", "-", "", None)
@@ -993,11 +1020,14 @@ class AppPagesMixin:
                         md[0][1] = arr
                     cur_bdt = arr[8] if len(arr) > 8 else None
                     cur_bst = arr[9] if len(arr) > 9 else None
-                    if _scan_has_real_burst and (_is_ph(cur_bdt) or _is_ph(cur_bst)):
-                        if str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst):
-                            arr[8], arr[9] = bdt, bst
-                            burst_filled = True
-            ss = sync_result.get(stem) if sync_result else None
+                    if (
+                        _scan_has_real_burst
+                        and (_is_ph(cur_bdt) or _is_ph(cur_bst))
+                        and (str(cur_bdt) != str(bdt) or str(cur_bst) != str(bst))
+                    ):
+                        arr[8], arr[9] = bdt, bst
+                        burst_filled = True
+            ss = scan.sync_result.get(stem) if scan.sync_result else None
             self._add_page(
                 stem,
                 cfg,
@@ -1070,6 +1100,10 @@ class AppPagesMixin:
             pass
         self._update_run_btn_state()
         self._run_forced_during_scan = False
+        with suppress(Exception):
+            motion = getattr(self, "_on_stage_tree_motion", None)
+            if callable(motion):
+                motion()
 
     def _set_done_path_caption(self, summary: str) -> None:
         """Show the terminal ``100% done: …`` caption from a live or journal summary."""
@@ -1080,13 +1114,12 @@ class AppPagesMixin:
         )
         self._set_path_lbl_progress(100, done_text, fit=True)
 
-    def _on_run_done(self, result) -> None:
+    def _on_run_done(self, run: RunResult) -> None:
         try:
             self._run_active = False
             self._error_active = False
             self._hide_tip()
             self._run_btn.config(text=_S["run_btn.text"])
-            processed, failed = result[0], result[1]
             # Collapse the stage progress row; the final summary lives in the
             # distinct Done log line, the path caption shows the terminal state.
             self._hide_stage_progress()
@@ -1099,7 +1132,7 @@ class AppPagesMixin:
             self._set_done_path_caption(getattr(self.rt, "run_summary", "") or "")
             self.rt.progress_overall.set(0, 0, "")
             self._reader = None
-            failed_active = getattr(self, "_stage_tree_pcid", None) in (failed or [])
+            failed_active = getattr(self, "_stage_tree_pcid", None) in (run.failed or [])
             if failed_active:
                 self._stage_tree_error_pcid = self._stage_tree_pcid
             if (st := getattr(self, "_stage_tree", None)) is not None:
@@ -1110,8 +1143,7 @@ class AppPagesMixin:
                         st.finish()
                 except Exception:
                     pass
-            rebinds = result[4] if len(result) > 4 and isinstance(result[4], dict) else None
-            reload.reload_tabs_after_run(self, processed or [], rebinds)
+            reload.reload_tabs_after_run(self, run.processed or [], run.rebinds)
             # Update tksheet metadata Burst_dt/t with the robust (median) mean of
             # the values collected during the run.  Do NOT write info_devices.yaml
             # here — mark the metadata dirty when it differs so the user is asked
@@ -1123,12 +1155,13 @@ class AppPagesMixin:
             except Exception:
                 burst_mean = None
             if isinstance(burst_mean, (tuple, list)) and len(burst_mean) == 2:
-                bdt, bst = burst_mean
-                if bdt is not None or bst is not None:
+                # Zero/None means no usable burst interval (continuous deployment or no gap):
+                # do not overwrite existing metadata with placeholder zeros.
+                if any(burst_mean):
                     for stem, cs in list(self._pages.items()):
                         try:
                             if hasattr(cs, "update_burst_values") and cs.update_burst_values(
-                                bdt, bst, force=True
+                                *burst_mean, force=True
                             ):
                                 self._rail.set_dirty(stem, bool(cs.is_dirty), True)
                         except Exception:
@@ -1161,3 +1194,10 @@ class AppPagesMixin:
                     pass
         finally:
             self._set_search_locked(False)
+            # A Run just finished: if the pointer still rests on the Run button
+            # (or another trigger) the stage tree should arm itself without
+            # waiting for a physical <Motion> event.
+            with suppress(Exception):
+                motion = getattr(self, "_on_stage_tree_motion", None)
+                if callable(motion):
+                    motion()

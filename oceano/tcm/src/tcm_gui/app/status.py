@@ -637,7 +637,7 @@ class AppStatusMixin:
         tip_active = getattr(self, "_tip_active", False)
         if not url:
             hint = _S["status.esc_close"] if tip_active and not leaving else ""
-            self._status_lbl.set_hover_line(hint)
+            self._status_lbl.set_hover_line(hint, md=True)
             return bool(hint)
         display = link_display(url)
         shown = fn(url) if (fn := getattr(self._status_lbl, "link_text_for_url", None)) else None

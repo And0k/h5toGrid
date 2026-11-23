@@ -56,7 +56,7 @@ def sheet_factory(_session_tk_root):
         cfg["input"]["calib"].update(calib or {})
         sheet = ConfigSheet(_session_tk_root)
         sheet.sh.pack(fill="both", expand=True)
-        sheet.load(cfg, full=True, config_root=schema.Config, return_enum=schema.Return)
+        sheet.load(cfg, full=True, config_root=schema.Config)
         _session_tk_root.update_idletasks()
         sheets.append(sheet)
         return sheet

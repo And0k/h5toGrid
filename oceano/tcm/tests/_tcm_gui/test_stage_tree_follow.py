@@ -125,6 +125,36 @@ def test_stage_plan_backfills_thin_out_paths(tmp_path):
     assert "combine" not in subs, f"a single-probe Run never combines: {subs!r}"
 
 
+def test_planned_files_use_time_range_and_bin_suffix(tmp_path):
+    """Planned TSV names follow the first time_range edge and configured bins."""
+    probe = tmp_path / "probe.TXT"
+    probe.write_text("x", encoding="utf-8")
+    text = tmp_path / "text_output"
+    cfg = {
+        "input": {
+            "path": str(probe),
+            "time_ranges": ["2023-08-11T16:22:33", "2023-08-11T17:00:00"],
+        },
+        "program": {"use_h5": "on"},
+        "out": {
+            "dt_bins": [0, 600],
+            "dt_bins_min_save_text": 0,
+            "text_path": str(text),
+        },
+    }
+    ns = SimpleNamespace(_pages={"s": SimpleNamespace(_cfg=cfg)}, _yaml_paths={})
+    ns._planned_files_for = App._planned_files_for.__get__(ns)
+
+    actual = ns._planned_files_for("s", "i_p05")
+
+    assert any(path.endswith("230811_1622@i_p05.tsv") for path in actual), (
+        f"the zero-bin TSV must use the first range edge - {actual!r}"
+    )
+    assert any(path.endswith("230811_1622bin600s@i_p05.tsv") for path in actual), (
+        f"the 600 s TSV must append its bin suffix - {actual!r}"
+    )
+
+
 def _show_app(*, matches: bool = True) -> SimpleNamespace:
     """Minimal App surface for ``_show_stage_tree`` during an active Run."""
     ns = SimpleNamespace()
@@ -141,9 +171,11 @@ def _show_app(*, matches: bool = True) -> SimpleNamespace:
         pcid="i90",
         heading=lambda *_, **__: None,
         plan_matches=lambda _plan, _subs, _totals=None, **_: matches,
+        set_planned_files=lambda *_args, **_kwargs: None,
     )
     ns._cancel_stage_tree_job = lambda *_: None
     ns._pcid_of = lambda stem: str(stem)
+    ns._planned_files_for = lambda _stem, _pcid: ()
     ns._stage_plan_for = lambda _stem: (["load", "coefs", "proc", "write"], ["NC"])
     ns._stage_totals_for = lambda _stem: {"binning_raw": 5, "NC": 5}
     ns._proc_plan_for = lambda _stem: (["filter_nan_out", "binning_raw", "velocity", "pressure"], None)

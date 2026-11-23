@@ -12,18 +12,17 @@ except ImportError:  # noh5 distribution/test env
 import numpy as np
 import pandas as pd
 import pytest
-from tcm._xr.nc_utils import strip_tz_datetime
 import xarray as xr
 
 from tcm import _constants
-from tcm._constants import _h5py
+from tcm._xr.coefs import coef_azimuth_from_data, coef_zeroing_rotation_from_data, prepare_coefs
+from tcm._xr.nc_utils import strip_tz_datetime
 from tcm._xr.storage import (
     incremental_skip,
     open_processed_grouped,
     store_processed,
     store_raw,
 )
-from tcm._xr.coefs import prepare_coefs, coef_zeroing_rotation_from_data, coef_azimuth_from_data
 from tcm.config_yaml import _discover_tables
 
 _requires_h5 = pytest.mark.skipif(h5py is None, reason="h5py unavailable")
@@ -165,7 +164,7 @@ class TestStoreProcessedH5pyFallback:
         # Now store_processed_incremental must NOT crash on netCDF4 read
         ds3 = _sample_ds(5, start="2024-01-01 00:02:00")
         result = store_processed_incremental(ds3, path, group="i_p05bin2s")
-        assert result == path
+        assert result == (path, ""), f"h5py rebuild append: expected written tuple, got {result!r}"
         with xr.open_dataset(path, group="i_p05bin2s") as loaded:
             assert loaded.sizes["time"] == 35  # 10 + 20 + 5
 
@@ -593,8 +592,8 @@ class TestRunParamsAttr:
 
     def test_run_params_written(self, tmp_path):
         """param_spans written to /param_spans/{group}."""
-        from tcm._xr.store_params import get_latest_params, read_param_spans
         from tcm._xr.storage import store_processed_incremental
+        from tcm._xr.store_params import get_latest_params, read_param_spans
 
         path = tmp_path / "proc.nc"
         ds = _sample_ds(50)
@@ -644,8 +643,8 @@ class TestRunParamsAttr:
 
     def test_run_params_history_preserved(self, tmp_path):
         """Each write appends a new interval — previous intervals are preserved."""
-        from tcm._xr.store_params import get_latest_params, read_param_spans
         from tcm._xr.storage import store_processed_incremental
+        from tcm._xr.store_params import get_latest_params, read_param_spans
 
         path = tmp_path / "proc.nc"
         ds_a = _sample_ds(50)
@@ -666,8 +665,8 @@ class TestRunParamsAttr:
 
     def test_run_params_no_duplicate_when_unchanged(self, tmp_path):
         """Same params on force-reprocess → no duplicate interval."""
-        from tcm._xr.store_params import get_latest_params, read_param_spans
         from tcm._xr.storage import store_processed_incremental
+        from tcm._xr.store_params import get_latest_params, read_param_spans
 
         path = tmp_path / "proc.nc"
         ds_a = _sample_ds(50)
@@ -707,7 +706,7 @@ class TestEnsureDimScalesOSError:
         def _raise_os(*a, **kw):
             raise OSError("Unable to synchronously open file (Win32 lock)")
 
-        mocker.patch.object(_h5py, "File", side_effect=_raise_os)
+        mocker.patch.object(_constants._h5py, "File", side_effect=_raise_os)
         with caplog.at_level(logging.WARNING, logger="tcm._xr.storage"):
             ensure_dim_scales(path)  # must NOT raise
         assert any("ensure_dim_scales failed" in r.message for r in caplog.records), (

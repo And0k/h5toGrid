@@ -204,14 +204,20 @@ def test_restored_click_replaces_log_with_header_and_probe_section(root, log_wid
         _S["stage_tree.log_header"],
         latest="run7",
         file="tcm_proc.log",
-        part=HIER.join(("i90", cap("load"))),
+        part="i90 part till Done",
     )
     assert expected in text, f"restored header missing - {text!r}"
     rules = [line for line in text.splitlines() if line and set(line) == {"\u2500"}]
     assert len(rules) == 2, f"restored section needs top/bottom rules only - {text!r}"
     assert text.rstrip().endswith("\u2500"), "loaded section must be closed by a bottom rule"
-    assert _S["stage_tree.log_footer"] in text, f"restored footer missing - {text!r}"
-    assert "\u2502" in text, f"restored lines must use the live time/func columns - {text!r}"
+    expected_footer = fmt_status(
+        _S["stage_tree.log_footer"],
+        latest="run7",
+        file="tcm_proc.log",
+        part="i90 part till Done",
+    )
+    assert expected_footer in text, f"restored footer missing - {text!r}"
+    assert "\t" in text, f"restored lines must use the live time/func columns - {text!r}"
     assert ns._log.tag_ranges("warning"), "restored WARNING must keep its level tag"
     assert ns._log.tag_ranges("func"), "restored function column must keep its tag"
     assert "load" in text and "warn" in text, f"probe section missing - {text!r}"
@@ -251,7 +257,7 @@ def test_combine_header_names_all_probes():
         _S["stage_tree.log_header"],
         latest="run7",
         file="tcm_proc.log",
-        part=_S["stage_tree.log_part_combine"],
+        part="i90 part till Done",
     )
     assert header == expected, f"combine header mismatch - {header!r}"
 
@@ -311,9 +317,39 @@ def test_restore_reports_missing_journal(caplog):
         ns._restore_stage_tree(log_level=logging.INFO)
 
     assert "no cfg_proc/log journal" in caplog.text, f"restore outcome missing from log - {caplog.text!r}"
+    assert "plan=" not in caplog.text, f"INFO must not include plan diagnostics - {caplog.text!r}"
+    assert "totals=" not in caplog.text, f"INFO must not include totals diagnostics - {caplog.text!r}"
     assert ns._stage_tree.reset_args == (["load"], [], {}), (
         "missing history must still install the current plan (and empty totals)"
     )
+
+
+def test_restore_debug_keeps_plan_details(caplog):
+    """Hover/tab restore keeps the technical plan at DEBUG only."""
+
+    class _Tree:
+        def reset(self, *_args, **_kwargs):
+            pass
+
+        def fail(self):
+            pass
+
+    ns = SimpleNamespace(
+        _stage_tree=_Tree(),
+        _stage_tree_pcid="i90",
+        _stage_tree_error_pcid=None,
+        _current="i90",
+        wk=SimpleNamespace(busy=False),
+    )
+    ns._stage_plan_for = lambda _stem: (["load"], [])
+    ns._reader_for_pick = lambda: None
+    ns._restore_stage_tree = App._restore_stage_tree.__get__(ns)
+
+    with caplog.at_level(logging.DEBUG, logger="tcm_gui.app"):
+        ns._restore_stage_tree(log_level=logging.DEBUG)
+
+    assert "Stage tree i90: no cfg_proc/log journal" in caplog.text, "restore outcome missing from debug log"
+    assert "plan=load" in caplog.text, f"DEBUG must keep plan details - {caplog.text!r}"
 
 
 def test_reader_for_pick_uses_gui_journal(monkeypatch, tmp_path):

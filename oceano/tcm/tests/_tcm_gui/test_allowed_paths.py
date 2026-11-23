@@ -46,6 +46,10 @@ def _uri(p: str) -> str:
         (f"out: {ROOT}/run1.nc done", (f"{ROOT}/run1.nc",)),  # forward separators
         (rf"see {ROOT}\run1.nc.", (rf"{ROOT}\run1.nc",)),  # trailing prose dot not consumed
         (rf"{ROOT}\archive.tar.gz", (rf"{ROOT}\archive.tar.gz",)),  # multi-dot tail
+        (
+            rf"{ROOT}\_raw\@i_p5-zeroing(tube) — копия.TXT",
+            (rf"{ROOT}\_raw\@i_p5-zeroing(tube) — копия.TXT",),
+        ),  # spaced file name
         (rf"list: {ROOT}\a.nc and {ROOT}\b.h5", (rf"{ROOT}\a.nc", rf"{ROOT}\b.h5")),
         (r"\\srv\share\f.nc", ()),  # outside ROOT
         (rf"{ROOT}X\f.nc", ()),  # prefix boundary: dataX ≠ data
@@ -104,6 +108,15 @@ class TestPathSpans:
         p = rf"{ROOT}\deep\nested\x.nc"
         spans = _path_spans(p, frozenset(), ROOT)
         assert spans == (("x.nc", frozenset({_uri(p)})),)
+
+    def test_spaced_file_name_shrinks_to_name(self):
+        """A real file name with spaces links and collapses to its basename."""
+        p = rf"{ROOT}\_raw\@i_p5-zeroing(tube) — копия.TXT"
+        spans = _path_spans(f"Loading {p}", frozenset(), ROOT)
+        assert spans == (
+            ("Loading ", frozenset()),
+            (Path(p).name, frozenset({_uri(p)})),
+        ), f"spaced file name must link and shrink: {spans!r}"
 
     def test_explicit_link_untouched(self):
         span = (r"C:\x\f.nc", frozenset({"http://a/b"}))
@@ -354,7 +367,7 @@ class TestDrain:
         w = _DummyLog()
         w.insert_linked = lambda text, tags, root: seen.append((text, tags, root))  # type: ignore[attr-defined]
         assert drain(q, w, "C:/root") == 1
-        assert seen and seen[0] == ("hello\n", "info", "C:/root")
+        assert seen and seen[0] == ("hello\n", ("info", "aligned"), "C:/root")
 
 
 # ── restricted detection: root itself matches (device dir links) ────────────

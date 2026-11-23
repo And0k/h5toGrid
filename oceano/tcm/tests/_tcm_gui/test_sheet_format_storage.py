@@ -59,7 +59,7 @@ def real_sheet(_session_tk_root):
         }
     }
     try:
-        sheet.load(cfg, full=False, config_root=Config, return_enum=Return)
+        sheet.load(cfg, full=False, config_root=Config)
         _session_tk_root.update_idletasks()
         _session_tk_root.update()
         yield sheet

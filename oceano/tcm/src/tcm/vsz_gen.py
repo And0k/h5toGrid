@@ -24,7 +24,7 @@ from __future__ import annotations
 from datetime import datetime
 from math import ceil
 from pathlib import Path
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from utils import log_init
 
@@ -55,8 +55,25 @@ STUB_BODY = (
     "sys.path[:0] = [str(parent)] + os.environ.get('PYTHONPATH', '').split(os.pathsep)\n"
     'run_module("vsz_loader", locals(), run_name=__name__)'
 )
-#: Allowed ``out.vsz_targets`` tokens (per-output opt-in; ``[]``/``None`` = disabled).
-TARGETS = frozenset({"raw", "proc", "diagnostics"})
+#: Allowed ``out.vsz_targets`` tokens (per-output opt-in; all False = disabled).
+TARGET_ORDER = ("raw", "proc", "diagnostics")
+
+
+def enabled_targets(vsz_targets: Any) -> list[str]:
+    """``out.vsz_targets`` bool group (dataclass/dict/OmegaConf) → enabled names.
+
+    Legacy list/tuple/set inputs are accepted too (pure planner tests and old
+    callers), but the structured config stores one bool per target.
+    """
+    if vsz_targets is None:
+        return []
+    if isinstance(vsz_targets, (list, tuple, set, frozenset)):
+        wanted = {str(t) for t in vsz_targets}
+        return [t for t in TARGET_ORDER if t in wanted]
+    try:
+        return [t for t in TARGET_ORDER if bool(vsz_targets.get(t, False))]
+    except AttributeError:
+        return [t for t in TARGET_ORDER if bool(getattr(vsz_targets, t, False))]
 
 
 def anchor_stamp(t) -> str:
@@ -97,7 +114,7 @@ def write_stub(path: Path) -> Path | None:
 
 def plan_stubs(spans, n_points=None, targets=None, combined_pcids=None) -> dict[str, list[str]]:
     """Pure planner: probe spans → stub *names* (no I/O; single source for writer + tests)."""
-    wanted = {t for t in (targets or []) if t in TARGETS}
+    wanted = enabled_targets(targets)
     if not spans or not wanted:
         return {}
     n_points = n_points or {}
@@ -146,15 +163,12 @@ def write_planned(proc_dir: Path, raw_dir: Path, planned: Mapping[str, list[str]
 
 def generate(proc_dir, raw_dir, spans, n_points=None, targets=None, combined_pcids=None) -> list[Path]:
     """Plan + write stubs; ``targets`` opt-in per ``out.vsz_targets`` (``None``/``[]`` → no-op)."""
-    if not [t for t in (targets or []) if t in TARGETS]:
+    wanted = enabled_targets(targets)
+    if not wanted:
         return []
-    planned = plan_stubs(spans, n_points, targets, combined_pcids)
+    planned = plan_stubs(spans, n_points, wanted, combined_pcids)
     written = write_planned(Path(proc_dir), Path(raw_dir), planned)
-    lf.info(
-        "vsz stubs {} written for targets {}",
-        len(written),
-        sorted({t for t in (targets or []) if t in TARGETS}),
-    )
+    lf.info("vsz stubs {} written for targets {}", len(written), wanted)
     return written
 
 
@@ -230,7 +244,7 @@ def generate_from_run(
     Gating: ``CFG_FROM_ARGS``/``GEN_NAMES_AND_LOG``/``SAVED_COEFS`` → no-op; ``SAVED_RAW`` →
     raw+diagnostics only; ``export`` drops ``proc`` (NC writes blocked).
     """
-    wanted = [t for t in (targets or []) if t in TARGETS]
+    wanted = enabled_targets(targets)
     if not wanted or return_ in ("<cfg_from_args>", "<gen_names_and_log>", "<saved_coefs>"):
         return []
     if return_ == "<saved_raw>":

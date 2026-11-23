@@ -14,13 +14,20 @@ tab's snapshot; only the active tab is observed live.
 from __future__ import annotations
 
 import logging
+import os
+import re
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from datetime import timedelta
+from pathlib import Path
 from tkinter import font as tkfont
 from tkinter import ttk
 from typing import Final
 
+from utils import log_init
+
+from tcm import _constants
 from tcm.states import HIER, SUBPLAN, Stage, display_name, stage_number
 
 from ._i18n import STRINGS as _S
@@ -29,6 +36,7 @@ from .const import set_widget_meta
 from .journal import ProbeState, parse_prefix
 
 _DEFAULT_PLAN: Final = (Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.WRITE)
+_lf = log_init.LoggingStyleAdapter(__name__)
 
 # Sticky priority: level escalation outranks state, interrupted outranks all.
 # ``disabled`` marks historical-only rows; warnings/errors still outrank it.
@@ -54,6 +62,75 @@ def _base_linespace(widget) -> int:
         return 15
 
 
+class _FileStore(dict):
+    """Dict of iid -> list[path] that is also callable for getter-style access."""
+
+    def __call__(self, iid=None):
+        if iid is None:
+            return {k: list(v) for k, v in self.items()}
+        return list(self.get(str(iid), []))
+
+
+def _as_source_set(item) -> set[str] | None:
+    """One provenance spec: ``None`` keeps old sources, a string/set adds them."""
+    if item is None:
+        return None
+    return {item} if isinstance(item, str) else {str(part) for part in item}
+
+
+def _source_sets(source, count: int) -> list[set[str] | None]:
+    """Normalize a provenance argument to one source set per path.
+
+    A string or set applies to every path; a sequence of the same length is
+    per-path (``None`` means "keep existing provenance"); a shorter sequence of
+    strings is a multi-source set for every path.
+    """
+    if isinstance(source, str):
+        return [{source}] * count
+    if isinstance(source, (set, frozenset)):
+        return [set(source)] * count
+    values = list(source) if isinstance(source, (list, tuple)) else [source]
+    if len(values) == count:
+        return [_as_source_set(item) for item in values]
+    if values and all(isinstance(item, str) for item in values):
+        return [set(values)] * count
+    return [_as_source_set(values[0]) if values else {"config"}] * count
+
+
+@dataclass(frozen=True, slots=True)
+class FileRoots:
+    """Categorized roots for relative file names found in a journal.
+
+    Output roots come from :class:`tcm.paths.PathLayout`, which anchors relative
+    ``out.*_path`` values at ``proc_dir`` — never at the process cwd (often
+    ``_raw``).  ``fallback`` keeps the legacy flat-root behaviour for callers
+    that only have one root list.
+    """
+
+    raw: tuple[str, ...] = ()
+    input: tuple[str, ...] = ()
+    text: tuple[str, ...] = ()
+    db: tuple[str, ...] = ()
+    fallback: tuple[str, ...] = ()
+
+    def all(self) -> tuple[str, ...]:
+        """Every root in stable order, without duplicates."""
+        return tuple(dict.fromkeys((*self.raw, *self.input, *self.text, *self.db, *self.fallback)))
+
+    def for_path(self, stage: str | None, suffix: str) -> tuple[str, ...]:
+        """Preferred roots for a logged path of *stage* and *suffix*."""
+        suffix = suffix.lower()
+        if stage == Stage.LOAD:
+            preferred = (*self.raw, *self.input)
+        elif suffix in {".tsv", ".csv"}:
+            preferred = (*self.text, *self.db)
+        elif suffix in {".nc", ".h5"}:
+            preferred = (*self.db, *self.text)
+        else:
+            preferred = ()
+        return tuple(dict.fromkeys(preferred)) or self.all()
+
+
 class StageTree(ttk.Treeview):
     """One reusable tree widget, remapped to the active tab's probe."""
 
@@ -68,6 +145,12 @@ class StageTree(ttk.Treeview):
         on_config_click=None,
         header_click=None,
         config_click=None,
+        on_status=None,
+        on_file_open=None,
+        on_file_hover=None,
+        on_files_changed=None,
+        status_callback=None,
+        file_open_callback=None,
         **_extra,
     ) -> None:
         super().__init__(
@@ -75,6 +158,17 @@ class StageTree(ttk.Treeview):
         )
         self.pcid = str(pcid)
         self._on_pick = on_pick
+        self.on_status = on_status or status_callback
+        self.on_file_open = on_file_open or file_open_callback
+        self.on_file_hover = on_file_hover
+        self.on_files_changed = on_files_changed
+        self.files = _FileStore()
+        self._files = self.files
+        self._file_sources: dict[str, list[set[str]]] = {}
+        self.planned_files: set[str] = set()
+        self._warned_files: set[tuple[str, str]] = set()
+        self._text_left_cache: dict[str, int] = {}
+        self.file_roots: list[str] = []
         self._on_layout = on_layout
         header_cb = next(
             (
@@ -155,6 +249,7 @@ class StageTree(ttk.Treeview):
         self.bind("<<TreeviewSelect>>", self._select)
         self.bind("<ButtonPress-1>", self._on_press, add="+")
         self.bind("<ButtonRelease-1>", self._on_release, add="+")
+        self.bind("<Motion>", self._on_motion_files, add="+")
         set_widget_meta(
             self, status=fmt_status(_S.get("stage_tree.status", "Stage journal: {pcid}"), pcid=self.pcid)
         )
@@ -200,6 +295,12 @@ class StageTree(ttk.Treeview):
         self._done.clear()
         self._disabled.clear()
         self._disabled_reason.clear()
+        self.files.clear()
+        self._file_sources.clear()
+        self.planned_files.clear()
+        self._text_left_cache.clear()
+        if not preserve_counts:
+            self._warned_files.clear()
         self.user_owned.clear()
         self._cur = self._live = None
         self._cur_num = 0
@@ -367,10 +468,413 @@ class StageTree(ttk.Treeview):
             self._tag[iid] = "disabled"
             self.item(iid, tags=("disabled",))
 
+    # ── file icons on a row ───────────────────────────────────────
+    TEXT_FILE_ICON: str = "\U0001f4c4"  # existing planned text output
+    BINARY_FILE_ICON: str = "\U0001f9ca"  # existing planned NetCDF / binary output
+    JOURNAL_FILE_ICON: str = "\u25c7"  # planned but missing and absent from the journal
+    BOTH_FILE_ICON: str = "\U0001f4a0"  # planned, missing, and named by the journal
+    EXISTING_FILE_ICON: str = "\u25aa"  # existing but not planned (historical leftover)
+    VSZ_FILE_ICON: str = "\U0001f4c8"  # existing planned Veusz stub
+    TEXT_ICON: str = TEXT_FILE_ICON
+    BINARY_ICON: str = BINARY_FILE_ICON
+    _TEXT_EXTS: Final = frozenset({".txt", ".tsv", ".csv", ".yaml", ".yml", ".json", ".log", ".md"})
+    _DATA_EXTS: Final = frozenset({".nc", ".h5", ".tsv", ".csv", ".txt", ".vsz"})
+    _LOGGED_FILE_RE: Final = re.compile(
+        r"(?P<path>[A-Za-z]:[\\/][^\"'<>|\r\n]+|[\w@.,()\-+]+\.(?:nc|h5|tsv|csv|txt))",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _file_icon(cls, path) -> str:
+        """Type glyph for an existing planned file."""
+        ext = Path(str(path)).suffix.lower()
+        if ext == ".vsz":
+            return cls.VSZ_FILE_ICON
+        return cls.TEXT_FILE_ICON if ext in cls._TEXT_EXTS else cls.BINARY_FILE_ICON
+
+    def _icon_for(self, path, sources) -> str:
+        """Icon from the planned/in-journal/exists matrix; ``""`` hides the path."""
+        source_set = {sources} if isinstance(sources, str) else set(sources)
+        planned = self._is_planned(path)
+        exists = self._path_exists(path)
+        journal = "journal" in source_set
+        if planned and not exists:
+            return self.BOTH_FILE_ICON if journal else self.JOURNAL_FILE_ICON
+        if planned and exists:
+            return self._file_icon(path)
+        if exists:
+            return self.EXISTING_FILE_ICON
+        return ""
+
+    def file_sources(self, path) -> set[str]:
+        """Provenance set recorded for *path* (empty-ish default for unknown paths)."""
+        for iid, paths in self.files.items():
+            for idx, stored in enumerate(paths):
+                if stored == str(path):
+                    sources = self._file_sources.get(iid, [])
+                    value = sources[idx] if idx < len(sources) else {"config"}
+                    return {value} if isinstance(value, str) else set(value)
+        return {"config"}
+
+    @classmethod
+    def _file_kind_key(cls, path) -> str:
+        """i18n key for the file kind (first status suffix)."""
+        ext = Path(str(path)).suffix.lower()
+        if ext == ".vsz":
+            return "stage_tree.file_status.kind_vsz"
+        return (
+            "stage_tree.file_status.kind_text"
+            if ext in cls._TEXT_EXTS
+            else "stage_tree.file_status.kind_binary"
+        )
+
+    def file_status_suffix(self, path) -> str:
+        """Comma-separated localized description suffix for *path*."""
+        sources = self.file_sources(path)
+        if not self._icon_for(path, sources):
+            return ""
+        planned = self._is_planned(path)
+        exists = self._path_exists(path)
+        keys = [
+            self._file_kind_key(path),
+            "stage_tree.file_status.exists" if exists else "stage_tree.file_status.missing",
+            "stage_tree.file_status.planned" if planned else "stage_tree.file_status.unplanned",
+        ]
+        if planned and not exists and "journal" in sources:
+            keys.append("stage_tree.file_status.journal")
+        return "— " + ", ".join(text for key in keys if (text := _S.get(key)))
+
+    def file_status_text(self, path) -> str:
+        """Path plus its icon description suffix, for status-bar display."""
+        suffix = self.file_status_suffix(path)
+        return f"{path} {suffix}".strip() if suffix else str(path)
+
+    @staticmethod
+    def _clean_log_path(token: str) -> str:
+        """Cut log decorations (``//group``, ``(…``, arrows) from a path token."""
+        for sep in (" (", "//", ", ", "; ", " - ", " \u2192 ", ": "):
+            token = token.split(sep, 1)[0]
+        return token.strip(" .,;:()[]")
+
+    @staticmethod
+    def _path_exists(path) -> bool:
+        """True for an existing file, including a member of an existing archive."""
+        try:
+            p = Path(str(path))
+            if p.exists():
+                return True
+            from tcm.search import is_archive_composite, split_archive_path
+
+            split = split_archive_path(p) if is_archive_composite(p) else None
+            return bool(split and split[0].is_file())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _norm_path(path) -> str:
+        """Stable lookup key for planned/logged paths across relative spellings."""
+        try:
+            return os.path.normcase(str(Path(str(path)).resolve()))
+        except Exception:
+            return os.path.normcase(str(path))
+
+    def set_planned_files(self, paths, *, refresh: bool = False) -> None:
+        """Replace the current probe's config-derived output paths.
+
+        *refresh* repaints every row when a kept tree receives an edited config
+        whose stage plan did not change but whose planned file names did.
+        """
+        self.planned_files = {self._norm_path(path) for path in paths or () if path}
+        if refresh:
+            for iid in self._tag:
+                self._render(iid)
+
+    def add_planned_file(self, path) -> None:
+        """Mark one live-produced path as planned for the current probe."""
+        self.planned_files.add(self._norm_path(path))
+
+    def _is_planned(self, path) -> bool:
+        return self._norm_path(path) in self.planned_files
+
+    def set_files(
+        self,
+        iid: str,
+        paths,
+        *,
+        check_exists: bool = False,
+        source: str | Sequence[str | set[str] | None] | set[str] = "config",
+    ) -> None:
+        """Attach *paths* to *iid* as icons; missing planned files warn.
+
+        *source* records provenance: ``"config"``/``"planned"`` also adds the
+        paths to :attr:`planned_files`, while ``"journal"`` keeps them
+        historical.  A string or set applies to every path; a same-length
+        sequence is per-path (``None`` keeps existing provenance).
+        """
+        items = (
+            []
+            if paths is None
+            else [str(paths)]
+            if isinstance(paths, (str, os.PathLike, Path))
+            else [str(p) for p in paths]
+        )
+        iid = str(iid)
+        if items:
+            old_sources = {
+                path: set(value)
+                for path, value in zip(self.files.get(iid, []), self._file_sources.get(iid, []), strict=False)
+            }
+            merged = [
+                old_sources.get(path, set()) | (new_source or set())
+                for path, new_source in zip(items, _source_sets(source, len(items)), strict=False)
+            ]
+            self.files[iid] = items
+            self._file_sources[iid] = [value or {"config"} for value in merged]
+            self.planned_files.update(
+                self._norm_path(path)
+                for path, value in zip(items, self._file_sources[iid], strict=False)
+                if {"config", "planned"} & value
+            )
+        else:
+            self.files.pop(iid, None)
+            self._file_sources.pop(iid, None)
+        if check_exists and (
+            missing := [
+                p
+                for p in items
+                if self._is_planned(p) and not self._path_exists(p) and (iid, p) not in self._warned_files
+            ]
+        ):
+            self._warned_files.update((iid, p) for p in missing)
+            self._escalate_iid(iid, "warning")
+            _lf.warning("Stage {}: {} expected file(s) missing: {}", iid, len(missing), ", ".join(missing))
+        if iid in self._tag:
+            self._render(iid)
+        if self.on_files_changed is not None:
+            with suppress(Exception):
+                self.on_files_changed(iid, list(self.files.get(iid, [])))
+
+    def set_expected_files(self, iid: str, paths, *, source: str = "config") -> None:
+        """Attach expected files and flag the row when any is missing."""
+        self.set_files(iid, paths, check_exists=True, source=source)
+
+    def add_file(self, iid: str, path, *, source: str = "config") -> None:
+        existing = self.files.get(str(iid), [])
+        self.set_files(
+            iid,
+            [*existing, str(path)],
+            source=[None] * len(existing) + [source],
+        )
+
+    def files_at(self, iid: str | None = None):
+        """Paths attached to *iid*; all rows when *iid* is omitted."""
+        return (
+            {k: list(v) for k, v in self.files.items()} if iid is None else list(self.files.get(str(iid), []))
+        )
+
+    file_paths = files_at
+
+    def clear_files(self, iid: str | None = None) -> None:
+        targets = list(self._tag) if iid is None else [str(iid)]
+        if iid is None:
+            self.files.clear()
+            self._file_sources.clear()
+        else:
+            self.files.pop(str(iid), None)
+            self._file_sources.pop(str(iid), None)
+        for target in targets:
+            if target in self._tag:
+                self._render(target)
+
+    def _text_left(self, iid: str) -> int | None:
+        """Widget x where *iid*'s label text starts (after disclosure/indent)."""
+        if iid in self._text_left_cache:
+            return self._text_left_cache[iid]
+        with suppress(Exception):
+            x0, y0, width, height = self.bbox(iid)
+            y = y0 + height // 2
+            for x in range(x0, x0 + width):
+                if self.identify_element(x, y) == "text":
+                    self._text_left_cache[iid] = x
+                    return x
+        return None
+
+    def _visible_files(self, iid: str) -> list[tuple[str, str]]:
+        """``(path, icon)`` pairs that survive the planned/in-journal/exists matrix."""
+        files = self.files.get(str(iid), [])
+        sources = self._file_sources.get(str(iid), [])
+        visible = []
+        for idx, path in enumerate(files):
+            source = sources[idx] if idx < len(sources) else {"config"}
+            if icon := self._icon_for(path, source):
+                visible.append((path, icon))
+        return visible
+
+    def _file_index_at(self, iid: str, x: int):
+        """Index into visible icons under *x* on *iid*, or ``None``."""
+        iid = str(iid)
+        if not (visible := self._visible_files(iid)) or (left := self._text_left(iid)) is None:
+            return None
+        rx = int(x) - left
+        icons = [icon for _, icon in visible]
+        icon_str = "".join(icons)
+        text = str(self.item(iid, "text"))
+        prefix = text[: -len(icon_str)].rstrip() if text.endswith(icon_str) else text
+        font = tkfont.Font(font=ttk.Style(self).lookup("Stage.Treeview", "font") or "TkDefaultFont")
+        cx = font.measure(prefix + " ") if prefix else 0
+        for idx, icon in enumerate(icons):
+            icon_width = font.measure(icon)
+            if cx <= rx < cx + icon_width:
+                return idx
+            cx += icon_width
+        return None
+
+    def file_at(self, iid: str, x: int):
+        """Path of the icon under widget-column *x* on *iid*, or ``None``."""
+        idx = self._file_index_at(iid, x)
+        visible = self._visible_files(iid)
+        return visible[idx][0] if idx is not None and idx < len(visible) else None
+
+    def file_at_xy(self, x: int, y: int):
+        return self.file_at_point(x, y)
+
+    def file_at_point(self, x: int, y: int):
+        with suppress(Exception):
+            iid = self.identify("item", x, y)
+            return self.file_at(iid, x) if iid else None
+        return None
+
+    def open_file(self, path) -> None:
+        """Open *path* with its OS-associated application."""
+        if self.on_file_open is not None:
+            with suppress(Exception):
+                self.on_file_open(path)
+                return
+        with suppress(Exception):
+            from ..browser.browser import open_os_target
+
+            open_os_target(str(path))
+
+    @staticmethod
+    def _is_raw_root(root) -> bool:
+        """True only for the ``_raw`` anchor itself, not its descendants."""
+        return Path(str(root)).name.lower() == _constants.RAW_DIR_NAME.lower()
+
+    @classmethod
+    def _roots_for_stage(cls, roots: Sequence[str], stage: str | None) -> tuple[str, ...]:
+        """Legacy flat-root preference for callers without categorized roots."""
+        if stage == Stage.LOAD:
+            preferred = [root for root in roots if cls._is_raw_root(root)]
+        elif stage == Stage.WRITE:
+            preferred = [root for root in roots if not cls._is_raw_root(root)]
+        else:
+            preferred = []
+        return tuple(preferred or roots)
+
+    @classmethod
+    def _resolve_log_path(cls, token: str, roots: FileRoots | Sequence[str], stage: str | None = None) -> str:
+        """Resolve a logged file name against the roots that match its row.
+
+        Categorized roots follow the documented ``PathLayout`` contract: Load
+        names use the raw anchor, Write TSV names use ``text_path``, and Write
+        NC names use the proc/DB directories.  A flat root list keeps the older
+        stage preference for compatibility.
+        """
+        path = Path(token)
+        if path.is_absolute():
+            candidates = (path,)
+        else:
+            roots_used = (
+                roots.for_path(stage, path.suffix)
+                if isinstance(roots, FileRoots)
+                else cls._roots_for_stage(roots, stage)
+            )
+            candidates = tuple(Path(root) / token for root in roots_used)
+        fallback = candidates[0] if candidates else path
+        return str(next((candidate for candidate in candidates if candidate.exists()), fallback).absolute())
+
+    def set_files_from_log(
+        self, reader, pcid: str, roots: FileRoots | Sequence[str] = ()
+    ) -> dict[str, list[str]]:
+        """Attach icons for files named in *pcid*'s journal segments.
+
+        Only logged file names are considered (the journal is the source of
+        truth after a scan).  A missing logged file paints its row warning and
+        is reported once.  *roots* resolves relative names; categorized
+        :class:`FileRoots` keep Load and Write paths in their documented
+        directories.
+        """
+        probe = getattr(reader, "probes", {}).get(str(pcid))
+        if probe is None:
+            return {}
+        if not isinstance(roots, FileRoots):
+            roots = FileRoots(fallback=tuple(str(root) for root in roots if root))
+
+        def num_of(stage) -> int | None:
+            return next((n for n, seg in probe.stages.items() if seg.name.lower() == str(stage)), None)
+
+        def tokens(lines) -> list[str]:
+            return [
+                token
+                for line in lines
+                for m in self._LOGGED_FILE_RE.finditer(line)
+                if (token := self._clean_log_path(m["path"]))
+                and Path(token).suffix.lower() in self._DATA_EXTS
+            ]
+
+        def lines(num: int, subs: Sequence[str] = ()) -> list[str]:
+            try:
+                actual = [s.name for s in probe.subs.get(num, []) if s.name.lower() in subs]
+                return [
+                    *reader.segment(str(pcid), num),
+                    *(line for sub in actual for line in reader.segment(str(pcid), num, sub)),
+                ]
+            except OSError:
+                return []
+
+        found: dict[str, list[str]] = {}
+        if (load := num_of(Stage.LOAD)) is not None:
+            found["read"] = list(
+                dict.fromkeys(
+                    self._resolve_log_path(token, roots, Stage.LOAD) for token in tokens(lines(load))
+                )
+            )
+        if (write := num_of(Stage.WRITE)) is not None:
+            for token in tokens(lines(write, ("nc", "tsv"))):
+                path = self._resolve_log_path(token, roots, Stage.WRITE)
+                suffix = Path(path).suffix.lower()
+                if suffix == ".vsz":
+                    found.setdefault("vsz", []).append(path)
+                else:
+                    key = Stage.NC if suffix in {".nc", ".h5"} else Stage.TSV
+                    found.setdefault(key, []).append(path)
+            found = {key: list(dict.fromkeys(paths)) for key, paths in found.items()}
+            if (vsz_paths := found.pop("vsz", None)) and (iid := self.iid_for(Stage.WRITE)):
+                self.set_expected_files(iid, vsz_paths, source="journal")
+        for want, paths in found.items():
+            stage = Stage.LOAD if want.lower() == "read" else Stage.WRITE
+            if paths and (iid := self.iid_for(stage, want)):
+                self.set_expected_files(iid, paths, source="journal")
+        return found
+
     # ── external row accessors ─────────────────────────────────────
     def name_at(self, num: int) -> str:
         """Canonical stage name for plan position *num* (empty when absent)."""
         return str(self._bare.get(f"s{num}", ""))
+
+    def iid_for(self, name: str, sub: str | None = None) -> str | None:
+        """Row iid for canonical *name* (top-level) or *name*/*sub* (child)."""
+        want, want_sub = str(name).lower(), str(sub).lower() if sub is not None else None
+        for iid, bare in self._bare.items():
+            parent, _, child = iid.partition(":")
+            if want_sub is None:
+                if not child and bare.lower() == want:
+                    return iid
+            elif child and bare.lower() == want_sub and self._bare.get(parent, "").lower() == want:
+                return iid
+        return None
+
+    row_for = iid_for
 
     def is_disabled(self, item: str) -> bool:
         """True iff *item* exists only in the restored history, not the current plan."""
@@ -461,6 +965,8 @@ class StageTree(ttk.Treeview):
         base = self._base.get(iid, "")
         count = self._count_text(iid)
         text = f"{base} {count}" if base and count else base
+        if icons := "".join(icon for _, icon in self._visible_files(iid)):
+            text = f"{text} {icons}".strip() if text else icons
         if str(self.item(iid, "text")) != text:
             self.item(iid, text=text)
             self._notify_layout()
@@ -617,6 +1123,8 @@ class StageTree(ttk.Treeview):
         if pf.get("terminal"):
             self.finish()  # run-level [# Done]: close the last live stage
             return
+        if "name" in pf and pf.get("pcid", self.pcid) == self.pcid:
+            self._observe_files(rec, pf)
         if "done" in pf:
             name = pf.get("name", "")
             num = self._stage_num(name)
@@ -655,6 +1163,45 @@ class StageTree(ttk.Treeview):
             if "sub" in pf:
                 self._escalate_iid(f"s{num}:{pf['sub']}", lvl)
 
+    def _observe_files(self, rec: logging.LogRecord, pf: Mapping[str, str]) -> None:
+        """Attach icons from a live record whose stage already names the files."""
+        message = rec.getMessage() if hasattr(rec, "getMessage") else str(getattr(rec, "msg", ""))
+        if not any(
+            word in message for word in ("Loading", "Loaded", "Saved", "Stored", "Appended", "Persisted")
+        ):
+            return
+        stage = str(pf.get("name", "")).lower()
+        tokens = [
+            token
+            for m in self._LOGGED_FILE_RE.finditer(message)
+            if (token := self._clean_log_path(m["path"])) and Path(token).suffix.lower() in self._DATA_EXTS
+        ]
+        paths = [self._resolve_log_path(token, self.file_roots, stage) for token in tokens]
+        if not paths:
+            return
+        if stage == Stage.LOAD:
+            row = self.iid_for(Stage.LOAD, "read") or self.iid_for(Stage.LOAD)
+            if row:
+                self.set_expected_files(row, list(dict.fromkeys(paths)), source="config")
+        elif stage == Stage.WRITE:
+            vsz_paths = [p for p in paths if Path(p).suffix.lower() == ".vsz"]
+            other_paths = [p for p in paths if Path(p).suffix.lower() != ".vsz"]
+            if sub := pf.get("sub"):
+                if other_paths and (row := self.iid_for(Stage.WRITE, sub)):
+                    self.set_expected_files(row, list(dict.fromkeys(other_paths)), source="config")
+                if vsz_paths and (row := self.iid_for(Stage.WRITE)):
+                    self.set_expected_files(row, list(dict.fromkeys(vsz_paths)), source="config")
+                return
+            grouped: dict[str, list[str]] = {}
+            for path in other_paths:
+                key = Stage.NC if Path(path).suffix.lower() in {".nc", ".h5"} else Stage.TSV
+                grouped.setdefault(key, []).append(path)
+            for key, group in grouped.items():
+                if row := self.iid_for(Stage.WRITE, key):
+                    self.set_expected_files(row, list(dict.fromkeys(group)), source="config")
+            if vsz_paths and (row := self.iid_for(Stage.WRITE)):
+                self.set_expected_files(row, list(dict.fromkeys(vsz_paths)), source="config")
+
     def apply_snap(
         self,
         ps: ProbeState,
@@ -680,6 +1227,7 @@ class StageTree(ttk.Treeview):
         journaled under one probe, to every probe's planned Combine row.
         """
         restore_plan = list(plan) if plan else [seg.name for _, seg in sorted(ps.stages.items())]
+        planned_files = set(self.planned_files)
         self.reset(
             restore_plan or None,
             write_subs,
@@ -688,6 +1236,7 @@ class StageTree(ttk.Treeview):
             dt_min_proc=dt_min_proc,
             preserve_counts=preserve_counts,
         )
+        self.planned_files = planned_files
         current_by_num = dict(enumerate(self._plan, start=1))
         historical = {num: seg.name for num, seg in ps.stages.items()}
         for num in sorted(set(current_by_num) | set(historical)):
@@ -788,6 +1337,32 @@ class StageTree(ttk.Treeview):
         finally:
             self._guard -= 1
 
+    def _on_motion_files(self, event) -> None:
+        try:
+            iid = self.identify("item", event.x, event.y)
+        except Exception:
+            iid = ""
+        path = self.file_at(iid, event.x) if iid else None
+        if path is not None:
+            if self.on_status is not None:
+                try:
+                    self.on_status(self.file_status_text(path))
+                except TypeError:
+                    try:
+                        self.on_status(self.file_status_text(path), raw=True)
+                    except Exception:
+                        pass
+            if self.on_file_hover is not None:
+                try:
+                    self.on_file_hover(path)
+                except Exception:
+                    pass
+            with __import__("contextlib").suppress(Exception):
+                self.configure(cursor="hand2")
+        else:
+            with __import__("contextlib").suppress(Exception):
+                self.configure(cursor="")
+
     def _on_press(self, event) -> None:
         """Remember that the next selection may come from a mouse click."""
         try:
@@ -818,7 +1393,13 @@ class StageTree(ttk.Treeview):
         pressed, self._mouse_pressed = self._mouse_pressed, False
         if not pressed:
             return
-        if (iid := self.identify("item", event.x, event.y)) and self._pick_iid(str(iid)):
+        iid = self.identify("item", event.x, event.y)
+        if iid and (path := self.file_at(str(iid), event.x)) is not None:
+            self.open_file(path)
+            self._suppress_select = True
+            self.after_idle(self._clear_suppress_select)
+            return
+        if iid and self._pick_iid(str(iid)):
             self._suppress_select = True
             self.after_idle(self._clear_suppress_select)
 

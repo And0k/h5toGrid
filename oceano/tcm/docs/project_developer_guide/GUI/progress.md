@@ -173,7 +173,7 @@ are bound on `<ButtonPress-1>`/`<ButtonRelease-1>` because
 `<<TreeviewSelect>>` does not refire on an already-selected row.
 
 **Restored replacement.** An unindexed (journal-only) click replaces the log
-with a `Run #{latest} · {file} · {part}` header plus the current probe's whole
+with a `Loaded {file}›{part} (Run #{latest})` header plus the current probe's whole
 level-1 span; `Combine` loads only its occurrences from every probe. One
 full-width rule precedes the header (no rule between header and lines); the
 source path is auto-linked by `LogText` (visible as `processing.log`, opens in
@@ -183,13 +183,25 @@ log` sits above the final rule so the block cannot be mistaken for live
 output. This replacement is the only historical mode; live Run mode never
 interrupts the log.
 
-**Restore visibility.** The automatic post-Scan restore logs its outcome at
-INFO: the resolved journal directory/failure (`no log directory at …`), the
-latest run + probe count, and the active probe's result (`plan=… write=…;
-restored N stage(s), M sublevel(s)` / `no stage history` / `no cfg_proc/log
-journal`). Exceptions are logged with `exception`, so a failed restore is
-never silent. Hover/tab restores use the same messages at DEBUG to avoid
-repetition; a live Run plan is logged at DEBUG from `_point_stage_tree`.
+**Restore visibility.** Scan restore logs journal availability and the outcome at INFO; plan/totals detail stays at DEBUG. Hover/tab restores use DEBUG.
+
+**Journal file links.** `StageTree.set_files_from_log()` resolves relative names through
+`FileRoots`: Load names use the raw anchor, Write TSV names use `text_path`, and Write NC
+names use the proc/DB directories. Roots are built with `PathLayout`, so relative
+`out.*_path` values follow the [documented `proc_dir` contract](../CLI.md#path-resolution)
+instead of the process cwd (which is often `_raw`); a missing file therefore warns under
+its real output directory, not under `_raw/`.
+
+**Icon provenance.** `App._planned_files_for()` prepares the tab cfg and delegates to
+`tcm_gui.planned_files.planned_files()` (NC via `PathLayout`, TSV from
+`input.time_ranges[0]` plus saved bin suffixes, VSZ via `vsz_gen.plan_stubs`); the result is
+installed with `StageTree.set_planned_files()`.
+`_visible_files()` then applies one matrix: planned+missing+journal → `💠`, planned+missing
+without journal → `◇`, existing planned → `📄`/`🧊`/`📈`, existing but unplanned → `▪`;
+unplanned+missing paths are hidden. Live records add their emitted paths to the planned set,
+so a just-saved output uses its type glyph. `apply_snap()` preserves the planned set across
+its internal `reset()`. `file_status_suffix()` composes `stage_tree.file_status.*` parts
+(kind, existence, plan status, optional journal provenance) after `—` in the status bar.
 
 **Reader contract.** `Reader.probe_segment(pcid)` returns the latest
 `(file, start, end)` level-1 span (closed at the next probe boundary, the

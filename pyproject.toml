@@ -40,7 +40,7 @@ packages = [
 # workspace-level common dependencies kept minimal to avoid forcing heavy native libs
 [tool.pixi.dependencies]
 python = ">=3.11"
-numpy = ">=2.3.5,<3"
+numpy = ">=2.5.5,<3"
 pandas = ">=2.3.3,<4"
 "hydra-core" = ">=1.3.7,<2"
 "hydra-colorlog" = ">=1.2.0,<2"
@@ -64,7 +64,7 @@ numbagg = ">=0.9.6,<0.10"
 scipy = ">=1.18.1,<2"
 xarray = ">=2026.9.0,<2027"
 matplotlib = ">=3.11.2,<4"
-h5netcdf = ">=1.8.2,<2"
+h5netcdf = ">=1.8.3,<2"
 
 
 [dependency-groups]
@@ -103,7 +103,7 @@ libcblas = { version = ">=3.11.0,<4", build = "*openblas*" }
 liblapack = { version = ">=3.11.0,<4", build = "*openblas*" }
 h5py = ">=3.16.0,<4"
 netcdf4 = ">=1.7.5,<2"
-h5netcdf = ">=1.8.2,<2"
+h5netcdf = ">=1.8.3,<2"
 scipy = ">=1.18.1,<2"
 xarray = ">=2026.9.0,<2027"
 matplotlib = ">=3.11.2,<4"
@@ -175,7 +175,7 @@ xarray = ">=2026.7.0,<2027"
 
 # Node for the documentation-browser runtime sync (browser/vendor.mjs)
 [tool.pixi.feature.browser.dependencies]
-nodejs = ">=26.13.0,<26.14"
+nodejs = ">=26.13.1,<26.14"
 
 [tool.pixi.feature.tcm.pypi-dependencies]
 absioras-tcm = { path = "oceano/tcm", editable = true }
@@ -212,7 +212,7 @@ lxml = ">=6.1.3,<7"
 matplotlib = ">=3.9.1,<4"
 more-itertools = ">=11.2.1,<12"
 netcdf4 = ">=1.7.5,<2"
-numpy = ">=2.5.4,<3"
+numpy = ">=2.5.5,<3"
 numba = ">=0.68.1,<0.69"
 numexpr = ">=2.14.2,<3"
 pandas = ">=2.3.3,<3"
@@ -289,7 +289,7 @@ check-device-dirs = "python -m meta_finder.post_processing.check_device_dirs"
 # CDP (no bundled chromium download) so a test never depends on a headless-shell build. Kept out
 # of `mult` itself — a run env has no business carrying a browser driver.
 [tool.pixi.feature.mult-e2e.dependencies]
-playwright = ">=1.65.0,<2"
+playwright = ">=1.65.1,<2"
 
 [tool.pixi.feature.mult-e2e.pypi-dependencies]
 # Agent-facing Panel development skills (PyPI-only). The marimo half arrives via
@@ -297,7 +297,7 @@ playwright = ">=1.65.0,<2"
 holoviz-skills = ">=2026.11.9, <2027"
 # The PyPI distribution, not conda's `playwright` — that one ships the *Node* CLI with no
 # Python bindings, so `import playwright` fails and pytest cannot collect.
-playwright = ">=1.65.0, <2"
+playwright = ">=1.65.2, <2"
 
 [tool.pixi.feature.mult-build.dependencies]
 pyinstaller = ">=6.22.3,<7"
@@ -334,6 +334,9 @@ depends-on = ["browser-runtime"]
 cmd = "python oceano/tcm/scripts/build/build_tcm_gui.py"
 depends-on = ["browser-runtime"]
 
+[tool.pixi.feature.tk-gui.dependencies]
+openpyxl = ">=3.1.5,<4"
+
 # ── Documentation-browser runtime (npm lockfile; env with the `browser` feature) ──
 # `browser/vendor.mjs lock|clean` are invoked directly when needed.
 [tool.pixi.tasks.browser-runtime]
@@ -368,7 +371,7 @@ channels = ["conda-forge"]
 platforms = ["win-64", "linux-64"]
 
 [tool.pixi.feature.ocean.target.win-64.dependencies]
-pywin32 = ">=312"
+pywin32 = ">=312,<313"
 
 [tool.ruff]
 line-length = 110

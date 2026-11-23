@@ -299,7 +299,8 @@ Top PathField which is a ``PathField``, not a ``ConfigSheet``).
 
 While the tooltip is on screen, hovering its text in ``_status_lbl`` surfaces
 the localized ``STR["status.esc_close"]`` hover row (the same mechanism as the
-link-hover full-target row) as a reminder of the dismissal key.
+link-hover full-target row, but rendered as inline Markdown) as a reminder of
+the dismissal key.
 
 ``_hide_tip`` also clears dwell tooltip state (``_dwell_active``,
 ``_dwell_widget``, pending job) — both tooltip types share the same

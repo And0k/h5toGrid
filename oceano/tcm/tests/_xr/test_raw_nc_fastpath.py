@@ -118,15 +118,13 @@ class TestExportTsvFromNc:
 
     @staticmethod
     def _avg_nc(tmp_path: Path) -> tuple[Path, Path]:
-        from datetime import timedelta
-
-        time = pd.date_range("2024-01-01", periods=60, freq="s")
+        time = pd.date_range("2024-01-01", periods=120, freq="s")
         rng = np.random.default_rng(3)
         ds = xr.Dataset(
             {
-                "v": ("time", rng.normal(0.1, 0.01, 60)),
-                "u": ("time", rng.normal(0.0, 0.01, 60)),
-                "inclination": ("time", np.full(60, 5.0)),
+                "v": ("time", rng.normal(0.1, 0.01, 120)),
+                "u": ("time", rng.normal(0.0, 0.01, 120)),
+                "inclination": ("time", np.full(120, 5.0)),
             },
             coords={"time": time},
         )
@@ -137,16 +135,19 @@ class TestExportTsvFromNc:
         text.mkdir()
         return avg, text
 
-    def _cfg(self, avg: Path, text: Path | None):
+    def _cfg(self, avg: Path, text: Path | None, time_ranges=None):
         from datetime import timedelta
 
-        return {
+        cfg = {
             "out": {
                 "text_path": str(text) if text else "",
                 "dt_bins": [timedelta(seconds=60)],
                 "avg_db_path": str(avg),
             }
         }
+        if time_ranges is not None:
+            cfg["input"] = {"time_ranges": time_ranges}
+        return cfg
 
     def test_reexports_bin_tsv(self, tmp_path):
         from tcm.processing import _export_tsv_from_nc
@@ -169,3 +170,29 @@ class TestExportTsvFromNc:
         avg, text = self._avg_nc(tmp_path)
         _export_tsv_from_nc(self._cfg(avg, text), "i02")  # no i02bin60s group
         assert list(text.glob("*.tsv")) == []
+
+    def test_group_outside_time_ranges_is_not_exported(self, tmp_path):
+        """An old NC group cannot leak a stale TSV name into the current run."""
+        from tcm.processing import _export_tsv_from_nc
+
+        avg, text = self._avg_nc(tmp_path)
+        _export_tsv_from_nc(
+            self._cfg(avg, text, ["2023-08-11T16:22:33", "2023-08-11T17:00:00"]),
+            "i01",
+        )
+
+        assert list(text.glob("*.tsv")) == [], "out-of-range NC data must not produce a TSV"
+
+    def test_name_uses_first_sample_after_time_range_filter(self, tmp_path):
+        """Range filtering runs before naming, so the label is the filtered first sample."""
+        from tcm.processing import _export_tsv_from_nc
+
+        avg, text = self._avg_nc(tmp_path)
+        _export_tsv_from_nc(
+            self._cfg(avg, text, ["2024-01-01T00:01:30", "2024-01-01T00:01:59"]),
+            "i01",
+        )
+
+        assert [p.name for p in text.glob("*.tsv")] == ["240101_0001bin60s@i01.tsv"], (
+            "TSV name must come from the filtered first sample, not the old group head"
+        )

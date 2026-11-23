@@ -190,7 +190,7 @@ TCM processing started.
 ### i90: Загрузка и сохранение
 
 ```
-14:51:08|stage_ctx.done|[# Probe i90›Load done] @i_90.TXT: *.txt 8 vars, 4093982 rows
+14:51:08|processing.run_processing|[# Probe i90›Load done] @i_90.TXT: *.txt 8 vars, 4093982 rows
 ```
 
 Загрузка завершена: 8 переменных (`Ax, Ay, Az, Mx, My, Mz, Battery, Temp`), 4 093 982 строки.
@@ -264,7 +264,7 @@ TCM processing started.
 
 ```
 14:52:23|csv_process|Values (1093) outside range: ... (first 10 distinct)
-14:52:24|stage_ctx.done|[# Probe i67›Load done] @i_67.TXT: *.txt 8 vars, 5722297 rows
+14:52:24|processing.run_processing|[# Probe i67›Load done] @i_67.TXT: *.txt 8 vars, 5722297 rows
 ```
 
 После объединения сегментов и фильтрации: 5 722 297 строк.
@@ -312,7 +312,8 @@ TCM processing started.
 (см. [Process logs](processing.md#combined-multi-probe-output)).
 
 Этапы и подуровни закрываются INFO-границами `[# … done]`
-(`stage_ctx.done`), например `[# Write›Combine done]` или
+(`stage_ctx.done(...)` из вызывающего модуля; в логе это
+`processing.run_processing`), например `[# Write›Combine done]` или
 `[# Probe i90›Write›NC done 3/5]`.  Без счётчика строка дерева закрывается
 сразу; со счётчиком — только при `done == total`.  Это рекомендуемое место
 для итоговой статистики этапа: строка видна даже при скрытых DEBUG-записях,

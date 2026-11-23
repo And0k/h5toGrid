@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Annotated, Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -32,7 +32,7 @@ class _FakeReturn(Enum):
 
 @dataclass
 class _FakeProgram:
-    return_: str = "<end>"
+    return_: Annotated[str, _FakeReturn] = "<end>"
     b_interact: bool = False
     verbose: str = "INFO"
 
@@ -100,7 +100,6 @@ class TestCellSpecFor:
         cs._full = False
         cs._cfg = {}
         cs._config_root = _FakeConfig
-        cs._return_enum = _FakeReturn
         cs._snap = ({}, {}, "")
         return cs
 
@@ -122,7 +121,7 @@ class TestCellSpecFor:
     def test_str_path_returns_text(self):
         """Path resolving to str → TEXT_SPEC."""
         cs = self._make_sheet()
-        m = {"path": "program.verbose"}
+        m = {"path": "program.log"}
         result = cs._cell_spec_for("iid", m, 1)
         assert result is TEXT_SPEC, f"expected TEXT_SPEC, got {result}"
 
@@ -167,7 +166,6 @@ class TestInsPathTracking:
         cs._full = False
         cs._cfg = {}
         cs._config_root = None
-        cs._return_enum = None
         cs._snap = ({}, {}, "")
         return cs
 
@@ -272,7 +270,6 @@ class TestApplyStyles:
         from tcm.schema import Config, Return
 
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ({}, {}, "")
         cs._fg_default = "#000000"
         # __new__ bypasses __init__ — set row-cache fields manually
@@ -408,7 +405,6 @@ class TestCoefsPathChildRow:
         from tcm.schema import Config, Return
 
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ({}, {}, "")
         cs._fg_default = "#000000"
         cs._readonly = False

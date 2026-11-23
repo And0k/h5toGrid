@@ -380,7 +380,9 @@ class SheetHoverMixin:
                     self._hover_detail = self._resolve_detail(cand) or self._resolve_detail(
                         str(m.get("path") or "")
                     )
-                    self.on_hover_status(txt, sync is not None and bool(sync))
+                    # ``txt`` is config-reference Markdown; the appended reason is
+                    # plain localized text, so the whole line stays Markdown.
+                    self.on_hover_status(txt, True)
                     return
             self._hover_detail = ""
             if sync:

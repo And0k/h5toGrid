@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from tcm_gui.app import reload
+from tcm_gui.results import DeviceMeta
 
 
 class _ReloadSheet:
@@ -31,7 +32,7 @@ def _reload_app(yaml_paths: dict, *, full_mode: bool = False) -> SimpleNamespace
         _yaml_paths=yaml_paths,
         _full_mode=full_mode,
         _pages={},
-        _load_device_meta=lambda: (None, None, None),
+        _load_device_meta=lambda: DeviceMeta(),
     )
 
 
@@ -58,7 +59,7 @@ def test_rebind_moves_tab_to_normal_yaml(tmp_path):
         _current=old,
         _rail=_Rail(),
         _full_mode=False,
-        _load_device_meta=lambda: (None, None, None),
+        _load_device_meta=lambda: DeviceMeta(),
     )
 
     reload.reload_tabs_after_run(app, [], {old: str(normal)})

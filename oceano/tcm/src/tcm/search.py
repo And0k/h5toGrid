@@ -49,6 +49,47 @@ def split_archive_path(path: Path) -> tuple[Path, PurePosixPath] | None:
     return None
 
 
+def _strip_at(rel: PurePosixPath) -> PurePosixPath:
+    """Remove a leading ``@`` from the final filename component."""
+    name = rel.name
+    return rel.with_name(name[1:]) if name.startswith("@") and len(name) > 1 else rel
+
+
+def _matches_rel(ptn: re.Pattern, rel: PurePosixPath) -> bool:
+    """Match *ptn* against a relative path (or basename when it has no ``/``)."""
+    # A pattern without a separator targets the filename only; otherwise
+    # directory names such as ``subdir/`` would satisfy probe prefixes (e.g.
+    # ``i.*\.txt`` matching the ``i`` in "subdir").
+    if "/" in ptn.pattern:
+        targets = [rel.as_posix()]
+        stripped = _strip_at(rel).as_posix()
+    else:
+        targets = [rel.name]
+        stripped = _strip_at(rel).name
+    if stripped != targets[0]:
+        targets.append(stripped)
+    if any(ptn.search(v) for v in targets):
+        return True
+    # H5/NC fallback: a text pattern such as ``i.*\.txt`` also discovers
+    # binary members by their stem.
+    if rel.suffix.lower() in _constants.EXT_BINARY:
+        for v in targets:
+            if ptn.search(PurePosixPath(v).with_suffix(".txt").as_posix()):
+                return True
+    return False
+
+
+def _entry_rel_to_root(dir_archive: Path, rel: PurePosixPath, root: Path) -> PurePosixPath | None:
+    """Relative POSIX path of a ``find_raw_files_recursive`` entry under *root*."""
+    try:
+        base = Path(dir_archive).resolve()
+        if base.is_dir():
+            return PurePosixPath((base / rel).relative_to(root).as_posix())
+        return PurePosixPath(base.relative_to(root).as_posix() + "/" + rel.as_posix())
+    except (OSError, ValueError):
+        return None
+
+
 def search_csv_files_recursive(
     parent: Path,
     ptn: re.Pattern,
@@ -63,8 +104,9 @@ def search_csv_files_recursive(
     Per valid ``_raw`` enumerates via :func:`meta_finder.file_finder.find_raw_files_recursive`
     (zip+7z via ``utils_sys.gen_from_archive``). No unfiltered ``rglob``.
 
-    :param parent: directory to search recursively (already resolved).
-    :param ptn: compiled regex applied to ``name`` / ``@``-stripped name.
+    :param parent: root directory to search recursively (already resolved).
+    :param ptn: compiled regex matched against each entry's path relative to
+        *parent* (or its basename when the pattern has no ``/``).
     :param trigger: original user-supplied path for traceability.
     :return: ``{(model, number): [Path, …]}`` grouped, deduped (``@`` wins).
     :raises FileNotFoundError: when no probe files match (includes trigger).
@@ -75,6 +117,9 @@ def search_csv_files_recursive(
         raise FileNotFoundError(f"No input files found matching {parent} (trigger={_trigger})")
 
     lf.debug("Recursive scan: trigger={} parent={} ptn=/{} /", _trigger, parent, ptn.pattern)
+    # Name prefilter is enough when the pattern targets a basename; a pattern
+    # with directories must see all entries to match rel.as_posix().
+    name_ptn = ptn if "/" not in ptn.pattern else None
 
     try:
         from meta_finder.file_finder import find_device_dirs, find_raw_files_recursive, is_valid_device_dir
@@ -92,7 +137,7 @@ def search_csv_files_recursive(
     scoped: Path | None = None
     if raw_anc is not None and raw_anc.resolve() != parent.resolve():
         scoped = parent.resolve().relative_to(raw_anc.resolve())
-        all_entries = find_raw_files_recursive(raw_anc, ptn)
+        all_entries = find_raw_files_recursive(raw_anc, name_ptn)
         _scoped_parts = scoped.parts
         _raw_resolved = raw_anc.resolve()
         entries = []
@@ -107,7 +152,7 @@ def search_csv_files_recursive(
             if da_rel.parts[: len(_scoped_parts)] == _scoped_parts:
                 entries.append((da, rel))
     elif parent.is_dir() and parent.name.lower() == _constants.RAW_DIR_NAME.lower():
-        entries = find_raw_files_recursive(parent, ptn)
+        entries = find_raw_files_recursive(parent, name_ptn)
     else:
         # Cruise root / device parent — filtered device dirs, no unfiltered rglob
         try:
@@ -119,9 +164,9 @@ def search_csv_files_recursive(
             for dd in device_dirs:
                 raw = Path(dd) / _constants.RAW_DIR_NAME
                 if raw.is_dir():
-                    before = len(entries)
-                    entries.extend(find_raw_files_recursive(raw, ptn))
-                    if len(entries) == before:
+                    raw_entries = find_raw_files_recursive(raw, name_ptn)
+                    entries.extend(raw_entries)
+                    if not raw_entries:
                         lf.info(
                             "Anchor {} has no files matching /{}/ — skip (trigger={})",
                             raw,
@@ -139,7 +184,7 @@ def search_csv_files_recursive(
         elif is_valid_device_dir(parent) and (Path(parent) / _constants.RAW_DIR_NAME).is_dir():
             # Parent itself is a device dir (e.g. ``251201_ABP64@i,t-chain``)
             raw = Path(parent) / _constants.RAW_DIR_NAME
-            entries = find_raw_files_recursive(raw, ptn)
+            entries = find_raw_files_recursive(raw, name_ptn)
         else:
             raise FileNotFoundError(
                 f"No input files found matching {parent} (recursive, no device dirs) from trigger={_trigger}"
@@ -148,6 +193,13 @@ def search_csv_files_recursive(
     allowed = policy.effective_data_exts()
     # Keep only allowed data extensions; archives already filtered to text members.
     entries = [(da, rel) for da, rel in entries if rel.suffix.lower() in allowed]
+    # Match the pattern against the path relative to the selected root — not
+    # just the basename, so composites may target subdirectories.
+    matched: list[tuple[Path, PurePosixPath]] = []
+    for da, rel in entries:
+        if (rel_root := _entry_rel_to_root(da, rel, parent)) is not None and _matches_rel(ptn, rel_root):
+            matched.append((da, rel))
+    entries = matched
     if not entries:
         raise FileNotFoundError(f"No input files found matching {parent} (recursive) from trigger={_trigger}")
 

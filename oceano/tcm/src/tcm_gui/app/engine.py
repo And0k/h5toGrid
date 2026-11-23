@@ -27,6 +27,7 @@ from ..const import (
     get_widget_meta,
 )
 from ..log_bridge import drain
+from ..results import WorkerEventKind
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -64,11 +65,11 @@ def _restore_path(app) -> None:
 # Holder classes own the named methods; instance binding happens at call via
 # ``self`` — bound lookup reaches the real method and stays monkeypatch-friendly.
 _RESULT_HANDLERS = {
-    "scan_ok": "_on_scan_ok",
-    "scan_error": "_on_scan_error",
-    "scan_list": "_on_scan_list",
-    "run_ok": "_on_run_done",
-    "run_error": "_on_run_error",
+    WorkerEventKind.SCAN_OK: "_on_scan_ok",
+    WorkerEventKind.SCAN_ERROR: "_on_scan_error",
+    WorkerEventKind.SCAN_LIST: "_on_scan_list",
+    WorkerEventKind.RUN_OK: "_on_run_done",
+    WorkerEventKind.RUN_ERROR: "_on_run_error",
 }
 
 
@@ -145,6 +146,10 @@ class AppEngineMixin:
             self._run_btn.config(text=_S["run_btn.text"])
         with suppress(Exception):
             self._update_run_btn_state()
+        with suppress(Exception):
+            motion = getattr(self, "_on_stage_tree_motion", None)
+            if callable(motion):
+                motion()
         try:
             self._surface_error(exc, _S.get("error.scan", "Scan: {p}"), tip_path="path_field")
         except Exception:
@@ -517,7 +522,6 @@ class AppEngineMixin:
                     cfg,
                     full=self._full_mode,
                     config_root=schema.Config,
-                    return_enum=schema.Return,
                     metadata=metadata,
                     sync_status=getattr(cs, "_sync_status", None),
                     metadata_path=getattr(cs, "_metadata_path", None),
@@ -645,9 +649,8 @@ class AppEngineMixin:
             kind, payload = self.rt.result_queue.get_nowait()
         except Empty:
             return
-        meth = _RESULT_HANDLERS.get(kind)
-        if meth is None:
-            _lf.error("Unknown worker result kind {!r}", kind)
+        if (meth := _RESULT_HANDLERS.get(kind)) is None:
+            _lf.error("Unknown worker result kind: {}", kind)
             return
         try:
             getattr(self, meth)(payload)
@@ -670,6 +673,10 @@ class AppEngineMixin:
                 with suppress(Exception):
                     self._update_run_btn_state()
                 self._surface_error(exc, _S.get("error.run", "Run: {p}"))
+                with suppress(Exception):
+                    motion = getattr(self, "_on_stage_tree_motion", None)
+                    if callable(motion):
+                        motion()
         except Exception:
             _lf.exception("Recovery after a failed {} result", kind)
 

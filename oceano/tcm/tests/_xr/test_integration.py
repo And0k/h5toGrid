@@ -147,8 +147,9 @@ class TestIntegrationDiscovery:
         # Valid → no stale
         assert len(find_stale_cfgs(cfgs, run_dir)) == 0
 
-        # Delete source → stale
-        raw_path.unlink()
+        # Delete source (and its corrected counterpart) → stale
+        for _p in raw_dir.glob("*.txt"):
+            _p.unlink(missing_ok=True)
         assert "i01" in find_stale_cfgs(cfgs, run_dir)
 
 

@@ -178,3 +178,55 @@ def test_is_archive_composite_helpers():
     p2 = Path("C:/a/b.txt")
     assert not is_archive_composite(p2)
     assert split_archive_path(p2) is None
+
+
+def test_exact_file_with_parentheses_is_literal(tmp_path):
+    """Concrete file names are literal — ``(tube)`` is not a regex group."""
+    raw = tmp_path / "_raw"
+    raw.mkdir()
+    selected = raw / "INKL_P05_zeroing(tube).TXT"
+    decoy = raw / "INKL_P05_zeroingtube.TXT"
+    _write_txt(selected)
+    _write_txt(decoy)
+
+    res = csv_load.search_csv_files(selected)
+
+    assert res[("p", 5)] == [selected]
+
+
+def test_multi_composite_matches_relative_paths(tmp_path):
+    """GUI composites keep the common root and match ``rel.as_posix()``."""
+    raw = tmp_path / "_raw"
+    files = [
+        raw / "sub1" / "INKL_P05_zeroing(tube).TXT",
+        raw / "sub2" / "INKL_P06_zeroing(tube).TXT",
+    ]
+    decoys = [
+        raw / "sub1" / "INKL_P05_zeroingtube.TXT",
+        raw / "sub2" / "INKL_P06_zeroingtube.TXT",
+    ]
+    for f in (*files, *decoys):
+        _write_txt(f)
+
+    rels = [f.relative_to(raw).as_posix() for f in files]
+    pattern = f"({'|'.join(re.escape(r) for r in rels)})"
+
+    res = csv_load.search_csv_files((raw, pattern))
+    assert res[("p", 5)] == [files[0]]
+    assert res[("p", 6)] == [files[1]]
+    assert all(f not in decoys for paths in res.values() for f in paths)
+
+    # Same composite in the GUI string form (split before any Path call).
+    res_gui = csv_load.search_csv_files(f"{raw.as_posix()}/{pattern}")
+    assert res_gui == res
+
+
+def test_split_path_pattern_finds_existing_root_and_keeps_dirs(tmp_path):
+    from tcm.paths import split_path_pattern
+
+    raw = tmp_path / "_raw"
+    raw.mkdir()
+    root, pattern = split_path_pattern(f"{raw.as_posix()}/sub*/i*.txt")
+
+    assert root == raw
+    assert pattern == "sub*/i*.txt"

@@ -15,6 +15,8 @@ from tcm_gui._i18n import STRINGS as _S
 from tcm_gui._i18n import fmt_status
 from tcm_gui.const import set_widget_meta
 
+from .close import dirty_flags
+
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 
@@ -77,6 +79,9 @@ def _rebind_tabs(app: Any, rebinds: Mapping[str, str] | None) -> None:
             set_widget_meta(frame, status=fmt_status(_S["tab.status"], path=new_path))
         _lf.info("Tab rebound {} -> {}", old, new)
 
+    if hasattr(app, "_update_window_title"):
+        app._update_window_title()
+
 
 def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -> bool:
     """Reload one processed tab from the whole on-disk YAML.
@@ -96,22 +101,20 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
             return False
         if pcid not in processed:
             return False
-        is_metadata_dirty = getattr(sheet, "is_metadata_dirty", False)
-        if callable(is_metadata_dirty):
-            is_metadata_dirty = is_metadata_dirty()
-        if sheet.is_dirty or is_metadata_dirty:
+        if any(dirty_flags(sheet)):
             _lf.info("Skipping post-run reload for tab {} with unsaved edits", stem)
             return False
         disk = config_yaml.load_run_cfg(yp)
         disk["_page_stem"] = stem
         if getattr(app, "_full_mode", False):
             cli_cfg.ensure_full_cfg(disk)
-        device_meta, _, metadata_path = app._load_device_meta()
+        device_meta_bundle = app._load_device_meta()
+        device_meta = device_meta_bundle.content
+        metadata_path = device_meta_bundle.path
         sheet.load(
             disk,
             full=getattr(app, "_full_mode", False),
             config_root=schema.Config,
-            return_enum=schema.Return,
             metadata=meta_for_stem(stem, device_meta),
             metadata_path=str(metadata_path) if metadata_path else None,
         )

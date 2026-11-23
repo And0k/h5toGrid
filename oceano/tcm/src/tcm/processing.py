@@ -13,7 +13,7 @@ import statistics
 from collections.abc import Callable, Mapping
 from contextvars import ContextVar
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import numpy as np
@@ -22,7 +22,6 @@ from omegaconf import DictConfig, OmegaConf
 from tqdm.dask import TqdmCallback
 from utils import log_init
 
-import tcm._xr.nc_utils
 from tcm import (
     _constants,
     anchors,
@@ -31,15 +30,15 @@ from tcm import (
     format,
     paths,
     plan,
-    search,
     policy,
     recovery,
     schema,
+    search,
     stage_ctx,
     utils_time_corr,
 )
 from tcm._xr import coefs as xr_coefs
-from tcm._xr import dataset, physical, storage
+from tcm._xr import dataset, nc_utils, physical, storage
 from tcm._xr import io as xr_io
 from tcm.csv_load import estimate_n_chunks
 from tcm.incl_calc.coefs import get_coefs_from_cfg
@@ -307,7 +306,7 @@ def _load_raw_nc_if_covered(
     ):
         lf.debug("Raw NC log has no entry for {} — skipping fast-path", source_path.name)
         return None
-    lf.info("Raw NC covers time_ranges — loading from {}", nc_path.name)
+    lf.debug("Raw NC covers time_ranges — loading from {}", nc_path.name)
     ds, coefs = xr_io.load_raw(path=nc_path, tbl=tbl, cfg_in=cfg_in)
     if ds is None or ds.sizes.get("time", 0) == 0:
         lf.warning("Raw NC {} group {} is empty after time filter — falling back to text", nc_path.name, tbl)
@@ -364,6 +363,7 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
     text_path = cfg_out.get("text_path")
     if not text_path:
         return
+    time_ranges = cfg.get("input", {}).get("time_ranges")
     text_columns = cfg_out.get("text_columns") or []
     split_period = cfg_out.get("split_period") or None
     dt_min_save = plan.dt_min_save(cfg_out)
@@ -378,28 +378,47 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
             continue
         group = f"{pcid}bin{bin_s}s" if bin_s > 0 else pcid
         try:
-            ds_tsv = xr.open_dataset(nc_path, group=group, engine=_constants.nc_engine)
+            raw = xr.open_dataset(nc_path, group=group, engine=_constants.nc_engine)
         except (OSError, KeyError):
             lf.debug("Trim TSV export: group {} not found in {}", group, nc_path.name)
             continue
-        if ds_tsv.sizes.get("time", 0) == 0:
-            ds_tsv.close()
-            continue
-        fmt = _text_date_fmt(cfg_out, bin_s)
-        suffix_csv = f"bin{bin_s}s" if bin_s else ""
-        # First-sample label via to_utc (see same pattern in _process_and_persist).
-        ts = utils_time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
-        csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
-        csv_out = Path(text_path) / csv_name
-        xr_io.ds_to_csv(
-            physical.add_vabs_vdir(ds_tsv),
-            csv_out,
-            split_period=split_period,
-            text_date_format=fmt,
-            text_columns=text_columns or None,
-        )
-        ds_tsv.close()
-        lf.info("Re-exported TSV {} after trim", csv_out.name)
+        with raw:
+            if raw.sizes.get("time", 0) == 0:
+                continue
+            ds_tsv = raw
+            if time_ranges:
+                t_ns = utils_time_corr.to_utc(raw["time"].values).view(np.int64)
+                mask = utils_time_corr.make_range_mask(t_ns, time_ranges)
+                if not mask.any():
+                    lf.debug(
+                        "Trim TSV export: group {} / {} has no samples in time_ranges",
+                        group,
+                        nc_path.name,
+                    )
+                    continue
+                if not mask.all():
+                    lf.debug(
+                        "Trim TSV export: kept {} of {} samples for {} / {}",
+                        int(mask.sum()),
+                        mask.size,
+                        group,
+                        nc_path.name,
+                    )
+                    ds_tsv = raw.isel(time=mask)
+            fmt = _text_date_fmt(cfg_out, bin_s)
+            suffix_csv = f"bin{bin_s}s" if bin_s else ""
+            # First-sample label after range filtering: old groups cannot leak a stale TSV name.
+            ts = utils_time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
+            csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
+            csv_out = Path(text_path) / csv_name
+            xr_io.ds_to_csv(
+                physical.add_vabs_vdir(ds_tsv),
+                csv_out,
+                split_period=split_period,
+                text_date_format=fmt,
+                text_columns=text_columns or None,
+            )
+            lf.info("Re-exported TSV {} after trim", csv_out)
 
 
 # ---------------------------------------------------------------------------
@@ -446,13 +465,32 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     See also: :doc:`CLI </docs/project_developer_guide/CLI.md>`, :doc:`config_reference
     </docs/reference/config_reference.md>`.
     """
-    if (path_in := cfg.input.path) is None:
+    if (raw_input := cfg.input.path) is None:
         raise ValueError("cfg.input.path must be provided")
-    path_in = Path(path_in).absolute()
-    is_archive = search.is_archive_composite(path_in)
+    raw_input = str(raw_input)
+    raw_path = Path(raw_input).expanduser()
+    raw_abs = raw_path.absolute()
+    raw_suffix = raw_path.suffix.lower()
+    is_archive = search.is_archive_composite(raw_path)
+    is_binary = not is_archive and raw_suffix in _EXT_BINARY
+    if is_archive:
+        path_in = raw_abs
+        root = path_in.parent
+        rel_pattern = path_in.name
+        concrete_file: Path | None = path_in
+        input_is_dir = False
+    else:
+        root, rel_pattern = paths.split_path_pattern(raw_input)
+        root = root.expanduser().absolute()
+        concrete_file = raw_abs if raw_path.is_file() else None
+        input_is_dir = raw_path.is_dir()
+        path_in = raw_abs if is_binary else (concrete_file or root)
+    # Search receives the explicit tuple: root is always filesystem-only and
+    # the relative pattern never goes through Path.
+    search_target: Path | paths.PathPattern = path_in if is_archive else (root, rel_pattern)
 
     # Binary members inside archives are not supported as direct inputs.
-    if is_archive and path_in.suffix.lower() in _EXT_BINARY:
+    if is_archive and raw_suffix in _EXT_BINARY:
         raise ValueError("Binary archive members are not supported; extract them first")
 
     # Generation-only ``out`` overrides (GUI simplified Scan); empty for Run,
@@ -463,7 +501,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
 
     # Binary: NC/HDF5 carry their own coefs — direct dispatch, but still create
     # one discoverable config per table probe so a later Scan finds them.
-    if not is_archive and path_in.suffix.lower() in _EXT_BINARY:
+    if is_binary:
         try:
             config_yaml.save_config_to_yaml(cfg, [path_in], out_overrides=_gen_out)
         except Exception:
@@ -489,8 +527,11 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     # Merge order: per-probe YAML wins over base_cfg — use
     # ``call_in_raw_dir(yaml_path=...)`` when kwargs must take priority.
     yaml_path: str | None = None
-    if path_in.suffix.lower() == ".yaml":
-        yaml_path = path_in.stem
+    if concrete_file is not None and concrete_file.suffix.lower() == ".yaml":
+        yaml_path = concrete_file.stem
+    elif not is_archive and raw_suffix == ".yaml":
+        yaml_path = rel_pattern[:-5]
+    if yaml_path is not None:
         lf.debug("input.path ends with .yaml → yaml_path filter='{}'", yaml_path)
 
     ids = list(cfg.input.ids) if cfg.input.ids else None
@@ -528,11 +569,19 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             try:  # lightweight: check for source files lacking config
                 from tcm import csv_load
 
-                discovered = csv_load.search_csv_files(path_in, trigger=path_in)
-                disc_pcids = {format.pcid_from_parts(model=m, number=n) for m, n in discovered}
-                new_pcids = disc_pcids - set(cfgs_existed)
-                if new_pcids and (pcids_requested == {format.PROBE_WILDCARD} or pcids_requested & new_pcids):
-                    lf.info("Source files without configs: {} — will generate", new_pcids)
+                discovered = csv_load.search_csv_files(search_target, trigger=raw_input)
+                # A new source is one whose (pcid, comment) identity is not
+                # already represented by an existing config.  Probe number alone
+                # is not enough: a copied file such as ``@i_p5-... — копия.TXT``
+                # has the same probe but a new comment and must get its own YAML.
+                source_idents = {
+                    format.pcid_key(Path(f).stem) for files in discovered.values() for f in files
+                }
+                existing_idents = {format.pcid_key(stem) for stems in cfgs_existed.values() for stem in stems}
+                new_idents = source_idents - existing_idents
+                new_pcids = {ident[0] for ident in new_idents}
+                if new_idents and (pcids_requested == {format.PROBE_WILDCARD} or pcids_requested & new_pcids):
+                    lf.info("Source files without configs: {} — will generate", new_idents)
                     regenerate = True
             except (FileNotFoundError, OSError):
                 pass  # discovery fails → skip regeneration check
@@ -548,7 +597,12 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             )
             lf.info("Config generation: {}", reason)
             stems_before = {stem for stems in cfgs_existed.values() for stem in stems}
-            config_yaml.save_config_to_yaml(cfg, [path_in], discovered=discovered, out_overrides=_gen_out)
+            generation_paths: list[Path | paths.PathPattern] = (
+                [search_target] if isinstance(search_target, tuple) and rel_pattern else [path_in]
+            )
+            config_yaml.save_config_to_yaml(
+                cfg, generation_paths, discovered=discovered, out_overrides=_gen_out
+            )
             # Refresh after generation (single anchor — picks up newly written run dir).
             cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
             _newly_generated = {stem for stems in cfgs_existed.values() for stem in stems} - stems_before
@@ -640,7 +694,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 return False
 
         _ry = config_yaml._ry(write=False)
-        if path_in.is_dir():
+        if input_is_dir:
             # Directory trigger: keep only YAMLs whose data lives under it —
             # orphans from sibling subfolders (e.g. h5-old) stay out.
             try:
@@ -661,33 +715,52 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 lf.debug("input.path scope '{}' → {} (was {})", path_in, len(filtered), len(cfgs_to_run))
             cfgs_to_run = filtered
         else:
-            # Concrete file / glob: filename regex + parent-dir containment.
-            _ip_re = re.compile(_ptr(path_in.name), re.IGNORECASE)
-            try:
-                _pat_parent = path_in.parent.resolve()
-                _pat_ok = _pat_parent.is_dir()
-            except OSError:
-                _pat_ok = False
-
+            # Concrete file / pattern: match the relative POSIX path under root.
             from tcm import format_loaded as _fl
 
             def _filename_variants(name: str) -> set[str]:
-                """Stored filename plus its corrected/raw counterpart spellings.
-
-                Used for regex/glob matching: a pattern entered by the user may
-                target either the raw (``I_070.TXT``) or corrected (``@i_70.TXT``)
-                spelling while the config stores the other. Concrete-file
-                counterpart identity is handled by :func:`format.pcid_key`.
-                """
+                """Stored filename plus its corrected/raw counterpart spellings."""
                 variants = {name}
                 for prefix in ("", "@"):
                     with contextlib.suppress(Exception):
                         variants.add(_fl.mod_name(name, add_prefix=prefix)[1].name)
                 return variants
 
-            # Canonical identity of the entered file (raw/corrected counterpart,
-            # zero padding and comment separators all normalize here).
-            entered_key = format.pcid_key(path_in.name)
+            if is_archive:
+                # Archive member: compare the inner filename; no directory scope.
+                _ip_re = re.compile(re.escape(path_in.name), re.IGNORECASE)
+                entered_key: tuple[str, str] | None = format.pcid_key(path_in.name)
+                _match_root: Path | None = None
+            else:
+                _ip_re = re.compile(
+                    _ptr(rel_pattern) if rel_pattern else re.escape(path_in.name),
+                    re.IGNORECASE,
+                )
+                entered_key = format.pcid_key(concrete_file.name) if concrete_file is not None else None
+                _match_root = root.resolve()
+
+            def _stored_rel_variants(ip: str) -> set[str]:
+                """Relative POSIX spellings of a stored input path under root."""
+                if _match_root is None:
+                    return set()
+                p = _fs_base(ip)
+                try:
+                    if _is_comp(p) and (sp := _split_comp(p)) is not None:
+                        archive, inner = sp
+                        archive_rel = archive.resolve().relative_to(_match_root).as_posix()
+                        rel = PurePosixPath(archive_rel + "/" + inner.as_posix())
+                    else:
+                        p = p if p.is_absolute() else dir_raw / p
+                        rel = PurePosixPath(p.resolve().relative_to(_match_root).as_posix())
+                except (ValueError, OSError):
+                    return set()
+                variants = {rel.as_posix()}
+                for mod in _filename_variants(rel.name):
+                    variants.add(rel.with_name(mod).as_posix())
+                    # A pattern without a separator targets the filename only.
+                    if "/" not in rel_pattern:
+                        variants.add(mod)
+                return variants
 
             filtered = {}
             for pcid, stems in cfgs_to_run.items():
@@ -699,17 +772,17 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                         if not ip:
                             continue
                         stored_name = Path(ip).name
-                        if (
-                            format.pcid_key(stored_name) == entered_key
-                            or any(_ip_re.fullmatch(v) for v in _filename_variants(stored_name))
-                        ) and (not _pat_ok or _under(ip, _pat_parent)):
+                        same_identity = (
+                            entered_key is not None and format.pcid_key(stored_name) == entered_key
+                        )
+                        if same_identity or any(_ip_re.fullmatch(v) for v in _stored_rel_variants(ip)):
                             matched.append(s)
                 if matched:
                     filtered[pcid] = matched
             if filtered != cfgs_to_run:
                 lf.debug(
                     "input.path filter '{}' → {} probes (was {})",
-                    path_in.name,
+                    raw_input,
                     len(filtered),
                     len(cfgs_to_run),
                 )
@@ -846,18 +919,15 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     if (return_ := OmegaConf.select(cfg, "program.return_", default=None)) and return_ != schema.Return.END:
         parts.append(f"return_={return_}")
     # Veusz entry-points (stub *.vsz names only; loader/drawers already exist) — opt-in per out.vsz_targets
-    if last_cfg is not None and (
-        targets := list(OmegaConf.select(last_cfg, "out.vsz_targets", default=[]) or [])
-    ):
-        from tcm import vsz_gen as _vsz_gen  # lazy: keeps hot pipeline import light
+    from tcm import vsz_gen as _vsz_gen  # lazy: keeps hot pipeline import light
 
+    if last_cfg is not None and (
+        targets := _vsz_gen.enabled_targets(OmegaConf.select(last_cfg, "out.vsz_targets"))
+    ):
         _layout = paths.PathLayout.from_cfg(last_cfg.input, last_cfg.out)
         from tcm.schema import Return as _Return  # local: phase-gate on structured values, not raw strings
 
-        (_want, _rt) = (
-            [t for t in targets if t in _vsz_gen.TARGETS],
-            OmegaConf.select(cfg, "program.return_"),
-        )
+        (_want, _rt) = (targets, OmegaConf.select(cfg, "program.return_"))
         if _rt == _Return.SAVED_RAW:
             _want = [t for t in _want if t != "proc"]
         if OmegaConf.select(last_cfg, "out.overwrite_db") == "export":
@@ -866,7 +936,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             if _want and (
                 _spans := _vsz_gen.flatten_spans(_vsz_gen.spans_from_run_yamls(dir_cfgs, cfgs_to_run))
             ):
-                _vsz_gen.generate(
+                _written = _vsz_gen.generate(
                     _layout.proc_dir,
                     _layout.raw_dir,
                     _spans,
@@ -874,6 +944,8 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                     _want,
                     distinct_pcids,
                 )
+                if _written:
+                    lf.info("Saved vsz stubs: {}", ", ".join(str(path) for path in _written))
         except (OSError, ValueError):
             lf.exception("vsz stub generation failed")
     summary = " | ".join(parts) if parts else "nothing processed"
@@ -1039,9 +1111,13 @@ def run_processing(cfg: DictConfig):
         _min_save_ts,
     )
 
-    # Load begins — boundary record carries data source for clarity
+    # Load begins — boundary record carries the full data source path for the
+    # stage tree's file icons (journal readers must not re-derive it).
     _src = cfg_in.get("path", "")
-    stage_ctx.set_stage(1, Stage.LOAD, "Loading %s", Path(_src).name if _src else pcid)
+    _src_path = Path(str(_src)) if _src else src_path
+    if not _src_path.is_absolute() and (raw_db := cfg["out"].get("raw_db_path")):
+        _src_path = Path(raw_db).parent / _src_path
+    stage_ctx.set_stage(1, Stage.LOAD, "Loading %s", _src_path.resolve() if _src else pcid)
 
     # Estimate chunk count for intra-Load progress (cheap: samples first 1 MB per file).
     _n_load_chunks = 0
@@ -1078,18 +1154,29 @@ def run_processing(cfg: DictConfig):
     stage_ctx.finalize_work()  # estimated chunk count → actual
     stage_ctx.tick()  # load done
     # The load boundary owns the data-source statistics; load_raw itself stays silent.
-    _loaded_path = (
-        Path(cfg["out"].get("raw_db_path") or _src) if _loaded_from_raw_nc else Path(_src or src_path)
-    )
+    _loaded_path = Path(
+        cfg["out"].get("raw_db_path") or _src if _loaded_from_raw_nc else _src or src_path
+    ).resolve()
     if ds_raw is not None and (n_rows := ds_raw.sizes.get("time", 0)) and not cfg.get("files"):
-        stage_ctx.done(
-            "%s: *%s %d vars, %d rows",
-            _loaded_path.name,
-            _loaded_path.suffix.lower(),
-            len(ds_raw.data_vars),
-            n_rows,
-            sub=False,
-        )
+        if _loaded_from_raw_nc:
+            stage_ctx.done(
+                "%s → %s: *%s %d vars, %d rows; text read and raw save skipped (raw NC covers time_ranges)",
+                _src_path.resolve() if _src else src_path,
+                _loaded_path,
+                _loaded_path.suffix.lower(),
+                len(ds_raw.data_vars),
+                n_rows,
+                sub=False,
+            )
+        else:
+            stage_ctx.done(
+                "%s: *%s %d vars, %d rows",
+                _loaded_path,
+                _loaded_path.suffix.lower(),
+                len(ds_raw.data_vars),
+                n_rows,
+                sub=False,
+            )
     else:  # batch/no-data: no single source file to describe
         stage_ctx.done("Loaded %s", pcid, sub=False)
     # Collect per-chunk burst params gathered during time correction for a robust
@@ -1105,16 +1192,20 @@ def run_processing(cfg: DictConfig):
 
     # Inverted-ranges fallback report: main_init dropped start > end pairs and
     # loaded the full file — surface actual data bounds next to the bad filter.
-    if (dropped := cfg.get("_dropped_time_ranges")) and ds_raw is not None and ds_raw.sizes.get("time", 0):
-        if "time" in ds_raw:
-            t_vals = ds_raw["time"].values
-            lf.warning(
-                "Inverted time_ranges {} ignored for {} — full-file data range {} → {}",
-                dropped,
-                pcid,
-                t_vals.min(),
-                t_vals.max(),
-            )
+    if (
+        (dropped := cfg.get("_dropped_time_ranges"))
+        and ds_raw is not None
+        and ds_raw.sizes.get("time", 0)
+        and "time" in ds_raw
+    ):
+        t_vals = ds_raw["time"].values
+        lf.warning(
+            "Inverted time_ranges {} ignored for {} — full-file data range {} → {}",
+            dropped,
+            pcid,
+            t_vals.min(),
+            t_vals.max(),
+        )
 
     # Fail fast if no data was loaded (e.g., all filtered out by time_ranges)
     if ds_raw is None or ds_raw.sizes.get("time", 0) == 0:
@@ -1284,6 +1375,7 @@ def run_processing(cfg: DictConfig):
 
     # ── Phase 4: Save raw data (skip for NC sources — data already there,
     #   or when loaded from *.raw.nc fast-path — covers time_ranges already)
+    _raw_skip_reason = ""
     if src_path.suffix.lower() not in _EXT_BINARY and ds_raw is not None and not _loaded_from_raw_nc:
         raw_nc_path = cfg["out"].get("raw_db_path")
         if raw_nc_path:
@@ -1298,9 +1390,9 @@ def run_processing(cfg: DictConfig):
                 "fileName": f"{src_path.parent.name}/{src_path.stem}"[-255:],
                 # Naive local mtime mirrors tcm.h5.file_name_and_time_to_record; storage
                 # comparisons rely on the same naive convention — UTC would shift records.
-                "fileChangeTime": datetime.fromtimestamp(_source_fs_path(src_path).stat().st_mtime),  # noqa: DTZ006
+                "fileChangeTime": datetime.fromtimestamp(_source_fs_path(src_path).stat().st_mtime),
             }
-            storage.nc_incremental_update(ds_raw, Path(raw_nc_path), tbl, file_meta)
+            _raw_skip_reason = storage.nc_incremental_update(ds_raw, Path(raw_nc_path), tbl, file_meta)
 
     # Write coefs after data (raw NC may have been created by Phase 4)
     if coefs_to_write is not None and (raw_nc := cfg["out"].get("raw_db_path")):
@@ -1376,6 +1468,9 @@ def run_processing(cfg: DictConfig):
         stage_ctx.set_stage_plan(_n_active, _stages)
         stage_ctx.set_stage(3, Stage.PROC)
 
+    saved_paths: list[str] = []
+    skipped_reasons: list[str] = []
+
     def _process() -> None:
         _process_and_persist(
             ds_raw,
@@ -1388,6 +1483,8 @@ def run_processing(cfg: DictConfig):
             has_tsv=_has_tsv,
             run_params_text=run_params_text,
             overwrite_db=overwrite_db,
+            saved_paths=saved_paths,
+            skipped_reasons=skipped_reasons,
         )
 
     # Processing begins — start decoration at DEBUG (result INFO from _process_and_persist follows)
@@ -1404,12 +1501,16 @@ def run_processing(cfg: DictConfig):
         counts = f"{_n_bins} NC" if _has_nc else ""
         if _has_tsv:
             counts = f"{counts}, {_n_tsv_bins} TSV" if counts else f"{_n_tsv_bins} TSV"
-        stage_ctx.done(
-            "Persisted %s (%s bins)" if counts else "Persisted %s",
-            pcid,
-            *((counts,) if counts else ()),
-            sub=False,
-        )
+        saved = ", ".join(dict.fromkeys(saved_paths))
+        skipped = ", ".join(dict.fromkeys(skipped_reasons))
+        parts = [
+            f"{label}: {value}"
+            for label, value in (("saved", saved), ("skipped", skipped), ("raw", _raw_skip_reason))
+            if value
+        ]
+        detail = f" ({counts} bins)" if counts else ""
+        detail += f"; {'; '.join(parts)}" if parts else ""
+        stage_ctx.done(f"{'Persisted' if saved else 'No new output for'} %s%s", pcid, detail, sub=False)
 
 
 def _load_batch(cfg: dict[str, dict[str, Any]], pcid: str) -> tuple[xr.Dataset | None, dict[str, Any] | None]:
@@ -1451,6 +1552,8 @@ def _process_and_persist(
     has_tsv: bool = False,
     run_params_text: str | None = None,
     overwrite_db: str | None = None,
+    saved_paths: list[str] | None = None,
+    skipped_reasons: list[str] | None = None,
 ) -> None:
     """Apply physical conversion + binning, persist results.
 
@@ -1518,6 +1621,27 @@ def _process_and_persist(
     n_tsv_bins = sum(1 for b in dt_bins if b >= dt_min_save) if text_path else 0
     nc_i = tsv_i = 0
 
+    def _mark_saved(path: str | Path) -> None:
+        if saved_paths is not None:
+            saved_paths.append(str(Path(path).resolve()))
+
+    def _mark_skipped(reason: str) -> None:
+        if reason and skipped_reasons is not None:
+            skipped_reasons.append(reason)
+
+    def _store_incremental(ds_bin: xr.Dataset, path: Path, group: str) -> None:
+        """Persist one bin, or record why the covered group was left untouched."""
+        out_path, reason = storage.store_processed_incremental(
+            ds_bin,
+            path,
+            group=group,
+            filter_params=run_params_text,
+            force_reprocess=overwrite_db == "splice",
+        )
+        _mark_skipped(reason)
+        if not reason:
+            _mark_saved(out_path)
+
     for _bin_i, (ds_out, dt_bin) in enumerate(zip(results, dt_bins)):
         if ds_out is None:
             continue
@@ -1542,32 +1666,19 @@ def _process_and_persist(
             else contextlib.nullcontext()
         ):
             if bin_s == 0 and noavg_path:
-                # no-avg → /{pcid}/ group in *.proc_noAvg.nc (incremental skip + run-params sig)
-                storage.store_processed_incremental(
-                    ds_out,
-                    noavg_path,
-                    group=pcid,
-                    filter_params=run_params_text,
-                    force_reprocess=overwrite_db == "splice",
-                )
+                _store_incremental(ds_out, noavg_path, pcid)
                 # Phase-stopping: return after noAvg save
                 if return_ == schema.Return.SAVED_NOAVG:
                     lf.info("return_={} — stopping after noAvg save for {}", return_, pcid)
                     return
             elif bin_s > 0 and avg_path:
-                # binned → /{pcid}bin{bin_s}s/ group in *.proc.nc (incremental skip + run-params sig)
-                storage.store_processed_incremental(
-                    ds_out,
-                    avg_path,
-                    group=f"{pcid}bin{bin_s}s",
-                    filter_params=run_params_text,
-                    force_reprocess=overwrite_db == "splice",
-                )
+                _store_incremental(ds_out, avg_path, f"{pcid}bin{bin_s}s")
             else:
                 # Fallback: no PathLayout resolved paths
                 out_dir = Path(cfg_out.get("dir", "./out"))
                 out_path = out_dir / f"{'@' + pcid + f'_bin{bin_s}s' if bin_s else '@' + pcid}.nc"
                 storage.store_processed(ds_out, out_path)
+                _mark_saved(out_path)
 
             # --- CSV/TSV export ---
             if text_path and dt_bin >= dt_min_save:
@@ -1599,7 +1710,8 @@ def _process_and_persist(
                 csv_out = Path(text_path) / csv_name
 
                 if not cfg_out.get("b_overwrite_text", True) and csv_out.exists():
-                    lf.info("TSV exists, b_overwrite_text=False — skipping {}", csv_out.name)
+                    lf.debug("TSV exists, b_overwrite_text=False — preserving {}", csv_out)
+                    _mark_skipped("TSV exists (b_overwrite_text=False)")
                 else:
                     xr_io.ds_to_csv(
                         physical.add_vabs_vdir(ds_tsv),
@@ -1608,9 +1720,10 @@ def _process_and_persist(
                         text_date_format=fmt,
                         text_columns=text_columns or None,
                     )
-                    lf.info("Saved TSV {} to {}", pcid, csv_out.name)
+                    lf.info("Saved TSV {} to {}", pcid, csv_out)
                     if ds_tsv is not ds_out:
                         ds_tsv.close()
+                    _mark_saved(csv_out)
 
     # A finished pass must reach its denominator; surface a missing bin in the
     # probe log (the stage tree paints the corresponding Write child red).
@@ -1717,7 +1830,7 @@ def _combine_probes(pcids: list[str], cfg: dict, *, log_completion: bool = True)
                 text_date_format=_text_date_fmt(cfg_out, bin_s),
                 text_columns=text_columns or None,
             )
-            lf.info("Saved combined TSV {} to {}", joined, csv_out.name)
+            lf.info("Saved combined TSV {} to {}", joined, csv_out)
             ds_combined.close()
             n_tsv += 1
 
@@ -1861,9 +1974,9 @@ def _merge_groups_to_combined(
     # coordinates (like "probe") natively, producing correct dimension-scale
     # metadata.  _write_dataset_to_nc_group (h5py-only) can produce malformed
     # byte-string dimension scales that h5netcdf misinterprets on read.
-    combined = tcm._xr.nc_utils.strip_tz_datetime(combined)
-    combined = tcm._xr.nc_utils.downcast_float32(combined)
-    enc = {**tcm._xr.nc_utils.force_epoch(combined), **tcm._xr.nc_utils.compression_encoding(combined)}
+    combined = nc_utils.strip_tz_datetime(combined)
+    combined = nc_utils.downcast_float32(combined)
+    enc = {**nc_utils.force_epoch(combined), **nc_utils.compression_encoding(combined)}
     combined.to_netcdf(out_path, group=combined_grp, mode="a", engine=_constants.nc_engine, encoding=enc)
     lf.info("Combined {} to {} (probe dim with {} probes)", label, out_path.name, len(groups_to_merge))
     return True

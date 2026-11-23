@@ -31,6 +31,7 @@ from tcm._md_parse import (
     Span,
     Table,
     Tags,
+    parse_inline,
     parse_markdown,
 )
 
@@ -197,6 +198,7 @@ class MarkdownLabel(tk.Text):
         self._links: list[tuple[str, str, str]] = []  # (start, end, url) spans
         self._hover_line = ""  # link-hover row appended below the rendered text
         self._hover_line_url = ""  # its target ("" = plain row, no link)
+        self._hover_line_md = False  # parse the plain row as inline Markdown
         self._tip_active = False  # error tooltip owns the label — hover shows Esc hint
 
         self._fonts = self._build_fonts(font)
@@ -262,6 +264,7 @@ class MarkdownLabel(tk.Text):
         self._current = blocks
         self._hover_line = ""  # new status text — drop any stale link-hover row
         self._hover_line_url = ""
+        self._hover_line_md = False
         self._render(blocks)
         return True
 
@@ -277,7 +280,7 @@ class MarkdownLabel(tk.Text):
         self._render(self._current)
         return True
 
-    def set_hover_line(self, text: str, url: str | None = None) -> None:
+    def set_hover_line(self, text: str, url: str | None = None, *, md: bool = False) -> None:
         """Set/remove (``''``) the link-hover row appended below the rendered text.
 
         Render-level state: the row survives same-content re-renders (font
@@ -288,19 +291,25 @@ class MarkdownLabel(tk.Text):
         A non-empty row is itself a link: *url* is its target, defaulting to
         the ``file:`` URI of *text* when it is an absolute path — display text
         equals the target, so hovering a shrunk file link reveals its full path
-        as a clickable row.  The text inserts literally (no Markdown parsing).
+        as a clickable row.  The text inserts literally unless *md* requests
+        inline Markdown parsing (the error-tooltip ``Esc to close`` hint).
         """
         if url is None and text:
             try:
                 url = _allowed_paths.to_uri(text) if Path(text).is_absolute() else None
             except Exception:
                 url = None
-        if text == self._hover_line and (url or "") == self._hover_line_url:
+        if text == self._hover_line and (url or "") == self._hover_line_url and md == self._hover_line_md:
             return
         self._hover_line = text
         self._hover_line_url = url or ""
+        self._hover_line_md = md
         self._render(self._current or ())  # keep _current for _fit_width; empty → render past
         self._current = self._current  # keep set; _render already ran
+
+    def _hover_md_inline(self) -> Inline | None:
+        """Parsed spans for an inline-Markdown hover row; ``None`` keeps it literal."""
+        return parse_inline(self._hover_line) if self._hover_line_md and not self._hover_line_url else None
 
     def clear(self) -> None:
         self.set_text("")
@@ -371,13 +380,15 @@ class MarkdownLabel(tk.Text):
         if self.compare("end-1c", ">", "1.0") and self.get("end-2c", "end-1c") == "\n":
             self.delete("end-2c", "end-1c")
 
-        if self._hover_line:  # link-hover row — literal text, no Markdown parsing
+        if self._hover_line:  # hover row below the rendered text
             if self.compare("end-1c", ">", "1.0"):
                 self.insert("end", "\n")
             if self._hover_line_url:  # the row is itself a link to the revealed target
                 self.insert("end", self._hover_line, ("normal", "link"))
                 end = self.index("insert")
                 self._links.append((f"{end}-{len(self._hover_line)}c", end, self._hover_line_url))
+            elif (inline := self._hover_md_inline()) is not None:
+                self._insert_inline(inline, ("normal",))
             else:
                 self.insert("end", self._hover_line, "normal")
 
@@ -689,8 +700,13 @@ class MarkdownLabel(tk.Text):
                         mx = max(mx, self._inline_width(item, "plain") + px_pad + 12)  # "• " prefix
                 case Table() as table:
                     mx = max(mx, sum(self._table_widths(table)) + px_pad)
-        if self._hover_line:  # the link-hover row is rendered content too — never clipped
-            mx = max(mx, self._fonts["plain"].measure(self._hover_line) + px_pad)
+        if self._hover_line:  # the hover row is rendered content too — never clipped
+            row_w = (
+                self._inline_width(inline, "plain")
+                if (inline := self._hover_md_inline()) is not None
+                else self._fonts["plain"].measure(self._hover_line)
+            )
+            mx = max(mx, row_w + px_pad)
         return mx
 
     def _span_font(self, tags: frozenset[str], fallback: str) -> tkfont.Font:

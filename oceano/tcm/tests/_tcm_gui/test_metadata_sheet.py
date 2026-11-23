@@ -18,6 +18,7 @@ from tcm import cli, format
 from tcm._constants import RAW_DIR_NAME
 from tcm.schema import Config, Return
 from tcm_gui._cell_spec import display_date
+from tcm_gui.results import DeviceMeta
 
 
 def _write_info_devices(cruise: Path):
@@ -86,7 +87,6 @@ def test_run_does_not_crash_on_metadata_time_range(tmp_path, monkeypatch, mocker
         cs._full = False
         cs._cfg = cfg
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ()
         cs._snap_meta = ()
         cs._fg_default = "#000000"
@@ -165,7 +165,6 @@ def test_build_metadata_empty_path_does_not_probe_cwd(tmp_path):
         cs._full = False
         cs._cfg = {"input": {"path": path_val}}
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ()
         cs._snap_meta = ()
         cs._fg_default = "#000000"
@@ -314,7 +313,6 @@ def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker)
         cs._full = False
         cs._cfg = cfg0
         cs._config_root = Config
-        cs._return_enum = Return
         cs._snap = ()
         cs._snap_meta = ()
         cs._fg_default = "#000000"
@@ -404,7 +402,6 @@ def test_metadata_rebuild_keeps_tab_clean(_session_tk_root, tmp_path):
             default_cfg(),
             full=False,
             config_root=Config,
-            return_enum=Return,
             metadata=_loaded_md,
             metadata_path=str(info),
         )
@@ -475,7 +472,6 @@ def test_poll_dirty_tabs_propagates_real_bool(_session_tk_root, tmp_path):
             default_cfg(),
             full=False,
             config_root=Config,
-            return_enum=Return,
             metadata=_loaded_md,
             metadata_path=str(info),
         )
@@ -530,7 +526,7 @@ def test_edit_coef_date_marks_tab_dirty(_session_tk_root):
     sheet = ConfigSheet(root)
     sheet.sh.pack(fill="both", expand=True)
     try:
-        sheet.load(cfg, full=False, config_root=Config, return_enum=Return)
+        sheet.load(cfg, full=False, config_root=Config)
         root.update_idletasks()
         root.update()
         assert not sheet.is_dirty, "tab dirty right after clean load"
@@ -591,7 +587,7 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
         md_p = tmp_path / f"info_{counter['n']}.yaml"
         sh = ConfigSheet(root)
         sh.sh.pack(fill="both", expand=True)
-        sh.load(cfg, full=False, config_root=Config, return_enum=Return, metadata_path=str(md_p))
+        sh.load(cfg, full=False, config_root=Config, metadata_path=str(md_p))
         root.update_idletasks()
         root.update()
         return sh, md_p
@@ -614,7 +610,7 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
         # Run writes the absent info_devices.yaml from the autofilled values
         app = App.__new__(App)
         app._pages = {"240613_1200@i_01": sheet}
-        mocker.patch.object(app, "_load_device_meta", return_value=(None, tmp_path, md_path))
+        mocker.patch.object(app, "_load_device_meta", return_value=DeviceMeta(None, tmp_path, md_path))
         app._write_metadata()
 
         assert md_path.is_file(), "Run must create absent info_devices.yaml"
@@ -653,7 +649,7 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
         # satisfy the dirty-flag branch.
         app2 = App.__new__(App)
         app2._pages = {"240613_1200@i_01": sheet2}
-        mocker.patch.object(app2, "_load_device_meta", return_value=(None, tmp_path, md_path2))
+        mocker.patch.object(app2, "_load_device_meta", return_value=DeviceMeta(None, tmp_path, md_path2))
         app2._write_metadata()
     finally:
         sheet2.sh.destroy()
@@ -680,7 +676,7 @@ def _sheet_for(root, stem: str, tmp_path, md_path: Path | None = None) -> tuple:
     sh.sh.pack(fill="both", expand=True)
     md_p = md_path if md_path is not None else tmp_path / f"info_{stem}.yaml"
     cfg = _make_cfg()
-    sh.load(cfg, full=False, config_root=Config, return_enum=Return, metadata_path=str(md_p))
+    sh.load(cfg, full=False, config_root=Config, metadata_path=str(md_p))
     sh._page_stem = stem
     root.update_idletasks()
     root.update()
@@ -848,7 +844,7 @@ def test_metadata_sync_dirty_flag_propagation(_session_tk_root, tmp_path):
 
 
 def test_metadata_identity_helper():
-    """_metadata_identity returns (path, pcid) or None when indeterminate."""
+    """_metadata_identity returns a named identity or None when indeterminate."""
     from tcm_gui.app import App
 
     app = App.__new__(App)
@@ -858,8 +854,8 @@ def test_metadata_identity_helper():
     cs._page_stem = "240613_1200@i_67"
     key = app._metadata_identity(cs)
     assert key is not None
-    assert key[0] == "/data/info_devices.yaml"
-    assert "i67" in key[1]  # pcid normalizes to contain i67
+    assert key.device_path == "/data/info_devices.yaml"
+    assert "i67" in key.pcid  # pcid normalizes to contain i67
 
     # Empty path → None (no sync).
     cs2 = MagicMock()
@@ -960,7 +956,6 @@ def test_update_input_fs_marks_run_config_dirty(tmp_path) -> None:
             {"input": {"path": "D:/x/_raw/dummy.txt", "coefs": {}, "fs": None}},
             full=False,
             config_root=Config,
-            return_enum=Return,
             metadata=[[0, [None] * 11]],
             metadata_path=str(tmp_path / "info.yaml"),
         )

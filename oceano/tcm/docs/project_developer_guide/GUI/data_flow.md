@@ -18,10 +18,13 @@ Browse / Enter input.path
          → run_processing: main_init → return DictConfig (early exit)
          → collected [(stem, yaml_path, DictConfig)]
        → return (processed_pcids, failed_pcids, last_cfg, collected)
-     → result_queue.put(("scan_ok", result))
+     → ScanResult.from_raw(result) → result_queue.put((WorkerEventKind.SCAN_OK, payload))
    → app._poll_results → _on_scan_ok
      → one tab per config (stem) with ConfigSheet (clean snapshot taken)
      → after ALL pages exist: _select_tab(first tab) — rail indicator + raised page
+Parent trigger (multiple ``_raw`` anchors):
+  → result_queue.put((WorkerEventKind.SCAN_LIST, ScanList(parent, anchors)))
+  → app._on_scan_list → tab-fill scan for first anchor
 ```
 
 A `.yaml` trigger is a **config selection**, not a data path.  `Worker._scan`
@@ -45,7 +48,7 @@ Edit coefs in tabs → tab title gets "*" (dirty indicator, polled 300ms)
         → processing.run: yaml_path filter → process_loading_yaml
           → run_processing: full pipeline (load → coefs → process → persist)
           → return (processed_pcids, failed_pcids, last_cfg, collected)
-      → result_queue.put(("run_ok", result))
+      → RunResult.from_raw(result) → result_queue.put((WorkerEventKind.RUN_OK, payload))
     → app._poll_results → _on_run_done → reset bars → reload processed tabs
 ```
 

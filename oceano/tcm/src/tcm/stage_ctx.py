@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import contextvars
 import logging
+import sys
 
 from tcm.states import (
     DONE_MARK,
@@ -49,6 +50,12 @@ from tcm.states import (
     sub_index,
     sub_plan,
 )
+
+# Shared caller-frame resolver — absent in minimal installs without utils.
+try:
+    from utils.logging_config import apply_caller_frame, find_caller_frame
+except ImportError:  # pragma: no cover - tcm normally depends on utils
+    apply_caller_frame = find_caller_frame = None  # type: ignore[assignment]
 
 # Optional GUI bridge — no-op when GUI is not installed.
 try:
@@ -637,6 +644,20 @@ class StageContextFilter(logging.Filter):
     """
 
     def filter(self, record: logging.LogRecord) -> bool:
+        # Framework boundary records are emitted by this module; attribute them
+        # to the caller's module so the displayed name.funcName pair is
+        # consistent. Stage identity stays in stage_prefix.
+        if (
+            record.name.rsplit(".", 1)[-1] == "stage_ctx"
+            and find_caller_frame is not None
+            and apply_caller_frame is not None
+            and (frame := find_caller_frame(sys._getframe(1))) is not None
+            and (module := frame.f_globals.get("__name__"))
+        ):
+            record.stage_logger_name = record.name  # type: ignore[attr-defined]
+            record.name = module
+            apply_caller_frame(record, frame)
+            record.caller_function = ""  # module.function wins over caller>callee
         prefix = _build_prefix()
         # Capture the pristine message before any prefix prepend so console/GUI
         # formatters can colour the prefix independently of the body.

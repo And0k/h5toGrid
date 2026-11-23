@@ -3,11 +3,12 @@
 A text span is linkable only when it is an **absolute** path — a file with a
 **2–4 alnum extension**, or, under a known allowed directory, a directory on
 disk.  The allowed directory (last value of the GUI path field, CLI default
-included) is matched literally via ``re.escape``, so *its* spaces are fine;
-nodes after it may not contain whitespace — a space terminates a candidate.
-The allowed directory **itself** also matches and links (the device dir must
-be clickable, not only the paths beneath it).  With no directory configured
-any absolute path (drive / UNC / POSIX root) matches, files only —
+included) is matched literally via ``re.escape``, so *its* spaces are fine.
+After it, intermediate directory nodes are space-free (a space terminates the
+candidate), while the final **file** node may contain spaces — real data files
+do.  The allowed directory **itself** also matches and links (the device dir
+must be clickable, not only the paths beneath it).  With no directory
+configured any absolute path (drive / UNC / POSIX root) matches, files only —
 unrestricted directory matching would over-link prose.
 """
 
@@ -22,11 +23,18 @@ from typing import Final
 _SEP: Final = r"[\\/]+"
 _EXT: Final = r"[A-Za-z0-9]{2,4}"  # linkable files only (.h5/.nc/.txt/.yaml …, not .c/.astro)
 
-# After allowed_dir: no whitespace inside path nodes; Windows-invalid chars excluded.
-_VALID: Final = r'[^<>:"/\\|?*\x00-\x1F\s]'
-_SAFE_END: Final = r'[^<>:"/\\|?*\x00-\x1F\s.,;:!?)\]]'  # …nor trailing prose punctuation
+# One path-node character: Windows-invalid chars, whitespace and the stage
+# separator (``›``) excluded.  Spaced file names use _SPACED_FILE below.
+_VALID: Final = r'[^<>:"/\\|?*\x00-\x1F\s\u203a]'
+_SAFE_END: Final = r'[^<>:"/\\|?*\x00-\x1F\s.,;:!?)\]\u203a]'  # …nor trailing prose punctuation
 
 _NODE: Final = rf"(?:{_VALID}*{_SAFE_END})"
+# File names may contain spaces (real data files do); each space-separated
+# chunk is one-or-more valid chars.  The extension guard bounds the match, so
+# trailing prose after the extension stays plain.
+# Only treat a name as a *spaced* file when it actually contains whitespace;
+# otherwise the normal (backtick-joining) node rules apply.
+_SPACED_FILE: Final = rf"(?:{_VALID}+(?:\s+{_VALID}+)+)\.{_EXT}(?![A-Za-z0-9_])"
 # Mandatory file node: the 2–4 letter extension may not be a prefix of a longer
 # word (``f.ncx`` does not match via ``nc``), prose punctuation after it may.
 _FILE: Final = rf"{_NODE}\.{_EXT}(?![A-Za-z0-9_])"
@@ -64,7 +72,13 @@ def _compile(root: str) -> re.Pattern[str]:
     in prose would over-link).
     """
     if prefix := _escaped_root(root):
-        return re.compile(rf"{_GUARD}{prefix}(?:{_SEP}(?:{_NODE}{_SEP})*{_NODE})?", re.IGNORECASE)
+        # The final node may be a spaced file name; intermediate nodes stay
+        # space-free (see _SPACED_FILE).  Spaced alternative first.
+        final_node = rf"(?:{_SPACED_FILE}|{_NODE})"
+        return re.compile(
+            rf"{_GUARD}{prefix}(?:{_SEP}(?:{_NODE}{_SEP})*{final_node})?",
+            re.IGNORECASE,
+        )
 
     # Optional drive letter (UNC/POSIX roots ride the bare-separator branch).
     return re.compile(rf"{_GUARD}(?:[A-Za-z]:)?{_SEP}(?:{_NODE}{_SEP})*{_FILE}", re.IGNORECASE)
@@ -96,7 +110,11 @@ def path_kind(path: str) -> str:
 
 
 def to_uri(path: str) -> str:
-    """``file:`` URI (drive-less Windows roots fall back to the cwd anchor)."""
+    """``file:`` URI; ``Path.as_uri`` encodes spaces, Cyrillic, ``%#?`` etc.
+
+    ``as_uri`` requires an absolute path; drive-less Windows roots fall back
+    to the cwd anchor.
+    """
     try:
         return Path(path).as_uri()
     except ValueError:

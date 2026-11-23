@@ -70,7 +70,14 @@ class TestFmtMulti:
         assert AppPagesMixin._fmt_multi(("d/f.txt",)) == "d/f.txt"
 
     def test_multi_condensed(self):
-        assert AppPagesMixin._fmt_multi(("d/a.txt", "d/b.txt")) == "d/(a[.]txt|b[.]txt)"
+        assert AppPagesMixin._fmt_multi(("d/a.txt", "d/b.txt")) == "d/(a\\.txt|b\\.txt)"
+
+    def test_multi_keeps_literal_specials(self):
+        """Each selected relative path is re.escape'd independently."""
+        assert (
+            AppPagesMixin._fmt_multi(("d/a(tube).txt", "d/sub/b[T].txt"))
+            == "d/(a\\(tube\\)\\.txt|sub/b\\[T\\]\\.txt)"
+        )
 
     def test_multi_yaml_canonical(self):
         """YAML suffix outside the alternation so processing.run sees the filter."""
@@ -198,6 +205,33 @@ class TestApplyLazyFill:
         AppPagesMixin._apply_lazy_fill(app, "s", tr, None, None)
         assert yp.read_bytes() == before
         assert cs._cfg["input"]["time_ranges"] == tr
+
+    def test_dirty_config_keeps_unsaved_cells(self, tmp_path):
+        """A late lazy fill must not patch/reload over an edited tab."""
+        app, cs, yp = self._page(tmp_path)
+        cs.is_dirty = True
+        before = yp.read_bytes()
+        tr = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        AppPagesMixin._apply_lazy_fill(app, "s", tr, None, None)
+        test_description = "Dirty config tab must keep its unsaved cells"
+        assert cs._cfg == {"input": {}}, f"{test_description}: cfg was patched - {cs._cfg!r}"
+        assert yp.read_bytes() == before, f"{test_description}: YAML was rewritten"
+        cs.load.assert_not_called()
+        assert cs._data_time_ranges == tr, (
+            f"{test_description}: held default missing - {cs._data_time_ranges!r}"
+        )
+        assert cs._lazy_pending is False, f"{test_description}: pending flag not cleared"
+
+    def test_dirty_metadata_skips_burst_rebuild(self, tmp_path):
+        """Burst autofill rebuilds metadata rows — never over uncommitted cell edits."""
+        app, cs, _yp = self._page(tmp_path)
+        cs.is_dirty = False
+        cs.is_metadata_dirty = lambda: True
+        cs.autofill_burst = MagicMock()
+        AppPagesMixin._apply_lazy_fill(app, "s", None, 60, 600)
+        test_description = "Dirty metadata tab must not be rebuilt by burst autofill"
+        cs.autofill_burst.assert_not_called()
+        assert cs._lazy_burst_checked is True, f"{test_description}: read not marked done"
 
     def test_unknown_stem_noop(self, tmp_path):
         AppPagesMixin._apply_lazy_fill(_app(), "ghost", ["a", "b"], None, None)

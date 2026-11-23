@@ -5,8 +5,11 @@ Run/Pause/Resume driver + pre-Run writes (coefs YAML, instant-apply triggers).
 
 from __future__ import annotations
 
+import threading
+import time
 from contextlib import suppress
 from pathlib import Path
+from tkinter import filedialog, messagebox
 from typing import Any
 
 from utils import log_init
@@ -16,6 +19,7 @@ from tcm import config_yaml
 from .._i18n import (
     STRINGS as _S,
 )  # Chrome with auto-detection of OS locale if LANG=auto
+from .._i18n import resolve_lang
 from ..sheet import ConfigSheet
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -34,26 +38,40 @@ def _is_ctrl_pressed() -> bool:
     return False
 
 
-def _retarget_generated_yaml(app: Any, stem: str, yp: Path, time_ranges: Any) -> str:
-    """Rename a newly generated YAML to match ``time_ranges[0]``'s date prefix.
+def _edited_time_bounds(
+    input_cfg: dict[str, Any], edited_patch: dict[str, Any] | None = None
+) -> tuple[Any, Any]:
+    """Return time-window endpoints, preferring unsaved sheet edits."""
+    edited_input = (edited_patch or {}).get("input") or {}
+    time_ranges = list(edited_input.get("time_ranges") or input_cfg.get("time_ranges") or [])
+    return (time_ranges[0], time_ranges[-1]) if len(time_ranges) >= 2 else (None, None)
 
-    The pre-write backup keeps the old stem, so only the live config moves (the
-    backup is the pre-rename state).  A target collision or an OS error leaves
-    the name unchanged rather than risking an overwrite.  All tab-keyed maps
+
+def _retarget_generated_yaml(app: Any, stem: str, yp: Path, time_ranges: Any, patch: dict) -> str:
+    """Persist a newly generated YAML under ``time_ranges[0]``'s date prefix.
+
+    The write goes directly to the retargeted path, so no second rename of the
+    freshly written file is needed — the lock-prone step that used to fail on
+    Windows.  The pre-write backup still captures the old stem.  A target
+    collision or a failed write keeps the original name.  All tab-keyed maps
     move with the stem via :func:`tcm_gui.app.reload._rebind_tabs`.
     """
     if not config_yaml.date_prefix(time_ranges):
+        config_yaml.update_run_yaml(yp, patch, newly_generated=True)
         return stem
     new_stem = config_yaml.dated_run_yaml_stem(yp.stem, time_ranges)
     new_path = yp.with_name(new_stem + yp.suffix)
     if new_stem == yp.stem or new_path.exists():
         if new_stem != yp.stem:
-            _lf.warning("Cannot rename {} to {} — target exists", yp.name, new_path.name)
+            _lf.warning("Cannot retarget {} to {} — target exists", yp.name, new_path.name)
+        config_yaml.update_run_yaml(yp, patch, newly_generated=True)
         return stem
-    try:
-        yp.rename(new_path)
-    except OSError:
-        _lf.warning("Could not rename {} to {}", yp.name, new_path.name, exc_info=True)
+    if config_yaml.update_run_yaml(yp, patch, newly_generated=True, target_path=new_path) is False:
+        _lf.warning("Could not retarget {} to {} — keeping original name", yp.name, new_path.name)
+        # Retarget failed (race/locked target): still persist the edit under the
+        # original stem, otherwise the caller would mark the sheet clean with
+        # nothing written and the next Run would silently use the old values.
+        config_yaml.update_run_yaml(yp, patch, newly_generated=True)
         return stem
     app._yaml_paths.pop(stem, None)
     app._yaml_paths[new_stem] = new_path
@@ -162,6 +180,10 @@ class AppRunMixin:
         except BaseException:
             self._run_active = False
             self._set_search_locked(False)
+            with suppress(Exception):
+                motion = getattr(self, "_on_stage_tree_motion", None)
+                if callable(motion):
+                    motion()
             raise
 
     def _write_coefs(self, stem: str, cs: ConfigSheet) -> str:
@@ -211,10 +233,16 @@ class AppRunMixin:
             cs._time_ranges_overlay = None
             return stem
         if newly_generated:
-            config_yaml.update_run_yaml(yp, patch, newly_generated=True)
-            stem = _retarget_generated_yaml(self, stem, yp, (patch.get("input") or {}).get("time_ranges"))
+            stem = _retarget_generated_yaml(
+                self, stem, yp, (patch.get("input") or {}).get("time_ranges"), patch
+            )
         else:
             config_yaml.update_run_yaml(yp, patch)
+        # Keep the sheet's loaded baseline equal to what was just persisted: a
+        # later reload from _cfg (lazy fill, coefs-path refresh) must not revive
+        # pre-edit values after mark_clean() already cleared the dirty flag.
+        if isinstance(getattr(cs, "_cfg", None), dict):
+            config_yaml._deep_merge(cs._cfg, patch)
         cs.mark_clean()
         cs._newly_generated_overlay = False
         cs._newly_generated_config = False
@@ -264,6 +292,150 @@ class AppRunMixin:
                 pass
             self._surface_error(e, _S.get("error.instant", "Instant apply: {p}"), tip_path=tip)
 
+    def _export_excel(self, stem: str) -> None:
+        """Export the current tab to the TCM Excel calculator.
+
+        The workbook build/save/validate runs off the UI thread while the main
+        thread pumps the log queue and Tk events, so the clock cursor and live
+        log stay visible; the cursor is restored on every outcome.
+        """
+        cs = self._pages.get(stem)
+        if cs is None:
+            return
+        input_cfg = dict((getattr(cs, "_cfg", {}) or {}).get("input") or {})
+        input_path = cs.get_edited_input_path() or str(input_cfg.get("path") or "")
+        base_coefs = dict(input_cfg.get("coefs") or {})
+        coefs = base_coefs
+        if cs.is_dirty:
+            answer = messagebox.askyesnocancel(
+                _S.get("dialog.export_excel.title", "Excel export"),
+                _S.get("dialog.export_excel.dirty", "Use unsaved coefficients?"),
+                parent=self.root,
+            )
+            if answer is None:
+                return
+            if answer:
+                patch = cs.get_edited_coefs()
+                coefs = {**base_coefs, **{k: v for k, v in patch.items() if v is not config_yaml.RESET}}
+
+        csv_source = None
+        if input_path:
+            candidate = Path(input_path).expanduser()
+            if candidate.is_file() and candidate.suffix.lower() in {".txt", ".csv", ".dat"}:
+                csv_source = candidate
+        edited_patch: dict[str, Any] = {}
+        if callable(get_full := getattr(cs, "get_edited_full", None)):
+            with suppress(Exception):
+                edited_patch = get_full(None) or {}
+        time_start, time_end = _edited_time_bounds(input_cfg, edited_patch)
+
+        default_name = f"TCM_{Path(input_path).stem or stem}.xlsx" if input_path else f"TCM_{stem}.xlsx"
+        output = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=_S.get("dialog.export_excel.title", "Save Excel calculator"),
+            defaultextension=".xlsx",
+            filetypes=[(_S.get("dialog.export_excel.filter", "Excel workbook"), "*.xlsx")],
+            initialfile=default_name,
+        )
+        if not output:
+            return
+        set_busy = getattr(self, "_set_busy_cursor", None)
+        try:
+            if callable(set_busy):
+                set_busy(True)
+            with suppress(Exception):
+                self.root.update_idletasks()
+                self.root.update()
+            _lf.info(
+                "Exporting Excel calculator: output={}, csv={}, time_start={}, time_end={}, coefs={}",
+                output,
+                csv_source,
+                time_start,
+                time_end,
+                bool(coefs),
+            )
+
+            result: dict[str, Any] = {"status": None, "exc": None}
+
+            def _work() -> None:
+                try:
+                    from .. import make_xsls_calculator as xls
+
+                    # Fast default: build an empty template, then let Power Query load
+                    # rows when the workbook opens. Embedding is a slow fallback only.
+                    workbook = (
+                        xls.build_workbook(coefficients=coefs, language=resolve_lang())
+                        if coefs
+                        else xls.build_workbook(language=resolve_lang())
+                    )
+                    workbook.save(output)
+                    used_power_query = False
+                    if csv_source is not None:
+                        try:
+                            xls.integrate_tcm_power_query(
+                                output, csv_source, time_start=time_start, time_end=time_end
+                            )
+                            used_power_query = True
+                        except Exception:
+                            _lf.warning(
+                                "Power Query export failed; embedding rows may be slow", exc_info=True
+                            )
+                            workbook = (
+                                xls.build_workbook(
+                                    coefficients=coefs,
+                                    language=resolve_lang(),
+                                    csv_path=csv_source,
+                                    time_start=time_start,
+                                    time_end=time_end,
+                                )
+                                if coefs
+                                else xls.build_workbook(
+                                    language=resolve_lang(),
+                                    csv_path=csv_source,
+                                    time_start=time_start,
+                                    time_end=time_end,
+                                )
+                            )
+                            workbook.save(output)
+                    xls.validate(Path(output), power_query=used_power_query)
+                    result["status"] = _S.get("export.ok", "Excel calculator saved: {path}").format(
+                        path=output
+                    )
+                except Exception as exc:
+                    _lf.exception("Excel export failed")
+                    result["exc"] = exc
+
+            worker = threading.Thread(target=_work, name="tcm-excel-export", daemon=True)
+            worker.start()
+            poll_logs = getattr(self, "_poll_logs", None)
+            # Keep Tk responsive and surface worker log records while the build runs.
+            while worker.is_alive():
+                if callable(poll_logs):
+                    with suppress(Exception):
+                        poll_logs()
+                with suppress(Exception):
+                    self.root.update_idletasks()
+                    self.root.update()
+                time.sleep(0.05)
+            # Final drain so the last queued records land in the log.
+            if callable(poll_logs):
+                with suppress(Exception):
+                    poll_logs()
+            if result["exc"] is not None:
+                with suppress(Exception):
+                    self._surface_error(result["exc"], _S.get("export.fail", "Excel export: {p}"))
+            elif result["status"] is not None:
+                with suppress(Exception):
+                    self._set_status(result["status"])
+                _lf.info("Excel calculator saved: {}", output)
+        finally:
+            if callable(set_busy):
+                with suppress(Exception):
+                    set_busy(False)
+            with suppress(Exception):
+                self.root.update_idletasks()
+                self.root.update()
+
     def _on_run_error(self, exc: BaseException) -> None:
         try:
             self._run_active = False
@@ -275,3 +447,7 @@ class AppRunMixin:
                 chunk.set(0, 0, "")
         finally:
             self._set_search_locked(False)
+            with suppress(Exception):
+                motion = getattr(self, "_on_stage_tree_motion", None)
+                if callable(motion):
+                    motion()

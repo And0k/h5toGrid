@@ -79,6 +79,16 @@ class SheetRowsMixin:
             self.sh.redraw()
         return new_iid
 
+    def _editable_cols(self, m: Mapping[str, Any]) -> int:
+        """Highest editable data column (exclusive) for a row — date cell aside.
+
+        Container rows without ``max_col``/``len`` span the grid; scalars own
+        one column.  One formula for the edit gate, selection filter and the
+        empty-cell context-menu predicate.
+        """
+        raw = m.get("max_col", m.get("len"))
+        return int(raw) if raw is not None else (1 if m.get("type") == "scalar" else self._nv)
+
     def _on_cell_select(self, event) -> None:
         """Deselect non-editable cells — fires inside tksheet's selection pipeline.
 
@@ -102,10 +112,8 @@ class SheetRowsMixin:
         if self._is_apply_cell(iid, c):
             return  # instant-apply checkbox — keep selection for the toggle
         m = self._meta.get(iid, {})
-        raw = m.get("max_col", m.get("len"))
-        max_col = int(raw) if raw is not None else (1 if m.get("type") == "scalar" else self._nv)
         is_date = c == _DATE_COL - self.DATA_COL_BASE and m.get("has_date")
-        if not is_date and c >= max_col:
+        if not is_date and c >= self._editable_cols(m):
             if self._is_date_only_row(m) and (ir := self._internal_row(iid)) is not None:
                 dc = _DATE_COL - self.DATA_COL_BASE
                 self.sh.after(1, lambda rr=ir, dcc=dc: _safe_select(self.sh, rr, dcc))
@@ -327,6 +335,51 @@ class SheetRowsMixin:
         self._rebuild_row_caches()
         with suppress(AttributeError, IndexError, TclError, TypeError, ValueError):
             self.sh.set_yview(yview)
+
+    def _clear_sheet_rows(self) -> None:
+        """Delete every built row before a full tree rebuild, in internal row space.
+
+        ``MT._row_index`` is the authoritative internal-row list; ``Sheet.total_rows()``
+        is a max of row-index and data lengths and can exceed it after a stale data /
+        display mutation.  Deleting ``range(total_rows())`` then indexed past the tree
+        index inside tksheet's treeview path (the mode-switch ``IndexError``).  Force
+        all rows displayed, delete exactly the indexed rows, then clear any leftovers
+        so the next ``_build_*`` starts from an empty table.  Placeholder tracking
+        is positional (row, col), so stale entries from the old layout must be
+        dropped before the rebuild — otherwise a new row holding a real value
+        (e.g. ``out.db_path``) could read as an empty ghost.
+        """
+        if (ph := getattr(self, "_ph", None)) is not None:
+            ph.clear_all(self.sh)
+        mt = self.sh.MT
+        with suppress(Exception):
+            mt.displayed_rows = list(range(int(self.sh.total_rows() or 0)))
+            mt.all_rows_displayed = True
+            mt.reset_row_positions()
+        n_rows = 0
+        with suppress(Exception):
+            ri = mt._row_index
+            n_rows = len(ri) if isinstance(ri, (list, tuple)) else 0
+            _lf.debug(
+                "sheet rebuild: total_rows={} indexed={} displayed={}",
+                self.sh.total_rows(),
+                n_rows,
+                len(mt.displayed_rows),
+            )
+        if n_rows:
+            with suppress(Exception):
+                self.sh.del_rows(rows=list(range(n_rows)), data_indexes=True)
+        with suppress(Exception):
+            mt.displayed_rows = []
+            mt.all_rows_displayed = True
+            mt.reset_row_positions()
+            if isinstance(getattr(mt, "data", None), list):
+                mt.data.clear()
+            if isinstance(getattr(mt, "_row_index", None), (list, dict)):
+                mt._row_index.clear()
+            ri_obj = getattr(mt, "RI", None)
+            if ri_obj is not None and isinstance(getattr(ri_obj, "rns", None), dict):
+                ri_obj.rns.clear()
 
     def _rebuild_row_caches(self) -> None:
         self._int_row_of = {iid: r for r, iid in enumerate(self._walk()) if iid in self._meta}

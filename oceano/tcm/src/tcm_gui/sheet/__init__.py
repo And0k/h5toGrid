@@ -24,20 +24,29 @@ and enforces a visible-row invariant before status or overlay publication.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextlib import suppress
 from tkinter import TclError
 from typing import Any
 
 import numpy as np
 from tksheet import Sheet
+from tksheet.functions import get_menu_kwargs
 from utils import log_init
 
 import tcm_gui.theme
 from tcm.config_yaml import RESET, is_default_coef
 from tcm.schema import ConfigInCalib_InclProc
 from tcm_gui import _path_field
-from tcm_gui._cell_spec import any2str, as_date, display_date, iso_secs, parse_float, schema_type
+from tcm_gui._cell_spec import (
+    any2str,
+    as_date,
+    bool_fields_for_path,
+    display_date,
+    iso_secs,
+    parse_float,
+    schema_type,
+)
 from tcm_gui.cli_cfg import COEF_SHAPES, COEFS_TYPE, infer_coef_shapes
 from tcm_gui.sheet.patch import build_patch  # generic patch core (single impl)
 
@@ -149,12 +158,14 @@ class ConfigSheet(
         # labels, group undo) — see tcm_gui.sheet.popup.install_menu_patch.
         self._init_metadata_node()
         install_menu_patch(self)
+        from .._i18n import STRINGS as _sheet_strings
+
+        self.on_export_excel: Callable[[], None] | None = None
+        self._install_export_rc_menu(_sheet_strings["sheet.export_excel"])
         self._install_bulk_refresh()
 
         # Hydra structured-config root type for cell classification
         self._config_root: type | None = None
-        # StrEnum for program.return_ dropdown
-        self._return_enum: type | None = None
         # Snapshot of all editable cells for dirty tracking — populated at end of load()
         self._snap: tuple = ()
         # Instant-apply boxes for data-independent calib — {kind: {iid, col, pending}}
@@ -272,7 +283,6 @@ class ConfigSheet(
         cfg: dict,
         full: bool = False,
         config_root: type | None = None,
-        return_enum: type | None = None,
         *,
         metadata: list[Any] | None = None,
         sync_status: dict | None = None,
@@ -316,7 +326,6 @@ class ConfigSheet(
                 self._lazy_burst_checked = False
             self._cfg, self._full = cfg, full
             self._config_root = config_root if config_root is not None else schema_type(cfg)
-            self._return_enum = return_enum
             self._metadata = metadata  # raw 11-array for metadata node (None → fallback)
             self._sync_status = sync_status  # {status, meta_tr, existing_tr} for time_ranges
             build_cfg = cfg  # display tree; ``_cfg`` stays the on-disk (data-edge) baseline
@@ -365,7 +374,7 @@ class ConfigSheet(
             self._hide_hover_field()  # rows are about to die
             self._clear_status()
 
-            self.sh.del_rows(rows=list(range(self.sh.total_rows())))
+            self._clear_sheet_rows()
             self.sh.enable_bindings(["all"])
             disable_unsafe_menus(self.sh)  # enable-all restores entries — keep sort/col-insert off
 
@@ -515,6 +524,57 @@ class ConfigSheet(
                 return self._cell_str(iid, 0)
         return ""
 
+    def _install_export_rc_menu(self, label: str) -> None:
+        """Offer Excel export in the empty area and on shape-disabled cells.
+
+        tksheet's table extras apply to every cell, so the table popup gets the
+        item from the pre-popup hook only when the right-click lands on a cell
+        past the row's editable shape — that cell is still a table cell, hence
+        it opens ``rc_popup_menu`` rather than the empty-area menu.
+        """
+        mt = self.sh.MT
+        mt.extra_empty_space_rc_menu_funcs[label] = {"command": self._on_export_excel_menu}
+        prev = mt.extra_rc_func
+
+        def hook(event: Any = None, _prev: Any = prev) -> None:
+            if _prev is not None:
+                with suppress(Exception):
+                    _prev(event)
+            if not self._is_shape_disabled_cell(event):
+                return
+            menu_kw = {}
+            with suppress(Exception):
+                menu_kw = get_menu_kwargs(mt.PAR.ops)
+            with suppress(Exception):
+                mt.rc_popup_menu.add_command(label=label, command=self._on_export_excel_menu, **menu_kw)
+
+        mt.extra_rc_func = hook
+
+    def _is_shape_disabled_cell(self, event: Any) -> bool:
+        """True when a right-click targets an empty cell beyond the row's shape.
+
+        Rows span the full ``_nv``-wide grid but stay editable only up to
+        :meth:`_editable_cols` (the coef date cell is the exception).  Cells
+        past that limit are empty/forbidden yet still open the table popup.
+        """
+        try:
+            mt = self.sh.MT
+            r = mt.identify_row(y=event.y)
+            c = mt.identify_col(x=event.x)
+            # True empty area (below/right of the grid) — the empty-space entry
+            # already covers it; anything else is a real table cell.
+            if r >= len(mt.row_positions) - 1 or c >= len(mt.col_positions) - 1:
+                return False
+            m = self._meta.get(self._iid_at_row(r), {})
+            return c >= self._editable_cols(m) and not (c == _DATE_PH_COL and m.get("has_date"))
+        except (AttributeError, TypeError, ValueError, IndexError):
+            return False
+
+    def _on_export_excel_menu(self) -> None:
+        """Invoke the App-provided Excel export callback for this tab."""
+        if self.on_export_excel is not None:
+            self.on_export_excel()
+
     def get_edited_full(
         self, sections: tuple[str, ...] | None = ("out", "filter", "proc", "program")
     ) -> dict:
@@ -531,7 +591,6 @@ class ConfigSheet(
             self._cell_str,
             self._nv,
             getattr(self, "_config_root", None),
-            getattr(self, "_return_enum", None),
             sections,
             loaded_cfg=self._cfg,
             default_for=self._default_for_path,
@@ -1035,6 +1094,19 @@ class ConfigSheet(
 
     def _ins_generic(self, par: Any, key: str, value: Any) -> None:
         if isinstance(value, dict):
+            parent_path = self._meta.get(par, {}).get("path", "")
+            path = f"{parent_path}.{key}" if parent_path else key
+            if fields := bool_fields_for_path(self._config_root, path):
+                # All-bool dataclass → one row of sequential checkboxes.
+                vals = [bool(value.get(f, False)) for f in fields]
+                self._ins(
+                    par,
+                    key,
+                    vals + [""] * (self._nv - len(vals)),
+                    "",
+                    meta={"path": path, "bool_fields": fields, "max_col": len(fields)},
+                )
+                return
             sid = self._ins(par, key, [""] * self._nv, "")
             for k, v in value.items():
                 self._ins_generic(sid, k, v)

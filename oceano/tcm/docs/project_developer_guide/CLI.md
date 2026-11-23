@@ -271,7 +271,9 @@ Callers using `cli.call_in_raw_dir` inherit the same logging setup
 (console: `StageColoredFormatter` — timestamp in the record's level colour, blue `name.funcName:lineno`,
 stage-coloured prefix+body for stage starts, level colour for warnings;
 GUI additionally shows stage starts with a green timestamp and bold green body;
-file: `AnsiStrippedFormatter` with `asctime|name|levelname|message`)
+file: `AnsiStrippedFormatter` with `asctime|name|levelname|message`).
+Boundary records emitted by `stage_ctx` display the caller's module and function
+(e.g. `processing.run_processing`); the stage name stays in the `[# …]` prefix.
 
 > **Why `AnsiStrippedFormatter`?** Python ≥ 3.13 colours tracebacks natively via
 > `traceback.print_exception(colorize=True)`.  `colorlog.ColoredFormatter` forwards
@@ -607,27 +609,34 @@ and [Config Tuning §Pattern interpretation](../reference/config_tuning.md#patte
 
 Implementation:
 
-1. Tries `re.compile(name)` — on failure → glob via `_glob_to_regex()`
-2. On success, checks for explicit regex markers: `|` in the pattern or
-   the whole name wrapped in `(...)` → regex
-3. Otherwise, checks if the last dot before extension is escaped (`\.`)
-4. If not escaped → still glob. The "extension dot" is `name.rfind('.')`;
-   if `name[pos-1] != '\\'` → glob
+1. `paths.split_path_pattern()` separates the input into `(root, rel_pattern)`:
+   - existing file → `(parent, re.escape(name))`;
+   - existing directory → `(dir, "")` → default `_DIR_DEFAULT_REGEX`;
+   - otherwise the longest existing directory prefix is `root` and the
+     remainder is the relative pattern (may contain `/` and `|`).
+2. `_pattern_to_regex()` classifies only the **relative pattern** text:
+   `re.compile` failure → glob; `|` or whole `(...)` wrapper → regex; escaped
+   extension dot → regex; otherwise glob.
+3. The pattern is matched against `rel.as_posix()`; patterns without `/`
+   target the basename, so directory names cannot satisfy probe prefixes.
 
-Directory shortcut: `path_in.is_dir()` → `_DIR_DEFAULT_REGEX` (`i.*\.txt`,
-case-insensitive). `search_csv_files` strips the `@` prefix before matching,
-so `@?-prefixed` and unprefixed patterns find corrected files identically.
+The pattern string is never passed to `Path` — `re.escape` backslashes must
+survive on Windows. `search_csv_files` accepts either a path/glob/regex or the
+explicit `paths.PathPattern` tuple `(root, rel_pattern)`.
 
 ### `search_csv_files(path_in)` → `{(model, number): [paths]}`
 
-Scans `path_in.parent` (or `path_in` itself if directory) for files matching
-the pattern. Groups by `(model, number)` identity extracted via
+Scans `root` (or the concrete input path) for files matching the relative
+pattern. Groups by `(model, number)` identity extracted via
 `format.probe_from_name()`. When both `@`-prefixed (corrected) and raw versions
 exist for the same identity, only the corrected version is returned.
 On shallow miss in a directory, `tcm/search.py::search_csv_files_recursive`
 enumerates per-anchor via `meta_finder.find_device_dirs` +
 `find_raw_files_recursive` (archives included, `DOC`/`GRIDDING` excluded) —
 full map: [meta_finder Integration](../reference/meta_finder_integration.md).
+Recursive matching computes each entry's path relative to `root`, so
+`subdir/file` alternatives work; a pattern without `/` is still matched
+against the filename only.
 
 The pattern is matched with `re.search` (not `re.match`), so the probe
 identifier is located **after any prefix** — date stamps like
@@ -738,9 +747,9 @@ Each run YAML is linked to a corrected raw input file through **two mechanisms**
    corrected input file stem.  The `datestamp` prefix metadata from
    `input.time_ranges[0]` is not used in processing, it is for user only.
 
-2. **`input.path` inside the YAML**: `prep_cfg_for_probe()` writes the
-   absolute corrected-file path into `cfg1["input"]["path"]`.
-   `find_stale_cfgs()` validates this path still exists.
+2. **`input.path` inside the YAML**: `gen_metadata()` resolves the source
+   path through `corrected_source_path()` and writes the absolute corrected-file
+   path into `cfg1["input"]["path"]`; `find_stale_cfgs()` validates it exists.
 
 | Run YAML stem | Corrected input file | Raw input file | pcid |
 |---|---|---|---|
@@ -1149,7 +1158,13 @@ variants per `text_type` are documented in `config_tuning.md`
 
 `_process_and_persist()` writes each bin result to shared NC files using
 **per-probe groups** (not per-probe files). PathLayout resolves the paths
-at the top of `run_processing()`.  When the result dataset is still
+at the top of `run_processing()`.  Both incremental storage helpers return a
+skip reason (empty on write); `run_processing` folds them into the closing
+`Write` boundary as `Persisted …; saved: …; skipped: …` or
+`No new output for …; skipped: …`, plus `; raw: …` for a skipped Phase 4.
+Idempotent re-run skips are therefore INFO statistics, not warnings
+([message patterns](../user_guide/console_messages.md#write-completion-messages)).
+When the result dataset is still
 dask-backed (e.g. the no-avg output), a per-bin `TqdmCallback` wraps the
 NC write so `to_netcdf` triggers `.compute()` with task-level progress
 (`processing.py` — `_is_dask` / `_nc_ctx` guard).

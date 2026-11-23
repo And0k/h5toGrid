@@ -158,12 +158,17 @@ A run YAML is processed only when **both** hold:
    comment-less stems of one probe do not cross-match files of another comment.
 2. the `input.path` file exists. Else the YAML considered *stale* and ignored with a WARNING.
 
+For text sources, generated configs store the precorrected `@`-prefixed file in
+`input.path` whenever that corrected sibling exists or can be generated; raw
+source names are therefore not retained as the run input once correction succeeds.
+
 An explicitly selected config (for example a `-calib` / `-backup…` / `-original…` file passed
 directly) skips only the stem↔path identity check; it must still point at an existing
 `input.path`.
 
 When `input.path` selects concrete files (including the GUI composite
-`parent/(@i_66[.]TXT|@i_70[.]TXT)` built from a multi-file Browse), filename
+`parent/(sub1/@i_66\.TXT|sub2/@i_70\.TXT)` built from a multi-file Browse),
+matching uses each literal **relative** path under the common root. Filename
 matching is **counterpart-aware**: the stored name and its corrected/raw
 spelling compare equally via [`mod_name()`](../../src/tcm/format_loaded.py)
 (`I_070.TXT` ≡ `@i_70.TXT`). A pre-existing config backed by the raw source is

@@ -41,7 +41,9 @@ for field definitions, [CLI Internals](../project_developer_guide/CLI.md) for im
    ([Pipeline stages](#pipeline-stages)).
 6. **Phase 5 — Persist outputs** — raw/noAvg/binned NC + TSV, governed by
    [`out.overwrite_db`](#overwrite_db-mode) and
-   [re-run behavior](../reference/config_tuning.md#re-run-behavior).
+   [re-run behavior](../reference/config_tuning.md#re-run-behavior). The phase
+   closes with one `Persisted …` or `No new output …` line carrying saved paths
+   and skipped reasons ([write completion messages](console_messages.md#write-completion-messages)).
 7. **Phase 6 — Combine** — `_combine_probes()` merges per-probe groups along `probe`
    ([Combined multi-probe output](#combined-multi-probe-output)).
 
@@ -161,11 +163,13 @@ outside, no reprocess), `"export"` (TSV only). Decision matrix:
   and completion with counts (`Combine complete: N bin group(s) merged, M combined TSV → …proc.nc`);
   a combine failure is logged (`Combine failed`) but never hides the `[# Done]` terminal boundary.
 - In the GUI, the sheet rows `out.db_path` / `out.avg_db_path` / `out.dt_bins`
-  tint with the warning color while their values disable combined output (e.g.
-  a full-mode sheet with positive bins but disabled paths) and the reason is
-  logged: `Combine disabled — …`. A merely absent path is not a disable: full
-  mode pre-fills it with the generated default (`*.proc.nc` / `*.proc_Avg.nc`)
-  whenever the run can need the file (positive `dt_bins`, binary output on).
+  tint with the warning color while their values disable combined output and the
+  reason is logged: `Combine disabled — …`. Before Scan no generated target is
+  resolvable, so an empty `out.*_path` is the expected default with no warning.
+  Full mode pre-fills it with the generated default (`*.proc.nc` /
+  `*.proc_Avg.nc`) whenever the run can need the file (positive `dt_bins`,
+  binary output on); clearing that value once the data path is known warns that
+  the combined output file will not be written (localized reason).
   In noh5 builds binary output is off, so empty `db_path`/`avg_db_path` rows are
   expected and carry no warning; a filled (leftover) hdf5 path warns as unused.
   `dt_bins=[0]` needs no combined/avg file, so those rows stay empty by design

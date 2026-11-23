@@ -667,7 +667,9 @@ class MetadataNodeMixin:
             ]
             for iid in to_del:
                 with suppress(Exception):
-                    self.sh.delete_row(self._row_map().get(iid, -1))
+                    row = self._row_map().get(iid)
+                    if row is not None:
+                        self.sh.delete_row(row)
                 self._meta.pop(iid, None)
             self._build_metadata()
         self._apply_open()

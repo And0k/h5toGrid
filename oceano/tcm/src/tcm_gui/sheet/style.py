@@ -204,10 +204,14 @@ class SheetStylesMixin:
             except Exception:
                 pass
             return TEXT_SPEC
+        if fields := m.get("bool_fields"):
+            idx = meta_col - self.DATA_COL_BASE
+            if 0 <= idx < len(fields):
+                return spec_for_path(self._config_root, f"{m.get('path')}.{fields[idx]}")
         # Strip array indices (e.g. "input.coefs.Ag[0]" → "input.coefs.Ag")
         path = str(m.get("path", iid))
         clean = path.split("[")[0] if "[" in path else path
-        return spec_for_path(self._config_root, clean, self._return_enum)
+        return spec_for_path(self._config_root, clean)
 
     @staticmethod
     def _clear_cell_widgets(sh: Any, r: int, c: int) -> None:
@@ -342,14 +346,16 @@ class SheetStylesMixin:
 
                 if spec.kind == "bool":
                     checked = as_bool(sh.get_cell_data(r, col))
-                    sh.create_checkbox(r, col, checked=checked, state="normal", redraw=False)
+                    fields = m.get("bool_fields") or ()
+                    label = fields[col] if col < len(fields) else ""
+                    sh.create_checkbox(r, col, checked=checked, state="normal", redraw=False, text=label)
                     sh.set_cell_data(r, col, checked, redraw=False)
 
                 elif spec.kind == "enum" and spec.enum is not None:
                     values = enum_values(spec.enum)
                     if values:
                         current = str(sh.get_cell_data(r, col) or "")
-                        if current not in values:
+                        if current and current not in values:
                             current = values[0]
                         sh.create_dropdown(
                             r,

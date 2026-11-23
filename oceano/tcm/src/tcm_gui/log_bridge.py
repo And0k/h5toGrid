@@ -35,7 +35,9 @@ import logging
 import re
 import time
 import tkinter as tk
+import tkinter.font as tkfont
 import traceback
+from functools import cache
 from pathlib import Path
 from queue import Empty, Queue
 
@@ -52,6 +54,11 @@ __all__ = ["QueueHandler", "install", "drain", "split_stage_prefix", "stage_leve
 # ``[## …Load]``, ``[### …Read]``.  Only this leading span gets the hierarchy
 # colour; the rest of the record keeps its severity tag.
 _STAGE_PREFIX_RE = re.compile(r"^(\[#+ [^\]]*\])")
+
+# Timestamp (10) + longest function name (``_extract_burst_info_from_lines``,
+# 30) + margin.  Tk tab stops are distances, not character counts; "30m" is
+# 30 millimetres and is narrower than that prefix, so the tab would collapse.
+_LOG_TAB_COLUMNS = 20  # | 45  ну и что, тогда они будут торчать в другую сторону, а остальным куча пустого места - компромисс: сделать чтоб сколько-то выравнивалось достаточно.
 
 
 def split_stage_prefix(msg: str) -> tuple[str, str]:
@@ -130,6 +137,39 @@ def install(q: Queue, gate, level: int = logging.DEBUG) -> QueueHandler:
     return h
 
 
+@cache
+def _source_uri(path: str) -> str:
+    """``file:`` URI for a real source file, ``""`` for pseudo/absent paths.
+
+    Cached per path: a busy log repeats the same few call sites, so the
+    ``is_file`` stat must not run once per record.
+    """
+    if not path or path.startswith("<"):
+        return ""
+    try:
+        return _allowed_paths.to_uri(path) if Path(path).is_file() else ""
+    except (OSError, ValueError):
+        return ""
+
+
+def _func_tags(rec: logging.LogRecord, level_tag: str) -> tuple[str, ...]:
+    """Func-column tags: usual colour, DEBUG elide, source link, tab alignment."""
+    tags = ["func"]
+    if level_tag == "debug":
+        tags.append("debug")
+    if uri := _source_uri(getattr(rec, "pathname", "") or ""):
+        line = getattr(rec, "lineno", 0) or 0
+        target = f"{uri}#L{line}" if line else uri
+        tags += ["srclink", f"link:{target}"]
+    tags.append("aligned")
+    return tuple(tags)
+
+
+def _aligned(tags) -> tuple[str, ...]:
+    """Append the tab-stop tag to a string tag or an existing tag tuple."""
+    return (tags, "aligned") if isinstance(tags, str) else (*tags, "aligned")
+
+
 def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
     """Drain queue → Text.  Returns count of appended records.
 
@@ -191,18 +231,18 @@ def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
             # Timestamp keeps the record's log-level colour; only the message
             # body (prefix + body) may be overwritten by the stage colour.
             # The level tag rides along so DEBUG elide and RTF export work.
-            w.insert("end", f"{ts}│", rec.levelname.lower())
-            w.insert("end", f"{rec.funcName}│", ("func", tag) if tag == "debug" else "func")
+            w.insert("end", f"{ts} ", _aligned(rec.levelname.lower()))
+            w.insert("end", f"{rec.funcName}\t", _func_tags(rec, tag))
             body_tag = "done" if tag == "done" else (stag, tag)
             if prefix:
-                insert(prefix, (stag, tag))
-                insert(f"{body}\n", body_tag)
+                insert(prefix, _aligned((stag, tag)))
+                insert(f"{body}\n", _aligned(body_tag))
             else:
-                insert(f"{msg}\n", body_tag)
+                insert(f"{msg}\n", _aligned(body_tag))
         else:
-            w.insert("end", f"{ts}│", tag)
-            w.insert("end", f"{rec.funcName}│", ("func", tag) if tag == "debug" else "func")
-            insert(f"{msg}\n", tag)
+            w.insert("end", f"{ts} ", _aligned(tag))
+            w.insert("end", f"{rec.funcName}\t", _func_tags(rec, tag))
+            insert(f"{msg}\n", _aligned(tag))
         if rec.exc_info:  # exception records: full traceback — exact error location
             insert("".join(traceback.format_exception(*rec.exc_info)), tag)
     return n
@@ -225,9 +265,16 @@ class LogText(tk.Text):
     def __init__(self, master=None, **kwargs) -> None:
         super().__init__(master, **kwargs)
         self.tag_configure("loglink", foreground=theme.LINK_FG, underline=True)
+        self.tag_configure("srclink", foreground=theme.FUNC_COLOR)
+        tab_px = tkfont.Font(self, self.cget("font")).measure("0" * _LOG_TAB_COLUMNS)
+        self.tag_configure("aligned", tabs=(tab_px,))
         self.tag_bind("loglink", "<Button-1>", self._open_link)
         self.tag_bind("loglink", "<Enter>", lambda _e: self.configure(cursor="hand2"))
         self.tag_bind("loglink", "<Leave>", lambda _e: self.configure(cursor=""))
+        # Source-file links on the func name keep the func colour (no underline).
+        self.tag_bind("srclink", "<Button-1>", self._open_link)
+        self.tag_bind("srclink", "<Enter>", lambda _e: self.configure(cursor="hand2"))
+        self.tag_bind("srclink", "<Leave>", lambda _e: self.configure(cursor=""))
 
     def insert_linked(self, text: str, base_tags, root: str = "") -> None:
         """Insert *text*; linkable paths under the *root* allowed dir become links.

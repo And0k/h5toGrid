@@ -42,8 +42,23 @@ glob, or regex.
 | Valid regex with `\|` or `(...)` wrapper | regex | `(a\|b).txt` | `(a\|b).txt` |
 | Valid regex, extension dot **escaped** (`\.`) | regex | `i.*\.txt` | `i.*\.txt` |
 | `path` is a directory | default regex `i.*\.txt` | `_raw/` | `i.*\.txt` |
+| Existing concrete file | literal | `_raw/INKL_P05_zeroing(tube).TXT` | `INKL_P05_zeroing\(tube\)\.TXT` |
+| Multi-file composite | literal alternatives over relative paths | `_raw/(sub1/a.TXT\|sub2/b.TXT)` | `(?:sub1/a\.TXT\|sub2/b\.TXT)` |
 
 Glob conversion: `*` → `.*?`, `?` → `.`, all dots → `\.` (all case-insensitive).
+
+### Root + relative pattern
+
+Discovery uses the internal contract `(root, rel_pattern)`:
+
+- `root` is an existing directory and is the only part passed to filesystem APIs.
+- `rel_pattern` is regex/glob text matched against `rel.as_posix()`.
+- It may include subdirectories, so the root can end earlier than the file parent.
+- The pattern is **never** passed to `Path` (otherwise `re.escape` backslashes would be read as Windows separators).
+
+A concrete file is literal: `root = file.parent`, `rel_pattern = re.escape(file.name)`.
+A GUI multi-selection uses its common root and escaped relative alternatives, for example
+`_raw/(sub1/INKL_P05_zeroing\(tube\)\.TXT|sub2/other\.TXT)`.
 
 > **Regex quoting**: any regex pattern (containing `|`, `(`, `)`, `\`, `[`, …)
 > **must** be quoted — these characters are shell metacharacters and will break
