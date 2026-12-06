@@ -25,19 +25,10 @@ import dask.dataframe as dd
 import numpy as np
 import pandas as pd
 from dask import compute, delayed, persist
-from utils import time_corr as utils_time_corr
 
 # my:
-from utils.init import (
-    Ex_nothing_done,
-    cfg_from_args,
-    init_file_names,
-    my_argparser_common_part,
-    set_field_if_no,
-    standard_error_info,
-    this_prog_basename,
-)
-from utils.log_init import init_logging, my_logging
+from utils import errors, init, log_init
+from utils import time_corr_old as utils_time_corr
 
 import hdf5_pandas.csv_specific_proc
 from hdf5_pandas import h5
@@ -55,7 +46,7 @@ if __name__ == '__main__':
     else:
         pass
 
-lf = my_logging(__name__)
+lf = log_init.my_logging(__name__)
 version = '0.3.0'
 
 
@@ -69,7 +60,7 @@ def my_argparser():
     custom postprocessing based of args names in ini2dict
     """
 
-    p = my_argparser_common_part({'description': f'csv2h5 version {version}' + """
+    p = init.my_argparser_common_part({'description': f'csv2h5 version {version}' + """
 ----------------------------
 Add data from CSV-like files
 to Pandas HDF5 store*.h5
@@ -207,8 +198,8 @@ def init_input_cols(cfg_in=None):
     """
 
     if cfg_in is None: cfg_in = dict()
-    set_field_if_no(cfg_in, 'max_text_width', 2000)
-    set_field_if_no(cfg_in, 'dt_from_utc', 0)
+    init.set_field_if_no(cfg_in, 'max_text_width', 2000)
+    init.set_field_if_no(cfg_in, 'dt_from_utc', 0)
     dtype_text_max = '|S{:.0f}'.format(cfg_in['max_text_width'])  # '2000 #np.str
 
     if cfg_in.get('header'):  # if header specified
@@ -313,7 +304,7 @@ def init_input_cols(cfg_in=None):
     # Get index name for saving Pandas frame
     b_index_exist = cfg_in.get('coltime') is not None
     if b_index_exist:
-        set_field_if_no(cfg_in, 'col_index_name', cfg_in['cols'][cfg_in['coltime']])
+        init.set_field_if_no(cfg_in, 'col_index_name', cfg_in['cols'][cfg_in['coltime']])
 
     # Mask of only needed output columns: exclude strings, index, cfg_in['cols_not_save']
     # Output columns mask
@@ -1153,7 +1144,7 @@ def read_csv(paths: Sequence[str | Path],
 #                 invalid_raise= False) #,autostrip= True
 #             #warnings.warn("Mean of empty slice.", RuntimeWarning)
 #         except Exception as e:
-#             print(standard_error_info(e), '- Bad file. skip!\n')
+#             print(errors.standard_error_info(e), '- Bad file. skip!\n')
 #             a = None
 #     else:
 #         try:
@@ -1175,7 +1166,7 @@ class open_if_can:
         try:
             self.flog = open(self.path_log, 'a+', encoding='cp1251')
         except FileNotFoundError as e:
-            print(standard_error_info(e), '- skip logging operations!\n')
+            print(errors.standard_error_info(e), '- skip logging operations!\n')
             self.flog = None
         except Exception:
             lf.exception('saving log of operations')
@@ -1275,19 +1266,19 @@ def main(new_arg=None, **kwargs):
 
     global lf
 
-    cfg = cfg_from_args(my_argparser(), new_arg, **kwargs)
+    cfg = init.cfg_from_args(my_argparser(), new_arg, **kwargs)
     if not cfg or not cfg['program'].get('return'):
         print('Can not initialise')
         return cfg
     elif cfg['program']['return'] == '<cfg_from_args>':  # to help testing
         return cfg
 
-    init_logging('', cfg['program']['log'], cfg['program']['verbose'])
-    print('\n', this_prog_basename(__file__), end=' started. ')
+    log_init.init_logging('', cfg['program']['log'], cfg['program']['verbose'])
+    print('\n', init.this_prog_basename(__file__), end=' started. ')
     try:
-        cfg['in']['paths'], cfg['in']['nfiles'], cfg['in']['path'] = init_file_names(
+        cfg['in']['paths'], cfg['in']['nfiles'], cfg['in']['path'] = init.init_file_names(
             **cfg['in'], b_interact=cfg['program']['b_interact'])
-    except Ex_nothing_done as e:
+    except errors.Ex_nothing_done as e:
         print(e.message)
         return ()
 

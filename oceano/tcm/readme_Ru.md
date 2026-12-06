@@ -57,7 +57,7 @@
 Теория алгоритмов, а не их использование.
 
 - [Calibration Wiki: Theory and Method](docs/methodology/calibration_wiki.md)
-- [Algorithm of frequency estimation `utils_time_corr._estimate_freq_np`](docs/methodology/estimate_freq_logic.md)
+- [Algorithm of frequency estimation `csv_io.time_corr._estimate_freq_np`](docs/methodology/estimate_freq_logic.md)
 - [Вычисление скорости течения по данным акселерометра и магнетометра](docs/methodology/velocity_Ru.md)
 - [Вычисление давления по полиному `P_t`](docs/methodology/pressure_Ru.md)
 

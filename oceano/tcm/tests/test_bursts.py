@@ -1,13 +1,13 @@
 """Burst metadata — GET (scan) vs WRITE (run) paths (tcm/bursts.py).
 
 Extraction itself belongs to meta_finder (stubbed here); these tests cover
-path resolution, placeholder gating, sid indexing, and the merge/write logic.
+placeholder gating, sid indexing, and the merge/write logic.
 """
 
 from __future__ import annotations
 
 import sys
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 import pytest
 
@@ -44,28 +44,6 @@ class TestIsPlaceholder:
         assert not bursts._is_placeholder(v)
 
 
-class TestResolveBurstPath:
-    def test_loose_existing_parent(self, tmp_path):
-        raw, f = _raw_csv(tmp_path)
-        assert bursts._resolve_burst_path(str(f), raw) == (raw, PurePosixPath(f.name))
-
-    def test_loose_missing_parent_falls_back(self, tmp_path):
-        raw, _ = _raw_csv(tmp_path)
-        assert bursts._resolve_burst_path(str(raw / "nope" / "i_01.txt"), raw) == (
-            raw,
-            PurePosixPath("i_01.txt"),
-        )
-
-    def test_archive_composite(self, tmp_path):
-        raw, _ = _raw_csv(tmp_path)
-        arch = raw / "arch.zip"
-        arch.write_bytes(b"PK")
-        assert bursts._resolve_burst_path(f"{arch.as_posix()}/inner.txt", raw) == (
-            arch,
-            PurePosixPath("inner.txt"),
-        )
-
-
 def _hide_submodule(monkeypatch, name: str):
     """Force ``from meta_finder import <name>`` to ImportError in any order.
 
@@ -82,7 +60,7 @@ class TestExtractBurst:
     def test_no_meta_finder_returns_none(self, tmp_path, monkeypatch):
         """ImportError inside _extract_burst → None (GET/WRITE treat as no-burst)."""
         _hide_submodule(monkeypatch, "data_proc_funcs")
-        assert bursts._extract_burst(tmp_path, PurePosixPath("i_01.txt"), 2) is None
+        assert bursts._extract_burst(tmp_path / "i_01.txt", 2) is None
 
 
 class TestCollectBursts:

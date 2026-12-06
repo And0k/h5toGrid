@@ -153,7 +153,8 @@ pixi run -e noh5-tcm build-tcm-clc-txt --build-root B:\Temp
       та же формула `PROJECT_ROOT.parents[1]`, что у `DOC_DIR`, см. §3.3)
     - Исходники editable-пакетов — repo-относительные пути из
       `spec_common.FIRST_PARTY_PKGS` переносятся как есть (дерево зеркалит dev-репозиторий):
-      `shared/utils/src/utils/`, `shared/veusz_helpers/src/veusz_helpers/`,
+      `shared/utils/src/utils/`, `shared/data_layout/src/data_layout/`,
+      `shared/csv_io/src/csv_io/`, `shared/veusz_helpers/src/veusz_helpers/`,
       `oceano/meta_finder/src/meta_finder/`
       (без `veuszPropagate`, тестов, `copy/`, `descript.ion`, `AGENTS.md`, `*-.py`,
       `__pycache__`)

@@ -121,7 +121,7 @@ probe identity parts. Three regex steps (first match wins):
 
 ### Corrected file naming
 
-[`mod_name()`](../../src/tcm/format_loaded.py) normalizes raw filenames to
+[`mod_name()`](../../../meta_finder/src/meta_finder/instruments/tcm.py) normalizes raw filenames to
 `@{type}_{model}{number}-{comment}.{ext}` — leading zeros stripped
 (`INKL_090` → `@i_90.TXT`), trailing suffix preserved as `-comment`
 (`INKL_P05_0_v_trube` → `@i_p5-0_v_trube.TXT`).
@@ -170,7 +170,7 @@ When `input.path` selects concrete files (including the GUI composite
 `parent/(sub1/@i_66\.TXT|sub2/@i_70\.TXT)` built from a multi-file Browse),
 matching uses each literal **relative** path under the common root. Filename
 matching is **counterpart-aware**: the stored name and its corrected/raw
-spelling compare equally via [`mod_name()`](../../src/tcm/format_loaded.py)
+spelling compare equally via [`mod_name()`](../../../meta_finder/src/meta_finder/instruments/tcm.py)
 (`I_070.TXT` ≡ `@i_70.TXT`). A pre-existing config backed by the raw source is
 therefore kept when the user selects the corrected file, instead of being
 silently dropped by the literal filename filter.
@@ -182,8 +182,9 @@ Discovery rules (single source of truth): see the table below.  Whitespace is
 **not** a discovery criterion — accidental spaces neither hide a file nor force
 users to insert spaces; a space-named copy may be discovered and is skipped at
 use time because its `{comment}` differs.  The only comment-based exclusions
-are the explicit-only markers `-calib`, `-backup…`, `-original…` (with an
-optional suffix).  A run YAML must contain the `@` delimiter of the documented
+are the explicit-only markers `-calib`, `-backup…`, `-original…` (at the end of
+the comment, with an optional numeric suffix; an existing comment may precede
+them — `press - backup…`).  A run YAML must contain the `@` delimiter of the documented
 name `{yymmdd_hhmm}@{probe}[-{comment}].yaml`; a stem without `@`
 (`i_p01.yaml`, `000101_0000-i_p01.yaml`) is **ignored**.  A stem fully
 wrapped in parentheses (the GUI Run-trigger shape `(stem1|stem2)`) is ignored
@@ -197,7 +198,7 @@ Everything else is **ignored with a WARNING and never deleted**:
 | Case | Example | Detection | Handling |
 |---|---|---|---|
 | ignored stem (missing `@`, whole-stem parentheses) | `i_p01.yaml`, `000101_0000-i_p01.yaml`, `(000101_0000-i_p01).yaml` | `is_ignored_config_stem()`: no `@`, or stem starts with `(` and ends with `)` | excluded from discovery (`get_existed_cfgs`) — non-canonical name / GUI Run-trigger artifact: not counted, never processed, never deleted; it does not suppress regeneration. Parentheses inside a probe comment (`i_p05-zeroing(tube).yaml`) are kept |
-| explicit-only marker (`-calib`, `-backup…`, `-original…`, optional suffix) | `@i_p05-calib.yaml`, `@i_p01-backup260908_1502.yaml` | `format.is_explicit_only_stem()` (`format.is_calibration_stem()` for the `calib` marker) | excluded by default (`include_temporary=False`); processed only when explicitly selected |
+| explicit-only marker (`-calib`, `-backup…`, `-original…`, optional numeric suffix; may follow an existing comment) | `@i_p05-calib.yaml`, `@i_p01-backup260908_1502.yaml`, `@i_p05-press - backup261119_0147.yaml` | `format.is_explicit_only_stem()` (`format.is_calibration_stem()` for the `calib` marker) | excluded by default (`include_temporary=False`); processed only when explicitly selected; the skip is DEBUG (no "manual copy?" warning) |
 | stem identity ≠ `input.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?"); binary inputs compare against the pinned table name instead of the multi-probe file stem |
 | stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing, or no usable `input.path`) | not deleted; excluded from processing, orphan WARNING |
 

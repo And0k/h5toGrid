@@ -36,6 +36,7 @@ from tcm._md_parse import (
 )
 
 from . import _allowed_paths, theme
+from ._shell_context_menu import show_file_context_menu as show_file_context_menu
 
 FontSpec: TypeAlias = tkfont.Font | str | tuple[str | int, ...] | None
 
@@ -127,10 +128,70 @@ def bind_link_hover(widget, show: Callable[[str], None], *, clear_on_off_link: b
     widget.bind("<Leave>", lambda _e: show(""), add="+")
 
 
+# ── link activation (browser click: press records, release activates) ────────
+
+
+class LinkActivationMixin:
+    """Browser-like link activation for Text widgets exposing ``link_url_at``.
+
+    Press records the URL under the pointer but never activates it; release
+    activates only when it still resolves to that same URL.  Both sequences
+    return ``"break"`` so the Text class binding does not start a selection.
+    """
+
+    _pressed_link: str | None = None
+
+    def _link_at_event(self, event: tk.Event) -> str | None:
+        """Link under *event*, or ``None`` when Tk only clamped outside coords.
+
+        ``Text.index("@x,y")`` clamps coordinates outside a character cell to
+        the nearest index, so a release after dragging off a link would still
+        resolve that link.  Require the point to fall in the glyph bbox; a
+        degenerate bbox (empty/unmapped headless widget) keeps the index-only
+        fallback.
+        """
+        index = self.index(f"@{event.x},{event.y}")
+        url = self.link_url_at(index)
+        if url is None:
+            return None
+        bbox = self.bbox(index)
+        if bbox is None or (bbox[2] <= 1 and bbox[3] <= 1):
+            return url
+        x, y, width, height = bbox
+        # 1 px tolerance absorbs font anti-aliasing at the glyph edge.
+        inside = x - 1 <= event.x < x + width + 1 and y - 1 <= event.y < y + height + 1
+        return url if inside else None
+
+    def _on_link_press(self, event: tk.Event) -> str:
+        self._pressed_link = self._link_at_event(event)
+        return "break"
+
+    def _on_link_release(self, event: tk.Event) -> str:
+        pressed, self._pressed_link = self._pressed_link, None
+        if pressed is not None and self._link_at_event(event) == pressed:
+            self._activate_link(pressed)
+        return "break"
+
+    def _open_link(self, event: tk.Event) -> None:
+        """Open the link under *event* directly (callers without a press)."""
+        if url := self._link_at_event(event):
+            self._activate_link(url)
+
+    def _activate_link(self, url: str) -> None:
+        raise NotImplementedError
+
+
+def bind_link_activation(widget, *tags: str) -> None:
+    """Bind *tags* on *widget* to the shared press/release activation handlers."""
+    for tag in tags:
+        widget.tag_bind(tag, "<Button-1>", widget._on_link_press)
+        widget.tag_bind(tag, "<ButtonRelease-1>", widget._on_link_release)
+
+
 # ── Tk widget ────────────────────────────────────────────────────────────────
 
 
-class MarkdownLabel(tk.Text):
+class MarkdownLabel(LinkActivationMixin, tk.Text):
     """Read-only label-like Tk Text widget rendering a Markdown subset.
 
     Inline ``[text](url)`` links parse recursively: the URL tag unions onto
@@ -204,7 +265,7 @@ class MarkdownLabel(tk.Text):
         self._fonts = self._build_fonts(font)
         self._configure_tags()
         self._raise_span_tags()
-        self.tag_bind("link", "<Button-1>", self._open_link)
+        bind_link_activation(self, "link")
         self.tag_bind("link", "<Enter>", lambda _e: self.configure(cursor="hand2"))
         self.tag_bind("link", "<Leave>", lambda _e: self.configure(cursor=""))
 
@@ -544,9 +605,9 @@ class MarkdownLabel(tk.Text):
         """Target URL of the link span at widget coordinates ``(x, y)``."""
         return self.link_url_at(self.index(f"@{x},{y}"))
 
-    def _open_link(self, event: tk.Event) -> None:
-        """Forward a link click (``url``, ``base``) to the ``on_link`` callback."""
-        if self._on_link is not None and (url := self.link_at(event.x, event.y)):
+    def _activate_link(self, url: str) -> None:
+        """Forward the activated link and its source base to ``on_link``."""
+        if self._on_link is not None:
             self._on_link(url, self._base)
 
     # ── table metrics ────────────────────────────────────────────────────

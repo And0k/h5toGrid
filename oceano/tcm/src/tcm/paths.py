@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from functools import cached_property
@@ -26,12 +25,12 @@ from data_layout import constants as dlc
 from data_layout import dates as dld
 from omegaconf import DictConfig, OmegaConf
 
-from tcm import _constants, schema
-
 #: ``(root, relative-pattern)`` contract shared by discovery and processing.
 #: The second element is regex/glob text matched against ``rel.as_posix()``;
 #: it is never passed through :class:`Path`.
-PathPattern = tuple[Path, str]
+from utils.paths import PathPattern, split_path_pattern  # noqa: F401  (shared path-pattern contract)
+
+from tcm import _constants, schema
 
 
 class PathLayout:
@@ -362,78 +361,6 @@ def common_root(paths: Sequence[str | Path]) -> Path | None:
     except (OSError, ValueError):
         return None
     return Path(common) if common else Path(".")
-
-
-def _split_composite(raw: str) -> PathPattern | None:
-    """Return ``(root, "(...)|...")`` for a GUI multi-file composite.
-
-    The boundary is ``/(`` or a Windows ``\\(`` before the alternation.  Only
-    an existing-directory prefix is accepted; internal literal ``(`` is escaped
-    by ``re.escape`` (``\\(``), so it cannot become the root accidentally.
-    """
-    for i in range(len(raw) - 1, -1, -1):
-        posix = raw.startswith("/(", i)
-        windows = raw.startswith("\\(", i) and "|" in raw[i + 1 :]
-        if (posix or windows) and (root_s := raw[:i]) and (root := Path(root_s).expanduser()).is_dir():
-            return root, raw[i + 1 :]
-    return None
-
-
-def split_path_pattern(raw: str | Path) -> PathPattern:
-    """Split user input into ``(root, relative-pattern)``.
-
-    Contract used throughout discovery and processing:
-
-    - ``root`` is a real directory used for filesystem access.
-    - the pattern is regex/glob text over ``rel.as_posix()`` and is *never*
-      passed to :class:`Path` (so ``re.escape`` backslashes stay intact).
-
-    Rules:
-
-    - existing file → ``(file.parent, re.escape(file.name))``;
-    - existing directory → ``(dir, "")`` (empty pattern = directory scan);
-    - otherwise the longest existing directory prefix is the root and the
-      entire remainder is the pattern (may include ``/`` and ``|``).
-
-    A pattern may therefore point below the root:
-
-    ``root/(dir1/INKL_P05_zeroing\\(tube\\)\\.TXT|dir2/other\\.TXT)``
-
-    :param raw: concrete path, glob/regex, or GUI multi-file composite.
-    :return: ``(root, relative pattern)``.
-    """
-    raw_s = str(raw).strip()
-    p = Path(raw_s).expanduser()
-    if p.is_file():
-        return p.parent, re.escape(p.name)
-    if p.is_dir():
-        return p, ""
-
-    if composite := _split_composite(raw_s):
-        return composite
-
-    # Try separators from right to left.  The first existing directory prefix
-    # wins; the remainder keeps its full text, including any earlier cuts.
-    # A missing *literal* directory stops the walk (typo → clear error); only
-    # components containing pattern syntax may be folded into the pattern.
-    s = raw_s.rstrip("/\\")
-    for i in range(len(s) - 1, -1, -1):
-        if s[i] in "/\\" and (prefix := s[:i]):
-            try:
-                root = Path(prefix).expanduser()
-                if root.is_dir():
-                    return root, s[i + 1 :]
-                if not any(ch in root.name for ch in "*?[({|\\"):
-                    return root, s[i + 1 :]
-            except OSError:
-                continue
-
-    # No existing prefix: absolute paths keep their (missing) parent so the
-    # caller can report a useful FileNotFoundError; relative patterns are
-    # rooted at cwd and keep the whole remainder.
-    if p.is_absolute():
-        return p.parent, p.name
-    return Path.cwd(), s
 
 
 #: ``out`` entities whose defaults are generated (not schema literals) and

@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from utils.errors import Ex_nothing_done
 from utils.log_init import LoggingStyleAdapter, init_logging
 
 if __debug__:
@@ -31,7 +32,6 @@ from utils.filters import inearestsorted, rep2mean
 
 # my
 from utils.init import (
-    Ex_nothing_done,
     FakeContextIfOpen,
     cfg_from_args,
     dir_create_if_need,

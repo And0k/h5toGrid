@@ -1,47 +1,93 @@
-"""
-Format-specific CSV post-load processors — pure pandas/numpy, no dask.
-All functions here are self-contained: they depend only on
-numpy/pandas/re and on ``utils.init`` / ``tcm.utils_time_corr``.
-
-Public API (re-exported by :mod:`tcm.csv_load`):
-- :func:`loaded_tcm`  — TCM inclinometer date/time + magnetometer inversion
-- :func:`loaded_corr` — oneliner ``csv_specific_param`` corrections
-- :func:`correct_txt`  — raw-file regex replacement → corrected file
-- :func:`mod_name`     — filename normalization (translit → latin, @-prefix)
-"""
+"""TCM instrument specification: naming, column formats and row loaders."""
 
 from __future__ import annotations
 
-import io
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path, PurePath
-from re import Match
-from typing import (
-    Any,
-    AnyStr,
-    BinaryIO,
-    TextIO,
-)
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from utils import log_init
+from csv_io import time_corr
+from csv_io.formats import ColumnFormats
+from data_layout import device_ids as dli
+from utils import errors, init, log_init
 
-from utils.init import (
-    FakeContextIfOpen,
-    dir_create_if_need,
-    set_field_if_no,
-    standard_error_info,
-)
-from tcm.utils_time_corr import save_time_corr_diagnostics
-from utils.log_init import LoggingStyleAdapter
+lf = log_init.LoggingStyleAdapter(__name__)
 
-lf = LoggingStyleAdapter(__name__)
-
-# Shared constant — century prefix for 2-digit year bytes (mirrors tcm.format.century)
 century = b"20"
+
+
+def parse_name(name: str) -> dict[str, str] | None:
+    """Extract logical probe parts from a TCM source name or glob.
+
+    Configuration-free parser shared by discovery, TCM naming and corrected-file
+    generation.  Leading text is ignored up to the first probe marker; a glob
+    keeps its ``*``/``[`` characters for reconstruction.
+    """
+    name = name.lower()
+    pattern = (
+        r"[^iw]*(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?)"
+        r"(?P<model>[bdp]|[0bdp]{1,4}]|)(?P<chars2>_?0*)(?P<number>\d{1,4})(?P<comment>.*)"
+    )
+    if m := dli.parse_device_id(name, pattern=pattern):
+        m["chars0"] = ""
+        return m
+    if m := re.match(
+        r"[^iw\*\[]*(?P<chars0>\*?\[?)(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?\[?)"
+        r"(?P<model>[bdpw]{0,4})(?P<chars2>\]?\*?0*)(?P<number>\d{0,4})(?P<chars3>\D*)",
+        name,
+    ):
+        return m.groupdict()
+    if m := re.match(r"@?(?P<type>voln_v)(?P<chars2>\D*0*)(?P<number>\d\d)(?P<comment>.*)", name):
+        m = m.groupdict()
+        m["chars0"] = m["chars1"] = ""
+        m["type"] = "w"
+        m["model"] = ""
+        return m
+    return None
+
+
+def probe_from_name(name: str) -> tuple[str, int] | None:
+    """Extract ``(model, number)`` probe identity from *name*."""
+    parts = parse_name(name.lower())
+    if not parts:
+        return None
+    model = parts.get("model", "") or parts.get("type", "")
+    return model, int(parts["number"]) if parts.get("number") else 0
+
+
+def mod_name(file_in: str | PurePath, add_prefix: str = "", parse: bool = True) -> tuple[str | None, Path]:
+    """Normalize a TCM filename to ``{add_prefix}{pcid}-{comment}.{ext}``.
+
+    Leading zeros in the probe number are stripped; a trailing suffix becomes a
+    ``-`` delimited comment.  Glob patterns retain wildcard characters.
+    """
+    file_in = PurePath(file_in)
+    name = file_in.stem.lower().replace("inkl", "incl")
+    model = None
+    if parse:
+        b_pattern = "*" in name or "?" in name
+        if m := parse_name(name):
+            model = m["model"] or m["type"]
+            if b_pattern:
+                name = "{chars0}{type}{chars1}{model}{chars2}{number}{chars3}".format_map(m)
+            else:
+                name = "{type}_{model}{number}".format_map(m)
+                if comment := m.get("comment", "").lstrip("_-"):
+                    name = f"{name}-{comment}"
+                if not m["number"]:
+                    lf.debug("Bad probe name {}: probe number not detected", file_in)
+        elif not b_pattern:
+            lf.debug("Not known probe name: {}", file_in)
+        if add_prefix:
+            name = re.sub(r"^\*?([^*.]*)", lambda match: f"{add_prefix}{match.group(0)}", name)
+    else:
+        name = f"{add_prefix}{name.lstrip(add_prefix)}"
+    return model, file_in.with_name(name).with_suffix(file_in.suffix)
+
 
 # ``pd.to_datetime`` component name → raw byte-string date column.  Parsing integer
 # components avoids the per-value decode/zfill/str.cat cost of building ISO strings.
@@ -79,9 +125,9 @@ def chars_array_to_datetimeindex(
     try:
         date = date.astype(dtype)
     except TypeError as e:
-        print(f"Date strings converting to {dtype} error: ", standard_error_info(e))
+        print(f"Date strings converting to {dtype} error: ", errors.standard_error_info(e))
     except ValueError as e:
-        print("Bad date: ", standard_error_info(e))
+        print("Bad date: ", errors.standard_error_info(e))
 
     try:
         date = pd.to_datetime(date, format=format, errors="coerce")
@@ -92,7 +138,7 @@ def chars_array_to_datetimeindex(
         if date.dtype != dtype:
             date = date.astype(dtype)
     except Exception as e:
-        print("to_datetime not works", standard_error_info(e))
+        print("to_datetime not works", errors.standard_error_info(e))
         raise
     return pd.DatetimeIndex(date)
 
@@ -185,7 +231,7 @@ def day_jumps_correction(
 ):
     """Correct day jumps (up/down) caused by unsynchronised date+time sources."""
     dT_day_jump = np.timedelta64(1, "D")
-    set_field_if_no(cfg_in, "time_last", t[0])
+    init.set_field_if_no(cfg_in, "time_last", t[0])
 
     dT = np.diff(
         np.insert(
@@ -230,8 +276,8 @@ def day_jumps_correction(
                 )
         if t_orig is not None and path_save_image:
             try:
-                # Pass int64 nanoseconds — same convention as time_corr's call at utils_time_corr:872
-                save_time_corr_diagnostics(
+                # Pass int64 nanoseconds — same convention as time_corr's call at csv_io.time_corr:872
+                time_corr.save_time_corr_diagnostics(
                     t_orig.view("i8"), t.view("i8"), np.ones_like(t, np.bool_), cfg_in, "day_jumps_corr"
                 )
             except Exception:
@@ -397,264 +443,44 @@ def loaded_corr(
 
 
 # =========================================================================== #
-# f_repl_by_dict + rep_in_file — regex-based file correction helpers
+# TCM column formats
 # =========================================================================== #
 
+format_parts_all = {
+    "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)": {
+        "regex": century + rb"\d{2}(,\d{1,2}){5}",
+        "dtype": "|S4 |S2 |S2 |S2 |S2 |S2",
+    },
+    "Ax,Ay,Az,Mx,My,Mz": {
+        "regex": rb"(,\-?\d{1,6}){6}",
+        "dtype": "i2 i2 i2 i2 i2 i2",
+    },
+    "P_counts": {"regex": rb"(,\-?\d{1,8})", "dtype": "i4"},
+    "Temp": {"regex": rb",\-?\d{1,3}(\.\d{1,2})?", "dtype": "f8"},
+    "TempP": {"regex": rb",\-?\d{1,3}(\.\d{1,2})?", "dtype": "f8"},
+    "Battery": {"regex": rb",\d{1,2}(\.\d{1,2})?", "dtype": "f8"},
+}
 
-def f_repl_by_dict(replist: Iterable[AnyStr], binary_str: bool = True) -> Callable[[Match[AnyStr]], AnyStr]:
-    """Build a regex-substitution function from a list of alternative patterns.
+aliases = {
+    "Y,M,D,H,M,S": "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)",
+    "ADC": "P_counts",
+    "T": "Temp",
+    "TP": "TempP",
+    "Tempr": "Temp",
+    "TemprPres": "TempP",
+    "Bat": "Battery",
+}
 
-    The returned ``fsub(line)`` keeps the last named capture group and
-    deletes everything else.  Unmatched lines become empty.
-    """
-    regex = re.compile((b"|" if binary_str else "|").join(x for x in replist))
-
-    def replfunc(match):
-        if match.lastgroup:
-            return match.group(match.lastgroup)
-        return b"" if binary_str else ""
-
-    def fsub(line):
-        return regex.sub(replfunc, line)
-
-    return fsub
+column_formats = ColumnFormats(format_parts_all, aliases, default_skiprows=3)
 
 
-def rep_in_file(
-    file_in: str | Path | BinaryIO | TextIO,
-    file_out,
-    f_replace: Callable[[bytes], bytes] | Callable[[str], str],
-    header_rows=0,
-    block_size=None,
-    min_out_length=2,
-    f_replace_in_header: Callable[[bytes], bytes] | None = None,
-    binary_mode=True,
-) -> int:
-    """Replace text in file via *f_replace*, keeping *header_rows* intact."""
-    try:
-        file_in_path = Path(file_in)
-        if not file_in_path.is_file():
-            print(f"{file_in_path} not found")
-            return None
-    except TypeError:
-        file_in_path = Path(file_in.name)
-
-    lf.warning(
-        "preliminary correcting csv file {:s} by removing irregular rows, writing to {:s}.",
-        file_in_path.name,
-        Path(file_out).name,
+def format_parts_select(text_type: str) -> list[str]:
+    """Default column groups for a TCM probe model in raw-file order."""
+    date = "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)"
+    return [date] + (
+        (["Ax,Ay,Az,Mx,My,Mz"] if text_type != "w" else [])
+        + (["Battery", "Temp"] if text_type in ("i", "", "b") else ["P_counts", "Temp", "TempP", "Battery"])
     )
-    file_out = Path(file_out)
-    if file_in_path == file_out:
-        file_out, file_out_original = file_out.with_suffix(f"{file_out.suffix}.bak"), file_out
-    else:
-        file_out_original = ""
-
-    sum_deleted = 0
-    with (
-        FakeContextIfOpen(
-            lambda x: open(x, **({"mode": "rb"} if binary_mode else {"mode": "r", "errors": "ignore"})),
-            file_in,
-        ) as fin,
-        open(file_out, "wb" if binary_mode else "w") as fout,
-    ):
-        if isinstance(header_rows, range):
-            for row in range(header_rows[0]):
-                fin.readline()
-            for row in header_rows:
-                fout.write(fin.readline())
-        else:
-            for row in range(header_rows):
-                fout.write(fin.readline())
-
-        if block_size is None:
-            for line in fin:
-                newline = f_replace(line)
-                if len(newline) > min_out_length:
-                    fout.write(newline)
-                else:
-                    sum_deleted += 1
-        else:
-            the_end = b"" if binary_mode else ""
-            for block in iter(lambda: fin.read(block_size), the_end):
-                block = f_replace(block)
-                if block != the_end:
-                    fout.write(block)
-
-    if file_out_original:
-        file_out.replace(file_out_original)
-    return sum_deleted
 
 
-# =========================================================================== #
-# Public API — correct_txt
-# =========================================================================== #
-
-
-def correct_txt(
-    file_in: str | Path | BinaryIO | TextIO,
-    file_out: Path | None = None,
-    dir_out: PurePath | None = None,
-    mod_file_name: Callable[[PurePath], PurePath] = lambda n: Path(n.name.replace(".", "_clean.")),
-    sub_str_list: Sequence[bytes] = None,
-    **kwargs,
-) -> Path:
-    """Replace bad strings in a CSV file and write the corrected version.
-
-    Uses :func:`f_repl_by_dict` to build a regex filter from *sub_str_list*,
-    then streams through :func:`rep_in_file`.
-    """
-    is_opened = isinstance(file_in, (io.TextIOBase, io.RawIOBase))
-    msg_file_in = file_in
-
-    if file_out:
-        pass
-    elif dir_out:
-        msg_file_in = (Path(file_in) if isinstance(file_in, str) else file_in).name
-        name_maybe_with_sub_dir = mod_file_name(Path(msg_file_in))
-        file_out = dir_out / Path(name_maybe_with_sub_dir).name
-    else:
-        if is_opened:
-            inf = getattr(file_in, "_inf", None)
-            if inf:
-                file_in_path = Path(inf.volume_file)
-                file_out = mod_file_name(file_in_path.parent / file_in.name)
-                file_in_path /= file_in.name
-            else:
-                file_in_path = Path(file_in.name)
-                file_out = mod_file_name(file_in_path)
-            msg_file_in = file_in_path.name
-        elif not file_out:
-            file_in_path = Path(file_in)
-            file_out = file_in_path.with_name(str(mod_file_name(Path(file_in_path.name))))
-
-    out_dir = file_out.parent
-    out_dir = out_dir.with_name(out_dir.name.replace(".", "-"))
-    dir_create_if_need(out_dir)
-    file_out = out_dir / file_out.name
-
-    if file_out.is_file() and file_out.stat().st_size > 100:
-        lf.warning(f"skipping of pre-correcting csv file {msg_file_in} to {file_out.name}: destination exist")
-        return file_out
-
-    binary_mode = isinstance(file_in, io.RawIOBase)
-    if sub_str_list:
-        fsub = f_repl_by_dict(
-            [x if binary_mode else bytes.decode(x) for x in sub_str_list],
-            binary_str=binary_mode,
-        )
-        sum_deleted = rep_in_file(file_in, file_out, fsub, **{"binary_mode": binary_mode, **kwargs})
-        if sum_deleted:
-            lf.warning("{} bad lines deleted", sum_deleted)
-    else:
-        lf.warning(
-            f"skipping of pre-correcting csv file {msg_file_in} to {file_out.name}: just extracting to output dir"
-        )
-        block_size = 1000000
-        the_end = b"" if binary_mode else ""
-        with open(file_out, "w") as fout:
-            for block in iter(lambda: file_in.read(block_size), the_end):
-                if block != the_end:
-                    fout.write(block)
-
-    return file_out
-
-
-# =========================================================================== #
-# Public API — mod_name
-# =========================================================================== #
-
-
-def _parse_name(name: str):
-    """Extract logical parts of inclinometer / wave gauge name from source raw csv file name.
-
-    All chars before 1st ``i``/``w``/``*``/``[`` are ignored.
-    ``*`` and ``[`` (if present) indicate a glob pattern (regex 2).
-    The ``comment`` group captures any trailing suffix after the probe number,
-    to be preserved as ``-{comment}`` in the corrected filename
-    (see :func:`mod_name`).
-    """
-    name = name.lower()
-
-    # 1. Regular file stem — captures full suffix as 'comment'
-    m = re.match(
-        r"[^iw]*(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?)"
-        r"(?P<model>[bdp]|[0bdp]{1,4}]|)(?P<chars2>_?0*)(?P<number>\d{1,4})(?P<comment>.*)",
-        name,
-    )
-    if m:
-        m = m.groupdict()
-        m["chars0"] = ""
-        return m
-
-    # 2. Glob of file stems — chars3 for glob reconstruction (no comment)
-    m = re.match(
-        r"[^iw\*\[]*(?P<chars0>\*?\[?)(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?\[?)"
-        r"(?P<model>[bdpw]{0,4})(?P<chars2>\]?\*?0*)(?P<number>\d{0,4})(?P<chars3>\D*)",
-        name,
-    )
-    if m:
-        return m.groupdict()
-
-    # 3. Unusual i/w (e.g. voln_v)
-    m = re.match(r"@?(?P<type>voln_v)(?P<chars2>\D*0*)(?P<number>\d\d)(?P<comment>.*)", name)
-    if m:
-        m = m.groupdict()
-        m["chars0"] = m["chars1"] = ""
-        m["type"] = "w"
-        m["model"] = ""
-        return m
-
-    return None
-
-
-def mod_name(file_in: str | PurePath, add_prefix: str = "", parse: bool = True) -> tuple[str, Path]:
-    """Normalize inclinometer filename → ``{add_prefix}{pcid}-{comment}.{ext}``.
-
-    Extracts ``(type, model, number, comment)`` probe identity via :func:`_parse_name`,
-    then reconstructs the canonical name ``{type}_{model}{number}-{comment}``.
-    Leading zeros in the probe number are stripped (legacy: ``i_056`` → ``i_56``).
-    Trailing suffix after the number is preserved as a ``-`` delimited comment
-    (e.g. ``INKL_P05_0_v_trube`` → ``@i_p5-0_v_trube``).
-
-    :param parse: if ``False``, skip name parsing — just prepend *add_prefix*.
-    :param file_in: full path / name / glob of the source raw csv file.
-    :param add_prefix: prefix to insert before the name (e.g. ``"@"``).
-    :return: ``(model, file_out)`` where *model* is ``'i'``/``'b'``/``'p'``/… or ``None``.
-    """
-    file_in = PurePath(file_in)
-    name = file_in.stem.lower().replace("inkl", "incl")
-    if parse:
-        b_pattern = "*" in name or "?" in name
-        if m := _parse_name(name):
-            if not (model := m["model"]):
-                model = m["type"]
-            if b_pattern:
-                # Glob pattern: reconstruct with original chars (no comment)
-                name = "{chars0}{type}{chars1}{model}{chars2}{number}{chars3}".format_map(m)
-            else:
-                # Regular stem: pcid + optional -comment
-                name = "{type}_{model}{number}".format_map(m)
-                if comment := m.get("comment", "").lstrip("_-"):
-                    name = f"{name}-{comment}"
-            if not b_pattern and not m["number"]:
-                log_init.LoggingStyleAdapter(__name__).debug(
-                    "Bad probe name {}: probe number not detected", file_in
-                )
-        else:
-            model = None
-            if not b_pattern:
-                log_init.LoggingStyleAdapter(__name__).debug("Not known probe name: {}", file_in)
-
-        if add_prefix:
-
-            def prefix_target(matchobj):
-                return f"{add_prefix}{matchobj.group(0)}"
-
-            name = re.sub(r"^\*?([^*.]*)", prefix_target, name)
-    else:
-        model = None
-        name = f"{add_prefix}{name.lstrip(add_prefix)}"
-
-    file_out = file_in.with_name(name).with_suffix(file_in.suffix)
-    return model, file_out
+loaded_row = loaded_tcm

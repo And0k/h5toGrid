@@ -14,12 +14,13 @@ Reproduces three bugs with a 16-column pressure probe file (Inkl P05 format):
    16 header names but ``format_parts_all.items()`` yields only 15 dtype
    entries → ``ValueError`` in ``init_input_cols``.
 """
+
 from __future__ import annotations
 
 import re
+from pathlib import Path
 
 import pytest
-from pathlib import Path
 
 from tcm.csv_load import (
     _text_line_regex_from_parts,
@@ -29,7 +30,6 @@ from tcm.csv_load import (
     format_parts_select_raw,
     init_input_cols,
 )
-
 
 # ── Synthetic raw files ────────────────────────────────────────────────────
 
@@ -89,16 +89,17 @@ class TestFormatPartsSelectPressure:
     def test_p_type_includes_tempp(self):
         """Pressure probes have both T (Temp) and TP (TempP) columns."""
         parts = format_parts_select("p")
-        assert "TempP" in parts, (
-            f"TempP missing from format_parts_select('p'): {parts}"
-        )
+        assert "TempP" in parts, f"TempP missing from format_parts_select('p'): {parts}"
 
     def test_p_type_sensor_order_matches_file(self):
         """Sensor parts for 'p' follow actual file column order: P_counts, Temp, TempP, Battery."""
         parts = format_parts_select("p")
-        sensor = [p for p in parts if p in format_parts_all
-                  and p not in ("yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)",
-                                "Ax,Ay,Az,Mx,My,Mz")]
+        sensor = [
+            p
+            for p in parts
+            if p in format_parts_all
+            and p not in ("yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)", "Ax,Ay,Az,Mx,My,Mz")
+        ]
         assert sensor == ["P_counts", "Temp", "TempP", "Battery"], (
             f"Sensor part order should be [P_counts, Temp, TempP, Battery], got {sensor}"
         )
@@ -113,25 +114,18 @@ class TestFormatPartsSelectRawPressure:
     def test_detects_tempp_from_tp_header(self, pressure_16col_file: Path):
         """Header column 'TP' must map to format key 'TempP'."""
         parts, header_line, skiprows = format_parts_select_raw(pressure_16col_file)
-        assert "TempP" in parts, (
-            f"'TP' should map to TempP but got parts={parts}"
-        )
+        assert "TempP" in parts, f"'TP' should map to TempP but got parts={parts}"
 
     def test_no_duplicate_parts(self, pressure_16col_file: Path):
         """Detection must not produce duplicate format keys."""
         parts, _, _ = format_parts_select_raw(pressure_16col_file)
-        assert len(parts) == len(set(parts)), (
-            f"Duplicate parts detected: {parts}"
-        )
+        assert len(parts) == len(set(parts)), f"Duplicate parts detected: {parts}"
 
     def test_detects_all_16_columns(self, pressure_16col_file: Path):
         """All 16 columns must be covered: date(6) + Ax-Mz(6) + P_counts(1) + Temp(1) + TempP(1) + Battery(1)."""
         parts, _, _ = format_parts_select_raw(pressure_16col_file)
-        total_cols = sum(len(p.split(",")) for p in parts
-                        if p in format_parts_all)
-        assert total_cols == 16, (
-            f"Expected 16 columns from format parts, got {total_cols} from {parts}"
-        )
+        total_cols = sum(len(p.split(",")) for p in parts if p in format_parts_all)
+        assert total_cols == 16, f"Expected 16 columns from format parts, got {total_cols} from {parts}"
 
     def test_standard_file_still_works(self, standard_14col_file: Path):
         """Regression: standard 14-column inclinometer detection must still work."""
@@ -143,9 +137,7 @@ class TestFormatPartsSelectRawPressure:
     def test_15col_pressure_excludes_tempp(self, pressure_15col_file: Path):
         """Older 15-col pressure file (no TP column) → autodetection excludes TempP."""
         parts, _, _ = format_parts_select_raw(pressure_15col_file)
-        assert "TempP" not in parts, (
-            f"15-col file has no TP column but got TempP in parts={parts}"
-        )
+        assert "TempP" not in parts, f"15-col file has no TP column but got TempP in parts={parts}"
         assert "Temp" in parts
         assert "Battery" in parts
         assert "P_counts" in parts
@@ -155,9 +147,7 @@ class TestFormatPartsSelectRawPressure:
         params = config_text_params("p", pressure_15col_file)
         n_header = len(params["header"].split(","))
         n_dtype = len(params["dtype"])
-        assert n_header == n_dtype, (
-            f"15-col pressure: header={n_header}, dtype={n_dtype}"
-        )
+        assert n_header == n_dtype, f"15-col pressure: header={n_header}, dtype={n_dtype}"
         cfg = {**params, "max_text_width": 1000}
         result = init_input_cols(cfg)
         assert len(result["dtype_raw"].names) == len(result["dtype"].names)
@@ -174,18 +164,14 @@ class TestConfigTextParamsPressure:
         params = config_text_params("p", pressure_16col_file)
         n_header = len(params["header"].split(","))
         n_dtype = len(params["dtype"])
-        assert n_header == n_dtype, (
-            f"header has {n_header} names but dtype has {n_dtype} items"
-        )
+        assert n_header == n_dtype, f"header has {n_header} names but dtype has {n_dtype} items"
 
     def test_fallback_p_type_header_dtype_match(self):
         """text_type='p' fallback (no file): header/dtype lengths match."""
         params = config_text_params("p")
         n_header = len(params["header"].split(","))
         n_dtype = len(params["dtype"])
-        assert n_header == n_dtype, (
-            f"p fallback: header={n_header}, dtype={n_dtype}"
-        )
+        assert n_header == n_dtype, f"p fallback: header={n_header}, dtype={n_dtype}"
 
 
 # ── init_input_cols must not crash with pressure params ───────────────────
@@ -252,9 +238,7 @@ class TestRegexCapturesAllColumns:
         assert match, "Autodetected regex did not match 15-column pressure data"
         captured = match.group("use")
         n_captured = captured.count(b",") + 1
-        assert n_captured == 15, (
-            f"Autodetected regex captured {n_captured} columns, expected 15"
-        )
+        assert n_captured == 15, f"Autodetected regex captured {n_captured} columns, expected 15"
 
 
 # ── Header-vs-data column count guard ─────────────────────────────────────
@@ -282,9 +266,7 @@ class TestHeaderDataColumnGuard:
         """Header 16 cols, data 15 cols → detection uses 15 → Battery excluded."""
         parts, _, _ = format_parts_select_raw(botched_file)
         total_cols = sum(len(p.split(",")) for p in parts if p in format_parts_all)
-        assert total_cols == 15, (
-            f"Expected 15 columns (from data), got {total_cols} from parts={parts}"
-        )
+        assert total_cols == 15, f"Expected 15 columns (from data), got {total_cols} from parts={parts}"
         assert "Battery" not in parts, (
             f"Battery should be excluded when data has only 15 columns, got parts={parts}"
         )
@@ -294,9 +276,7 @@ class TestHeaderDataColumnGuard:
         params = config_text_params("p", botched_file)
         n_header = len(params["header"].split(","))
         n_dtype = len(params["dtype"])
-        assert n_header == n_dtype, (
-            f"Botched file: header={n_header}, dtype={n_dtype}"
-        )
+        assert n_header == n_dtype, f"Botched file: header={n_header}, dtype={n_dtype}"
         cfg = {**params, "max_text_width": 1000}
         result = init_input_cols(cfg)
         assert len(result["dtype_raw"].names) == len(result["dtype"].names)

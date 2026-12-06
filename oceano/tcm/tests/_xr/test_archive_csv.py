@@ -6,10 +6,12 @@ import zipfile
 from pathlib import Path
 
 import pytest
+from data_layout import archive_paths as dlap
 from meta_finder import utils_sys
 
 from tcm import csv_load
-from tcm._xr import dataset, io as xr_io
+from tcm._xr import dataset
+from tcm._xr import io as xr_io
 
 _N_ROWS = 5
 _HEADER = "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz,Battery,Temp"
@@ -39,7 +41,7 @@ def test_libarchive_reads_zip_member_without_fallback(zip_member: Path, monkeypa
         "ZipFile",
         lambda *_args, **_kwargs: pytest.fail("ZIP fallback must not be used when libarchive works"),
     )
-    sp = csv_load.search.split_archive_path(zip_member)
+    sp = dlap.split_archive_path(zip_member)
     assert sp is not None, "test fixture must produce an archive composite path"
     data = utils_sys.read_archive_member_bytes(*sp)
     assert _HEADER.encode() in data, "libarchive returned unexpected member bytes"
@@ -114,7 +116,7 @@ def test_source_fs_path_maps_member_to_archive(zip_member: Path) -> None:
     """Source metadata (``stat``/``is_file``) must resolve to the archive file."""
     from tcm.processing import _source_fs_path
 
-    archive = csv_load.search.split_archive_path(zip_member)[0]
+    archive = dlap.split_archive_path(zip_member)[0]
     assert _source_fs_path(zip_member) == archive, "composite path must map to its archive"
     assert _source_fs_path(archive) == archive, "plain paths must stay unchanged"
     assert _source_fs_path(zip_member).is_file(), "archive backing file must exist"

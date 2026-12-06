@@ -227,3 +227,17 @@ See [Path Checker Guide](../../src/meta_finder/post_processing/README.md).
 - [Workflow Tree](workflow_tree.md)
 - [Multiple Intervals Handling](multiple_intervals.md)
 - [Binary Functionality (HDF5/MAT/NC)](binary_functionality.md)
+
+### `discovery.py` and `instruments/`
+
+**Functionality:** Shared file discovery and instrument identity. `discovery.search_csv_files`
+owns shallow-first and recursive scans, archive composites and corrected-over-raw
+suppression. `instruments.tcm` owns the canonical TCM name parser, `mod_name`, column
+formats and row loaders.
+
+**Test Coverage:**
+- `test_discovery.py` — shallow/recursive/archive discovery and literal paths
+- `test_instruments_tcm_naming.py` — naming and `mod_name` parity
+- `test_shared_edges.py` — shared `csv_io` metadata edge fast path
+
+See [Discovery and instrument registry](discovery_and_instruments.md).

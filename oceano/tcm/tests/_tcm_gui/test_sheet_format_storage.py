@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from tksheet.formatters import data_to_str
 
-from tcm.schema import Config, Return
+from tcm.schema import Config
 from tcm_gui import theme
 from tcm_gui._cell_spec import edit_text
 from tcm_gui.cli_cfg import default_for_path
@@ -46,7 +46,7 @@ def real_sheet(_session_tk_root):
     sheet.sh.pack(fill="both", expand=True)
     cfg = {
         "input": {
-            "path": "D:/x/_raw/dummy.txt",
+            "path": __file__,  # existing file → input.path valid (no validation error)
             "time_ranges": ["2026-07-11T12:20:12", "2026-07-20T10:34:06"],
             "coefs": {
                 "Ag": [

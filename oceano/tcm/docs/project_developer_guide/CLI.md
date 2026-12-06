@@ -134,14 +134,14 @@ Regression guard: `test_path_resolution.py::TestPathLayoutFallback`,
 `test_bursts.py::TestFillMissingBursts::test_fallback_anchor_writes_sibling`.
 
 **Single-anchor `processing.run` + anchor discovery** (`tcm/anchors.py`,
-`tcm/search.py`): `run(cfg)` handles exactly one `_raw`. A parent directory
+`meta_finder.discovery`): `run(cfg)` handles exactly one `_raw`. A parent directory
 (e.g. cruise root) with N anchors raises `FileNotFoundError` with a hint to
 call `anchors.collect_anchors(path_in, dir_raw)` — filtered via
 `meta_finder.file_finder.find_device_dirs` + `is_valid_device_dir`, no
 unfiltered `rglob`, no file reads. File/glob triggers are rejected before
 `find_device_dirs` and without logging (non-directory is an expected branch),
 so a source file is never reported as a non-directory cruise root. The GUI worker probes
-`csv_load.search_csv_files` shallow-first, emits `scan_list` for N anchors
+`meta_finder.discovery.search_csv_files` shallow-first, emits `scan_list` for N anchors
 (parent trigger logged at every layer via `trigger=`), auto-selects the
 first anchor for tab-fill, and exposes all anchors in the path field's
 inherent numbered dropdown. `config_yaml.gen_metadata` derives
@@ -362,8 +362,8 @@ journal when the next setter overwrites the armed mark (`NaN out`,
 14:15:03|tcm.stage_ctx|INFO|[## Probe i90›Load] Loading @i90.TXT
 14:15:04|tcm.stage_ctx|DEBUG|[### Probe i90›Load›Read] chunk 1/3
 14:15:06|tcm.stage_ctx|DEBUG|[### Probe i90›Load›Time_corr] chunk 1/3
-14:15:06|tcm.utils_time_corr|DEBUG|freq 5.02 Hz, rms 0.003
-14:15:10|tcm.utils_time_corr|WARNING|[Probe i90›Load›Time correction] non-monotone: 12 pts
+14:15:06|csv_io.time_corr|DEBUG|freq 5.02 Hz, rms 0.003
+14:15:10|csv_io.time_corr|WARNING|[Probe i90›Load›Time correction] non-monotone: 12 pts
 ```
 
 **Log prefix format**: `Probe {id}›Stage›Sub` — names only, no indexes or
@@ -599,7 +599,7 @@ with config overrides winning on conflict.
 
 ## Discovery
 
-Discovery is performed by `config_yaml.gen_metadata()`. `processing.run()` passes its new-source discovery map into `save_config_to_yaml(..., discovered=...)`, so generation reuses that single `csv_load.search_csv_files()` result instead of scanning the tree twice. Calls without a precomputed map still scan internally.
+Discovery is performed by `config_yaml.gen_metadata()`. `processing.run()` passes its new-source discovery map into `save_config_to_yaml(..., discovered=...)`, so generation reuses that single `meta_finder.discovery.search_csv_files()` result instead of scanning the tree twice. Calls without a precomputed map still scan internally.
 
 ### Path pattern classification
 
@@ -630,7 +630,7 @@ Scans `root` (or the concrete input path) for files matching the relative
 pattern. Groups by `(model, number)` identity extracted via
 `format.probe_from_name()`. When both `@`-prefixed (corrected) and raw versions
 exist for the same identity, only the corrected version is returned.
-On shallow miss in a directory, `tcm/search.py::search_csv_files_recursive`
+On shallow miss in a directory, `meta_finder.discovery.search_csv_files_recursive`
 enumerates per-anchor via `meta_finder.find_device_dirs` +
 `find_raw_files_recursive` (archives included, `DOC`/`GRIDDING` excluded) —
 full map: [meta_finder Integration](../reference/meta_finder_integration.md).
@@ -646,10 +646,10 @@ prefixes via `[^iw]*`.
 
 ### File pairing (corrected/raw)
 
-Handled internally by `csv_load.search_csv_files()`. When both `@`-prefixed
+Handled internally by `meta_finder.discovery.search_csv_files()`. When both `@`-prefixed
 (corrected) and raw versions exist for the same probe identity, only the
 corrected version is returned.  Matching uses canonical stem via
-`format_loaded.mod_name()` — strips `@` prefix and normalises the name
+`meta_finder.instruments.tcm.mod_name()` — strips `@` prefix and normalises the name
 (e.g. `INKL_P05_0_v_trube` → `i_p5-0_v_trube`).
 
 `correct_raw_files()` is called downstream on the already-filtered list:
@@ -860,7 +860,7 @@ part of the per-text-file config sweep.
    - Stale configs exist (source file deleted), OR
    - No configs exist, OR
    - New source files are found that have no config yet — detected via
-     ``csv_load.search_csv_files()`` for **both** wildcard mode and specific
+     ``meta_finder.discovery.search_csv_files()`` for **both** wildcard mode and specific
      ``input.ids`` (when requested IDs lack configs but source data may exist).
      That same discovery map is forwarded to config generation, avoiding a
      second scan.
@@ -881,7 +881,7 @@ part of the per-text-file config sweep.
    ``input.path`` is always a **resolved absolute path** to a concrete file.
    The filter matches the CLI pattern against the YAML's resolved ``input.path``
    filename using ``csv_load._pattern_to_regex()``.  Raw and corrected filename
-   counterparts are equivalent: ``format_loaded.mod_name()`` supplies both
+   counterparts are equivalent: ``meta_finder.instruments.tcm.mod_name()`` supplies both
    spellings (``I_070.TXT`` ≡ ``@i_70.TXT``), so a composite selection built
    from corrected files keeps configs backed by their raw sources.
 6. `cli.process_loading_yaml(run_processing, base_cfg=cfg, dir_cfgs=..., cfgs=..., n_cfgs_existed=...)`
@@ -894,8 +894,11 @@ part of the per-text-file config sweep.
    (`Combine complete: …`); a failure is logged via `lf.exception` and
    swallowed so the `[# Done]` terminal boundary always prints (burst-write precedent).
 8. Terminal log: `"[# Done] {n_ok} probes: {pcids} ok | {n_skipped} skipped ({pcids}) | {n_failed} failed ({pcids})"`
-   Counting is by **distinct probe** (not by YAML attempts): a probe that fails
-   on one YAML but succeeds on another is considered successful.
+    Counting is by **distinct probe** for the ok/skipped lines (a probe that fails
+    on one YAML but succeeds on another is considered successful); a probe that
+    fails on every YAML contributes one entry per failed YAML attempt, and when a
+    probe has several configs the config stems are listed instead of the bare
+    probe id so duplicate configs are not collapsed into a vague entry.
 
 ### IO error recovery
 
@@ -987,7 +990,7 @@ NC write in `_process_and_persist`.
 
 The inclinometer firmware timestamps at integer-second resolution via
 `Y,M,D,H,M,S` columns. At 10 Hz sampling, 10 consecutive rows share the
-same second (e.g. `2000,1,1,0,14,12`). `time_corr()` in `tcm/utils_time_corr.py`
+same second (e.g. `2000,1,1,0,14,12`). `time_corr()` in `csv_io.time_corr`
 (called inside `csv_load.load_from_csv_gen`) corrects this.
 
 The correction pipeline (`_correct_time`):
@@ -1504,7 +1507,7 @@ The constant `storage.DT_CF_NS` (200 ns) is the single source of truth
 for the CF encoding resolution.  It is used by:
 
 - `store_processed_incremental`: monotonicity dedup before NC write
-- `utils_time_corr._resolve_freq`: caps estimated frequency to
+- `csv_io.time_corr._resolve_freq`: caps estimated frequency to
   `NS / DT_CF_NS` so that `_snap_to_grid` never produces a grid
   finer than the encoding can represent
 
@@ -1725,7 +1728,7 @@ Three regex steps (first match wins):
 2. **Glob patterns**: broader model capture with `chars3` for glob reconstruction.
 3. **Fallback**: `voln_v*` → wave gauge.
 
-`format_loaded.mod_name()` normalizes raw filenames to
+`meta_finder.instruments.tcm.mod_name()` normalizes raw filenames to
 **`@{pcid}-{comment}.{ext}`** format:
 - Leading zeros in probe number stripped (`i_056` → `i_56`)
 - Trailing suffix preserved as `-` delimited comment

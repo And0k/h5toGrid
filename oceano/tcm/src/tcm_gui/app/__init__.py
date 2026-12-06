@@ -1523,7 +1523,29 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             )
 
     def _show_log_menu(self, event: tk.Event) -> None:
-        """Right-click menu for the log: debug toggle + working Ctrl shortcuts."""
+        """Right-click menu for the log: debug toggle + working Ctrl shortcuts.
+
+        A right-click on a file link replaces the log menu with the Windows
+        Shell context menu for that file.
+        """
+        url = None
+        log = getattr(self, "_log", None)
+        link_at_event = getattr(log, "_link_at_event", None)
+        if callable(link_at_event):
+            try:
+                url = link_at_event(event)
+            except Exception:
+                url = None
+        if not url and log is not None and hasattr(log, "link_at"):
+            try:
+                url = log.link_at(getattr(event, "x", 0), getattr(event, "y", 0))
+            except Exception:
+                url = None
+        if url and str(url).lower().startswith("file:"):
+            from tcm_gui._shell_context_menu import show_file_context_menu
+
+            show_file_context_menu(url, event.x_root, event.y_root, log)
+            return "break"
         self._populate_log_menu()
         try:
             self._log_menu.tk_popup(event.x_root, event.y_root)

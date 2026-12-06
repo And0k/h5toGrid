@@ -1,4 +1,4 @@
-"""Tests for recursive fallback search (tcm.search + csv_load wrapper)."""
+"""Tests for recursive discovery via meta_finder and the tcm csv_load wrapper."""
 
 from __future__ import annotations
 
@@ -7,10 +7,10 @@ import zipfile
 from pathlib import Path, PurePosixPath
 
 import pytest
+from data_layout.archive_paths import is_archive_composite, split_archive_path
+from meta_finder.file_finder import find_raw_files_recursive
 
 from tcm import csv_load
-from tcm.search import is_archive_composite, split_archive_path
-from meta_finder.file_finder import find_raw_files_recursive
 
 
 def _write_txt(path: Path, rows: int = 3) -> None:
@@ -222,7 +222,7 @@ def test_multi_composite_matches_relative_paths(tmp_path):
 
 
 def test_split_path_pattern_finds_existing_root_and_keeps_dirs(tmp_path):
-    from tcm.paths import split_path_pattern
+    from utils.paths import split_path_pattern
 
     raw = tmp_path / "_raw"
     raw.mkdir()

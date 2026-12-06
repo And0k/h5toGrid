@@ -170,6 +170,55 @@ def format_to_glob(pattern: str) -> str:
 
 
 
+PathPattern = tuple[Path, str]
+
+
+def _split_composite(raw: str) -> PathPattern | None:
+    """Return ``(root, "(...)|...")`` for a GUI multi-file composite."""
+    for i in range(len(raw) - 1, -1, -1):
+        posix = raw.startswith("/(", i)
+        windows = raw.startswith("\\(", i) and "|" in raw[i + 1 :]
+        if (posix or windows) and (root_s := raw[:i]) and (root := Path(root_s).expanduser()).is_dir():
+            return root, raw[i + 1 :]
+    return None
+
+
+def split_path_pattern(raw: str | Path) -> PathPattern:
+    """Split user input into ``(root, relative-pattern)``.
+
+    - existing file → ``(file.parent, re.escape(file.name))``;
+    - existing directory → ``(dir, "")``;
+    - otherwise the longest existing directory prefix is the root and the
+      entire remainder is the pattern (it is never passed through ``Path``).
+
+    :param raw: concrete path, glob/regex, or GUI multi-file composite.
+    :return: ``(root, relative pattern)``.
+    """
+    raw_s = str(raw).strip()
+    p = Path(raw_s).expanduser()
+    if p.is_file():
+        return p.parent, re.escape(p.name)
+    if p.is_dir():
+        return p, ""
+    if composite := _split_composite(raw_s):
+        return composite
+
+    s = raw_s.rstrip("/\\")
+    for i in range(len(s) - 1, -1, -1):
+        if s[i] in "/\\" and (prefix := s[:i]):
+            try:
+                root = Path(prefix).expanduser()
+                if root.is_dir():
+                    return root, s[i + 1 :]
+                if not any(ch in root.name for ch in "*?[({|\\"):
+                    return root, s[i + 1 :]
+            except OSError:
+                continue
+    if p.is_absolute():
+        return p.parent, p.name
+    return Path.cwd(), s
+
+
 def open_csv_or_archive_of_them(
     filename: PurePath | Iterable[Path | str], binary_mode=False, ptn_re="", glob="", encoding=None
 ) -> Iterator[TextIO | BinaryIO]:

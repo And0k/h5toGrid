@@ -19,7 +19,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tcm.plot_time_corr_diagnostics import build_diag_cmap, build_show_diag
+from csv_io.plot_time_corr_diagnostics import (
+    build_diag_cmap, build_show_diag, plot_time_corr_diagnostics
+)
 
 # import importlib.util, logging, sys, types
 # # ---------------------------------------------------------------------------
@@ -33,12 +35,12 @@ from tcm.plot_time_corr_diagnostics import build_diag_cmap, build_show_diag
 # _utils.dir_create_if_need   = lambda p: (p.mkdir(parents=True, exist_ok=True), p)[-1]  # type: ignore
 # sys.modules.update({"tcm": _pkg, "utils.init": _utils})
 # _spec = importlib.util.spec_from_file_location(
-#     "tcm.utils_time_corr", Path(__file__).with_name("utils_time_corr.py"))
+#     "csv_io.time_corr", Path(__file__).with_name("utils/time_corr.py"))
 # _m = importlib.util.module_from_spec(_spec)      # type: ignore[arg-type]
 # _m.__package__ = "tcm"
-# sys.modules["tcm.utils_time_corr"] = _m
+# sys.modules["csv_io.time_corr"] = _m
 # _spec.loader.exec_module(_m)                      # type: ignore[union-attr]
-from tcm.utils_time_corr import (
+from csv_io.time_corr import (
     _ROW_MASKS,
     GRID_ORIGIN_NS,
     NS,
@@ -335,7 +337,7 @@ class TestEstimateFreq:
         assert _exact_int_grid(5.001, int(round(NS / 5.001))) is None
 
     def test_resolve_freq_uses_sigma_for_integer_step(self, monkeypatch) -> None:
-        monkeypatch.setattr("tcm.utils_time_corr._estimate_freq_np_with_sigma", lambda t: (5.00012, 1e-4))
+        monkeypatch.setattr("csv_io.time_corr._estimate_freq_np_with_sigma", lambda t: (5.00012, 1e-4))
         assert _resolve_freq(np.zeros(2, np.int64), {"fs_rounding": 1}) == 5.0
 
     def test_resolve_freq_locks_first_estimate_per_probe(self) -> None:
@@ -770,3 +772,28 @@ class TestDisplayMatrix:
         pure_trim = colors[DiagBit.TRIM.value]
         trim_plus_hole = colors[(DiagBit.TRIM | DiagBit.HOLE).value]  # row-1 dominates by design
         np.testing.assert_array_equal(pure_trim, trim_plus_hole)
+
+
+# ===========================================================================
+class TestPlotDiagnostics:
+    # ===========================================================================
+
+    def test_all_out_of_range_skips_empty_plot(self, tmp_path: Path) -> None:
+        """A misconfigured window (every event OUT_OF_RANGE, zero correction) draws no plot."""
+        pytest.importorskip("matplotlib")
+        t = _seq(n=20)
+        act = np.full(t.size, DiagBit.OUT_OF_RANGE, np.uint8)
+        p = save_time_corr_diagnostics(t, t, act, {"freq": 0.0, "rms_theory": 0.0}, {}, str(tmp_path))
+        assert plot_time_corr_diagnostics(p) is None, "all-OUT_OF_RANGE diagnostics must be skipped"
+
+    def test_fate_only_still_draws(self, tmp_path: Path) -> None:
+        """Backward-only events have no correction magnitude but Panels 2–3 remain useful."""
+        pytest.importorskip("matplotlib")
+        t = _seq(n=20)
+        act = np.zeros(t.size, np.uint8)
+        act[5:10] = DiagBit.BACKWARD  # row-1 fate → dt_s stored as NaN
+        p = save_time_corr_diagnostics(t, t, act, {"freq": 5.0, "rms_theory": 0.01}, {}, str(tmp_path))
+        out = plot_time_corr_diagnostics(p)
+        assert out is not None and out.exists(), (
+            "fate-only diagnostics must still render Panels 2–3 instead of being skipped"
+        )

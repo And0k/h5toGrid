@@ -18,6 +18,8 @@ from typing import Any
 
 import numpy as np
 import xarray as xr
+from csv_io import time_corr
+from data_layout import archive_paths as dlap
 from omegaconf import DictConfig, OmegaConf
 from tqdm.dask import TqdmCallback
 from utils import log_init
@@ -33,9 +35,7 @@ from tcm import (
     policy,
     recovery,
     schema,
-    search,
     stage_ctx,
-    utils_time_corr,
 )
 from tcm._xr import coefs as xr_coefs
 from tcm._xr import dataset, nc_utils, physical, storage
@@ -99,7 +99,7 @@ def _report_determined_fs(
     inp = cfg.get("input") or {}
     rounding = inp.get("fs_rounding")
     rounding = 2 if rounding is None else float(rounding)
-    determined, robust, sigma = utils_time_corr.robust_freq(freq_vals, rounding)
+    determined, robust, sigma = time_corr.robust_freq(freq_vals, rounding)
     if determined is None:
         return
     _LAST_FREQ_MEAN = determined
@@ -142,8 +142,8 @@ def _source_fs_path(path: Path) -> Path:
     Archive composites (``…/archive.7z/inner/@i_004.TXT``) are not real files;
     their metadata (``stat``/``exists``) belongs to the archive itself.
     """
-    if search.is_archive_composite(path):
-        sp = search.split_archive_path(path)
+    if dlap.is_archive_composite(path):
+        sp = dlap.split_archive_path(path)
         if sp is not None:
             return sp[0]
     return path
@@ -387,8 +387,8 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
                 continue
             ds_tsv = raw
             if time_ranges:
-                t_ns = utils_time_corr.to_utc(raw["time"].values).view(np.int64)
-                mask = utils_time_corr.make_range_mask(t_ns, time_ranges)
+                t_ns = time_corr.to_utc(raw["time"].values).view(np.int64)
+                mask = time_corr.make_range_mask(t_ns, time_ranges)
                 if not mask.any():
                     lf.debug(
                         "Trim TSV export: group {} / {} has no samples in time_ranges",
@@ -408,7 +408,7 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
             fmt = _text_date_fmt(cfg_out, bin_s)
             suffix_csv = f"bin{bin_s}s" if bin_s else ""
             # First-sample label after range filtering: old groups cannot leak a stale TSV name.
-            ts = utils_time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
+            ts = time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
             csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
             csv_out = Path(text_path) / csv_name
             xr_io.ds_to_csv(
@@ -471,7 +471,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     raw_path = Path(raw_input).expanduser()
     raw_abs = raw_path.absolute()
     raw_suffix = raw_path.suffix.lower()
-    is_archive = search.is_archive_composite(raw_path)
+    is_archive = dlap.is_archive_composite(raw_path)
     is_binary = not is_archive and raw_suffix in _EXT_BINARY
     if is_archive:
         path_in = raw_abs
@@ -546,7 +546,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             f"No data: {path_in} contains {len(_anchors)} _raw anchors"
             f" — pass a single _raw path: {', '.join(map(str, _anchors))}"
         )
-    lf.info("Processing anchor={} for trigger={}", _anchors[0], path_in)
+    lf.debug("Processing anchor={} for trigger={}", _anchors[0], path_in)
     # Explicit ``…yaml`` selection may target a retired ``-calib`` config.
     include_temporary = yaml_path is not None
     cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
@@ -676,8 +676,8 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     # full resolution overhead.  Skipped when yaml_path already filtered
     # by stem (``.yaml`` suffix).
     if not yaml_path:
-        from tcm.search import is_archive_composite as _is_comp
-        from tcm.search import split_archive_path as _split_comp
+        from data_layout.archive_paths import is_archive_composite as _is_comp
+        from data_layout.archive_paths import split_archive_path as _split_comp
 
         def _fs_base(ip: str) -> Path:
             p = Path(ip)
@@ -716,7 +716,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             cfgs_to_run = filtered
         else:
             # Concrete file / pattern: match the relative POSIX path under root.
-            from tcm import format_loaded as _fl
+            from meta_finder.instruments import tcm as _fl
 
             def _filename_variants(name: str) -> set[str]:
                 """Stored filename plus its corrected/raw counterpart spellings."""
@@ -807,12 +807,12 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     _LAST_USED_FREQ_MEAN = None
     _LAST_FREQ_BY_PCID.clear()
     _LAST_USED_FREQ_BY_PCID.clear()
-    utils_time_corr.drain_freq_values()
-    utils_time_corr.drain_used_freq_values()
+    time_corr.drain_freq_values()
+    time_corr.drain_used_freq_values()
     # Reset burst collection for non-scan runs only.
     if OmegaConf.select(cfg, "program.return_") != schema.Return.CFG_FROM_ARGS:
         _BURST_VALUES_COLLECTED.clear()
-        utils_time_corr.drain_burst_values()  # drop leftovers from an aborted/previous run
+        time_corr.drain_burst_values()  # drop leftovers from an aborted/previous run
         _LAST_BURST_MEAN = None
     try:
         processed_pcids, failed_pcids, last_cfg, collected = cli.process_loading_yaml(
@@ -832,7 +832,16 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     if OmegaConf.select(cfg, "program.return_") == schema.Return.CFG_FROM_ARGS:
         # One distinct terminal line for a completed scan: green when clean,
         # red when any config failed (log_bridge classifies it).
-        scan_failed = sorted(set(failed_pcids) - set(processed_pcids))
+        # Identify failed YAML attempts (a probe that also succeeded on another
+        # config is excluded entirely).  When a probe has several configs, list
+        # the config stems instead of the bare probe id — pcids are only useful
+        # with one config per probe.
+        _failed_probes = set(failed_pcids) - set(processed_pcids)
+        _cfg_counts = {p: len(s) for p, s in cfgs_to_run.items()}
+        _failed_entries = [(p, s) for (p, s) in cli._FAILED_CFGS if p in _failed_probes] or [
+            (p, p) for p in failed_pcids if p in _failed_probes
+        ]
+        scan_failed = sorted((s if _cfg_counts.get(p, 1) > 1 else p) for (p, s) in _failed_entries)
         scan_skipped = (
             sorted(pcids_requested - set(cfgs_existed)) if pcids_requested != {format.PROBE_WILDCARD} else []
         )
@@ -851,7 +860,17 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             # endpoints on them without touching the generated YAML.
             sr = dict(sr) if isinstance(sr, dict) else {}
             for _stem in _newly_generated:
-                sr.setdefault(_stem, {"status": "new", "meta_tr": None})["newly_generated"] = True
+                _entry = sr.setdefault(_stem, {"status": "new", "meta_tr": None})
+                _entry["newly_generated"] = True
+                # Cache the generated (edge-derived) time range so the GUI can pre-check
+                # edited time_ranges without re-reading the source file.
+                try:
+                    _yp = dir_cfgs / f"{_stem}.yaml"
+                    _cfg_cur = (OmegaConf.load(_yp) if _yp.is_file() else {}) or {}
+                    if _tr := (_cfg_cur.get("input", {}) or {}).get("time_ranges"):
+                        _entry["edge_tr"] = list(_tr)
+                except Exception:
+                    lf.debug("edge_tr capture failed for {}", _stem, exc_info=True)
         if burst_map:
             if sr is not None:
                 return (processed_pcids, failed_pcids, last_cfg, collected, sr, burst_map)
@@ -907,7 +926,14 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         _n_nc_f = 3 + len(_fb) + _n_tsv_f  # LOAD+COEFS+PROC + NC_bins + TSV_bins
         lf.debug("Final progress plan: n_active={}, tsv_bins={}", _n_nc_f, _n_tsv_f)
     # A probe failed on one YAML but succeeded on another = success (config, not data, failed).
-    truly_failed = sorted(set(failed_pcids) - set(processed_pcids))
+    # List config stems instead of bare probe ids when a probe has several configs,
+    # so duplicate configs of one probe are not collapsed into a vague entry.
+    _failed_probes = set(failed_pcids) - set(processed_pcids)
+    _cfg_counts = {p: len(s) for p, s in cfgs_to_run.items()}
+    _failed_entries = [(p, s) for (p, s) in cli._FAILED_CFGS if p in _failed_probes] or [
+        (p, p) for p in failed_pcids if p in _failed_probes
+    ]
+    truly_failed = sorted((s if _cfg_counts.get(p, 1) > 1 else p) for (p, s) in _failed_entries)
     skipped = (
         sorted(pcids_requested - set(cfgs_existed)) if pcids_requested != {format.PROBE_WILDCARD} else []
     )
@@ -1058,7 +1084,7 @@ def run_processing(cfg: DictConfig):
     normal processing.
     """
     src_path = Path(cfg.input.path)
-    is_archive = search.is_archive_composite(src_path)
+    is_archive = dlap.is_archive_composite(src_path)
     if is_archive and src_path.suffix.lower() in _EXT_BINARY:
         raise ValueError("Binary archive members are not supported; extract them first")
     if not is_archive and src_path.suffix.lower() in _EXT_BINARY and (tables := list(cfg.input.tables or [])):
@@ -1181,13 +1207,13 @@ def run_processing(cfg: DictConfig):
         stage_ctx.done("Loaded %s", pcid, sub=False)
     # Collect per-chunk burst params gathered during time correction for a robust
     # metadata update after the run (GUI).  Binary inputs never run time_corr.
-    _BURST_VALUES_COLLECTED.extend(utils_time_corr.drain_burst_values())
+    _BURST_VALUES_COLLECTED.extend(time_corr.drain_burst_values())
 
     _report_determined_fs(
         cfg,
         pcid,
-        utils_time_corr.drain_freq_values(),
-        utils_time_corr.drain_used_freq_values(),
+        time_corr.drain_freq_values(),
+        time_corr.drain_used_freq_values(),
     )
 
     # Inverted-ranges fallback report: main_init dropped start > end pairs and
@@ -1705,7 +1731,7 @@ def _process_and_persist(
                     ds_tsv = ds_out
                 # First-sample label via to_utc (M8[ns] cast handles any datetime64 unit —
                 # int() on NumPy-2 datetime64[us] scalars raises TypeError).
-                ts = utils_time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
+                ts = time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")
                 csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
                 csv_out = Path(text_path) / csv_name
 
@@ -1819,7 +1845,7 @@ def _combine_probes(pcids: list[str], cfg: dict, *, log_completion: bool = True)
                 continue
 
             # First-sample label via to_utc (see same pattern in _process_and_persist).
-            ts = utils_time_corr.first_time_str(ds_combined["time"].values[0], "%y%m%d_%H%M")
+            ts = time_corr.first_time_str(ds_combined["time"].values[0], "%y%m%d_%H%M")
             csv_name = f"{ts}bin{bin_s}s@{joined}.tsv"
             csv_out = Path(text_path) / csv_name
             # Combined TSV: exclude Vabs/Vdir/inclination (never saved to combined)

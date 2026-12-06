@@ -63,7 +63,7 @@ Exact, authoritative specs.
 Theory behind the algorithms, not usage.
 
 - [Calibration Wiki: Theory and Method](docs/methodology/calibration_wiki.md)
-- [Algorithm of frequency estimation `utils_time_corr._estimate_freq_np`](docs/methodology/estimate_freq_logic.md)
+- [Algorithm of frequency estimation `csv_io.time_corr._estimate_freq_np`](docs/methodology/estimate_freq_logic.md)
 - [Flow velocity computation from accelerometer and magnetometer data](docs/methodology/velocity.md)
 - [Pressure computation from the `P_t` polynomial](docs/methodology/pressure.md)
 

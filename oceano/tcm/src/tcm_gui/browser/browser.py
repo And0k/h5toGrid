@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -188,21 +190,319 @@ def link_display(url: str) -> str:
     return urllib.parse.unquote(url)
 
 
-def open_os_target(target: str) -> None:
-    """Open *target* with its OS-associated application.
+_EDITOR_CLI: dict[str, tuple[str, ...]] = {
+    # Associated executable stem → line-jump CLI arguments.
+    "code": ("--goto", "{path}:{line}"),
+    "code-insiders": ("--goto", "{path}:{line}"),
+    "codium": ("--goto", "{path}:{line}"),
+    "vscodium": ("--goto", "{path}:{line}"),
+    "subl": ("{path}:{line}",),
+    "sublime_text": ("{path}:{line}",),
+    "idea": ("--line", "{line}", "{path}"),
+    "idea64": ("--line", "{line}", "{path}"),
+    "pycharm": ("--line", "{line}", "{path}"),
+    "pycharm64": ("--line", "{line}", "{path}"),
+    "webstorm": ("--line", "{line}", "{path}"),
+    "webstorm64": ("--line", "{line}", "{path}"),
+    "vim": ("+{line}", "{path}"),
+    "nvim": ("+{line}", "{path}"),
+    "gvim": ("+{line}", "{path}"),
+    "nano": ("+{line}", "{path}"),
+}
 
-    Shared dispatcher for external link schemes and auto-linked filesystem
-    paths; failures are logged, never raised — links live in tooltips.
-    """
+# File types that must never be opened through a line-jump handler.
+_EXECUTABLE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".exe",
+        ".com",
+        ".bat",
+        ".cmd",
+        ".msi",
+        ".msp",
+        ".scr",
+        ".cpl",
+        ".ps1",
+        ".psm1",
+        ".vbs",
+        ".vbe",
+        ".js",
+        ".jse",
+        ".wsf",
+        ".wsh",
+        ".hta",
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".fish",
+        ".command",
+        ".desktop",
+        ".app",
+        ".jar",
+        ".class",
+        ".lnk",
+        ".url",
+        ".reg",
+        ".html",
+        ".htm",
+        ".svg",
+        ".chm",
+        ".docm",
+        ".xlsm",
+        ".pptm",
+        ".xlam",
+        ".ppam",
+        ".dotm",
+    }
+)
+_INTERPRETERS: frozenset[str] = frozenset(
+    {
+        "py",
+        "python",
+        "pythonw",
+        "pypy",
+        "node",
+        "nodejs",
+        "bun",
+        "deno",
+        "ruby",
+        "perl",
+        "php",
+        "lua",
+        "rscript",
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "cmd",
+        "powershell",
+        "pwsh",
+        "wscript",
+        "cscript",
+        "osascript",
+        "mshta",
+        "rundll32",
+        "regsvr32",
+    }
+)
+_INTERPRETER_RE = re.compile(r"(?:pythonw?|pypy|node|ruby|perl|php|lua|rscript)\d*(?:\.\d+)*")
+
+
+def _exe_name(executable: str) -> str:
+    """Executable stem, ignoring surrounding quotes."""
+    return Path(executable.strip('"')).stem.lower()
+
+
+def _unsafe_handler(path: Path, executable: str | None) -> str | None:
+    """Reason *path* must not reach *executable*, or ``None`` when safe."""
+    if path.suffix.lower() in _EXECUTABLE_EXTENSIONS:
+        return f"executable file type: {path.suffix}"
+    name = _exe_name(executable) if executable else ""
+    if name in _INTERPRETERS or _INTERPRETER_RE.fullmatch(name):
+        return f"interpreter is the registered handler: {executable}"
+    return None
+
+
+def _open_with_os(target: str | Path) -> None:
+    """Open *target* with the OS handler; failures are logged, never raised."""
     try:
         if sys.platform == "win32":
             os.startfile(target)
         elif sys.platform == "darwin":
-            subprocess.Popen(["open", target])
+            subprocess.Popen(["open", str(target)])
         else:
-            subprocess.Popen(["xdg-open", target])
+            subprocess.Popen(["xdg-open", str(target)])
     except OSError:
         _lf.exception("Failed to open with OS application: {}", target)
+
+
+def _default_app(path: Path) -> str | None:
+    """OS-associated executable for *path*, or ``None``."""
+    if sys.platform == "win32":
+        return _windows_default_app(path)
+    if sys.platform == "linux":
+        return _linux_default_app(path)
+    if sys.platform == "darwin":
+        return _macos_default_app(path)
+    return None
+
+
+def open_file(path: str | Path, line: int = 1) -> bool:
+    """Open *path* in its associated editor at *line*.
+
+    ``VISUAL``/``EDITOR`` wins; otherwise only a known associated editor gets
+    the line-jump CLI.  A missing/unknown association keeps the plain OS open
+    (no editor substitution).  Executable file types and interpreter/shell
+    handlers are refused.  Returns True only when the line jump was launched.
+    """
+    path = Path(path).resolve()
+    line = max(1, line)
+
+    if editor := os.environ.get("VISUAL") or os.environ.get("EDITOR"):
+        command = shlex.split(editor, posix=sys.platform != "win32")
+    else:
+        executable = _default_app(path)
+        command = [executable] if executable else []
+
+    if reason := _unsafe_handler(path, command[0] if command else None):
+        _lf.warning("Refusing to open {}: {}", path, reason)
+        return False
+
+    name = _exe_name(command[0]) if command else ""
+    if not (args := _EDITOR_CLI.get(name)):
+        _open_with_os(path)
+        return False
+
+    command += [arg.format(path=path, line=line) for arg in args]
+    try:
+        subprocess.Popen(command)
+    except OSError:
+        _lf.exception("Failed to open with editor: {}", path)
+        return False
+    return True
+
+
+def _exe_from_command(command: str | None) -> str | None:
+    """First token of a shell command string, honoring quotes."""
+    match = re.match(r'\s*"([^"]+)"|(\S+)', command or "")
+    return (match.group(1) or match.group(2)) if match else None
+
+
+def _windows_shell_app(ext: str) -> str | None:
+    """Executable from the shell resolver (handles stale/missing ProgIds)."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        buf = ctypes.create_unicode_buffer(1024)
+        size = wintypes.DWORD(len(buf))
+        shlwapi = ctypes.WinDLL("shlwapi", use_last_error=True)
+        if shlwapi.AssocQueryStringW(0, 2, ext, None, buf, ctypes.byref(size)) == 0:
+            return buf.value or None
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+def _windows_default_app(path: Path) -> str | None:
+    """Return executable from the Windows file association.
+
+    Registry ProgId entries come first; ``AssocQueryStringW`` is the shell's
+    own resolver and covers stale/missing ProgIds the direct reads miss.
+    """
+    try:
+        import winreg
+    except ImportError:
+        return _windows_shell_app(path.suffix)
+
+    ext = path.suffix.lower()
+
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            rf"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\{ext}\UserChoice",
+        ) as key:
+            prog_id = winreg.QueryValueEx(key, "ProgId")[0]
+    except OSError:
+        try:
+            with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, ext) as key:
+                prog_id = winreg.QueryValue(key, None)
+        except OSError:
+            return _windows_shell_app(ext)
+
+    for root, subkey in (
+        (winreg.HKEY_CURRENT_USER, rf"Software\Classes\{prog_id}\shell\open\command"),
+        (winreg.HKEY_CLASSES_ROOT, rf"{prog_id}\shell\open\command"),
+    ):
+        try:
+            with winreg.OpenKey(root, subkey) as key:
+                command = winreg.QueryValue(key, None)
+        except OSError:
+            continue
+        if exe := _exe_from_command(command):
+            return exe
+
+    return _windows_shell_app(ext)
+
+
+def _linux_default_app(path: Path) -> str | None:
+    """Return executable from the XDG default application."""
+    try:
+        mime = subprocess.check_output(
+            ["xdg-mime", "query", "filetype", str(path)],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+
+        desktop_id = subprocess.check_output(
+            ["xdg-mime", "query", "default", mime],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+
+        if not desktop_id:
+            return None
+
+        directories = [
+            Path(os.environ.get("XDG_DATA_HOME", "~/.local/share")).expanduser() / "applications",
+            Path("/usr/local/share/applications"),
+            Path("/usr/share/applications"),
+        ]
+
+        for directory in directories:
+            desktop_file = directory / desktop_id
+            if not desktop_file.is_file():
+                continue
+
+            for line in desktop_file.read_text(errors="replace").splitlines():
+                if line.startswith("Exec="):
+                    command = shlex.split(line[5:])
+                    return command[0] if command else None
+
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pass
+
+    return None
+
+
+def _macos_default_app(path: Path) -> str | None:
+    """Return the default application executable when duti is available."""
+    duti = shutil.which("duti")
+    if not duti:
+        return None
+
+    try:
+        result = subprocess.check_output(
+            [duti, "-x", path.suffix.lstrip(".")],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        )
+        app_path = Path(result.strip().splitlines()[-1])
+        return str(app_path)
+    except (OSError, subprocess.SubprocessError, IndexError):
+        pass
+
+    return None
+
+
+def open_os_target(target: str, line: int | None = None) -> None:
+    """Open *target* with its OS-associated application.
+
+    Only a local file with an explicit *line* uses the associated editor's
+    line-jump CLI; everything else keeps the plain OS handler.  Executable
+    file types and interpreter handlers are refused.
+    """
+    if _EXTERNAL_SCHEME.match(target) and not target.lower().startswith("file:"):
+        _open_with_os(target)
+        return
+    path = Path(target)
+    if line is None:
+        if path.is_file() and (reason := _unsafe_handler(path, _default_app(path))):
+            _lf.warning("Refusing to open {}: {}", path, reason)
+            return
+        _open_with_os(target)
+        return
+    open_file(target, line)
 
 
 def open_md_link(url: str, base: str | os.PathLike[str] | None = None) -> None:
@@ -222,7 +522,14 @@ def open_md_link(url: str, base: str | os.PathLike[str] | None = None) -> None:
         return
     file_part, _, anchor = target.partition("#")
     if _EXTERNAL_SCHEME.match(file_part):
-        open_os_target(_file_uri_path(file_part) if file_part.lower().startswith("file:") else target)
+        if file_part.lower().startswith("file:"):
+            path = _file_uri_path(file_part)
+            if m := re.fullmatch(r"L(\d+)", anchor):
+                open_os_target(path, int(m.group(1)))
+            else:
+                open_os_target(path)
+        else:
+            open_os_target(target)
         return
     path = Path(file_part)
     if not path.is_absolute() and base:

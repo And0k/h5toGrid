@@ -1,0 +1,39 @@
+[project]
+authors = [{name = "Andrey Korzh", email = "ao.korzh@gmail.com"}]
+description = "Instant-feedback instrument workbench (Panel/Bokeh) reusing the tcm processing kernels"
+license = "MIT"
+name = "absioras-mult"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+  "absioras-tcm",
+]
+
+[build-system]
+build-backend = "hatchling.build"
+requires = ["hatchling"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mult"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+# Single suite — no per-directory markers: every test in tests/ runs in one pass
+# (`pixi run -e mult python -m pytest oceano/mult/tests -q`). The suite map lives in
+# docs/project_developer_guide/testing.md, not duplicated in config.
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint.per-file-ignores]
+# marimo cells reference names defined in sibling cells (@app.cell) — that is the
+# framework's reactivity model, not an undefined name. A cell's trailing `return`
+# is likewise not dead code: it is how a cell declares what it exports, so marimo
+# can wire the dependent cells to it.
+"notebooks/*.py" = ["F821", "PLR1711"]
+
+# "Autorun on startup" is set by the launcher, not here: marimo anchors its config on the
+# *root* pyproject.toml (`find_nearest_pyproject_toml` walks up from the working directory
+# `mult` is launched from), so a [tool.marimo] block in this file is never read — it looked
+# like it worked and did nothing. See `mult.__main__.set_autorun_env`.

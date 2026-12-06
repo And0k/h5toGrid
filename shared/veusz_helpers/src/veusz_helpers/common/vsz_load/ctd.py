@@ -86,54 +86,68 @@ def veusz_load_hdf5_ctd_profile(
             print(f"Error: {e}. Only following paths exist ", "\n".join(paths))
 
         log_index = h[grp_d["table_log"]]["index"]
-        if not np.isfinite(time_range[-1]):  # loading n runs
-            time_range_raw0 = np.int64(np.array(time_range[0], "M8[ns]") - np.timedelta64(time_shift_s, "s"))
-            # Better time accuracy is in log file:
-            log_i_st = np.searchsorted(log_index, time_range_raw0)
+        if not np.isfinite(time_range[-1]):
+            if np.isfinite(time_range[0]):  # loading n runs
+                time_range_raw0 = np.int64(np.array(time_range[0], "M8[ns]") - np.timedelta64(time_shift_s, "s"))
+                # Better time accuracy is in log file:
+                log_i_st = np.searchsorted(log_index, time_range_raw0)
+                if log_i_st < log_index.size:
+                    log_i_en = log_i_st + n_runs - 1
+                    if log_i_en >= log_index.size:
+                        log_i_en = log_index.size - 1
+                        print("len(table_log) exceeded => get slice to last element")
+                else:
+                    print("len(table_log) exceeded => get last element")
+                    log_i_en = log_i_st = log_index.size - 1
 
-            if log_i_st < log_index.size:
-                log_i_en = log_i_st + n_runs - 1
-                if log_i_en >= log_index.size:
-                    log_i_en = log_index.size - 1
-                    print("len(table_log) exceeded => get slice to last element")
+                i_ranges = {"table_log": [log_i_st, log_i_en + 1]}
+                time_range_raw = log_index[[log_i_st, log_i_en]]
+                try:
+                    # last time may be too far, so not used (to do: remove it):
+
+                    # print('Start to next start (raw time):', np.array(time_range_raw, 'M8[ns]'))
+                    # i_ranges['table'] = np.searchsorted(h[grp_d['table']]['index'], time_range_raw).tolist()
+
+                    # Start row of 1st run (and last if n_runs > 1):
+                    i_time_st = np.searchsorted(
+                        h[grp_d["table"]]["index"],
+                        time_range_raw[0] if log_i_st == log_i_en else time_range_raw,
+                    )
+                    # length of last run
+                    len_last_run = (
+                        h[grp_d["table_log"]]["rows"][log_i_en]
+                        + h[grp_d["table_log"]]["rows_filtered"][log_i_en]
+                    )
+                    # add it to start row of last run (to next start or data end):
+                    i_ranges["table"] = (i_time_st + [0, len_last_run]).tolist()
+
+                except IndexError:
+                    print("len(table) exceeded => set slice to last element")
+                    time_range_raw = np.int64([log_index[log_i_st], h[grp_d["table"]]["index"][-1]])
+                    i_ranges["table"] = [
+                        np.searchsorted(h[grp_d["table"]]["index"], time_range_raw[0]),
+                        None,
+                    ]
+                # output (displaying) time zone:
+                time_range = time_range_raw + np.timedelta64(time_shift_s, "s")
             else:
-                print("len(table_log) exceeded => get last element")
-                log_i_en = log_i_st = log_index.size - 1
-            i_ranges = {"table_log": [log_i_st, log_i_en + 1]}
-            time_range_raw = log_index[[log_i_st, log_i_en]]
-            try:
-                # last time may be too far, so not used (to do: remove it):
-
-                # print('Start to next start (raw time):', np.array(time_range_raw, 'M8[ns]'))
-                # i_ranges['table'] = np.searchsorted(h[grp_d['table']]['index'], time_range_raw).tolist()
-
-                # Start row of 1st run (and last if n_runs > 1):
-                i_time_st = np.searchsorted(
-                    h[grp_d["table"]]["index"], time_range_raw[0] if log_i_st == log_i_en else time_range_raw
-                )
-                # length of last run
-                len_last_run = (
-                    h[grp_d["table_log"]]["rows"][log_i_en] + h[grp_d["table_log"]]["rows_filtered"][log_i_en]
-                )
-                # add it to start row of last run (to next start or data end):
-                i_ranges["table"] = (i_time_st + [0, len_last_run]).tolist()
-
-            except IndexError:
-                print("len(table) exceeded => set slice to last element")
-                time_range_raw = np.int64([log_index[log_i_st], h[grp_d["table"]]["index"][-1]])
-                i_ranges["table"] = [
-                    np.searchsorted(h[grp_d["table"]]["index"], time_range_raw[0]),
-                    None,
-                ]
-            time_range = time_range_raw + np.timedelta64(time_shift_s, "s")  # output (displaying) time zone
+                time_range_raw = time_range
+                i_ranges = {
+                    grp: np.int64([0, h[grp_d["table"]]["index"].size - 1]) for grp, tbl_path in grp_d.items()
+                }
         else:  # loading specified interval
-            time_range_raw = np.int64(np.array(time_range, "M8[ns]") - np.timedelta64(time_shift_s, "s"))
-            # if not limit:
-            i_ranges = {
-                grp: np.searchsorted(h[tbl_path]["index"], time_range_raw).tolist()
-                for grp, tbl_path in grp_d.items()
-            }
-
+            try:
+                time_range_raw = np.int64(np.array(time_range, "M8[ns]") - np.timedelta64(time_shift_s, "s"))
+                # if not limit:
+                i_ranges = {
+                    grp: np.searchsorted(h[tbl_path]["index"], time_range_raw).tolist()
+                    for grp, tbl_path in grp_d.items()
+                }
+            except Exception as e:
+                time_range_raw = time_range
+                i_ranges = {
+                    grp: np.int64([0, h[grp_d["table"]]["index"].size - 1]) for grp, tbl_path in grp_d.items()
+                }
         if fun_custom:
             return fun_custom(h, i_ranges, grp_d, time_range_raw)
         else:

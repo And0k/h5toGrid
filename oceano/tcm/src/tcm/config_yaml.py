@@ -13,9 +13,13 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
 from datetime import datetime
-from pathlib import Path, PurePath, PurePosixPath
+from pathlib import Path, PurePath
 from typing import Any
 
+from csv_io import time_corr
+from data_layout import archive_paths as dlap
+from meta_finder import discovery as meta_discovery
+from meta_finder.instruments import tcm as tcm_instrument
 from omegaconf import OmegaConf
 from utils import log_init
 
@@ -23,18 +27,18 @@ from tcm import (
     _constants,
     csv_load,
     format,
-    format_loaded,
+    incl_calc,
     metadata,
     paths,
     policy,
     schema,
-    search,
     to_omegaconf,
 )
-from tcm.incl_calc.coefs import get_coefs_from_cfg
-from tcm.utils_time_corr import drop_inverted_pairs
 
 lf = log_init.LoggingStyleAdapter(__name__)
+
+# Compatibility alias for callers (tests, GUI) importing the resolver here.
+get_coefs_from_cfg = incl_calc.coefs.get_coefs_from_cfg
 
 _RETRY_DELAY_S = 0.1
 
@@ -66,13 +70,13 @@ def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: st
     inverted pair here only means repair was impossible (unreadable file) — keep
     it with an error; ``main_init`` strips it at Run so the probe degrades to a
     full load instead of filtering 100% out.
-    Pure validator is :func:`tcm.utils_time_corr.drop_inverted_pairs`.
+    Pure validator is :func:`csv_io.time_corr.drop_inverted_pairs`.
     """
     if not t_st or not t_en:
         return None
     # " "→"T" keeps YAML byte-identical to the old edge path (cosmetic only)
     norm = [t.replace(" ", "T") if " " in t else t for t in (t_st, t_en)]
-    if drop_inverted_pairs(norm)[1]:
+    if time_corr.drop_inverted_pairs(norm)[1]:
         lf.error(
             "Inverted extracted time_ranges [{}, {}] for {} from {} — keeping pair "
             "(main_init strips it at Run: full load, no silent empty)",
@@ -343,7 +347,7 @@ def load_run_cfg(
             pcid = format.to_pcid_from_name(format.stem_to_pcid(path.stem))
         except Exception:
             pcid = format.pcid_key(path.stem)[0]
-        cfg_in["coefs"] = get_coefs_from_cfg(cfg_in, pcid)
+        cfg_in["coefs"] = incl_calc.coefs.get_coefs_from_cfg(cfg_in, pcid)
 
     # ruamel round-trip resolves unquoted timestamps to datetime; keep the GUI
     # and CLI contract (ISO strings) for windows and calibration dates.
@@ -385,7 +389,7 @@ def validate_run_cfg(data: Mapping[str, Any], path: Path) -> list[str]:
             issues.append("input.time_ranges must be a list")
         else:
             try:
-                _valid, dropped = drop_inverted_pairs(list(tr))
+                _valid, dropped = time_corr.drop_inverted_pairs(list(tr))
                 if dropped:
                     issues.append(f"inverted input.time_ranges pairs {dropped}")
             except Exception:
@@ -410,7 +414,7 @@ def input_path_exists(p_str: str) -> bool:
     """
     path = Path(p_str)
     try:
-        from tcm.search import is_archive_composite, split_archive_path
+        from data_layout.archive_paths import is_archive_composite, split_archive_path
 
         if is_archive_composite(path):
             sp = split_archive_path(path)
@@ -612,7 +616,7 @@ def _load_devmeta_time_ranges(dev_dir: Path, pcids: Iterable[str]) -> dict[str, 
 
 def _sanitize_devmeta_time_ranges(ranges: list[str | None], pcid: str) -> list[str | None]:
     """Apply the shared inverted-pair policy to metadata time ranges."""
-    valid, dropped = drop_inverted_pairs(ranges)
+    valid, dropped = time_corr.drop_inverted_pairs(ranges)
     if not dropped:
         return list(ranges)
     if len(ranges) == 2:
@@ -651,7 +655,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
     :returns: ``SyncResult`` ``{stem: {status, meta_tr, existing_tr?}}`` or ``None``
         when no metadata file / no records. ``status`` in ``written, kept, broader``.
     """
-    lf.info('Loading date range from "info_devices" metadata file')
+    lf.debug('Loading date range from "info_devices" metadata file')
     # ``cfgs`` keys are already canonical pcids (get_existed_cfgs normalizes via
     # probe_from_name and falls back to the raw stem). Reuse them instead of
     # re-parsing stems: parse_name() returns None for non-probe YAMLs and
@@ -660,7 +664,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
     if devmeta_ranges is None:
         return None
     if not devmeta_ranges:
-        lf.info("No time records in metadata file")
+        lf.debug("No time records in metadata file")
         return None
 
     ry = _ry(write=False)
@@ -671,8 +675,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
             if not (ranges := devmeta_ranges.get(pcid_key)):
                 lf.debug("  {}: no time ranges in metadata", pcid)
                 continue
-            time_ranges_devmeta = _sanitize_devmeta_time_ranges(ranges, pcid)
-            if not any(time_ranges_devmeta):
+            if not any(time_ranges_devmeta := _sanitize_devmeta_time_ranges(ranges, pcid)):
                 lf.warning("  {}: no usable info_devices time_ranges after validation — skipped", pcid)
                 continue
             updated_stems: list[str] = []
@@ -733,7 +736,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                     # Per-stem isolation: one malformed YAML must not abort the sync.
                     lf.warning("  Skipping {} (load/write error)", stem, exc_info=True)
                     continue
-            lf.info(
+            lf.debug(
                 "  {}: [{}, {}] in info_devices metadata file",
                 pcid,
                 time_ranges_devmeta[0],
@@ -804,13 +807,13 @@ def corrected_source_path(path: str | PurePath | None, pcid: str | None = None) 
     if path is None:
         return None
     p = Path(str(path))
-    if p.stem.startswith("@") or search.is_archive_composite(p):
+    if p.stem.startswith("@") or dlap.is_archive_composite(p):
         return p
     if p.suffix.lower() in _constants.EXT_BINARY:
         return p
     # Reuse an already-corrected sibling without rewriting it; the name is
     # produced by the same ``mod_name`` call that ``correct_raw_files`` uses.
-    _, corrected_name = format_loaded.mod_name(p.name, parse=True, add_prefix="@")
+    _, corrected_name = tcm_instrument.mod_name(p.name, parse=True, add_prefix="@")
     if (existing := p.with_name(corrected_name.name)).is_file():
         return existing
     # Correction needs a model letter; the per-probe identity or the source stem
@@ -876,7 +879,7 @@ def prep_cfg_for_probe(
     # Build coefs dict: explicit coefs.path → class default → yaml_export dir.
     # The yaml_export fallback lets ``dist/tcm_proc`` packaging (without the
     # bundled ``calibration.h5`` file) load coefs silently from exported YAMLs.
-    loaded_coefs = get_coefs_from_cfg(cfg_in, pcid)
+    loaded_coefs = incl_calc.coefs.get_coefs_from_cfg(cfg_in, pcid)
     # Keep the source locator so it does not vanish after Run: explicit path
     # wins, otherwise the class-default source (calibration.h5 / yaml_export)
     # is recorded, matching where the shown coefs were actually loaded from.
@@ -990,7 +993,6 @@ def _gen_metadata(
         if OmegaConf.is_config(cfg)
         else (cfg.get("program") or {}).get("return_")
     )
-    _prog_return == schema.Return.CFG_FROM_ARGS  # scan stage
     # ``processing.run`` already discovered these files to detect new sources;
     # reuse that mapping instead of scanning the same tree twice.
     merged: dict[tuple, list[Path]] = (
@@ -999,11 +1001,15 @@ def _gen_metadata(
     for p in () if discovered is not None else input_paths:
         try:
             try:
-                found = csv_load.search_csv_files(p, trigger=p)
+                found = meta_discovery.search_csv_files(
+                    p, trigger=p, allowed_exts=policy.effective_data_exts(), instrument=tcm_instrument
+                )
             except TypeError as _te:
                 # Test mocks may not accept trigger kw
                 if "trigger" in str(_te):
-                    found = csv_load.search_csv_files(p)  # type: ignore[call-arg]
+                    found = meta_discovery.search_csv_files(
+                        p, allowed_exts=policy.effective_data_exts(), instrument=tcm_instrument
+                    )
                 else:
                     raise
         except FileNotFoundError:
@@ -1028,7 +1034,7 @@ def _gen_metadata(
 
     # Partition by storage type: loose text, archive text (composite), loose h5
     try:
-        from tcm.search import is_archive_composite, split_archive_path
+        from data_layout.archive_paths import is_archive_composite, split_archive_path
     except ImportError:
 
         def is_archive_composite(p: Path) -> bool:  # type: ignore[no-redef]
@@ -1158,26 +1164,20 @@ def _gen_metadata(
         else:
             # Single unified time/burst extraction per archive member (streaming, no temp extraction)
             try:
-                from meta_finder.data_proc_funcs import extract_time_info_from_text_file as _eti_archive
+                from meta_finder.data_proc_funcs import extract_time_info_from_path as _eti_path
             except ImportError:
-                _eti_archive = None  # type: ignore[assignment]
+                _eti_path = None  # type: ignore[assignment]
 
             for _key, _files in merged_archive.items():
                 for path_csv in _files:
                     try:
-                        split = split_archive_path(path_csv)
-                        if split is None:
-                            continue
-                        dir_archive, rel = split
                         averaging_interval = cfg_in_common.get("averaging_interval") or 2
                         info = None
-                        if _eti_archive is not None:
+                        if _eti_path is not None:
                             try:
-                                info = _eti_archive(dir_archive, rel, averaging_interval=averaging_interval)
+                                info = _eti_path(path_csv, averaging_interval=averaging_interval)
                             except Exception:
-                                lf.debug(
-                                    "extract_time_info failed for %s / %s", dir_archive, rel, exc_info=True
-                                )
+                                lf.debug("extract_time_info failed for {}", path_csv, exc_info=True)
                                 info = None
                         pcid_arc = format.pcid_from_parts(model=_key[0], number=_key[1])
                         cfg1_arc = prep_cfg_for_probe(
@@ -1233,7 +1233,7 @@ def _gen_metadata(
                             exc_info=True,
                         )
 
-    # ── Loose text files — time/burst edges via the unified reader (no csv edge loading) ──
+    # ── Loose text files — time/burst edges via the shared CSV reader ──
     if not merged_loose:
         if not merged_archive and not merged_h5:
             # Nothing left to yield (should have been caught earlier)
@@ -1271,10 +1271,10 @@ def _gen_metadata(
                     )
         return
 
-    # Time/burst edges per loose file via the unified reader (no csv edge loading here;
-    # actual data loading still goes through csv_load at run time)
+    # Time/burst edges per loose file via the shared extractor (actual data
+    # loading still goes through csv_load at run time).
     try:
-        from meta_finder.data_proc_funcs import extract_time_info_from_text_file as _eti
+        from meta_finder.data_proc_funcs import extract_time_info_from_path as _eti
     except ImportError:
         _eti = None  # type: ignore[assignment]
     _avg = cfg_in_common.get("averaging_interval") or 2
@@ -1287,7 +1287,7 @@ def _gen_metadata(
                 _info = None
                 if _eti is not None:
                     try:
-                        _info = _eti(path_csv.parent, PurePosixPath(path_csv.name), averaging_interval=_avg)
+                        _info = _eti(path_csv, averaging_interval=_avg)
                     except Exception:
                         lf.debug("extract_time_info failed for {}", path_csv, exc_info=True)
                         _info = None
@@ -1410,7 +1410,7 @@ def save_config_to_yaml(
     out_dicts: dict[str, dict[str, Any]] = {}
     # Single-anchor: dir_cfg_proc derived from trigger (processing.run enforces one _raw)
     in_path, _ = paths.split_path_pattern(cfg["input"]["path"])
-    lf.info("save_config_to_yaml trigger={} input_paths={}", in_path, input_paths)
+    lf.debug("save_config_to_yaml trigger={} input_paths={}", in_path, input_paths)
     dir_cfg_proc = paths.find_dir_raw_absolute(in_path) / _constants.CFG_PROC_DIR_NAME / "run"
 
     # Read-only round-trip loader for existing configs; writes go through
@@ -1458,7 +1458,7 @@ def save_config_to_yaml(
     def _inner_stem(src_path: Path) -> str:
         """Probe stem of a source: archive-member stem, else the file stem."""
         try:
-            from tcm.search import is_archive_composite, split_archive_path
+            from data_layout.archive_paths import is_archive_composite, split_archive_path
 
             if is_archive_composite(src_path) and (sp := split_archive_path(src_path)) is not None:
                 return sp[1].stem

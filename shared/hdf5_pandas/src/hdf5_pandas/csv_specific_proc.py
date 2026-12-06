@@ -2,30 +2,38 @@
 different format converters mainly for csv2h5
 """
 
-import re
-from datetime import datetime, timezone
-from typing import (Any, AnyStr, Callable, Dict, Iterable, Mapping, Match, Optional, Union, Sequence, TypeVar,
-                    BinaryIO, TextIO, Tuple)
 import io
-import numpy as np
-import pandas as pd
+import re
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import UTC, datetime
+from functools import wraps
 
 # if __debug__:  'commented because functions in this file used by dask in separate threads so start plot here is problematic
 #     from matplotlib import pyplot as plt
 from pathlib import Path, PurePath
-from utils.init import set_field_if_no, FakeContextIfOpen, standard_error_info, dir_create_if_need
-from functools import wraps
+from re import Match
+from typing import (
+    Any,
+    AnyStr,
+    BinaryIO,
+    TextIO,
+    TypeVar,
+)
 
+import numpy as np
+import pandas as pd
+from utils.errors import standard_error_info
+from utils.init import FakeContextIfOpen, dir_create_if_need, set_field_if_no
 from utils.log_init import my_logging
-from utils.time import matlab2datetime64ns, date_from_filename
-from utils.time_corr import plot_bad_time_in_thread
+from utils.time import date_from_filename, matlab2datetime64ns
+from utils.time_corr_old import plot_bad_time_in_thread
 
 lf = my_logging(__name__)
 century = b'20'
 
 
 def chars_array_to_datetimeindex(
-    date: Union[np.ndarray, pd.Series], dtype: np.dtype, format: str = "%Y-%m-%dT%H:%M:%S"
+    date: np.ndarray | pd.Series, dtype: np.dtype, format: str = "%Y-%m-%dT%H:%M:%S"
 ) -> pd.DatetimeIndex:
     """
     Error corrected conversion: replace bad data with previous (next)
@@ -47,7 +55,7 @@ def chars_array_to_datetimeindex(
                 date.str.decode if is_series else (
                     lambda **kwargs: np.char.decode(date, **kwargs)
                     ))(encoding='utf-8', errors='replace')
-    except Exception as e:
+    except Exception:
         pass
 
     try:
@@ -143,9 +151,9 @@ def meta_out(attribute: Any) -> Callable[[Callable[..., RT]], Callable[..., RT]]
 
 
 def out_fields(
-        types: Mapping[str, type], keys_del: Optional[Iterable[str]] = (),
-        add_before: Optional[Mapping[str, type]] = None,
-        add_after: Optional[Mapping[str, type]] = None) -> Dict[str, type]:
+        types: Mapping[str, type], keys_del: Iterable[str] | None = (),
+        add_before: Mapping[str, type] | None = None,
+        add_after: Mapping[str, type] | None = None) -> dict[str, type]:
     """
     Removes from ``types`` fields with keys that in ``keys_del`` and adds fields ``add*``
     :param types:
@@ -191,7 +199,7 @@ def log_csv_specific_param_operation(
 
 
 def param_funs_closure(
-        csv_specific_param: Mapping[str, Union[Callable[[str], Any], float]],
+        csv_specific_param: Mapping[str, Callable[[str], Any] | float],
         cfg_in: Mapping[str, Any]) -> Mapping[str, Callable[[str], Any]]:
     """
     Used by loaded_corr(). Converts dict `csv_specific_param` to new dict by removing key suffixes and
@@ -257,9 +265,9 @@ def param_funs_closure(
 
 
 def loaded_corr(
-        a: Union[pd.DataFrame, np.ndarray],
+        a: pd.DataFrame | np.ndarray,
         cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None
+        csv_specific_param: Mapping[str, Any] | None = None
         ) -> pd.DataFrame:
     """
     Specified prep&proc of data:
@@ -284,7 +292,7 @@ def loaded_corr(
 # Specific format loaders ---------------------------------------------
 
 def loaded_Idronaut(
-    a: Union[pd.DataFrame, np.ndarray], cfg_in: Optional[Mapping[str, Any]] = None
+    a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any] | None = None
 ) -> pd.DatetimeIndex:
     """
     # Idronaut specified proc: convert Time column from data like "14-07-2019 07:57:32.28" to pandas DateTime
@@ -303,8 +311,8 @@ def loaded_Idronaut(
 
 @meta_out_fields(keys_del={'Date', 'Time'}, add_before={'Time': 'M8[ns]'})
 def loaded_Idronaut_terminal(
-        a: Union[pd.DataFrame, np.ndarray],
-        cfg_in: Optional[Mapping[str, Any]] = None,
+        a: pd.DataFrame | np.ndarray,
+        cfg_in: Mapping[str, Any] | None = None,
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DatetimeIndex:
     """
@@ -340,8 +348,8 @@ def loaded_Idronaut_terminal(
 
 @meta_out_fields(keys_del={'Date', 'Time'}, add_before={'Time': 'M8[ns]'})
 def loaded_sbe(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None,
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
+        csv_specific_param: Mapping[str, Any] | None = None,
 ) -> pd.DataFrame:
     """
     Specified prep&proc of data :
@@ -361,8 +369,8 @@ def loaded_sbe(
 
 @meta_out_fields(keys_del={'Date', 'Time'}, add_before={'Time': 'M8[ns]'})
 def loaded_sst(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None,
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
+        csv_specific_param: Mapping[str, Any] | None = None,
         ) -> pd.DataFrame:
     """
     Specified prep&proc of data :
@@ -384,8 +392,8 @@ def loaded_sst(
 
 @meta_out_fields(keys_del={'Time', 'Lat', 'Lon'}, add_before={'Time': 'M8[ns]'}, add_after={'Lat': 'f8', 'Lon': 'f8'})
 def loaded_mws_with_coord(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None,
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
+        csv_specific_param: Mapping[str, Any] | None = None,
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
 ) -> pd.DataFrame:
     """
@@ -411,8 +419,8 @@ def loaded_mws_with_coord(
 
 @meta_out_fields(keys_del={'Time'}, add_before={'Time': 'M8[ns]'})
 def loaded_mws(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None,
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
+        csv_specific_param: Mapping[str, Any] | None = None,
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DataFrame:
     """
@@ -438,7 +446,7 @@ def loaded_mws(
 
     try:
         date = pd.to_datetime(str_date, format='%Y-%m-%d')
-    except ValueError as e:
+    except ValueError:
         lf.warning('Not found correct "%Y-%m-%d" date in line: {:s}', line)
         date = pd.to_datetime(input('correct date in "%Y-%m-%d" format'))
 
@@ -462,7 +470,7 @@ def loaded_mws(
     #     attribute(cfg_in['dtype_out']).keys())]
 
 
-def loaded_sst_old(a: pd.DataFrame, cfg_in: Optional[Mapping[str, Any]] = None) -> pd.Series:
+def loaded_sst_old(a: pd.DataFrame, cfg_in: Mapping[str, Any] | None = None) -> pd.Series:
     """
     SST specified proc
     :param a:
@@ -494,8 +502,8 @@ def loaded_sst_old(a: pd.DataFrame, cfg_in: Optional[Mapping[str, Any]] = None) 
 
 @meta_out_fields(keys_del={'Date', 'Time'}, add_before={'Time': 'M8[ns]'})
 def loaded_rock(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
+        csv_specific_param: Mapping[str, Any] | None = None
     ) -> pd.DataFrame:
     """
     Specified prep&proc of ROCK CTD data :
@@ -523,7 +531,7 @@ def loaded_rock(
 
 
 # ----------------------------------------------------------------------
-def loaded_csv_log(a: Union[pd.DataFrame, np.ndarray], cfg_in: Optional[Mapping[str, Any]] = None) -> np.ndarray:
+def loaded_csv_log(a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any] | None = None) -> np.ndarray:
     # Log format specific proc
     # Time calc: gets string for time in current zone
     # "07.04.2017 11:27:00" -> YYYY-MM-DDThh:mm:ss
@@ -542,7 +550,7 @@ def loaded_csv_log(a: Union[pd.DataFrame, np.ndarray], cfg_in: Optional[Mapping[
 
 
 # ----------------------------------------------------------------------
-def view_fields(a: Union[pd.DataFrame, np.ndarray], fields) -> Union[pd.DataFrame, np.ndarray]:
+def view_fields(a: pd.DataFrame | np.ndarray, fields) -> pd.DataFrame | np.ndarray:
     """
     `a` must be a numpy structured array.
     `names` is the collection of field names to keep.
@@ -563,7 +571,7 @@ def view_fields(a: Union[pd.DataFrame, np.ndarray], fields) -> Union[pd.DataFram
 
 @meta_out_fields(keys_del={'Time'}, add_before={'Time': 'M8[ns]'}, add_after={'N^2': 'f8'})
 def loaded_Baklan(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Optional[Mapping[str, Any]] = None,
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any] | None = None,
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DataFrame:
     # Baklan Matlab processed data specified proc
@@ -585,9 +593,9 @@ def loaded_Baklan(
     date = matlab2datetime64ns(a['Time'][::cfg_in['decimate_rate']])
     out = np.ndarray(out_len, cfg_in['dtype_out'])
 
+    from gsw import Nsquared, SA_from_SP
+    from gsw.conversions import CT_from_t, t90_from_t68
     from scipy import signal
-    from gsw.conversions import t90_from_t68, CT_from_t
-    from gsw import SA_from_SP, Nsquared
 
     out_names_need_decimate = set(cfg_in['dtype_out'].names).difference(['Time', 'N^2'])
     # w: set(a.dtype.names); names_not_time.remove('Time')
@@ -636,8 +644,8 @@ def loaded_Baklan(
     #
 
 
-def loaded_ctd_Schuka(a: Union[pd.DataFrame, np.ndarray],
-                           cfg_in: Optional[Mapping[str, Any]] = None) -> np.ndarray:
+def loaded_ctd_Schuka(a: pd.DataFrame | np.ndarray,
+                           cfg_in: Mapping[str, Any] | None = None) -> np.ndarray:
     # Schuka data specified proc
     # Time calc: gets string for time in current zone
     # "7/25/2015"	"2:14:36" -> YYYY-MM-DDThh:mm:ss
@@ -665,8 +673,8 @@ def loaded_ctd_Schuka(a: Union[pd.DataFrame, np.ndarray],
 
 
 # ----------------------------------------------------------------------
-def loaded_ctd_Schuka_HHMM(a: Union[pd.DataFrame, np.ndarray],
-                                cfg_in: Optional[Mapping[str, Any]] = None) -> np.ndarray:
+def loaded_ctd_Schuka_HHMM(a: pd.DataFrame | np.ndarray,
+                                cfg_in: Mapping[str, Any] | None = None) -> np.ndarray:
     # Schuka data #2 specified proc
     # Time calc: gets string for time in current zone
     # "08.06.2015"	"5:50" -> YYYY-MM-DDThh:mm:ss
@@ -691,7 +699,7 @@ def loaded_ctd_Schuka_HHMM(a: Union[pd.DataFrame, np.ndarray],
     return date
 
 
-def day_jumps_correction(cfg_in: Mapping[str, Any], t: Union[np.ndarray, pd.DatetimeIndex]):
+def day_jumps_correction(cfg_in: Mapping[str, Any], t: np.ndarray | pd.DatetimeIndex):
     """
     Correction of day jumps in time. Source invalid time might be result as sum of day and time part obtained from different not synchronised sourses
     :param cfg_in: dict with field 'time_last' (optional) to check if first time values are need to be corrected
@@ -730,23 +738,19 @@ def day_jumps_correction(cfg_in: Mapping[str, Any], t: Union[np.ndarray, pd.Date
         #     plt.plot(t, color='r', alpha=0.5)  # ; plt.show()
         for bjU, jSt, jEn in zip(bjumpU[::2], jumps[:-1:2], jumps[1::2]):  # apply_day_shifting
             t_datetime = (
-                datetime.fromtimestamp(t[jSt].astype(datetime) * 1e-9, timezone.utc)
+                datetime.fromtimestamp(t[jSt].astype(datetime) * 1e-9, UTC)
                 if isinstance(t, np.ndarray)
                 else t[jSt]
             )
             if bjU:
                 t[jSt:jEn] -= dT_day_jump
                 print(
-                    "Date correction to {:%d.%m.%y}UTC: day jumps up was detected in [{}:{}] rows".format(
-                        t_datetime, jSt, jEn
-                    )
+                    f"Date correction to {t_datetime:%d.%m.%y}UTC: day jumps up was detected in [{jSt}:{jEn}] rows"
                 )
             else:
                 t[jSt:jEn] += dT_day_jump
                 print(
-                    "Date correction to {:%d.%m.%y}UTC: day jumps down was detected in [{}:{}] rows".format(
-                        t_datetime, jSt, jEn
-                    )
+                    f"Date correction to {t_datetime:%d.%m.%y}UTC: day jumps down was detected in [{jSt}:{jEn}] rows"
                 )
         # if __debug__:
         #     plt.plot(t)  # ; plt.show()
@@ -758,9 +762,9 @@ def day_jumps_correction(cfg_in: Mapping[str, Any], t: Union[np.ndarray, pd.Date
 # ----------------------------------------------------------------------
 #@meta_out_fields(keys_del={'yyyy', 'mm', 'dd', 'HH', 'MM', 'SS'}, add_before={'Time': 'M8[ns]'})) - not need if only date returns
 def loaded_chain_Baranov(
-    a: Union[pd.DataFrame, np.ndarray],
-    cfg_in: Optional[Mapping[str, Any]] = None,
-    csv_specific_param: Optional[Mapping[str, Any]] = None,
+    a: pd.DataFrame | np.ndarray,
+    cfg_in: Mapping[str, Any] | None = None,
+    csv_specific_param: Mapping[str, Any] | None = None,
 ) -> pd.DatetimeIndex:
     """
     Specified prep&proc of data from program "Supervisor":
@@ -828,7 +832,7 @@ def concat_to_iso8601(a: pd.DataFrame, names=('yyyy', 'mm', 'dd', 'HH', 'MM', 'S
 @meta_out_fields(keys_del={'yyyy', 'mm', 'dd', 'HH', 'MM', 'SS'}, add_before={'Time': 'M8[ns]'})
 def loaded_tcm(
         a: pd.DataFrame, cfg_in: Mapping[str, Any] = None,
-        csv_specific_param: Optional[Mapping[str, Any]] = None,
+        csv_specific_param: Mapping[str, Any] | None = None,
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DataFrame:
     """
@@ -954,10 +958,10 @@ def correct_old_zip_name_ru(name):
     return name_bytes.decode(encoding)
 
 
-def rep_in_file(file_in: Union[str, PurePath, BinaryIO, TextIO], file_out,
-                f_replace: Union[Callable[[bytes], bytes], Callable[[str], str]],
+def rep_in_file(file_in: str | PurePath | BinaryIO | TextIO, file_out,
+                f_replace: Callable[[bytes], bytes] | Callable[[str], str],
                 header_rows=0, block_size=None, min_out_length=2,
-                f_replace_in_header: Optional[Callable[[bytes], bytes]] = None,
+                f_replace_in_header: Callable[[bytes], bytes] | None = None,
                 binary_mode=True) -> int:
     """
     Replacing text in a file, applying f_replace
@@ -1037,7 +1041,7 @@ def rep_in_file(file_in: Union[str, PurePath, BinaryIO, TextIO], file_out,
     return sum_deleted
 
 
-def mod_name(file_in: Union[str, PurePath], add_prefix=None) -> Tuple[str, Path]:
+def mod_name(file_in: str | PurePath, add_prefix=None) -> tuple[str, Path]:
     """
     Model of inclinometer / wave gauge and
     Path/name or glob pattern (keeps asterixes if in prefixes) of corrected raw data file (of inclinometer / wave gauge)
@@ -1134,9 +1138,9 @@ def mod_name(file_in: Union[str, PurePath], add_prefix=None) -> Tuple[str, Path]
 
 
 def correct_txt(
-        file_in: Union[str, Path, BinaryIO, TextIO],
-        file_out: Optional[Path] = None,
-        dir_out: Optional[PurePath] = None,
+        file_in: str | Path | BinaryIO | TextIO,
+        file_out: Path | None = None,
+        dir_out: PurePath | None = None,
         mod_file_name: Callable[[PurePath], PurePath] = lambda n: n.parent.with_name(n.name.replace('.', '_clean.')),
         sub_str_list: Sequence[bytes] = None,
         **kwargs
@@ -1214,7 +1218,7 @@ def correct_txt(
         # '^Year,Month,Day,Hour,Minute,Second,Ax,Ay,Az,Mx,My,Mz,Battery,Temp':
         sum_deleted = rep_in_file(file_in, file_out, fsub, **{'binary_mode': binary_mode, **kwargs})
         if sum_deleted:
-            lf.warning('{} bad lines deleted'.format(sum_deleted))
+            lf.warning(f'{sum_deleted} bad lines deleted')
     else:
         lf.warning(
             f'skipping of pre-correcting csv file {msg_file_in} to {file_out.name}: just extracting to output dir')
@@ -1229,9 +1233,9 @@ def correct_txt(
 
 
 def correct_kondrashov_txt(
-        file_in: Union[str, Path, BinaryIO, TextIO],
-        file_out: Optional[Path] = None,
-        dir_out: Optional[PurePath] = None, **kwargs) -> Path:
+        file_in: str | Path | BinaryIO | TextIO,
+        file_out: Path | None = None,
+        dir_out: PurePath | None = None, **kwargs) -> Path:
     """
     Replaces bad strings in csv file and writes corrected file which named by replacing 'W_0' by 'w' in file_in
     :param file_in:
@@ -1252,9 +1256,9 @@ def correct_kondrashov_txt(
 
 
 def correct_baranov_txt(
-        file_in: Union[str, Path, BinaryIO, TextIO],
-        file_out: Optional[Path] = None,
-        dir_out: Optional[PurePath] = None, **kwargs) -> Path:
+        file_in: str | Path | BinaryIO | TextIO,
+        file_out: Path | None = None,
+        dir_out: PurePath | None = None, **kwargs) -> Path:
     """
     Replaces bad strings in csv file and writes corrected file which named by replacing 'W_0' by 'w' in file_in
     :param file_in:
@@ -1274,9 +1278,9 @@ def correct_baranov_txt(
 
 
 def correct_idronaut_terminal_txt(
-        file_in: Union[str, Path, BinaryIO, TextIO],
-        file_out: Optional[Path] = None,
-        dir_out: Optional[PurePath] = None, **kwargs) -> Path:
+        file_in: str | Path | BinaryIO | TextIO,
+        file_out: Path | None = None,
+        dir_out: PurePath | None = None, **kwargs) -> Path:
     """
     Replaces bad strings of Idronaut OS310 recorded in terminal and writes corrected file
      261.23  8.812 23.917 21.561    2.53    0.26  7.858 -180.8 09:26:03.96
@@ -1308,8 +1312,8 @@ def deg_min_float_as_text2deg(degmin):
 
 # 'yyyy', 'mm', 'dd', 'HH', 'MM', 'SS'
 @meta_out_fields(keys_del={'date', 'Lat_NS', 'Lon_WE'}, add_before={'Time': 'M8[ns]'})
-def loaded_nav_supervisor(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
-        csv_specific_param: Optional[Mapping[str, Any]] = None,
+def loaded_nav_supervisor(a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
+        csv_specific_param: Mapping[str, Any] | None = None,
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DataFrame:
     """
@@ -1379,10 +1383,10 @@ def loaded_nav_supervisor(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[st
                    inplace=True)  # @corrections['DepEcho_add'] if float
             log_csv_specific_param_operation('loaded_nav_supervisor', csv_specific_param.keys(), cfg_in)
 
-    return a.assign(**{'Time': date})
+    return a.assign(Time=date)
 
 
-def loaded_nav_HYPACK(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any]) -> pd.DatetimeIndex:
+def loaded_nav_HYPACK(a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any]) -> pd.DatetimeIndex:
     """
     Specified prep&proc of navigation data from program "HYPACK":
     - Time calc: gets string for time in current zone
@@ -1412,7 +1416,7 @@ def loaded_nav_HYPACK(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, A
 @meta_out_fields(keys_del={'Time', 'LatNS', 'LonEW', 'DatePC', 'TimePC'},
                  add_before={'Time': 'M8[ns]', 'Lat': 'f8', 'Lon': 'f8'})
 def loaded_nav_HYPACK_SES2000(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DatetimeIndex:
     """
@@ -1453,7 +1457,7 @@ def loaded_nav_HYPACK_SES2000(
 
 @meta_out_fields(keys_del={'Date', 'Time'}, add_before={'Time': 'M8[ns]'})
 def loaded_nav_HYPACK_EA600(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DatetimeIndex:
     """
@@ -1487,7 +1491,7 @@ def loaded_nav_HYPACK_EA600(
 
 
 #@meta_out_fields(keys_del={'Time'}, add_before={'Time': 'M8[ns]'})
-def loaded_nav_ADCP_WinRiver2_at(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any]) -> pd.DatetimeIndex:
+def loaded_nav_ADCP_WinRiver2_at(a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any]) -> pd.DatetimeIndex:
     """
     Specified prep&proc of Depth and navigation from ADCP data, exported by WinRiver II with at.ttf settings:
     - Time calc: gets string for time in UTC from b'20,9,9,13,36,18,78' (yy,mm,dd,HH,MM,SS )
@@ -1505,7 +1509,7 @@ def loaded_nav_ADCP_WinRiver2_at(a: Union[pd.DataFrame, np.ndarray], cfg_in: Map
         keys_del={'y', 'm', 'd', 'H', 'M', 'S', 'ms', 'z1_m', 'dz_m', 'Vabs+', 'Vdir+'},
         add_before={'Time': 'M8[ns]', 'Depth': 'f8', 'Vabs': 'f8', 'Vdir': 'f8'}
         )
-def loaded_ADCP_WH_BTabs_dir(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any]) -> pd.DatetimeIndex:
+def loaded_ADCP_WH_BTabs_dir(a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any]) -> pd.DatetimeIndex:
     """
     Specified prep&proc of Depth and navigation from ADCP data, exported by WinRiver II with .ttf settings:
     after "dz_m" in each row there are a-cols followed same number of d-cols:
@@ -1555,7 +1559,7 @@ def loaded_ADCP_WH_BTabs_dir(a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping
 
 @meta_out_fields(keys_del={'Time', 'X', 'Y'}, add_before={'Time': 'M8[ns]', 'Lat': 'f8', 'Lon': 'f8'})
 def loaded_nav_Dudkov_HydroProfiles(
-        a: Union[pd.DataFrame, np.ndarray], cfg_in: Mapping[str, Any],
+        a: pd.DataFrame | np.ndarray, cfg_in: Mapping[str, Any],
         # cols_out: Union[slice, Sequence[Any]] = slice(None)
         ) -> pd.DatetimeIndex:
     """

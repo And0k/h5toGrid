@@ -6,8 +6,9 @@ scripts_path = Path(drive_d).joinpath('Work/_Python3/And0K/h5toGrid/scripts')
 sys.path.append(str(Path(scripts_path).parent.resolve()))  # os.getcwd()
 
 # my
+from utils.errors import Ex_nothing_done
 from veusz_helpers import veuszPropagate
-from utils.init import Ex_nothing_done, this_prog_basename
+from utils.init import this_prog_basename
 from hdf5_pandas import h5
 
 # user's constants ############################################################

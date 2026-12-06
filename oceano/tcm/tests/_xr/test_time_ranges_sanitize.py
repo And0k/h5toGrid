@@ -1,6 +1,6 @@
 """Tests for inverted time_ranges fallback — sanitize, mask primitive, fail-fast guard.
 
-Covers: utils_time_corr.drop_inverted_pairs (drop start > end pairs, keep open
+Covers: csv_io.time_corr.drop_inverted_pairs (drop start > end pairs, keep open
 bounds, multi-pair partial, odd-length padding), make_range_mask inverted-pair
 primitive (all-False — the reason the fallback exists), and run_processing
 raising FileNotFoundError on None / 0-row data (never reported as ok).
@@ -11,9 +11,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import xarray as xr
-
-from tcm import utils_time_corr
-from tcm.utils_time_corr import make_range_mask, drop_inverted_pairs
+from csv_io import time_corr
 
 
 class TestSanitizeTimeRanges:
@@ -68,13 +66,13 @@ class TestSanitizeTimeRanges:
     )
     def test_sanitize(self, ranges, exp_valid, exp_dropped, case):
         """drop_inverted_pairs splits valid vs inverted pairs without mutating input."""
-        valid, dropped = drop_inverted_pairs(ranges)
+        valid, dropped = time_corr.drop_inverted_pairs(ranges)
         assert valid == exp_valid, f"{case}: valid mismatch — {valid=!r}, {exp_valid=!r}"
         assert dropped == exp_dropped, f"{case}: dropped mismatch — {dropped=!r}, {exp_dropped=!r}"
 
     def test_equal_bounds_kept(self):
         """Zero-width pair (start == end) is not inverted — downstream decides."""
-        valid, dropped = drop_inverted_pairs(["2000-01-01T00:07:06", "2000-01-01T00:07:06"])
+        valid, dropped = time_corr.drop_inverted_pairs(["2000-01-01T00:07:06", "2000-01-01T00:07:06"])
         assert dropped == [], f"equal bounds must not drop — {dropped=!r}"
         assert valid == ["2000-01-01T00:07:06", "2000-01-01T00:07:06"], f"kept as-is — {valid=!r}"
 
@@ -83,7 +81,7 @@ class TestMakeRangeMaskInverted:
     def test_inverted_pair_matches_nothing(self):
         """Inverted pair yields all-False mask — documents why the fallback must drop it."""
         t_ns = np.array(["2000-01-01T00:07:00", "2000-01-01T00:10:00"], dtype="M8[ns]").view(np.int64)
-        mask = make_range_mask(t_ns, ["2000-01-01T00:14:12", "2000-01-01T00:07:06"])
+        mask = time_corr.make_range_mask(t_ns, ["2000-01-01T00:14:12", "2000-01-01T00:07:06"])
         assert not mask.any(), f"inverted pair must match nothing — {mask=!r}"
 
 
@@ -125,7 +123,8 @@ class TestSyncInvertedMetadata:
 
     def test_inverted_metadata_kept(self, tmp_path, mocker):
         """Inverted metadata range is written verbatim (parsed-rows span needs a file read, not a swap)."""
-        from tcm import config_yaml, metadata as _metadata
+        from tcm import config_yaml
+        from tcm import metadata as _metadata
 
         dir_cfgs = tmp_path / "run"
         dir_cfgs.mkdir()

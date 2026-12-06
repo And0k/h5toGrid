@@ -1,11 +1,12 @@
-# Set default logging handler to avoid "No handler found" warnings.
-import logging
+import importlib.util
 
-try:  # Python 2.7+
-    from logging import NullHandler
-except ImportError:
-    class NullHandler(logging.Handler):
-        def emit(self, record):
-            pass
+# for library code that doesn't have to set up consumer logging itself
+# import logging
+# logging.getLogger(__name__).addHandler(logging.NullHandler())
 
-logging.getLogger(__name__).addHandler(NullHandler())
+
+def __getattr__(name):
+    fullname = f"{__name__}.{name}"
+    if name.isidentifier() and importlib.util.find_spec(fullname) is not None:
+        return importlib.import_module(fullname)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

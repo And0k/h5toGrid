@@ -2,18 +2,17 @@ import re
 from datetime import datetime
 
 import numpy as np
-from data_layout import device_ids as dli
-from utils import init
 import utils.log_init
+from meta_finder.instruments import tcm as tcm_instrument
+from utils import init
 
 lf = utils.log_init.LoggingStyleAdapter(__name__)
 
 PROBE_WILDCARD = "*"
 
-_TCM_DEVICE_PATTERN = (
-    r"[^iw]*(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?)"
-    r"(?P<model>[bdp]|[0bdp]{1,4}]|)(?P<chars2>_?0*)(?P<number>\d{1,4})(?P<comment>.*)"
-)
+century = tcm_instrument.century
+parse_name = tcm_instrument.parse_name
+probe_from_name = tcm_instrument.probe_from_name
 
 
 def pcid_to_raw_name(pcid: str):
@@ -199,65 +198,8 @@ def track_probe_closure(b_input_is_h5, b_from_processed_db=False):
 
 
 # ---------------------------------------------------------------------------
-# Probe identity from filename
+# Probe identity from filename — canonical parser lives in the instrument spec
 # ---------------------------------------------------------------------------
-
-century = b"20"
-
-
-def parse_name(name: str) -> dict[str, str] | None:
-    """
-    Extract logical parts of inclinometer / wave gauge name/glob from source raw csv file name.
-
-    :param name: name/glob of source raw csv file (case-insensitive).
-        All chars before 1st ``i``/``w``/``*``/``[`` are ignored.
-        Chars ``*`` and ``[``, if exist, will be returned in type assuming it is a glob.
-        ``comment`` captures the full trailing suffix after the probe number,
-        to be preserved as ``-{comment}`` in the corrected filename.
-    :return: dict with fields ``type``, ``model``, ``number``, ``comment``, ``chars0``..``chars2``,
-        or ``None`` if not recognized.
-    """
-    name = name.lower()
-
-    # 1. Regular file stem — captures full suffix as 'comment'
-    m = dli.parse_device_id(name, pattern=_TCM_DEVICE_PATTERN)
-    if m:
-        m["chars0"] = ""
-        return m
-
-    # 2. Glob of file stems — chars3 for glob reconstruction (no comment)
-    m = re.match(
-        r"[^iw\*\[]*(?P<chars0>\*?\[?)(?P<type>[iw])(?P<chars1>((?:nkl|ncl|))_?\[?)"
-        r"(?P<model>[bdpw]{0,4})(?P<chars2>\]?\*?0*)(?P<number>\d{0,4})(?P<chars3>\D*)",
-        name,
-    )
-    if m:
-        return m.groupdict()
-
-    # 3. Unusual i/w (e.g. voln_v)
-    m = re.match(r"@?(?P<type>voln_v)(?P<chars2>\D*0*)(?P<number>\d\d)(?P<comment>.*)", name)
-    if m:
-        m = m.groupdict()
-        m["chars0"] = m["chars1"] = ""
-        m["type"] = "w"
-        m["model"] = ""
-        return m
-
-    return None
-
-
-def probe_from_name(name: str) -> tuple[str, int] | None:
-    """Extract ``(model, number)`` probe identity from filename via :func:`parse_name`.
-
-    :param name: file stem or name (case-insensitive).
-    :return: ``(model, number)`` or ``None`` if not a recognized probe.
-    """
-    parts = parse_name(name.lower())
-    if not parts:
-        return None
-    model = parts.get("model", "") or parts.get("type", "")
-    number = int(parts["number"]) if parts.get("number") else 0
-    return model, number
 
 
 def pcid_key(core: str) -> tuple[str, str]:
@@ -284,20 +226,24 @@ def pcid_key(core: str) -> tuple[str, str]:
     )
 
 
-_EXPLICIT_ONLY_RE = re.compile(r"(?P<marker>calib|backup|original)(?:\d.*)?", re.IGNORECASE)
+_EXPLICIT_ONLY_RE = re.compile(
+    r"(?:^\s*|[-_]\s*)(?P<marker>calib|backup|original)(?:[\s_-]*\d[\d\s_-]*)?$",
+    re.IGNORECASE,
+)
 
 
 def _explicit_marker(stem: str) -> str | None:
     """Return the explicit-only marker of *stem* (``calib``/``backup``/``original``), or ``None``.
 
-    The marker lives in the normalized comment from :func:`pcid_key`; separator
-    characters (whitespace, ``-``, ``_``) are stripped first, so ``-calib``,
-    ``_calib``, ``-CALIB``, ``- backup 2`` and ``-backup260908_1502`` all
-    resolve.  Any suffix after the marker word must be numeric, so
-    ``-calibrated`` / ``-backup-sensor`` stay ordinary comments.
+    The marker is a suffix of the comment from :func:`pcid_key`, preceded by a
+    separator (start, ``-`` or ``_``; whitespace around it is ignored), so
+    ``-calib``, ``_calib``, ``-CALIB``, ``- backup 2`` and
+    ``-backup260908_1502`` all resolve.  Backup/original suffixes appended to an
+    existing comment (``press - backup261119_0147``) are recognized too.  Any
+    suffix after the marker word must be numeric, so ``-calibrated`` /
+    ``-backup-sensor`` stay ordinary comments.
     """
-    normalized = re.sub(r"[\s_-]+", "", pcid_key(stem)[1])
-    match = _EXPLICIT_ONLY_RE.fullmatch(normalized)
+    match = _EXPLICIT_ONLY_RE.search(pcid_key(stem)[1])
     return match["marker"].lower() if match else None
 
 

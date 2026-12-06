@@ -13,6 +13,8 @@ from typing import Any, Callable, Iterator, Iterable, Mapping, Dict, Optional, S
 import logging
 import glob
 
+from utils.errors import Ex_nothing_done, standard_error_info
+
 import h5py
 import numpy as np
 import pandas as pd
@@ -26,8 +28,8 @@ from collections import defaultdict
 # lock = threading.Lock()
 
 # my:
-from utils.init import init_file_names, Ex_nothing_done, set_field_if_no, cfg_from_args, my_argparser_common_part, \
-    this_prog_basename, open_csv_or_archive_of_them, FakeContextIfOpen, standard_error_info
+from utils.init import init_file_names, set_field_if_no, cfg_from_args, my_argparser_common_part, \
+    this_prog_basename, open_csv_or_archive_of_them, FakeContextIfOpen
 
 try:
     # this need for determine_messytables_types() - initial step that can done in special python environment

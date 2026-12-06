@@ -16,21 +16,20 @@ import gpxpy
 import numpy as np
 import pandas as pd
 from gpxpy.gpx import GPX
+from utils.errors import Ex_nothing_done, standard_error_info
 
 # my
 from utils.init import (
-    Ex_nothing_done,
     call_with_valid_kwargs,
     cfg_from_args,
     init_file_names,
     my_argparser_common_part,
     set_field_if_no,
-    standard_error_info,
     this_prog_basename,
 )
 from utils.log_init import init_logging
 from utils.time import multiindex_replace, multiindex_timeindex
-from utils.time_corr import time_corr
+from csv_io.time_corr_old import time_corr
 
 from hdf5_pandas import h5
 from hdf5_pandas.h5_dask_pandas import filter_drop_rows  # filter_drop_rows

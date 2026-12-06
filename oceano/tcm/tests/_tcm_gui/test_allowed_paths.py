@@ -182,6 +182,12 @@ class TestOpenMdLink:
         brows.open_md_link("file:///C:/work/f%20x/f.nc")
         assert calls == [r"C:\work\f x\f.nc"]
 
+    def test_file_uri_line_to_os_app(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(brows, "open_os_target", lambda target, line=None: calls.append((target, line)))
+        brows.open_md_link("file:///C:/work/f.py#L42")
+        assert calls == [(r"C:\work\f.py", 42)]
+
     def test_file_uri_unc_to_os_app(self, monkeypatch):
         calls = []
         monkeypatch.setattr(brows, "open_os_target", calls.append)
@@ -205,6 +211,83 @@ class TestOpenMdLink:
         monkeypatch.setattr(brows, "get_documentation_browser", lambda: fake)
         brows.open_md_link("doc.md#heading", base="C:/docs/x.md")
         assert fake.calls == [(Path("C:/docs/x.md").parent / "doc.md", "heading")]
+
+
+class TestOpenFile:
+    def test_open_os_target_without_line_keeps_os_open(self, monkeypatch):
+        """Links without a line number must not acquire an editor."""
+        opened = []
+        monkeypatch.setattr(brows, "_open_with_os", opened.append)
+        monkeypatch.setattr(brows, "open_file", lambda *_args: pytest.fail("editor used without a line"))
+
+        brows.open_os_target(r"C:\data\f.py")
+
+        assert opened == [r"C:\data\f.py"]
+
+    def test_open_os_target_with_line_uses_editor(self, monkeypatch):
+        calls = []
+        monkeypatch.setattr(brows, "_open_with_os", lambda *_args: pytest.fail("OS handler used with a line"))
+        monkeypatch.setattr(brows, "open_file", lambda path, line: calls.append((path, line)))
+
+        brows.open_os_target(r"C:\data\f.py", 42)
+
+        assert calls == [(r"C:\data\f.py", 42)]
+
+    def test_open_os_target_refuses_executable_without_line(self, monkeypatch, tmp_path):
+        target = tmp_path / "run.bat"
+        target.write_text("x")
+        monkeypatch.setattr(brows, "_open_with_os", lambda *_args: pytest.fail("OS handler launched"))
+
+        brows.open_os_target(str(target))
+
+    def test_associated_editor_gets_line(self, monkeypatch, tmp_path):
+        """A known associated editor receives the line-jump CLI."""
+        target = tmp_path / "x.py"
+        target.write_text("x")
+        monkeypatch.delenv("VISUAL", raising=False)
+        monkeypatch.delenv("EDITOR", raising=False)
+        monkeypatch.setattr(brows, "_default_app", lambda _path: "code")
+        calls = []
+        monkeypatch.setattr(brows.subprocess, "Popen", calls.append)
+
+        result = brows.open_file(target, 7)
+
+        assert calls == [["code", "--goto", f"{target.resolve()}:7"]]
+        assert result is True
+
+    def test_executable_extension_is_refused(self, monkeypatch, tmp_path):
+        target = tmp_path / "run.bat"
+        target.write_text("x")
+        monkeypatch.setattr(brows, "_default_app", lambda _path: "code")
+        monkeypatch.setattr(brows.subprocess, "Popen", lambda *_args: pytest.fail("editor launched"))
+        monkeypatch.setattr(brows, "_open_with_os", lambda *_args: pytest.fail("OS handler launched"))
+
+        brows.open_file(target, 7)
+
+    def test_interpreter_handler_is_refused(self, monkeypatch, tmp_path):
+        target = tmp_path / "x.py"
+        target.write_text("x")
+        monkeypatch.delenv("VISUAL", raising=False)
+        monkeypatch.delenv("EDITOR", raising=False)
+        monkeypatch.setattr(brows, "_default_app", lambda _path: "python.exe")
+        monkeypatch.setattr(brows.subprocess, "Popen", lambda *_args: pytest.fail("interpreter launched"))
+        monkeypatch.setattr(brows, "_open_with_os", lambda *_args: pytest.fail("OS handler launched"))
+
+        brows.open_file(target, 7)
+
+    def test_no_association_keeps_os_open(self, monkeypatch, tmp_path):
+        """No editor association → OS handler; never substitute another editor."""
+        target = tmp_path / "x.py"
+        target.write_text("x")
+        monkeypatch.delenv("VISUAL", raising=False)
+        monkeypatch.delenv("EDITOR", raising=False)
+        monkeypatch.setattr(brows, "_default_app", lambda _path: None)
+        opened = []
+        monkeypatch.setattr(brows, "_open_with_os", opened.append)
+
+        brows.open_file(target, 7)
+
+        assert opened == [target.resolve()]
 
 
 # ── path_kind: file vs dir vs plain ──────────────────────────────────────────

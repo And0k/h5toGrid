@@ -25,21 +25,20 @@ Diagnostics (save_time_corr_diagnostics, plot_time_corr_diagnostics):
 
 from __future__ import annotations
 
+import statistics
 from collections.abc import Mapping, MutableMapping, Sequence
 from datetime import UTC, datetime, timedelta
 from enum import IntFlag
 from functools import partial
 from pathlib import Path
-import statistics
 from typing import Any, Final
 
 import numpy as np
 import pandas as pd
-import utils.log_init
 from numpy.typing import NDArray
-from utils import init
+from utils import log_init
 
-lf = utils.log_init.LoggingStyleAdapter(__name__)
+lf = log_init.LoggingStyleAdapter(__name__)
 
 NS = 1_000_000_000  # 1 s in ns (int64)
 NS_F = np.float64(NS)
@@ -534,7 +533,7 @@ def _estimate_freq_np(t_ns: NDArray[np.int64]) -> float:
 # For current timestamps (~1.76e9 s), float64 has ~100 ns precision.
 # 200 ns provides a safety margin.  Used by:
 # - store_processed_incremental: monotonicity dedup before NC write
-# - utils_time_corr._resolve_freq: frequency floor (freq ≤ NS / DT_CF_NS)
+# - csv_io.time_corr._resolve_freq: frequency floor (freq ≤ NS / DT_CF_NS)
 DT_CF_NS: int = 200
 
 # Common grid origin (ns since epoch, a round start) for ALL segments/chunks/probes: nodes k·dt_step are
@@ -1176,7 +1175,7 @@ def time_corr(
     date: pd.Series | pd.Index | np.ndarray,
     cfg_in: MutableMapping[str, Any],
     process: str | bool | None = None,
-    path_save_image: str = "diagnostics",
+    path_save_diagnostics: Path | None = None,
     *,
     diag_first: int = 0,
 ) -> tuple[np.ndarray, NDArray[np.bool_]]:
@@ -1257,19 +1256,22 @@ def time_corr(
     else:
         t_out_ns = t_c
         b_out = b_mono
-    if path_save_image and action.any():
+    if path_save_diagnostics and action.any():
         # Slice away t_prev overlap to prevent duplicate events across chunks
         ds = slice(diag_first, None) if diag_first else slice(None)
+
+        p = get_diagnostic_save_name(t_ns[ds], path_save_diagnostics)
+        if p.suffix != ".npz":
+            p = p.with_suffix(".npz")
         if p := save_time_corr_diagnostics(
             t_ns[ds],
             t_c[ds],
             action[ds],
             stats,
             cfg_in,
-            path_save_image,
+            p,
             is_first_chunk=not diag_first,
-        ):
-            # Store resolved path so csv_read_gen can produce the final consolidated plot
+        ):  # Store resolved path so csv_read_gen can produce the final consolidated plot
             cfg_in["_diag_npz_path"] = str(p)
 
     t_out = t_out_ns.view("datetime64[ns]")
@@ -1297,10 +1299,15 @@ def save_time_corr_diagnostics(
     action: NDArray[np.uint8],
     stats: dict,
     cfg_in: Mapping[str, Any],
-    path_save: str = "corr_time_mode",
+    p,
     *,
     is_first_chunk: bool = False,
 ) -> Path | None:
+    p = Path(p)
+    if p.is_dir():
+        p = get_diagnostic_save_name(t_obs_ns, p)
+    if p.suffix != ".npz":
+        p = p.with_suffix(".npz")
     """
     Save sparse NPZ at positions where action ≠ 0 (algorithmic decisions only).
 
@@ -1338,29 +1345,6 @@ def save_time_corr_diagnostics(
         dt_s = ((t_corr_ns[sig] - t_obs_ns[sig]).astype(np.float64) / NS_F).astype(np.float32)
         # Fate-bit points (TRIM|SPIKE|BACKWARD) were dropped+interpolated — correction undefined
         dt_s[(action[sig] & _ROW_MASKS[1]) != 0] = np.float32(np.nan)
-
-        if not (p := Path(path_save)).is_absolute():
-            base, stem = Path("."), None
-            for field in ("file_cur", "text_path", "path"):
-                if bv := cfg_in.get(field):
-                    base = Path(bv)
-                    stem = base.stem if field == "file_cur" else None
-                    break
-            while not base.is_dir():
-                base = base.parent
-            p = init.dir_create_if_need(base / str(path_save))
-            if stem:
-                if len(parts := stem.split("@", 1)) == 2:  # put `@{pid}` after "dt"
-                    stem_npz = "_dt@".join(parts) if parts[0] else f"dt@{parts[-1]}"
-                else:  # no `@{pid}` detected
-                    stem_npz = f"{stem}_dt"
-                p = p / stem_npz
-        if p.is_dir():
-            ts0 = datetime.fromtimestamp(t_obs_ns[0] // 1e9, tz=UTC)
-            ts1 = datetime.fromtimestamp(t_obs_ns[-1] // 1e9, tz=UTC)
-            p = p / f"{ts0:%y%m%d_%H%M}-{ts1:%H%M}_dt.npz"
-        elif p.suffix != ".npz":
-            p = p.with_suffix(".npz")
 
         # Clear stale NPZ from previous run on first chunk of this file.
         # Without this, append-merge accumulates events/n across runs → n grows
@@ -1415,3 +1399,10 @@ def save_time_corr_diagnostics(
     except Exception:
         lf.warning("Could not save diagnostics", exc_info=True)
         return None
+
+def get_diagnostic_save_name(t_obs_ns, p: Path):
+    if p.is_dir():
+        ts0 = datetime.fromtimestamp(t_obs_ns[0] // 1e9, tz=UTC)
+        ts1 = datetime.fromtimestamp(t_obs_ns[-1] // 1e9, tz=UTC)
+        p = p / f"{ts0:%y%m%d_%H%M}-{ts1:%H%M}_dt"
+    return p

@@ -7,10 +7,12 @@ import sys
 import threading
 from functools import wraps
 
-from utils import log_init
+from utils import errors, log_init
 
-from tcm.paths import anchor_for_fs_path, split_path_pattern
-from tcm.search import is_archive_composite, split_archive_path
+from data_layout.archive_paths import is_archive_composite, split_archive_path
+from utils.paths import split_path_pattern
+
+from tcm.paths import anchor_for_fs_path
 
 from ._i18n import STRINGS as _S
 from .cli_cfg import SIMPLE_OUT_DEFAULTS
@@ -305,6 +307,10 @@ class Worker:
             self.rt.result_queue.put((WorkerEventKind.RUN_OK, RunResult.from_raw(res)))
         except SystemExit as exc:
             _lf.error("run exited: code {}", exc.code)
+            self.rt.result_queue.put((WorkerEventKind.RUN_ERROR, exc))
+        except errors.UserInputError as exc:
+            # Known user-fixable problem: one message line, no traceback.
+            _lf.error("{}", exc)
             self.rt.result_queue.put((WorkerEventKind.RUN_ERROR, exc))
         except Exception as exc:
             _lf.exception(_S.get("error.log.run", "run failed"))

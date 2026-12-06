@@ -164,8 +164,8 @@ At WARNING level only when anomalies exceed thresholds:
 |---|---|---|
 | `Have read lines (max: …) from …` | `data_proc_funcs.read_file_lines_universal` | INFO (burst path) |
 | `Skipped N/M bad lines, …` | `data_proc_funcs._extract_burst_info_from_lines` | INFO |
-| `Time extraction is not successful from …` | `data_proc_funcs.extract_time_info_from_text_file` | WARNING — single reader, no fallback chain; tcm logs `Time extraction failed for … (unified reader)` per file |
-| `Found N _raw anchors …` / `Anchor … has no files …` | `tcm/anchors.py`, `tcm/search.py` | INFO |
+| `Time extraction is not successful from …` | `data_proc_funcs.extract_time_info_from_text_file` | WARNING — no time range extracted; loose TCM files try the shared CSV reader first, then the line parser; tcm logs `Time extraction failed for … (unified reader)` per file |
+| `Found N _raw anchors …` / `Anchor … has no files …` | `tcm/anchors.py`, `meta_finder.discovery` | INFO |
 | `libarchive listing failed for {archive}: ...` / `Skipping 7z archive {archive} (py7zr not available): ...` | `meta_finder.utils_sys.gen_from_archive` | DEBUG/INFO — archive discovery fell back or skipped an archive; the archive is not processed in that case |
 
 

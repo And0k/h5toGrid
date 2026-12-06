@@ -12,17 +12,80 @@ from pathlib import Path
 from tkinter import filedialog, messagebox
 from typing import Any
 
-from utils import log_init
+from utils import errors, log_init
 
 from tcm import config_yaml
 
-from .._i18n import (
-    STRINGS as _S,
-)  # Chrome with auto-detection of OS locale if LANG=auto
-from .._i18n import resolve_lang
-from ..sheet import ConfigSheet
+from .. import sheet
+from .._i18n import STRINGS as _S  # Chrome with detection of OS locale if LANG=auto
+from .._i18n import fmt_status, resolve_lang
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+_NS_MIN = -(2**63)  # open lower bound sentinel (int64 ns)
+_NS_MAX = 2**63 - 1  # open upper bound sentinel
+
+
+def _ts_ns(value: Any) -> int | None:
+    """Parse a timestamp cell to UTC nanoseconds; ``None`` when empty/unparseable.
+
+    Naive input is treated as UTC so edited display strings and YAML edge
+    timestamps (both naive) compare without a tz mismatch.
+    """
+    import pandas as pd
+
+    s = str(value).strip() if value is not None else ""
+    if not s or s.startswith("<"):
+        return None
+    try:
+        ts = pd.Timestamp(s)
+        if pd.isna(ts):
+            return None
+        return ts.tz_localize("UTC").value if ts.tzinfo is None else ts.tz_convert("UTC").value
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _interval(values: list[Any]) -> tuple[int, int] | None:
+    """Return ``(start, end)`` in UTC ns, with ±sentinel for open/absent bounds.
+
+    ``None`` when every value is empty so a cleared range means "no constraint".
+    """
+    ns = [_ts_ns(v) for v in (values or [])]
+    if not any(x is not None for x in ns):
+        return None
+    return (
+        _NS_MIN if ns[0] is None else ns[0],
+        _NS_MAX if len(ns) < 2 or ns[-1] is None else ns[-1],
+    )
+
+
+def _time_ranges_overlap(edited: list[Any], edge: list[Any]) -> bool:
+    """True if the edited time_ranges interval overlaps the edge-derived interval."""
+    a, b = _interval(edited), _interval(edge)
+    if a is None or b is None:
+        return True
+    (a0, a1), (b0, b1) = a, b
+    return not (a1 < b0 or b1 < a0)
+
+
+def _first_disjoint_time_ranges(pages: dict[str, Any], stems: list[str]) -> tuple[str, list[Any]] | None:
+    """First ``(stem, edge_range)`` whose edited time_ranges miss the edge range, else ``None``.
+
+    Edge source: ``_edge_time_range`` (scan-generated, immediate) else
+    ``_data_time_ranges`` (lazy file-edge read on first select).  Sheets with
+    neither (tab never opened) are skipped — the runtime refusal still applies.
+    """
+    for stem in stems:
+        cs = pages.get(stem)
+        if cs is None:
+            continue
+        if not (edge := getattr(cs, "_edge_time_range", None) or getattr(cs, "_data_time_ranges", None)):
+            continue
+        if not _time_ranges_overlap(cs.get_time_ranges_cells(), edge):
+            return stem, edge
+    return None
 
 
 def _is_ctrl_pressed() -> bool:
@@ -135,6 +198,19 @@ class AppRunMixin:
             or any(self._pages[s].calib_blocking() for s in stems)
         ):
             return
+        # Early pre-check for newly generated configs: edited time_ranges must overlap
+        # the edge-derived range captured at generation (no file re-read). Runs before
+        # ``_write_coefs`` clears ``_newly_generated_config``.
+        if disjoint := _first_disjoint_time_ranges(self._pages, stems):
+            stem, edge = disjoint
+            self._surface_error(
+                errors.UserInputError(
+                    fmt_status(_S["time_ranges.error.outside"], stem=stem, s=edge[0], e=edge[-1])
+                ),
+                _S.get("error.run", "Run: {p}"),
+            )
+            self._fail_stage_tree()
+            return
         try:
             _new_stems: list[str] = []
             for s in stems:
@@ -186,7 +262,7 @@ class AppRunMixin:
                     motion()
             raise
 
-    def _write_coefs(self, stem: str, cs: ConfigSheet) -> str:
+    def _write_coefs(self, stem: str, cs: sheet.ConfigSheet) -> str:
         """Write sheet edits back to the run YAML — only if user changed something.
 
         ``input.path`` + ``input.coefs`` keep their dedicated write path (flat

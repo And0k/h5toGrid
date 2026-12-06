@@ -8,6 +8,8 @@ import logging
 import sys
 
 from pathlib import Path
+
+from utils.errors import Ex_nothing_done
 from gpxpy.geo import simplify_polyline as gpxpy_simplify_polyline
 from gpxpy.gpx import GPX, GPXTrack, GPXTrackPoint, GPXTrackSegment, GPXWaypoint  # xml.etree.ElementTree as ET
 import numpy as np
@@ -17,7 +19,7 @@ import re
 from hdf5_pandas.h5_dask_pandas import filter_drop_rows
 from hdf5_pandas import h5
 # my
-from utils.init import cfg_from_args, my_argparser_common_part, this_prog_basename, Ex_nothing_done
+from utils.init import cfg_from_args, my_argparser_common_part, this_prog_basename
 from utils.log_init import init_logging
 from utils.time import timezone_view, pd_period_to_timedelta
 

@@ -246,6 +246,8 @@ time_ranges.hover.broader: "шире чем в info_devices [{s}, {e}] — {#she
 time_ranges.hover.differs: "отличается от info_devices [{s}, {e}] — сужено или смещено"
 time_ranges.hover.written: "заполнено из info_devices [{s}, {e}]"
 time_ranges.hover.kept: "совпадает с info_devices [{s}, {e}]"
+time_ranges.hover.outside: "вне диапазона данных [{s}, {e}] — {#sheet_invalid}исправьте{/}"
+time_ranges.error.outside: "{stem}: time_ranges вне диапазона данных [{s}, {e}]. Исправьте перед запуском."
 metadata.status: "(загружены из `info_devices.yaml` при поиске данных) — правьте до Запуска"
 metadata.tree_suffix: ", …"
 

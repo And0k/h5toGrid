@@ -15,6 +15,7 @@ from pathlib import Path
 import hydra
 import numpy as np
 import pandas as pd
+from utils.errors import standard_error_info
 
 # import vaex
 import pynmea2
@@ -26,7 +27,7 @@ from hdf5_pandas.h5_dask_pandas import filter_nan_out
 from omegaconf import MISSING
 from utils import cfg_dataclasses
 from utils.filters import b1spike
-from utils.init import call_with_valid_kwargs, standard_error_info
+from utils.init import call_with_valid_kwargs
 from utils.log_init import LoggingStyleAdapter
 
 lf = LoggingStyleAdapter(logging.getLogger(__name__))

@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 import requests
 import utils.cfg_dataclasses as cfg_d
+from utils.errors import Ex_nothing_done, ExitStatus
 from gpxpy.gpx import GPX
 from hdf5_pandas import h5
 
@@ -48,8 +49,6 @@ from tabulate import tabulate
 # my
 from utils.h5_to_gpx import save_to_gpx  # gpx_track_create
 from utils.init import (
-    Ex_nothing_done,
-    ExitStatus,
     FakeContextIfOpen,
     GetMutex,
     call_with_valid_kwargs,

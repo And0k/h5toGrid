@@ -147,6 +147,7 @@ class ConfigSheet(
         self._data_time_ranges: list[str] | None = None
 
         self._meta: dict[Any, dict] = {}
+        self._invalid_iids: set[Any] = set()  # rows flagged invalid by _apply_validations
         self._ph = CellPlaceholder()  # dim ISO-format hint for empty date cells
         self._nv = 5
         self._full = False
@@ -307,6 +308,12 @@ class ConfigSheet(
         self._newly_generated_config = bool(newly) or (
             same_path and getattr(self, "_newly_generated_config", False)
         )
+        # Cache edge-derived range for newly generated configs (for run-time pre-check).
+        # A path change invalidates the previous file's range; same-path reloads keep it.
+        if old_path != new_path:
+            self._edge_time_range = None
+        if newly and isinstance(sync_status, dict) and (edge_tr := sync_status.get("edge_tr")):
+            self._edge_time_range = list(edge_tr)
         stored_overlay = getattr(self, "_time_ranges_overlay", None) if pending_overlay else None
         data_default: list[str] | None = None
         try:
@@ -523,6 +530,13 @@ class ConfigSheet(
             if m.get("type") == "input":
                 return self._cell_str(iid, 0)
         return ""
+
+    def get_time_ranges_cells(self) -> list[str]:
+        """Return the current (possibly edited) ``input.time_ranges`` cells."""
+        for iid, m in self._meta.items():
+            if m.get("key") == "time_ranges":
+                return [self._cell_str(iid, j) for j in range(self._own_cols(m))]
+        return []
 
     def _install_export_rc_menu(self, label: str) -> None:
         """Offer Excel export in the empty area and on shape-disabled cells.

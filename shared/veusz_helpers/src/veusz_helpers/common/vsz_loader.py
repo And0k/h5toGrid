@@ -427,19 +427,21 @@ if __name__ in ("__main__", "builtins"):
     if not any(probes["devices"]):  # Probes have not been determined from file name or parent dir
         # One probe name equal to `device_dir` folder name
         # Set its drawing info in probes["devices"]
-        probe = re.match(
+
+        if not (probe := re.match(
             r"(?:(?P<type>[^_#@\d\.]+)?)_(?P<model>[\w]+)?([#@](?P<id>[\w]+))?",
             device_dir.name,
-        )  # ?
-        probe = (
-            probe.groupdict()
-            if probe
-            else {
-                "model": device_dir.name,
-                "type": "" if env.dld.is_dated_dir_name(device_dir.name) else device_dir.parent.name,
-                "id": "",
-            }
-        )
+        )):  # ?
+            t = "" if env.dld.is_dated_dir_name(device_dir.name) else device_dir.parent.name if (
+                device_dir.parent != cruise_dir) else device_wind if device_wind else ""
+            probe = {
+                    "model": device_dir.name if not device_dir.name.startswith("inclinometer") else "",
+                    "type": t,
+                    "id": "",
+                }
+        else:
+            probe = probe.groupdict()
+
         if probe["id"] is None:
             # correct to exact model and id we use to can construct exact table name from type+model+id later
             if probe["model"] == "SST48":
@@ -831,7 +833,7 @@ if __name__ in ("__main__", "builtins"):
                 models = ["i"] + models
             except ValueError:
                 pass  # other models only
-            if probes["is_type_mod"]:
+            if probes.get("is_type_mod"):
                 models[0] = "-".join([probe["type"], models[0]])
 
             # vsz_ctx.Custom Definitions of time ranges
@@ -841,8 +843,8 @@ if __name__ in ("__main__", "builtins"):
                     None,
                     zone_to_seconds_offset(device_info["zone"]),
                     dev_wind=device_wind,
-                    dir_parent=parent.parent,
-                    folder_name=parent.name,
+                    dir_parent= cruise_dir / "meteo",  # parent.parent,
+                    folder_name=None if parent.name == "vsz" else parent.name,
                     msg_for="",
                 )
 
@@ -860,7 +862,9 @@ if __name__ in ("__main__", "builtins"):
                 setattr(
                     cus,
                     range_name,
-                    f"[{np.datetime_as_string(t).tolist()}]" if isinstance(t, np.ndarray) else [],
+                    f"[{np.datetime_as_string(t.astype('M8[s]')).tolist()}]"
+                    if isinstance(t, np.ndarray)
+                    else [],
                 )
 
     # # Ensure a cfg container exists for drawer modules in non-TCM branches

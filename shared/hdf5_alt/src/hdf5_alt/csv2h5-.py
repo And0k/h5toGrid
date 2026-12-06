@@ -1,5 +1,4 @@
 # !/usr/bin/env python3
-# coding:utf-8
 """
   Author:  Andrey Korzh <ao.korzh@gmail.com>
   Purpose: Convert (multiple) csv and alike text files to vaex hdf5 store with
@@ -8,37 +7,22 @@
   Modified: 20.12.2019
 """
 import logging
-import re
-import warnings
-from codecs import open
-from collections import OrderedDict
-from datetime import datetime
-from functools import partial
-from pathlib import Path, PurePath
-from time import sleep
-from typing import Any, Callable, Iterator, Mapping, Optional, Sequence, Tuple, Union
 
-import numpy as np
-import pandas as pd
-from utils.log_init import LoggingStyleAdapter, init_logging
-import vaex
-
-from dataclasses import dataclass
-from omegaconf import OmegaConf, DictConfig
 import hydra
-from hydra.core.config_store import ConfigStore
-
-from clize import run, converters, parameters, ArgumentError
-from sigtools.wrappers import decorator
-
 import pynmea2
-
-from utils.init import init_file_names, Ex_nothing_done, set_field_if_no, cfg_from_args, my_argparser_common_part, \
-    this_prog_basename, standard_error_info
-from utils import time_corr as utils_time_corr
+from clize import parameters, run
 
 #from csv2h5_vaex import argparser_files , with_prog_config
 from hdf5_pandas import h5
+from hydra.core.config_store import ConfigStore
+from omegaconf import DictConfig
+from sigtools.wrappers import decorator
+from utils.errors import Ex_nothing_done
+from utils.init import (
+    init_file_names,
+    this_prog_basename,
+)
+from utils.log_init import LoggingStyleAdapter, init_logging
 
 if __name__ == '__main__':
     lf = None  # see main(): lf = init_logging('', cfg['program']['log'], cfg['program']['verbose'])
@@ -48,7 +32,7 @@ else:
 VERSION = '0.0.1'
 
 def cmdline_help_mod(version, info):
-    'nmea2h5 version {}'.format(version) + info
+    f'nmea2h5 version {version}' + info
 
 
 
@@ -200,7 +184,7 @@ cs = ConfigStore.instance()
 @config_out
 @config_filter
 @config_program
-def main(cfg_in, cfg_out, cfg_filter, cfg_program):  #
+def main(cfg_in, cfg_out, cfg_filter, cfg_program):
 
     cfg = {'in': cfg_in, 'out': cfg_out, 'filter': cfg_filter, 'program': cfg_program}
     try:
@@ -290,7 +274,7 @@ def do(cfg):
     """
     ## Main circle ############################################################
     for i1_file, file in h5.dispenser_and_names_gen(cfg_out=cfg["out"], **cfg["in"]):
-        lf.info('{}. {}: '.format(i1_file, file.name))
+        lf.info(f'{i1_file}. {file.name}: ')
         # Loading data
 
         dfs = load_nmea(file, cfg)
@@ -309,7 +293,7 @@ def load_nmea(file, cfg):
 
 def version():
     """Show the version"""
-    return 'version {0}'.format(VERSION)
+    return f'version {VERSION}'
 
 
 if __name__ == '__main__':

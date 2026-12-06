@@ -476,7 +476,8 @@ def vsz_draw_init_tcm(
                 time_shift_s=cus.USE_timeShift_s,
                 decimation=probes.get("decimation"),
             )
-
+    else:
+        time_range_raw = np.array([np.datetime64("NaT"), np.datetime64("NaT")])
     # Simplify loaded data indexing expressions in Veusz document environment
     if b_one_table and cfg.db.suffix != ".h5":
         ctx.AddCustom("import", "types", "SimpleNamespace")

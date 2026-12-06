@@ -25,7 +25,7 @@ import pythoncom
 # Use these commands in Python code to auto generate .py support
 
 
-from utils.init import standard_error_info
+from utils.errors import standard_error_info
 
 lf = LoggingStyleAdapter(__name__)
 Surfer = None

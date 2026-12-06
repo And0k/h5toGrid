@@ -38,7 +38,6 @@ def _app(pages=None, yaml_paths=None):
         root=SimpleNamespace(after=lambda ms, fn, *a: fn()),
     )
     # Mixin methods under test resolve via self — bind them onto the namespace.
-    ns._read_edges_and_burst = AppPagesMixin._read_edges_and_burst.__get__(ns)
     ns._apply_lazy_fill = AppPagesMixin._apply_lazy_fill.__get__(ns)
     return ns
 
@@ -149,25 +148,6 @@ class TestLazyFillGuards:
             "file edges must become the held GUI default"
         )
         cs.load.assert_called_once()
-
-
-class TestReadEdgesAndBurst:
-    def test_no_path_returns_nones(self):
-        app = _app()
-        assert AppPagesMixin._read_edges_and_burst(app, "s", {}) == (None, None, None)
-        assert AppPagesMixin._read_edges_and_burst(app, "s", {"input": {}}) == (None, None, None)
-
-    def test_missing_file_returns_nones(self, tmp_path):
-        cfg = {"input": {"path": str(tmp_path / "ghost.txt")}}
-        assert AppPagesMixin._read_edges_and_burst(_app(), "s", cfg) == (None, None, None)
-
-    def test_real_csv_edges(self, tmp_path):
-        """Edge rows → [first, last] ISO pair; burst slot never crashes."""
-        f = tmp_path / "i_p1a.TXT"
-        _csv(f, 840)
-        tr, bdt, bst = AppPagesMixin._read_edges_and_burst(_app(), "s", {"input": {"path": str(f)}})
-        assert tr == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
-        assert isinstance((bdt, bst), tuple)
 
 
 class TestApplyLazyFill:

@@ -37,8 +37,17 @@ SKIP_CALLER_FILES = frozenset({"logging_config.py", "log_init.py", "stage_ctx.py
 _LOGGING_DIR: Path | None = Path(logging.__file__).resolve().parent if logging.__file__ else None
 
 
+# Function names that are logging/state infrastructure entry points regardless of
+# the module file name.  In a PyInstaller-frozen dist the bundled module files
+# may not match ``SKIP_CALLER_FILES`` by basename, so the function name is the
+# stable identity (e.g. every ``logging.Filter.filter`` override).
+SKIP_CALLER_FUNCS = frozenset({"filter"})
+
+
 def is_infra_frame(frame: FrameType) -> bool:
     """True when *frame* belongs to logging/state infrastructure, not user code."""
+    if frame.f_code.co_name in SKIP_CALLER_FUNCS:
+        return True
     path = Path(frame.f_code.co_filename)
     if path.name in SKIP_CALLER_FILES:
         return True

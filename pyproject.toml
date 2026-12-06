@@ -26,6 +26,7 @@ packages = [
 "oceano/get_datasets",
 "oceano/meta_finder",
 "shared/data_layout",
+"shared/csv_io",
 "shared/utils",
 "shared/hdf5_pandas",
 "shared/hdf5_alt",
@@ -151,6 +152,7 @@ absioras-get_datasets = { path = "oceano/get_datasets", editable = true }
 [tool.pixi.feature.meta_finder.pypi-dependencies]
 absioras-meta_finder = { path = "oceano/meta_finder", editable = true }
 absioras-data_layout = { path = "shared/data_layout", editable = true }
+absioras-csv_io = { path = "shared/csv_io", editable = true }
 absioras-utils = { path = "shared/utils", editable = true }
 
 [tool.pixi.feature.meta_finder.dependencies]
@@ -180,6 +182,7 @@ nodejs = ">=26.13.1,<26.14"
 [tool.pixi.feature.tcm.pypi-dependencies]
 absioras-tcm = { path = "oceano/tcm", editable = true }
 absioras-data_layout = { path = "shared/data_layout", editable = true }
+absioras-csv_io = { path = "shared/csv_io", editable = true }
 absioras-meta_finder = { path = "oceano/meta_finder", editable = true }
 absioras-utils = { path = "shared/utils", editable = true }
 absioras-veusz_helpers = { path = "shared/veusz_helpers", editable = true }
@@ -243,8 +246,9 @@ wavespectra = ">=4.9.1,<5"
 [tool.pixi.feature.ocean.pypi-dependencies]
 absioras-data_layout = { path = "shared/data_layout", editable = true }
 absioras-utils = { path = "shared/utils", editable = true }
-absioras-hdf5_pandas = { path = "shared/hdf5_pandas", editable = true }
 absioras-veusz_helpers = { path = "shared/veusz_helpers", editable = true }
+absioras-csv_io = { path = "shared/csv_io", editable = true }
+absioras-hdf5_pandas = { path = "shared/hdf5_pandas", editable = true }
 absioras-hdf5_alt = { path = "shared/hdf5_alt", editable = true }
 absioras-ctd = { path = "oceano/ctd", editable = true }
 absioras-meta_finder = { path = "oceano/meta_finder", editable = true }

@@ -43,7 +43,7 @@ import tcm_gui.theme
 from tcm import _meta_pairs
 from tcm import paths as tcm_paths
 
-from .._cell_spec import DATE_DISPLAY_PLACEHOLDER, display_date, edit_text, iso_secs, parse_float
+from .._cell_spec import DATE_DISPLAY_PLACEHOLDER, as_date, display_date, edit_text, iso_secs, parse_float
 from .._i18n import STRINGS as _S
 from .._i18n import fmt_status
 from ..cli_cfg import NO_DEFAULT, default_for_path
@@ -309,12 +309,48 @@ class SheetTintMixin:
         s, e, ms, me = (iso_secs(x) or x for x in (cur[0], cur[-1], meta_tr[0], meta_tr[-1]))
         return s < ms, e > me
 
+    def _edge_window(self) -> list[tuple[Any, str]]:
+        """Parsed edge-derived window ``[(dt, raw)]`` — scan cache, else lazy data edges."""
+        edge = [
+            str(v)
+            for v in (
+                getattr(self, "_edge_time_range", None) or getattr(self, "_data_time_ranges", None) or []
+            )
+        ]
+        return [(d, v) for v in edge if (d := as_date(v)) is not None]
+
+    def _outside_edges(self, cells: list[str]) -> list[str]:
+        """Edge window when *cells*' interval is completely disjoint from it, else ``[]``.
+
+        Shared by ``input.time_ranges`` and metadata ``time_range``: a window
+        entirely before/after the data edges can never select data — a known
+        user error (error fg + hover detail). Overlap, including an open/absent
+        bound, is never flagged.
+        """
+        edge = self._edge_window()
+        if len(edge) < 2:
+            return []
+        cur = [d for s in cells if (d := as_date(s)) is not None]
+        if not cur:
+            return []
+        start, end = cur[0], (cur[-1] if len(cur) > 1 else None)  # single value → open end
+        return (
+            [edge[0][1], edge[-1][1]] if (end is not None and end < edge[0][0]) or start > edge[-1][0] else []
+        )
+
+    def _time_ranges_outside_edges(self) -> list[str]:
+        """Disjoint check for the live ``input.time_ranges`` window (hover + tint)."""
+        return self._outside_edges(self._sheet_time_ranges())
+
     def _time_ranges_detail(self) -> str:
         """Hover detail from the live relation (``""`` — nothing to report).
 
         Never cached: a narrowed window must not keep claiming it *matches*
         info_devices (regression: stale scan-time status lied on hover).
+        Disjoint-from-edges wins over the info_devices relation (error over warning).
         """
+        if outside := self._time_ranges_outside_edges():
+            return fmt_status(_S["time_ranges.hover.outside"], s=outside[0], e=outside[-1])
         st, meta_tr = self._time_ranges_relation()
         if not st:
             return ""
@@ -329,8 +365,7 @@ class SheetTintMixin:
         """
         self._sync_status = status
         self._apply_time_ranges_tint()
-        self._apply_validations()  # validation wins over default/warning for invalid dates
-        self._apply_node_label_colors()  # input header warning follows the live window
+        self._apply_validations()  # cells + node labels: error > warning > default
 
     def _apply_time_ranges_tint(self) -> None:
         """Per-cell fg: broader endpoints warn, default values stay blue, else normal."""
@@ -639,6 +674,9 @@ class SheetTintMixin:
         rule — parents (incl. ``input``) redden while anything below is
         incomplete.
         """
+        invalid = getattr(self, "_invalid_iids", None)
+        if invalid is not None and iid in invalid and iid in getattr(self, "_meta", {}):
+            return True
         path = str(self._meta.get(iid, {}).get("path") or "")
         kind = path.rsplit(".", 1)[-1] if path.startswith("input.calib.") else None
         if kind in ("g0xyz", "coordinates", "azimuth_add"):

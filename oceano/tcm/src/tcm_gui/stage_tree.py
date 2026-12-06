@@ -563,7 +563,7 @@ class StageTree(ttk.Treeview):
             p = Path(str(path))
             if p.exists():
                 return True
-            from tcm.search import is_archive_composite, split_archive_path
+            from data_layout.archive_paths import is_archive_composite, split_archive_path
 
             split = split_archive_path(p) if is_archive_composite(p) else None
             return bool(split and split[0].is_file())
@@ -1270,7 +1270,7 @@ class StageTree(ttk.Treeview):
             for sseg in ssegs:
                 self._set_state(self._ensure_sub(num, sseg.name), "done")
         # Completed static stages close every planned child, not only the
-        # sublevels that happened to emit a boundary record (Filter_local /
+        # sublevels that happened to emit a boundary record (filter_nan_out /
         # Calc_velocity arm a mark that the next setter may overwrite).  Write
         # is config-dependent: its subplan stays history-authoritative.
         for num, seg in ps.stages.items():

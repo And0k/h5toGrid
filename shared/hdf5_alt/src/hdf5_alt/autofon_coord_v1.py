@@ -16,6 +16,7 @@ from itertools import zip_longest
 from dataclasses import dataclass, field
 import hydra
 import numpy as np
+from utils.errors import Ex_nothing_done, ExitStatus
 import tables
 import pandas as pd
 from pandas.tseries.frequencies import to_offset
@@ -31,7 +32,7 @@ from utils.h5_to_gpx import save_to_gpx  # gpx_track_create
 from hdf5_pandas import h5
 
 from utils import cfg_dataclasses
-from utils.init import Ex_nothing_done, FakeContextIfOpen, set_field_if_no, call_with_valid_kwargs, ExitStatus, GetMutex
+from utils.init import FakeContextIfOpen, set_field_if_no, call_with_valid_kwargs, GetMutex
 
 # from csv2h5_vaex import argparser_files, with_prog_config
 from hdf5_pandas import h5

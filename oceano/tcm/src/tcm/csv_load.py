@@ -1,67 +1,104 @@
 import io
 import re
 import sys
-from collections import defaultdict, deque, namedtuple
-from collections.abc import Callable, Iterable, Iterator, Mapping, MutableMapping, Sequence
+from collections import namedtuple
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime
 from functools import update_wrapper
-from itertools import chain, dropwhile, groupby, islice
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from csv_io import correct as csv_io_correct
+from csv_io import formats as csv_formats
+from csv_io import read as csv_read
 
 # My
-from utils import init
-import utils.log_init
+from data_layout import archive_paths as dlap
+from meta_finder.discovery import search_csv_files as _search_csv_files
+from meta_finder.instruments import tcm as tcm_instrument
+from utils import init, log_init
 
-from . import format, paths, policy, search, stage_ctx, utils_time_corr
+from . import _constants, format, paths, policy, stage_ctx
 
-lf = utils.log_init.LoggingStyleAdapter(__name__)
+lf = log_init.LoggingStyleAdapter(__name__)
 
-from tcm.format_loaded import (
-    correct_txt,
-    loaded_corr,
-    loaded_tcm,
-    mod_name,
-)
+# Number of header rows preserved in a corrected TCM file.
+_N_KEEP_HEADER_ROWS: int = 3
 
-
-class NoTimeSelectedError(ValueError):
-    """Every timestamp in a CSV chunk falls outside ``input.time_ranges``.
-
-    Raised per chunk by :func:`csv_process`; :func:`csv_read_gen` treats it as an
-    empty chunk (skip) and only :func:`load_from_csv_gen` re-raises when the whole
-    input yields no in-range data.
-    """
+# Re-exported generic primitives; local wrappers supply TCM's instrument spec.
+NoTimeSelectedError = csv_read.NoTimeSelectedError
+range_message = csv_read.range_message
+loaded_tcm = tcm_instrument.loaded_tcm
+loaded_corr = tcm_instrument.loaded_corr
+mod_name = tcm_instrument.mod_name
+correct_txt = csv_io_correct.correct_txt
+format_parts_all = tcm_instrument.format_parts_all
 
 
-def _compress_times(times: Iterable[Any], limit: int = 20, fmt="%Y-%m-%d %H:%M:%S") -> str:
-    """RLE consecutive duplicates, cap output groups, suffix tz once."""
-    _NS = 1_000_000_000
-    ts_iter = (datetime.fromtimestamp(int(t) // _NS, tz=UTC) for t in times)
-    try:
-        first = next(ts_iter)
-    except StopIteration:
-        return ""
+def init_input_cols(cfg_in=None):
+    """Configure pandas/numpy columns for the TCM column formats."""
+    return csv_formats.init_input_cols(cfg_in)
 
-    def _fmt(v):
-        return v.strftime(fmt)  # v.replace(tzinfo=None).isoformat(**args_isoformat)
 
-    parts = []
-    for i, (s, g) in enumerate(groupby(chain([first], ts_iter), key=_fmt), start=1):
-        if i == limit:
-            total = f"… (first {limit} distinct)"
-            break
-        parts.append(f"{s}(×{n})" if (n := sum(1 for _ in g)) > 1 else s)
-    else:
-        total = f"(total {i} distinct)"
+def _text_line_regex_from_parts(parts):
+    """Build the TCM line regex from selected format groups."""
+    return csv_formats.text_line_regex_from_parts(parts, tcm_instrument.column_formats)
 
-    rle = ", ".join(parts)
-    show = f"{rle} [{tz}] {total}" if (tz := first.tzinfo) else f"{rle} {total}"
-    return show
+
+def format_parts_select(text_type):
+    """Default TCM column groups for *text_type*."""
+    return tcm_instrument.format_parts_select(text_type)
+
+
+def format_parts_select_raw(file_path, max_bad_top_rows=100, min_good_cols=12, sep=","):
+    """Detect TCM column groups in *file_path*."""
+    return csv_formats.format_parts_select_raw(
+        Path(file_path),
+        tcm_instrument.column_formats,
+        max_bad_top_rows,
+        min_good_cols,
+        sep,
+        _open_text_stream,
+    )
+
+
+def config_text_params(text_type, file_path=None):
+    """Return TCM CSV header/dtype/regex/skiprows for one file."""
+    return csv_formats.config_text_params(
+        text_type,
+        Path(file_path) if file_path else None,
+        tcm_instrument.column_formats,
+        open_text=_open_text_stream,
+        default_parts=tcm_instrument.format_parts_select(text_type) if text_type else None,
+    )
+
+
+def extract_csv_edges(path, mult=5, skiprows=0, chunksize=None, **read_csv_args):
+    """Read first/last TCM CSV rows, including archive members."""
+    return csv_read.extract_csv_io(
+        Path(path), mult, skiprows, chunksize, open_seekable=_open_seekable_binary, **read_csv_args
+    )
+
+
+def csv_process(df, cfg_in, t_prev=None, *, first_last_row=False):
+    """Apply TCM row loading, time correction and range filtering."""
+    return csv_read.csv_process(
+        df,
+        cfg_in,
+        t_prev,
+        first_last_row=first_last_row,
+        path_save_diagnostics=find_save_path(cfg_in),
+        stage_cb=lambda: stage_ctx.set_sublevel("time_correction", "correcting timestamps"),
+    )
+
+
+def search_csv_files(path_in, *, trigger=None):
+    """Discover TCM probes using the effective I/O extension policy."""
+    return _search_csv_files(
+        path_in, trigger=trigger, allowed_exts=policy.effective_data_exts(), instrument=tcm_instrument
+    )
 
 
 def estimate_n_chunks(
@@ -83,7 +120,7 @@ def estimate_n_chunks(
     if not blocksize:
         return 1
     try:
-        if search.is_archive_composite(Path(path)):
+        if dlap.is_archive_composite(Path(path)):
             lf.debug("estimate_n_chunks: archive composite {} → 1 chunk", path)
             return 1
         file_size = path.stat().st_size
@@ -158,365 +195,69 @@ def _pattern_to_regex(name: str) -> str:
     return name
 
 
-def init_input_cols(cfg_in: MutableMapping[str, Any] | None = None):
-    """
-        Append/modify `cfg_in` for parameters of dask / pandas `load_csv()` and `numpy.loadtxt()` functions
-        :param cfg_in: dictionary, may has fields:
-        - header (required if no 'cols') - comma/space separated string. Column names in source file data header
-        (as in Veusz standard input dialog), used to find cfg_in['cols'] if last is not cpecified
-        - dtype - numpy type of data in column (as in `loadtxt()`)
-        - converters - dict (see "converters" in `loadtxt()`) or function(cfg_in) to make dict here
-        - cols_load - list of used column names
-    a list from the header by splitting it and removing format specifiers.
-        :return: modified cfg_in dictionary. Will have fields:
-        - cols: a list from the header by splitting it and removing format specifiers: '(text)', '(float)', '(time)'
-        - cols_load: list[int], indexes of ``cols`` in needed to save order
-        - coltime/coldate: assigned to index of 'Time'/'Date' column
-        - dtype: numpy.dtype of data after using loading function but before filtering/calculating fields
-                numpy.float64 - default and for '(float)' format specifier
-                numpy string with length cfg_in['max_text_width'] - for '(text)'
-                datetime64[ns] - for coldate column (or coltime if no coldate) and for '(time)'
-        - col_index_name: index name for saving Pandas frame. Will be set to name of cfg_in['coltime'] column
-            if not exist already used in main() default time postload proc only (if no specific loader which
-            calculates and returns time column for index) cols_loaded_save_b - columns mask of cols_load to save
-            (some columns needed only before save to calulate of others). Default: excluded (text) columns and
-            index and coldate (because index saved in other variable and coldate may only used to create it)
+@contextmanager
+def _open_binary_stream(path: Path):
+    """Open *path* as a binary stream, including archive composites."""
+    path = Path(path)
+    if dlap.is_archive_composite(path):
+        from meta_finder.utils_sys import open_archive_member
 
-        Example
-        -------
-        header= u'`Ensemble #`,txtYY_M_D_h_m_s_f(text),,,Top,`Average Heading (degrees)`,`Average Pitch (degrees)`,stdPitch,`Average Roll (degrees)`,stdRoll,`Average Temp (degrees C)`,txtu_none(text) txtv_none(text) txtVup(text) txtErrVhor(text) txtInt1(text) txtInt2(text) txtInt3(text) txtInt4(text) txtCor1(text) txtCor2(text) txtCor3(text) txtCor4(text),,,SpeedE_BT SpeedN_BT SpeedUp ErrSpeed DepthReading `Bin Size (m)` `Bin 1 Distance(m;>0=up;<0=down)` absorption IntScale'.strip()
-    """
-
-    if cfg_in is None:
-        cfg_in = dict()
-    init.set_field_if_no(cfg_in, "max_text_width", 2000)
-
-    dtype_text_max = "|S{:.0f}".format(cfg_in["max_text_width"])  # '2000 #np.str
-
-    if cfg_in.get("header"):  # if header specified
-        re_sep = " *(?:(?:\n)|[\n, ]) *"  # process ",," right
-        cfg_in["cols"] = re.split(re_sep, cfg_in["header"])
-        # re_fast = re.compile(u"(?:[ \n,]+[ \n]*|^)(`[^`]+`|[^`,\n ]*)", re.VERBOSE)
-        # cfg_in['cols']= re_fast.findall(cfg_in['header'])
-    elif "cols" not in cfg_in:  # cols is from header, is specified or is default
-        raise KeyError('Neither "cols" nor "header" specified in config.in — cannot determine column layout')
-
-    # Default parameters dependent from ['cols']
-    cols_load_b = np.ones(len(cfg_in["cols"]), np.bool_)
-    init.set_field_if_no(cfg_in, "comments", '"')
-
-    # assign data type of input columns
-    b_was_no_dtype = "dtype" not in cfg_in
-    if b_was_no_dtype:
-        cfg_in["dtype"] = np.array([np.float64] * len(cfg_in["cols"]))
-        # 32 gets truncation errors after 6th sign (=> shows long numbers after dot)
-    elif isinstance(cfg_in["dtype"], str):
-        cfg_in["dtype"] = np.array([np.dtype(cfg_in["dtype"])] * len(cfg_in["cols"]))
-    elif isinstance(cfg_in["dtype"], list):
-        # prevent numpy array(list) guess minimal dtype because dtype of dtype_text_max may be greater
-        numpy_cur_dtype = np.min_scalar_type(cfg_in["dtype"])
-        numpy_cur_dtype_len = numpy_cur_dtype.itemsize / np.dtype((numpy_cur_dtype.kind, 1)).itemsize
-        cfg_in["dtype"] = np.array(cfg_in["dtype"], f"|S{max(len(dtype_text_max), numpy_cur_dtype_len):.0f}")
-
-    for col, col_name in (["coltime", "Time"], ["coldate", "Date"]):
-        if col not in cfg_in:
-            # if cfg['col(time/date)'] is not provided try find 'Time'/'Date' column name
-            if col_name not in cfg_in["cols"]:
-                col_name = col_name + "(text)"
-            if col_name not in cfg_in["cols"]:
-                continue
-            cfg_in[col] = cfg_in["cols"].index(col_name)  # 'Time'/'Date' csv column index
-        elif isinstance(cfg_in[col], str):
-            cfg_in[col] = cfg_in["cols"].index(cfg_in[col])
-
-    if "converters" not in cfg_in:
-        cfg_in["converters"] = None
-    elif cfg_in["converters"]:
-        if not isinstance(cfg_in["converters"], dict):
-            # suspended evaluation required
-            cfg_in["converters"] = cfg_in["converters"](cfg_in)
-        if b_was_no_dtype:
-            # converters produce datetime64[ns] for coldate column (or coltime if no coldate):
-            cfg_in["dtype"][cfg_in["coldate" if "coldate" in cfg_in else "coltime"]] = "datetime64[ns]"
-
-    # process format specifiers: '(text)','(float)','(time)' and remove it from ['cols'],
-    # also find not used cols specified by skipping name between commas like in 'col1,,,col4'
-    for i, s in enumerate(cfg_in["cols"]):
-        if len(s) == 0:
-            cols_load_b[i] = 0
-            cfg_in["cols"][i] = f"NotUsed{i}"
-        else:
-            b_i_not_in_converters = (i not in cfg_in["converters"].keys()) if cfg_in["converters"] else True
-            i_suffix = s.rfind("(text)")
-            if i_suffix > 0:  # text
-                cfg_in["cols"][i] = s[:i_suffix]
-                if (
-                    cfg_in["dtype"][i] == np.float64
-                ) and b_i_not_in_converters:  # reassign from default float64 to text
-                    cfg_in["dtype"][i] = dtype_text_max
-            else:
-                i_suffix = s.rfind("(float)")
-                if i_suffix > 0:  # float
-                    cfg_in["cols"][i] = s[:i_suffix]
-                    if b_i_not_in_converters:
-                        # assign to default. Already done?
-                        assert cfg_in["dtype"][i] == np.float64
-                else:
-                    i_suffix = s.rfind("(time)")
-                    if i_suffix > 0:
-                        cfg_in["cols"][i] = s[:i_suffix]
-                        if (cfg_in["dtype"][i] == np.float64) and b_i_not_in_converters:
-                            cfg_in["dtype"][i] = "datetime64[ns]"  # np.str
-
-    if any(cfg_in.get("cols_load", [])):
-        cols_load_b &= np.isin(cfg_in["cols"], cfg_in["cols_load"])
+        split = dlap.split_archive_path(path)
+        if split is None:
+            raise ValueError(f"Not an archive composite path: {path}")
+        with open_archive_member(*split) as f:
+            yield f
     else:
-        cfg_in["cols_load"] = np.array(cfg_in["cols"])[cols_load_b]
+        with path.open("rb") as f:
+            yield f
 
-    col_names_out = cfg_in["cols_load"].copy()
-    # Convert ``cols_load`` to index (to be compatible both with readcsv() and numpy loadtxt())
-    cfg_in["cols_load"] = np.int32(
-        [cfg_in["cols"].index(c) for c in cfg_in["cols_load"] if c in cfg_in["cols"]]
-    )
-    # not_cols_load = np.array([n in cfg_in['cols_not_save'] for n in cfg_in['cols']], np.bool_)
-    # cfg_in['cols_load']= np.logical_and(~not_cols_load, cfg_in['cols_load'])
-    # cfg_in['cols']= np.array(cfg_in['cols'])[cfg_in['cols_load']]
-    # cfg_in['dtype']=  cfg_in['dtype'][cfg_in['cols_load']]
-    # cfg_in['cols_load']= np.flatnonzero(cfg_in['cols_load'])
-    # cfg_in['dtype']= np.dtype({'names': cfg_in['cols'].tolist(), 'formats': cfg_in['dtype'].tolist()})
 
-    cfg_in["cols"] = np.array(cfg_in["cols"])
-    cfg_in["dtype_raw"] = np.dtype({"names": cfg_in["cols"], "formats": cfg_in["dtype"].tolist()})
-    cfg_in["dtype"] = np.dtype(
-        {
-            "names": cfg_in["cols"][cfg_in["cols_load"]],
-            "formats": cfg_in["dtype"][cfg_in["cols_load"]].tolist(),
-        }
-    )
+@contextmanager
+def _open_seekable_binary(path: Path):
+    """Open *path* as a seekable binary stream (archive members are buffered)."""
+    path = Path(path)
+    if dlap.is_archive_composite(path):
+        from meta_finder.utils_sys import read_archive_member_bytes
 
-    # Get index name for saving Pandas frame
-    b_index_exist = cfg_in.get("coltime") is not None
-    if b_index_exist:
-        init.set_field_if_no(cfg_in, "col_index_name", cfg_in["cols"][cfg_in["coltime"]])
-
-    # Mask of only needed output columns
-
-    # Output columns mask
-    if "cols_loaded_save_b" in cfg_in:  # list to array
-        cfg_in["cols_loaded_save_b"] = np.bool_(cfg_in["cols_loaded_save_b"])
+        split = dlap.split_archive_path(path)
+        if split is None:
+            raise ValueError(f"Not an archive composite path: {path}")
+        with io.BytesIO(read_archive_member_bytes(*split)) as f:
+            yield f
     else:
-        cfg_in["cols_loaded_save_b"] = np.logical_not(
-            np.array([cfg_in["dtype"].fields[n][0].char == "S" for n in cfg_in["dtype"].names])
-        )  # a.dtype will = cfg_in['dtype']
-
-        if "coldate" in cfg_in:
-            cfg_in["cols_loaded_save_b"][cfg_in["dtype"].names.index(cfg_in["cols"][cfg_in["coldate"]])] = (
-                False
-            )
-
-    # Exclude index from cols_loaded_save_b
-    if b_index_exist and cfg_in["col_index_name"]:
-        cfg_in["cols_loaded_save_b"][cfg_in["dtype"].names.index(cfg_in["col_index_name"])] = (
-            False  # (must index be used separately?)
-        )
-
-    if "cols_not_save" in cfg_in:
-        b_cols_load_in_used = np.isin(cfg_in["dtype"].names, cfg_in["cols_not_save"], invert=True)
-        if not np.all(b_cols_load_in_used):
-            cfg_in["cols_loaded_save_b"] &= b_cols_load_in_used
-
-    # Output columns dtype
-    col_names_out = np.array(col_names_out)[cfg_in["cols_loaded_save_b"]].tolist() + cfg_in.get(
-        "cols_save", []
-    )
-    cfg_in["dtype_out"] = np.dtype(
-        {
-            "formats": [
-                cfg_in["dtype"].fields[n][0] if n in cfg_in["dtype"].names else np.dtype(np.float64)
-                for n in col_names_out
-            ],
-            "names": col_names_out,
-        }
-    )
-
-    return cfg_in
+        with path.open("rb") as f:
+            yield f
 
 
-def csv_process(
-    df: pd.DataFrame, cfg_in: Mapping[str, Any], t_prev=None, *, first_last_row: bool = False
-) -> tuple[pd.DataFrame | None, pd.Series | None]:
-    """
-    Execute `cfg_in['fun_proc_loaded']` on DataFrame and filter its `Time` column
-    prepended with `t_prev` by `time_cor()`
-    :param df: DataFrame
-    :param cfg_in: corr_time_mode
-    :param t_prev: will be prepended to df.Time before time filtering and removed after
-    :param first_last_row: edge-row mode (config generation) — skip _correct_time
-    :return: new (df, t_prev):
-    - df: input df after filtering and concatenation
-    - t_prev: last part of filtered df.Time that can be used to prepend next call df.Time
-    :raises NoTimeSelectedError: when every timestamp in *df* is outside
-        ``input.time_ranges`` and *first_last_row* is false.  Callers that process
-        the file in chunks (:func:`csv_read_gen`) treat this as an empty chunk.
-    """
-    # Empty/file-too-short — edge mode should not abort scan (defer to row-select or Run)
-    if df is None or getattr(df, "empty", False) or len(df) == 0:
-        if first_last_row:
-            lf.debug("csv_process: empty df in first_last_row mode — return None edges")
-            return None, t_prev
-        return None, t_prev
-    n_overlap = 2 * int(np.ceil(cfg_in["fs"])) if cfg_in.get("fs") else 50
-    b_overlap = t_prev is not None
-    # Convert df columns (at least get date) — in edge mode swallow parse errors (empty file defer)
-    try:
-        df_cnv = cfg_in["fun_proc_loaded"](df, cfg_in)
-    except Exception:
-        if first_last_row:
-            lf.debug(
-                "csv_process: fun_proc_loaded failed in first_last_row mode — return None edges",
-                exc_info=True,
-            )
-            return None, t_prev
-        raise
-    try:
-        date = df_cnv.Time  # fun_proc_loaded() returned modified DataFrame
-        df = df_cnv
-        lf.debug("converted csv columns with time correction")
-    except AttributeError:  # fun_proc_loaded() returned only Time column
-        lf.debug("time correction (Time column only)")
-        date = df_cnv
-
-    if b_overlap:
-        date = pd.concat([t_prev, date])
-    stage_ctx.set_sublevel("time_correction", "correcting timestamps")
-    # Pass overlap size so diagnostics skip the duplicated t_prev region
-    time_cor, b_ok = utils_time_corr.time_corr(
-        date,
-        cfg_in,
-        process=not first_last_row,
-        diag_first=t_prev.shape[0] if b_overlap else 0,
-    )  # may be long
-    if b_overlap:
-        _ = t_prev.shape[0]
-        time_cor = time_cor[_:]
-        b_ok = b_ok[_:]
-
-    # Filtering in time_corr() has several reasons; report the time_ranges one only, and only
-    # when it actually occurred (spikes/backward/trim/non-monotone are logged by time_corr itself).
-    time_arr = np.asarray(time_cor, dtype="datetime64[ns]")
-    b_filtered = ~np.asarray(b_ok, dtype=bool) & ~np.isnat(time_arr)
-    out_of_range = np.zeros(time_arr.size, dtype=bool)
-    if b_filtered.any() and (time_ranges := cfg_in.get("time_ranges")):
-        out_of_range[b_filtered] = ~utils_time_corr.make_range_mask(
-            time_arr.view(np.int64)[b_filtered], time_ranges
-        )
-    bad_times = time_cor[out_of_range]
-    if n_out := int(out_of_range.sum()):
-        lf.info(
-            "outside time range {:.1%} filtered out: {:s}",
-            n_out / b_ok.size,
-            _compress_times(bad_times, limit=10),
-        )
-    if not first_last_row and not b_ok.any() and bad_times.size:
-        # time_ranges select nothing — refuse processing instead of proceeding to a
-        # misleading "no data / stale config, delete YAML" abort downstream.
-        # (first_last_row = config-generation edges — full-file stubs, no refusal.)
-        t_start = pd.Timestamp(bad_times.min())
-        raise NoTimeSelectedError(
-            f"No time selected: all {b_ok.size} points outside input.time_ranges"
-            f"={list(cfg_in.get('time_ranges') or [])} "
-            f"while file times start {t_start:%Y-%m-%d %H:%M:%S} (UTC). "
-            "Fix time_ranges in cfg_proc/run YAML or metadata."
-        )
-
-    t_prev = df.loc[df.index[-n_overlap:], "Time"]
-    # Removing rows with bad time
-    df_filt = df.loc[b_ok, list(cfg_in["dtype_out"].names)]
-    time_filt = time_cor[b_ok]
-    time_idx = pd.DatetimeIndex(time_filt)
-    if (dup_mask := time_idx.duplicated()).any():
-        raise ValueError(
-            f"csv_process: {int(dup_mask.sum())} duplicate time(s) after b_ok filter. "
-            f"First dup at index {int(dup_mask.argmax())}"
-        )
-    df_filt = df_filt.set_index(time_filt).rename_axis("Time")
-
-    if False and __debug__:
-        len_out = len(time_filt)
-        print("out data length:", len_out)
-        # print('index_limits:', df_time_ok.divisions[0::df_time_ok.npartitions])
-        sum_na_out, df_time_ok_time_min, df_time_ok_time_max = (
-            time_filt.notnull().sum(),
-            time_filt.min(),
-            time_filt.max(),
-        )
-        print("out data len, nontna, min, max:", sum_na_out, df_time_ok_time_min, df_time_ok_time_max)
-
-    return df_filt, t_prev
+@contextmanager
+def _open_text_stream(path: Path):
+    """Open *path* as a UTF-8-SIG text stream, including archive composites."""
+    with _open_binary_stream(path) as raw, io.TextIOWrapper(raw, encoding="utf-8-sig", errors="ignore") as f:
+        yield f
 
 
-def range_message(range_source, n_ok_time, n_all_rows):
-    t = range_source() if isinstance(range_source, Callable) else range_source
-    lf.info(
-        "loaded source range: {:s}",
-        f"{t['min']:%Y-%m-%d %H:%M:%S} - {t['max']:%Y-%m-%d %H:%M:%S %Z}, {n_ok_time:d}/{n_all_rows:d} rows",
-    )
-
-
-def extract_csv_edges(
-    path: Path, mult: int = 5, skiprows: int | None = 0, chunksize: int | None = None, **read_csv_args
-) -> pd.DataFrame:
-    """Extract the first and last non-blank rows of a delimited file as a <=2-row frame.
-
-    Assumes >=2 non-blank lines fall within `mult * len(first line)` bytes of EOF, and that
-    b"\\n" is a safe, unambiguous line terminator for `encoding` (ASCII/UTF-8/Latin-1; not
-    UTF-16/32). `buf` never contains a header line, so `read_csv_args` must label columns without one
-    (`header=None` + `names=`), matching how the rest of the pipeline already reads this file.
-
-    Args:
-        skiprows: leading lines to discard before the header search (clears read_csv_args as we'll skip rows other way).
-        chunksize: mirrors read_csv, intercepted here to clear read_csv_args, since they'd corrupt a 1-2 line parse
-        mult: byte-lookback multiplier for the tail scan, in units of the first line's length;
-            also caps how many leading blank lines the header search tolerates before giving up.
-        **read_csv_args: forwarded to `pd.read_csv` (index_col=False unless overridden).
-
-    Returns:
-        2-row frame (1 row if first == last), or an empty frame if no non-blank line is found.
-    """
-
-    read_csv_args.setdefault("index_col", False)
-    enc = read_csv_args.get("encoding", "utf-8")
-
-    with _open_seekable_binary(path) as f:
-        deque(islice(f, skiprows), maxlen=0)  # consume+discard `skiprows` lines, EAFP-safe past EOF
-
-        # Head: first non-blank line within `mult` lines of the (post-skip) start
-        first = next(dropwhile(lambda ln: not ln.strip(), islice(f, mult)), b"")
-
-        # Tail: seek back `mult` first-line-lengths from EOF, scan backward for last non-blank;
-        # reversed() naturally skips the (near-certainly truncated) leading fragment of the window
-        size = f.seek(0, io.SEEK_END)
-        f.seek(max(0, size - (first_size := len(first)) * mult))
-        last = next(dropwhile(lambda ln: len(ln) < first_size / 2, reversed(f.readlines())), b"")
-
-    lf.debug(
-        "{}: size={:d}B skip={:d} mult={:d} first={:d}B last={:d}B",
-        path.name,
-        size,
-        skiprows,
-        mult,
-        first_size,
-        len(last),
-    )
-
-    buf = first if first == last else b"\n".join([first, last])  # guard duplicating a lone row
-    if not buf:
-        return pd.DataFrame()
-    try:
-        return pd.read_csv(io.StringIO(buf.decode(enc)), **read_csv_args)
-    except Exception:
-        lf.exception("{}: failed decoding/parsing extremes (skip={:d} mult={:d})", path.name, skiprows, mult)
-        raise
+def find_save_path(cfg_in, path_save: str = "corr_time_mode"):
+    if not (p := Path(path_save)).is_absolute():
+        base, stem = Path("."), None
+        for field in ("file_cur", "text_path", "path"):
+            if bv := cfg_in.get(field):
+                base = Path(bv)
+                stem = base.stem if field == "file_cur" else None
+                break
+        while not base.is_dir():
+            base = base.parent
+            # Diagnostics are cfg_proc outputs: anchor-relative ``cfg_proc/<name>``
+            # (kept out of the raw data dir so scans never mix them with sources).
+        raw = paths.find_dir_raw_absolute(base)
+        p = raw / _constants.CFG_PROC_DIR_NAME / str(path_save)
+        p.mkdir(parents=True, exist_ok=True)  # non-interactive: cfg_proc may not exist yet
+        if stem:
+            if len(parts := stem.split("@", 1)) == 2:  # put `@{pid}` after "dt"
+                stem_npz = "_dt@".join(parts) if parts[0] else f"dt@{parts[-1]}"
+            else:  # no `@{pid}` detected
+                stem_npz = f"{stem}_dt"
+            p = p / stem_npz
+    return p
 
 
 def csv_read_gen(
@@ -653,500 +394,11 @@ def csv_read_gen(
         # for the merged multi-chunk index offsets).
         if npz_path := cfg_in.pop("_diag_npz_path", None):
             try:
-                from tcm.plot_time_corr_diagnostics import plot_time_corr_diagnostics
+                from csv_io.plot_time_corr_diagnostics import plot_time_corr_diagnostics
 
                 plot_time_corr_diagnostics(Path(npz_path), t_obs_ns=None, path_save=None)
             except Exception:
                 lf.debug("Final diagnostics plot not saved", exc_info=True)
-
-
-format_parts_all = {  # columns formats in order to join (some may be skipped) for any input type
-    "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)": {
-        "regex": format.century + rb"\d{2}(,\d{1,2}){5}",
-        "dtype": "|S4 |S2 |S2 |S2 |S2 |S2",
-    },
-    "Ax,Ay,Az,Mx,My,Mz": {
-        "regex": rb"(,\-?\d{1,6}){6}",
-        "dtype": "i2 i2 i2 i2 i2 i2",
-    },
-    "P_counts": {
-        "regex": rb"(,\-?\d{1,8})",
-        "dtype": "i4",
-    },
-    "Temp": {
-        "regex": rb",\-?\d{1,3}(\.\d{1,2})?",
-        "dtype": "f8",
-    },
-    "TempP": {
-        "regex": rb",\-?\d{1,3}(\.\d{1,2})?",
-        "dtype": "f8",
-    },
-    "Battery": {
-        "regex": rb",\d{1,2}(\.\d{1,2})?",
-        "dtype": "f8",
-    },
-}
-
-# 1. Groups aliases
-aliases = {
-    "Y,M,D,H,M,S": "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)",
-    "ADC": "P_counts",
-    "T": "Temp",
-    "TP": "TempP",
-    "Tempr": "Temp",
-    "TemprPres": "TempP",
-    "Bat": "Battery",
-}
-
-# Предварительно собираем ВСЕ возможные строки для сопоставления в один список:
-# (шаблон_для_сравнения, целевой_ключ_из_format_parts_all, длина_группы_в_колонках)
-key_lengths = {fk: len(fk.split(",")) for fk in format_parts_all}
-valid_patterns = []
-
-for full_key in format_parts_all:
-    L = key_lengths[full_key]
-    # 1. Сам полный ключ (с типами)
-    valid_patterns.append((full_key, full_key, L))
-    # 2. Базовые имена колонок (без типов в скобках)
-    base_cols = [p.split("(")[0].strip() for p in full_key.split(",")]
-    valid_patterns.append((",".join(base_cols), full_key, L))
-
-for alias, target in aliases.items():
-    if target in key_lengths:
-        L = key_lengths[target]
-        # 3. Все алиасы
-        valid_patterns.append((alias, target, L))
-
-
-def longest_common_prefix_len(s1, s2):
-    length = 0
-    for c1, c2 in zip(s1.lower(), s2.lower()):
-        if c1 == c2:
-            length += 1
-        else:
-            break
-    return length
-
-
-@contextmanager
-def _open_binary_stream(path: Path):
-    """Open *path* as a binary stream, including archive composites."""
-    path = Path(path)
-    if search.is_archive_composite(path):
-        from meta_finder.utils_sys import open_archive_member
-
-        sp = search.split_archive_path(path)
-        if sp is None:
-            raise ValueError(f"Not an archive composite path: {path}")
-        with open_archive_member(*sp) as f:
-            yield f
-    else:
-        with path.open("rb") as f:
-            yield f
-
-
-@contextmanager
-def _open_seekable_binary(path: Path):
-    """Open *path* as a seekable binary stream (archive members are buffered)."""
-    path = Path(path)
-    if search.is_archive_composite(path):
-        from meta_finder.utils_sys import read_archive_member_bytes
-
-        sp = search.split_archive_path(path)
-        if sp is None:
-            raise ValueError(f"Not an archive composite path: {path}")
-        with io.BytesIO(read_archive_member_bytes(*sp)) as f:
-            yield f
-    else:
-        with path.open("rb") as f:
-            yield f
-
-
-@contextmanager
-def _open_text_stream(path: Path):
-    """Open *path* as a UTF-8-SIG text stream, including archive composites."""
-    with _open_binary_stream(path) as raw, io.TextIOWrapper(raw, encoding="utf-8-sig", errors="ignore") as f:
-        yield f
-
-
-def format_parts_select_raw(
-    file_path: Path, max_bad_top_rows=100, min_good_cols=12, sep=","
-) -> tuple[list[str], int, str | None]:
-    """
-    Parses a CSV header by reading up to 10 lines and matching columns to format groups.
-
-    Scans the first 10 lines for the first numeric row after header row (where each column starts with letter
-    with spaces/comma between). The line immediately preceding
-    it is treated as the header (ignoring any garbage or duplicate headers before it).
-    Columns are mapped to `format_parts_all` keys via exact `aliases` or longest
-    common prefix matching, which prioritizes longer, more specific keys to resolve conflicts.
-
-    If no numeric row is found within 10 lines, defaults to a sequence of format
-    groups based on the maximum column count detected, preserving 'Battery' last.
-
-    Args:
-        file_path: Path to the CSV file.
-        min_good_cols: default 12 (6 date cols + 3 accelerometers + 3 magnetometers cols)
-    Returns:
-        : (matched_format_keys, skiprows, header_line).
-        header_line is None if defaulting.
-
-    """
-    # Values Pattern: must match at starts of strings
-    data_line_pattern = re.compile(rf"^\s*\d+({sep}-?\d+(\.\d+)?){{{min_good_cols},}}")
-    # Паттерн заголовка: CSV-строка, где КАЖДАЯ колонка начинается с буквы
-    header_line_pattern = re.compile(rf"^\s*[a-zA-Z]\w*\s*({sep}\s*[a-zA-Z]\w*\s*){{{min_good_cols},}}$")
-
-    header_line = None
-    max_cols = 0
-    data_cols = 0  # column count from first data line (authoritative)
-    # Scan first max_bad_top_rows lines for header and first data row
-    with _open_text_stream(file_path) as f:
-        for skiprows, line in enumerate(islice(f, max_bad_top_rows)):
-            if not (line := line.strip()):
-                continue
-            cols = line.split(sep)
-            max_cols = max(max_cols, len(cols))
-            if data_line_pattern.match(line):
-                if skiprows > 0:
-                    data_cols = len(cols)
-                    break  # Found data — header is the line(s) before it
-                else:
-                    continue  # Data on first line → no header yet
-            if header_line_pattern.match(line):
-                header_line = line
-        else:
-            lf.warning(
-                "{}: no good data found in {} rows (row with {} max columns found)",
-                file_path.name,
-                max_bad_top_rows,
-                max_cols,
-            )
-            header_line = None
-        if max_cols < min_good_cols:
-            lf.warning(
-                "{}: no good data found in {} rows (row with {} max columns found, it is less than min useful: {})",
-                file_path.name,
-                max_bad_top_rows,
-                max_cols,
-                min_good_cols,
-            )
-            return [], None, max_bad_top_rows
-        # Если заголовок не найден
-        if not header_line:
-            # Формируем порядок групп по умолчанию
-            default_keys = []
-            acc = 0
-            bat_cols = key_lengths.get("Battery", 1)  # Резервируем колонки под Battery
-
-            for full_key, L in key_lengths.items():
-                if full_key == "Battery":
-                    continue  # Battery добавим в самом конце
-
-                # Добавляем группу, если она вместе с зарезервированной Battery помещается в max_cols
-                if acc + L + bat_cols <= max_cols:
-                    default_keys.append(full_key)
-                    acc += L
-
-            # Добавляем Battery в конец, если общее количество колонок сходится
-            if acc + bat_cols == max_cols:
-                default_keys.append("Battery")
-
-            return [], None, max_bad_top_rows
-
-    # Header found — match columns to format groups
-    header_cols = [col.strip() for col in header_line.split(sep)]
-
-    # Guard: if data has fewer columns than header (e.g. previously botched
-    # correction stripped trailing columns), trust the data column count.
-    if data_cols and len(header_cols) > data_cols:
-        lf.warning(
-            "{}: header has {} columns but data has {} — truncating header to match data",
-            file_path.name,
-            len(header_cols),
-            data_cols,
-        )
-        header_cols = header_cols[:data_cols]
-
-    result_keys = []
-    i_col = 0
-    while i_col < len(header_cols):
-        best_match_key = None
-        best_score = -1
-        best_L = 0
-        for pattern, target_key, L in valid_patterns:
-            if i_col + L > len(header_cols):
-                continue
-
-            header_chunk = ",".join(header_cols[i_col : i_col + L])
-            if (p_len := longest_common_prefix_len(header_chunk, pattern)) == 0:
-                continue
-
-            # Scoring weights for header-to-pattern matching
-            # 1) Primary: matched prefix length
-            score = p_len * 1000000
-
-            # 2) Full header-chunk match (entire header chunk consumed)
-            if p_len == len(header_chunk):
-                score += 100000
-
-            # 3) Full pattern match — only when the pattern also covers the
-            #    entire header chunk.  Without this guard a 1-char alias like
-            #    "T" beats "TempP" on the "TP" header column because p_len==1
-            #    trivially equals len("T"), even though only half of "TP" matched.
-            if p_len == len(pattern) == len(header_chunk):
-                score += 10000
-
-            # 4) Specificity: longer patterns break remaining ties
-            score += len(pattern)
-
-            if score > best_score:
-                best_score = score
-                best_match_key = target_key
-                best_L = L
-
-        if best_match_key:
-            result_keys.append(best_match_key)
-            i_col += best_L
-        else:
-            i_col += 1
-
-    return result_keys, header_line, skiprows
-
-
-def format_parts_select(text_type):
-    """Return format_parts_all keys for the given probe model.
-
-    Order matches the actual column layout in raw files:
-    date → sensors → P_counts → Temp → TempP → Battery.
-    """
-    b_default_type = text_type in ("i", "", "b")
-    return ["yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)"] + (
-        (["Ax,Ay,Az,Mx,My,Mz"] if text_type != "w" else [])
-        + (
-            ["Battery", "Temp"]
-            if b_default_type
-            else ["P_counts", "Temp", "TempP", "Battery"]  # text_type == 'p'
-        )
-    )
-
-
-def _text_line_regex_from_parts(parts: list[str]) -> bytes:
-    """Build ``^(?P<use>...) .*`` regex from format_parts_all keys."""
-    return b"".join(
-        [b"^(?P<use>"] + [p["regex"] for k, p in format_parts_all.items() if k in parts] + [b").*"]
-    )
-
-
-# Number of header rows to preserve in corrected file (from cfg_default['in']['skiprows'])
-_N_KEEP_HEADER_ROWS: int = 3
-
-
-def config_text_params(text_type, file_path=None) -> dict[str, Any]:
-    """
-    All parameters for csv correction and loading
-
-    When ``file_path`` is given, parses file header via ``format_parts_select_raw()``
-    to extract real ``skiprows`` / column layout. Otherwise falls back to defaults
-    from ``text_type``. Reads the file only once.
-    :return: dict with keys ``text_line_regex``, ``header``, ``dtype``, ``skiprows``.
-        Empty dict if ``text_type`` is falsy and no ``file_path``.
-    """
-    skiprows = None
-    if file_path:
-        try:
-            parts, header_line, skiprows = format_parts_select_raw(file_path)
-        except FileNotFoundError:
-            raise
-        except Exception:
-            parts = None
-            lf.exception(
-                'Failed to find known columns in raw file "{:s}"! => '
-                "Trying to use defaults for this text type ({:s})",
-                str(file_path),
-                text_type,
-            )
-        else:
-            lf.debug("Found columns in file under header {} after {} rows", header_line, skiprows)
-    else:
-        parts = None
-
-    if not parts:  # None or [] — autodetection failed or found nothing
-        if text_type:
-            known = ("i", "p", "b", "d", "w")
-            if text_type.lower() not in known:
-                raise TypeError(f"Probe model {text_type} not recognized! Known: {known}")
-            parts = format_parts_select(text_type)
-            lf.warning("Falling back to default columns for text_type={}", text_type)
-        else:
-            return {}
-
-    if skiprows is None:
-        skiprows = cfg_default["in"]["skiprows"]
-
-    # Deduplicate parts (preserve order) — prevents header having more names
-    # than dtype entries when autodetection maps two header columns to the same key.
-    parts = list(dict.fromkeys(parts))
-
-    return {
-        "text_line_regex": _text_line_regex_from_parts(parts),
-        "header": ",".join(parts),
-        "dtype": [t for k, p in format_parts_all.items() if k in parts for t in p["dtype"].split()],
-        "skiprows": skiprows,
-    }
-
-
-def search_csv_files(
-    path_in: Path | paths.PathPattern,
-    *,
-    trigger: Path | str | None = None,
-) -> dict[tuple[str, int], list[Path]]:
-    """Discover probe files by scanning a root with a relative filename pattern.
-
-    *path_in* is either a concrete path / glob / regex, or the explicit
-    :data:`tcm.paths.PathPattern` ``(root, rel_pattern)``.  In both forms the
-    pattern is matched against the **relative POSIX path** of each candidate,
-    never against a :class:`Path` constructed from the pattern.
-
-    Concrete files are literal (``re.escape``); a directory uses the default
-    regex ``i.*[0-9]+\\.txt`` (case-insensitive).  A GUI multi-file composite
-    such as ``root/(sub1/a.TXT|sub2/b.TXT)`` keeps ``root`` as the filesystem
-    root and matches alternatives against ``sub1/a.TXT`` / ``sub2/b.TXT``.
-
-    Shallow ``root.iterdir()`` is tried first (preserves isolation).  When it
-    finds no probe, the search is delegated to
-    :func:`tcm.search.search_csv_files_recursive` (filtered via
-    ``meta_finder.find_device_dirs``) so a GUI path pointing at a cruise root
-    still populates all tabs.  Archive members are stored as composite
-    ``Path(archive.as_posix()+"/"+rel.as_posix())`` (``"/"`` not ``"!"``).
-
-    Text + archive-text are always discoverable; HDF5/NC files are included
-    only when :func:`tcm.policy.effective_data_exts` allows them
-    (``program.use_h5`` × library availability).  For H5/NC this is a
-    coarse file-level probe — true group identities are expanded later via
-    :func:`tcm.config_yaml._discover_tables`.
-
-    If both ``@``-prefixed (corrected) and raw versions exist for the same
-    probe identity, **only** the corrected version is included.
-
-    :param path_in: concrete path, glob/regex, or ``(root, rel_pattern)``.
-    :param trigger: original user-supplied path for logging/traceability
-        (shown in shallow-miss and recursive error messages).
-    :return: ``{(model, number): [paths]}`` — files grouped by probe identity.
-        Only corrected files are returned when duplicates exist.
-    :raises FileNotFoundError: when no probe files match (shallow and deep).
-    """
-    if isinstance(path_in, tuple):
-        root, rel_pattern = path_in
-        _trigger = trigger if trigger is not None else root
-    else:
-        # Normalize for Windows comma-paths (cli.parse_data_path already rejoined) —
-        # resolve before is_dir/exists so Path("a,b") and B:\ drives are judged on
-        # their real target and not on a relative string.
-        _raw_in = Path(path_in)
-        _trigger = trigger if trigger is not None else path_in
-        # Archive composite input: a single member identity, no shallow/recursive scan.
-        if search.is_archive_composite(_raw_in):
-            sp = search.split_archive_path(_raw_in)
-            if sp is None or not sp[0].expanduser().is_file():
-                raise FileNotFoundError(f"Archive not found for {path_in} (trigger={_trigger})")
-            identity = format.probe_from_name(_raw_in.stem.lower())
-            if identity is None:
-                raise FileNotFoundError(
-                    f"No input files found matching {path_in} (no probe identity) (trigger={_trigger})"
-                )
-            lf.info("Archive composite input {} → probe {}", _raw_in, identity)
-            return {identity: [Path(path_in)]}
-        root, rel_pattern = paths.split_path_pattern(path_in)
-
-    parent = root.expanduser().resolve()
-    if rel_pattern:
-        regex_str = _pattern_to_regex(rel_pattern)
-        lf.debug("Pattern '{}' => regex /{}/i", rel_pattern, regex_str)
-    else:
-        regex_str = _DIR_DEFAULT_REGEX
-        lf.debug("input.path is directory => default regex: {}", regex_str)
-    ptn = re.compile(regex_str, re.IGNORECASE)
-
-    lf.debug(
-        "search_csv_files trigger={} parent={} exists={} is_dir={} ptn=/{} /",
-        _trigger,
-        parent,
-        parent.exists(),
-        parent.is_dir(),
-        ptn.pattern,
-    )
-
-    if not parent.exists():
-        raise FileNotFoundError(f"No input files found matching {path_in} (trigger={_trigger})")
-
-    # ── Shallow scan first (preserves isolation for users relying on it) ──
-    raw_files: list[tuple[tuple[str, int], Path, bool]] = []
-    try:
-        shallow_entries = sorted(parent.iterdir())
-    except OSError as exc:
-        raise FileNotFoundError(f"No input files found matching {path_in}") from exc
-    allowed = policy.effective_data_exts()
-    for f in shallow_entries:
-        if not f.is_file():
-            continue
-        # Gate by effective policy (covers program.use_h5=off and missing libs); archives handled only in recursive.
-        if f.suffix.lower() not in allowed:
-            continue
-        is_corrected = f.stem.startswith("@")
-        match_name = f.name[1:] if is_corrected else f.name
-        if not (ptn.match(match_name) or ptn.match(f.name)):
-            continue
-        identity = format.probe_from_name(f.stem.lower())
-        if identity:
-            raw_files.append((identity, f, is_corrected))
-        else:
-            lf.debug("skip non-probe {} (ptn /{}/) in shallow scan trigger={}", f.name, ptn.pattern, _trigger)
-
-    if raw_files:
-        # Group by identity; per-file pairing via canonical stem (mod_name normalization)
-        by_identity: dict[tuple[str, int], list[Path]] = defaultdict(list)
-        corr_stems: set[str] = set()
-        for _, f, is_corr in raw_files:
-            if is_corr:
-                _, p = mod_name(f.name, add_prefix="")
-                corr_stems.add(p.stem.lower())
-        for identity, f, is_corr in raw_files:
-            if is_corr:
-                by_identity[identity].append(f)
-            else:
-                _, p = mod_name(f.name, add_prefix="")
-                if p.stem.lower() not in corr_stems:
-                    by_identity[identity].append(f)
-        n_suppressed = sum(1 for _, f, is_corr in raw_files if not is_corr) - sum(
-            1 for ff in by_identity.values() for f in ff if not f.stem.startswith("@")
-        )
-        lf.info(
-            "Files for {:d} probe{:s} found ({:d} raw suppressed by corrected counterparts):\n{:s}",
-            len(by_identity),
-            "" if len(by_identity) == 1 else "s",
-            n_suppressed,
-            "\n".join(
-                "{}{}: {}".format(m, n, ", ".join(f.name for f in ff)) for (m, n), ff in by_identity.items()
-            ),
-        )
-        lf.info("search_csv_files trigger={} shallow hit: {} probes", _trigger, len(by_identity))
-        return dict(by_identity)
-
-    # ── No shallow hits → recursive via meta_finder (filtered device dirs, no file read beyond _raw) ──
-    # DEBUG (was INFO): probe + run both scan the same _raw — INFO twice per anchor is the reported repetition.
-    # Final "Files for N probes" in search_csv_files_recursive stays at INFO as the milestone.
-    lf.debug(
-        "No files shallow — scanning subdirectories recursively via meta_finder in {} (trigger={})",
-        parent,
-        _trigger,
-    )
-    lf.debug("Fallback pattern /{}/i, deep scan under {} (trigger={})", ptn.pattern, parent, _trigger)
-    try:
-        from .search import search_csv_files_recursive
-    except ImportError as exc:
-        raise FileNotFoundError(f"No input files found matching {path_in} (trigger={_trigger})") from exc
-    return search_csv_files_recursive(parent, ptn, trigger=_trigger)
 
 
 def correct_raw_files(
@@ -1183,7 +435,7 @@ def correct_raw_files(
     n_raw_corrected = 0
 
     for f in csv_files:
-        is_archive = search.is_archive_composite(Path(f))
+        is_archive = dlap.is_archive_composite(Path(f))
         if f.stem.startswith("@") or is_archive:
             if is_archive:
                 lf.debug("correct_raw_files: archive composite {} passed through unchanged", f)
@@ -1214,7 +466,7 @@ def correct_raw_files(
         corrected = correct_txt(
             f,
             dir_out=parent,
-            mod_file_name=lambda _: file_out,
+            mod_file_name=lambda _, path=file_out: path,
             sub_str_list=[file_regex, b"^.+"],
             binary_mode=False,
             header_rows=header_rows,

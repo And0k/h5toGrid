@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from csv_io import read as csv_read
 
 from tcm import csv_load
 
@@ -39,7 +40,7 @@ def _cfg(tr: list[str] | None) -> dict:
 
 @pytest.fixture()
 def _time_corr_stub(mocker):
-    """Fake :func:`utils_time_corr.time_corr` — parse ok, mask fed by the test.
+    """Fake :func:`csv_io.time_corr.time_corr` — parse ok, mask fed by the test.
 
     Hmm — the real ``time_corr`` parses the Time column itself; the fixture
     keeps the semantics (``(t_out, b_ok)``) stubbed at file level: the subject
@@ -51,7 +52,7 @@ def _time_corr_stub(mocker):
         # time_corr returns ndarray tuples (not pd.Series) — match production types
         t = np.full(mask.size, np.datetime64("NaT", "ns")) if nat else DATA.values.astype("datetime64[ns]")
         return mocker.patch(
-            "tcm.utils_time_corr.time_corr",
+            "csv_io.time_corr.time_corr",
             return_value=(t, mask),
         )
 
@@ -81,7 +82,7 @@ class TestAllOutsideTimeRanges:
         """No time_ranges configured → mask all-True via real make_range_mask semantics (open window)."""
         mask = np.ones(3, bool)
         mocker.patch(
-            "tcm.utils_time_corr.time_corr",
+            "csv_io.time_corr.time_corr",
             return_value=(pd.Series(pd.to_datetime(DATA.values).tz_localize(None)), mask),
         )
         df_filt, _ = csv_load.csv_process(_df(), _cfg(None))
@@ -89,10 +90,10 @@ class TestAllOutsideTimeRanges:
 
     @staticmethod
     def _capture_info(monkeypatch) -> list[str]:
-        """Render ``csv_load.lf.info`` calls immediately (adapter reuses one Message)."""
+        """Render ``csv_io.read.lf.info`` calls immediately (adapter reuses one Message)."""
         messages: list[str] = []
         monkeypatch.setattr(
-            csv_load.lf, "info", lambda fmt, *args, **kwargs: messages.append(fmt.format(*args))
+            csv_read.lf, "info", lambda fmt, *args, **kwargs: messages.append(fmt.format(*args))
         )
         return messages
 
@@ -151,7 +152,7 @@ class TestEmptyChunkSkipping:
     def test_chunk_all_outside_is_skipped(self, tmp_path, mocker):
         """First chunk fully outside the window is skipped; later in-range chunk loads."""
         path = _write_probe_csv(tmp_path / "@i_01.txt", "2000-01-01 00:00:00", 4)
-        mocker.patch("tcm.utils_time_corr.time_corr", side_effect=_mask_per_chunk(False, True))
+        mocker.patch("csv_io.time_corr.time_corr", side_effect=_mask_per_chunk(False, True))
 
         chunks = list(_load_gen(path))
 
@@ -162,7 +163,7 @@ class TestEmptyChunkSkipping:
     def test_whole_file_outside_raises(self, tmp_path, mocker):
         """No in-range chunk anywhere → the refusal survives for the whole file."""
         path = _write_probe_csv(tmp_path / "@i_01.txt", "2000-01-01 00:00:00", 4)
-        mocker.patch("tcm.utils_time_corr.time_corr", side_effect=_mask_per_chunk(False, False))
+        mocker.patch("csv_io.time_corr.time_corr", side_effect=_mask_per_chunk(False, False))
 
         with pytest.raises(csv_load.NoTimeSelectedError, match="No time selected.*input.time_ranges"):
             list(_load_gen(path))
@@ -185,7 +186,7 @@ class TestEmptyChunkSkipping:
         empty = _write_probe_csv(tmp_path / "@i_01.txt", "2000-01-01 00:00:00", 4)
         data = _write_probe_csv(tmp_path / "@i_02.txt", "2000-01-01 00:00:00", 4)
         # 2 chunks per file (blocksize=2): file 1 both outside, file 2 both inside.
-        mocker.patch("tcm.utils_time_corr.time_corr", side_effect=_mask_per_chunk(False, False, True, True))
+        mocker.patch("csv_io.time_corr.time_corr", side_effect=_mask_per_chunk(False, False, True, True))
 
         chunks = list(_load_gen([empty, data]))
 
@@ -203,7 +204,7 @@ class TestEmptyChunkSkipping:
             t = np.asarray(pd.to_datetime(date)).astype("datetime64[ns]")
             return t, np.ones(len(date), bool)
 
-        mocker.patch("tcm.utils_time_corr.time_corr", side_effect=fake)
+        mocker.patch("csv_io.time_corr.time_corr", side_effect=fake)
         list(
             csv_load.load_from_csv_gen(
                 {("i", 1): [p1, p2]},

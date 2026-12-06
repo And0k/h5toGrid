@@ -1,22 +1,21 @@
 #! /usr/bin/env python
-# -*- coding: utf-8 -*-
 """
 Purpose:  detect date of first data in each file
 @author:   Andrey Korzh <ao.korzh@gmail.com>
 Created:  03.11.2016
 """
 
+import os
 from datetime import datetime, timedelta
 from io import BytesIO
-import os
 from shutil import move
 
 import numpy as np
-
 from hdf5_pandas.csv2h5 import init_input_cols
-from utils.init import ini2dict, init_file_names, Ex_nothing_done, standard_error_info, my_argparser_common_part, cfg_from_args
+from utils import errors, init
 from utils.time import timezone_view
-from utils.time_corr import time_corr
+from utils.time_corr_old import time_corr
+
 
 def loaded_ADCP_WH(a, cfg_in):
     pass
@@ -38,10 +37,10 @@ def my_argparser():
     - add help strings for them
     :return p: configargparse object of parameters
     All p arguments are of type str (default for add_argument...), because of
-    custom postprocessing based of args names in ini2dict
+    custom postprocessing based of args names in init.ini2dict
     """
 
-    p = my_argparser_common_part({'description': 'csv2h5 version {}'.format(version) + """
+    p = init.my_argparser_common_part({'description': f'csv2h5 version {version}' + """
 ----------------------------
 Rename CSV-like files
 according to date it contains
@@ -70,7 +69,7 @@ def main(new_arg=None, **kwargs):
     # args.cfgFile= 'csv2h5_IdrRedas.ini'
     # args.cfgFile= 'csv2h5_Idronaut.ini'
     try:
-        cfg = cfg_from_args(my_argparser(), new_arg, **kwargs)
+        cfg = init.cfg_from_args(my_argparser(), new_arg, **kwargs)
     except FileNotFoundError:
         print('no config found')
         cfg = {'in': {'path': args.path}, 'out': {}, 'program': {'log': 'fileNameTime.log'}}
@@ -93,7 +92,7 @@ def main(new_arg=None, **kwargs):
             cfg['in']['coltime'] = 1
             cfg['in']['on_bad_lines'] = 'error'
             cfg['in']['comments'] = None
-    except IOError as e:
+    except OSError as e:
         print('\n==> '.join([s for s in e.args if isinstance(s, str)]))  # e.message
         raise(e)
 
@@ -104,9 +103,9 @@ def main(new_arg=None, **kwargs):
         return cfg
 
     try:
-        cfg['in']['paths'], cfg['in']['nfiles'], cfg['in']['path'] = init_file_names(
+        cfg['in']['paths'], cfg['in']['nfiles'], cfg['in']['path'] = init.init_file_names(
             **cfg['in'], b_interact=cfg['program']['b_interact'])
-    except Ex_nothing_done as e:
+    except errors.Ex_nothing_done as e:
         print(e.message)
         exit()
     # Assign castom prep&proc based on args.cfgFile name #######################
@@ -153,7 +152,7 @@ def main(new_arg=None, **kwargs):
         nameFE = os.path.basename(nameFull)
         log_item['fileName'] = nameFE[-cfg['out']['logfield_filename_len']:-4]
         log_item['fileChangeTime'] = datetime.fromtimestamp(os.path.getmtime(nameFull))
-        print('{}. {}'.format(ifile, nameFE), end=': ')
+        print(f'{ifile}. {nameFE}', end=': ')
         # Loading data
         with nameFull.open('rb') as fdata:  # nameFull.open('rb')
             lines = fdata.readline()
@@ -187,7 +186,7 @@ def main(new_arg=None, **kwargs):
                                   invalid_raise=False)  # ,autostrip= True
                 # warnings.warn("Mean of empty slice.", RuntimeWarning)
             except Exception as e:
-                print(*standard_error_info(e), ' - Bad file. skip!\n')
+                print(*errors.standard_error_info(e), ' - Bad file. skip!\n')
                 continue
         else:
             try:
@@ -197,7 +196,7 @@ def main(new_arg=None, **kwargs):
                                converters=cfg['in']['converters'],
                                skiprows=cfg['in']['skiprows'])
             except Exception as e:
-                print('{}\n Try set [in].on_bad_lines = "warn"'.format(e))
+                print(f'{e}\n Try set [in].on_bad_lines = "warn"')
                 raise (e)
         # Process a and get date date in ISO standard format
         try:
@@ -225,42 +224,42 @@ def main(new_arg=None, **kwargs):
         print(strLog)
         if 'log' in cfg['program'].keys():  # Log to logfile
             f.writelines('\n' + strLog)
-    else:
-        if len(log):
-            s = input('\n{} txt files. Rename _ASC.TXT, .TXT, r.000, r.000.nc? Y/n: '.format(cfg['in']['nfiles']))
-            if 'n' in s or 'N' in s:
-                print('nothing done')
-                nFiles = 0
-            else:
-                print('wait... ', end='')
-                for ifile, log_item in enumerate(log, start=1):
-                    for str_en in ('.TXT', '_ASC.TXT', 'r.000', 'r.000.nc'):
-                        if str_en != '.TXT':
-                            f_in_PNE = os.path.join(cfg['in']['path'], '_RDI' + log_item['fileName'][1:] + str_en)
-                        else:
-                            f_in_PNE = os.path.join(cfg['in']['path'], log_item['fileName'] + str_en)
-                        f_out_PNE = os.path.join(cfg['in']['path'], log_item['fileNameNew'] + str_en)
-                        if os.path.isfile(f_in_PNE):
-                            if os.path.isfile(f_out_PNE):
-                                print('!', end='')
-                            else:
-                                move(f_in_PNE, f_out_PNE)
-                                print('+', end='')
-                        else:
-                            if os.path.isfile(f_out_PNE):
-                                print('_', end='')  # already renamed
-                            else:
-                                print('-', end='')  # no sach file
-
+    if len(log):
+        s = input('\n{} txt files. Rename _ASC.TXT, .TXT, r.000, r.000.nc? Y/n: '.format(cfg['in']['nfiles']))
+        if 'n' in s or 'N' in s:
+            print('nothing done')
+            nFiles = 0
         else:
-            print('"done nothing"')
+            print('wait... ', end='')
+            for ifile, log_item in enumerate(log, start=1):
+                for str_en in ('.TXT', '_ASC.TXT', 'r.000', 'r.000.nc'):
+                    if str_en != '.TXT':
+                        f_in_PNE = os.path.join(cfg['in']['path'], '_RDI' + log_item['fileName'][1:] + str_en)
+                    else:
+                        f_in_PNE = os.path.join(cfg['in']['path'], log_item['fileName'] + str_en)
+                    f_out_PNE = os.path.join(cfg['in']['path'], log_item['fileNameNew'] + str_en)
+                    if os.path.isfile(f_in_PNE):
+                        if os.path.isfile(f_out_PNE):
+                            print('!', end='')
+                        else:
+                            move(f_in_PNE, f_out_PNE)
+                            print('+', end='')
+                    else:
+                        if os.path.isfile(f_out_PNE):
+                            print('_', end='')  # already renamed
+                        else:
+                            print('-', end='')  # no sach file
+
+    else:
+        print('"done nothing"')
     print(f'sum(dt)={dt_sum} OK>')
     try:
         pass
     except Exception as e:
-        print('The end. There are error ', standard_error_info(e))
+        print('The end. There are error ', errors.standard_error_info(e))
 
-        import traceback, code
+        import code
+        import traceback
         from sys import exc_info as sys_exc_info
 
         tb = sys_exc_info()[2]  # type, value,

@@ -45,7 +45,9 @@ from tcm.stage_ctx import StageContextFilter
 from tcm.states import DONE_MARK
 
 from . import _allowed_paths, const, progress_bridge, theme
+from ._shell_context_menu import show_file_context_menu as show_file_context_menu
 from .browser.browser import open_md_link
+from .md_label import LinkActivationMixin, bind_link_activation
 
 # Re-export for ``install()`` callers.
 __all__ = ["QueueHandler", "install", "drain", "split_stage_prefix", "stage_level"]
@@ -248,7 +250,7 @@ def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
     return n
 
 
-class LogText(tk.Text):
+class LogText(LinkActivationMixin, tk.Text):
     """Log ``tk.Text`` with clickable filesystem-path links.
 
     Linkable paths (:mod:`tcm_gui._allowed_paths`, restricted to the *root*
@@ -268,11 +270,10 @@ class LogText(tk.Text):
         self.tag_configure("srclink", foreground=theme.FUNC_COLOR)
         tab_px = tkfont.Font(self, self.cget("font")).measure("0" * _LOG_TAB_COLUMNS)
         self.tag_configure("aligned", tabs=(tab_px,))
-        self.tag_bind("loglink", "<Button-1>", self._open_link)
+        bind_link_activation(self, "loglink", "srclink")
         self.tag_bind("loglink", "<Enter>", lambda _e: self.configure(cursor="hand2"))
         self.tag_bind("loglink", "<Leave>", lambda _e: self.configure(cursor=""))
         # Source-file links on the func name keep the func colour (no underline).
-        self.tag_bind("srclink", "<Button-1>", self._open_link)
         self.tag_bind("srclink", "<Enter>", lambda _e: self.configure(cursor="hand2"))
         self.tag_bind("srclink", "<Leave>", lambda _e: self.configure(cursor=""))
 
@@ -319,6 +320,6 @@ class LogText(tk.Text):
         """Target URL of the link span at widget coordinates ``(x, y)``."""
         return self.link_url_at(f"@{x},{y}")
 
-    def _open_link(self, event: tk.Event) -> None:
-        if url := self.link_url_at(f"@{event.x},{event.y}"):
-            open_md_link(url)
+    def _activate_link(self, url: str) -> None:
+        """Open the activated log/source link through the shared router."""
+        open_md_link(url)

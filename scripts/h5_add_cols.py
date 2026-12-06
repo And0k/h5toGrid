@@ -14,14 +14,14 @@ scripts_path = Path(drive_d + '/Work/_Python3/And0K/h5toGrid/scripts')
 sys.path.append(str(Path(scripts_path).parent.resolve()))
 
 from hdf5_pandas import h5
-from utils.init import Ex_nothing_done
+from utils.errors import Ex_nothing_done
 
 store_in = Path(r'd:\workData\BalticSea\201202_BalticSpit\inclinometer\201202raw_proc.h5')
 store_out = Path(r'd:\workData\BalticSea\201202_BalticSpit\inclinometer\processed_h5,vsz\201202raw_proc.h5')
 tables = [f'V_incl_bin{bin}' for bin in (2, 600, 1800, 7200)]
 b_childs_to_log_rows = True
 
-# Save joined `sr` and `sw` HDF5 stores data to temporary store `st` 
+# Save joined `sr` and `sw` HDF5 stores data to temporary store `st`
 tables_written = set()
 store_out_temp = store_out.with_suffix('.noindex.h5')
 with pd.HDFStore(store_in, 'r') as sr, pd.HDFStore(store_out, 'r') as sw, pd.HDFStore(store_out_temp, 'w') as st:

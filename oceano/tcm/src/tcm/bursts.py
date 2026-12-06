@@ -10,7 +10,7 @@ gap ``> max(10, 2·avg)`` with ``avg=2`` fallback — no reimplementation.
 
 from __future__ import annotations
 
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 from typing import Any
 
 from omegaconf import OmegaConf
@@ -27,44 +27,19 @@ def _is_placeholder(v: Any) -> bool:
     return v in _PLACEHOLDERS
 
 
-def _extract_burst(dir_archive: Path, rel: PurePosixPath, avg: Any) -> tuple[Any, Any] | None:
-    """Call :func:`extract_time_info_from_text_file` and return ``(burst_dt, bursts_t)``."""
+def _extract_burst(path_str: str | Path, avg: Any) -> tuple[Any, Any] | None:
+    """Return ``(burst_dt, bursts_t)`` from the shared edge/burst extractor."""
     try:
-        from meta_finder.data_proc_funcs import extract_time_info_from_text_file as _eti
+        from meta_finder.data_proc_funcs import extract_time_info_from_path as _eti
     except ImportError:
         return None
     try:
-        info = _eti(dir_archive, rel, averaging_interval=avg or 2)
-        if info:
+        if info := _eti(path_str, averaging_interval=avg or 2, edges=False):
             _, _, burst_dt, bursts_t = info
             return burst_dt, bursts_t
     except Exception:
-        lf.debug("Burst extract failed for {}/{}", dir_archive, rel, exc_info=True)
+        lf.debug("Burst extract failed for {}", path_str, exc_info=True)
     return None
-
-
-def _resolve_burst_path(path_str: str, dir_raw: Path) -> tuple[Path, PurePosixPath] | None:
-    """Resolve ``input.path`` (loose or archive composite) to ``(dir_archive, rel)``."""
-    from tcm.search import is_archive_composite, split_archive_path
-
-    p = Path(str(path_str))
-    if is_archive_composite(p):
-        sp = split_archive_path(p)
-        if sp is not None:
-            return sp
-        # Fallback: posix string "…/arch.zip/inner.txt" written via as_posix()
-        s = str(path_str)
-        for ext in (".zip", ".7z"):
-            idx = s.lower().find(ext + "/")
-            if idx != -1:
-                return Path(s[: idx + len(ext)]), PurePosixPath(s[idx + len(ext) + 1 :])
-        return None
-    # Loose — parent may be posix on Windows, resolve exists else fallback to dir_raw
-    fp = Path(str(path_str))
-    dir_arc = fp.parent if fp.parent.is_dir() else dir_raw
-    # When fp is archive composite written as posix but is_archive_composite missed (case)
-    # dir_arc.is_dir() check above already handles missing dirs
-    return dir_arc, PurePosixPath(fp.name)
 
 
 def collect_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) -> dict[str, tuple[Any, Any]]:
@@ -86,11 +61,7 @@ def collect_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) -> dict
         if not path_str:
             continue
         avg = (cfg.get("input", {}) or {}).get("averaging_interval") or 2
-        resolved = _resolve_burst_path(path_str, dir_raw)
-        if resolved is None:
-            continue
-        dir_arc, rel = resolved
-        burst = _extract_burst(dir_arc, rel, avg)
+        burst = _extract_burst(path_str, avg)
         if burst is None:
             continue
         burst_dt, bursts_t = burst
@@ -203,11 +174,7 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         if not path_str:
             continue
         avg = (cfg.get("input", {}) or {}).get("averaging_interval") or 2
-        resolved = _resolve_burst_path(path_str, dir_raw)
-        if resolved is None:
-            continue
-        dir_arc, rel = resolved
-        burst = _extract_burst(dir_arc, rel, avg)
+        burst = _extract_burst(path_str, avg)
         if burst is None:
             continue
         burst_dt, bursts_t = burst
@@ -289,6 +256,8 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         lf.info("Wrote burst metadata for {} to {}", ", ".join(new_content), info_file.name)
     except Exception:
         lf.exception("Failed to write burst metadata to {}", info_file)
+
+
 def _as_number(v):
     try:
         f = float(v)
@@ -300,7 +269,7 @@ def _as_number(v):
 def robust_mean(values):
     dts = []
     sts = []
-    for pair in (values or []):
+    for pair in values or []:
         try:
             bdt, bst = pair
         except Exception:

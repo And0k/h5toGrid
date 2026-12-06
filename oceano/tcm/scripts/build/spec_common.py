@@ -45,6 +45,7 @@ FIRST_PARTY_PKGS: dict[str, Path] = {
     rel: REPO_ROOT / rel
     for rel in (
         "shared/data_layout/src/data_layout",
+        "shared/csv_io/src/csv_io",
         "shared/utils/src/utils",
         "shared/veusz_helpers/src/veusz_helpers",
         "oceano/meta_finder/src/meta_finder",
@@ -53,7 +54,7 @@ FIRST_PARTY_PKGS: dict[str, Path] = {
 
 # Pure-module prefixes shipped as datas instead (avoids duplication at freeze);
 # "tcm" covers tcm_gui too
-DATA_PKG_PREFIXES = ("tcm", "utils", "data_layout", "veusz_helpers", "meta_finder")
+DATA_PKG_PREFIXES = ("tcm", "utils", "data_layout", "csv_io", "veusz_helpers", "meta_finder")
 
 
 def collect_first_party_pkgs() -> list[tuple[str, str]]:

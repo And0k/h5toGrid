@@ -1,41 +1,33 @@
 #!/usr/bin/env python
-# coding:utf-8
 """
-  Author:  Andrey Korzh <ao.korzh@gmail.com>
-  Purpose: pandas time convert utils
-  Created: 26.02.2016
+Author:  Andrey Korzh <ao.korzh@gmail.com>
+Purpose: pandas time convert utils
+Created: 26.02.2016
 """
-import logging
+
 import re
-from typing import Optional, Union, Tuple, Sequence
+from collections.abc import Sequence
 from datetime import datetime, timedelta
+
 import numpy as np
 import pandas as pd
-from numba import jit
-from pandas.tseries.frequencies import to_offset
+
 # from  pandas.tseries.offsets import DateOffset
 from dateutil.tz import tzoffset
-if __debug__:
-    # datetime converter for a matplotlib plotting method
-    from pandas.plotting import register_matplotlib_converters
+from pandas.tseries.frequencies import to_offset
 
-    register_matplotlib_converters()
 # from future.moves.itertools import zip_longest
 # from builtins import input
 # from debug import __debug___print
-
 # my:
-from utils.filters import l
-from utils.log_init import LoggingStyleAdapter
+from . import errors, log_init
 
-lf = LoggingStyleAdapter(logging.getLogger(__name__))
+lf = log_init.LoggingStyleAdapter(__name__)
+
 dt64_1s = np.int64(1e9)
 
-# def numpy_to_datetime(arr):
-#     return np.apply_along_axis(np.ndarray.item, 0, np.array([arr], 'datetime64[s]'))
 
-
-def datetime_fun(fun, *args, type_of_operation='<M8[s]', type_of_result='<M8[s]'):
+def datetime_fun(fun, *args, type_of_operation="<M8[s]", type_of_result="<M8[s]"):
     """
     :param fun, args: function and its arguments array to apply on
     :param type_of_operation: type to convert args before apply fun to not overflow
@@ -46,10 +38,10 @@ def datetime_fun(fun, *args, type_of_operation='<M8[s]', type_of_result='<M8[s]'
     >>> datetime_fun(lambda x: -np.subtract(*x)/2 .view('<m8[s]'), df_index[-2:].values)
     # 150s
     """
-    return np.int64(fun(*[x.astype(type_of_operation).view('i8') for x in args])).view(type_of_result)
+    return np.int64(fun(*[x.astype(type_of_operation).view("i8") for x in args])).view(type_of_result)
 
 
-def datetime_mean(x: np.ndarray, y: np.ndarray, type_of_operation='<M8[s]'):
+def datetime_mean(x: np.ndarray, y: np.ndarray, type_of_operation="<M8[s]"):
     """
     Compute mean vector of two time vectors
     :param x: numpy datetime64 vector
@@ -57,7 +49,9 @@ def datetime_mean(x: np.ndarray, y: np.ndarray, type_of_operation='<M8[s]'):
     :param type_of_operation: numpy type to convert x and y before average to not overflow
     :return: numpy datetime64 vector of type_of_operation
     """
-    result = datetime_fun(lambda x2d: np.mean(x2d, 1), np.column_stack((x, y)), type_of_operation=type_of_operation)
+    result = datetime_fun(
+        lambda x2d: np.mean(x2d, 1), np.column_stack((x, y)), type_of_operation=type_of_operation
+    )
     return result
 
 
@@ -142,24 +136,28 @@ def pd_period_to_timedelta(period: str) -> pd.Timedelta:
     :param period: str, in format of pandas offset string 'D' (Y, D, 5D, H, ...)
     :return:
     """
-    number_and_units = re.search(r'(^\d*)(.*)', period).groups()
+    number_and_units = re.search(r"(^\d*)(.*)", period).groups()
     if not number_and_units[0]:
         number_and_units = (1, number_and_units[1])
     else:
         number_and_units = (int(number_and_units[0]), number_and_units[1])
-    return pd.Timedelta(*number_and_units)
+    try:
+        return pd.Timedelta(*number_and_units)
+    except Exception:  # pandas._libs.tslibs.np_datetime.OutOfBoundsTimedelta: Cannot cast 365100 from D to 'ns' without overflow.
+        out_frac = pd.Timedelta(number_and_units[0] / 1000, number_and_units[1], resolution="ms")
+        return out_frac * 1000
 
 
 def intervals_from_period(
-    datetime_range: Optional[np.ndarray] = None,
-    min_date: Optional[pd.Timestamp] = None,
-    max_date: Optional[pd.Timestamp] = None,
-    period: Optional[Union[str, pd.Timedelta, np.timedelta64]] = '999D',
-    **kwargs
-) -> Tuple[pd.Timestamp, pd.DatetimeIndex]:
+    datetime_range: np.ndarray | None = None,
+    min_date: pd.Timestamp | None = None,
+    max_date: pd.Timestamp | None = None,
+    period: str | None = "999D",
+    **kwargs,
+) -> tuple[pd.Timestamp, pd.DatetimeIndex]:
     """
     Divide datetime_range on intervals of period, normalizes starts[1:] if period>1D and returns them in tuple's 2nd element
-    :param period: pandas offset string 'D' (Y, D, 5D, H, ...) or pd.Timedelta or np.timedelta64. If None such field must be in cfg_in
+    :param period: pandas offset string 'D' (D, 5D, h, ...) if None such field must be in cfg_in
     :param datetime_range: list of 2 elements, use something like np.array(['0', '9999'], 'datetime64[s]') for all data.
     If not provided 'min_date' and 'max_date' will be used
     :param min_date, max_date: used if datetime_range is None. If neither provided then use range from 2000/01/01 to now
@@ -178,11 +176,10 @@ def intervals_from_period(
         datetime_range = [start, t_interval_last]
 
     if period:
-        # Convert period to timedelta if it's a string, otherwise use as-is
-        period_timedelta = pd.Timedelta(to_offset(period)) if isinstance(period, str) else pd.Timedelta(period)
+        period_timedelta = to_offset(period)  # pd_period_to_timedelta(
 
         # Set next start on the end of day if interval is bigger than day
-        if period_timedelta >= pd.Timedelta(1, 'D'):
+        if period_timedelta >= pd.Timedelta(1, "D"):
             start_next = start.normalize()
             if start_next <= start:
                 start_next += period_timedelta
@@ -193,9 +190,8 @@ def intervals_from_period(
             ends = pd.DatetimeIndex(datetime_range[-1:])
         else:
             ends = pd.date_range(
-                start=start_next,
-                end=max(datetime_range[-1], start_next + period_timedelta),
-                freq=period_timedelta)
+                start=start_next, end=max(datetime_range[-1], start_next + period_timedelta), freq=period
+            )
             # make last start bigger than datetime_range[-1]
             if ends[-1] < datetime_range[-1]:
                 ends = ends.append(pd.DatetimeIndex(datetime_range[-1:]))
@@ -224,6 +220,7 @@ def minInterval(range1: Sequence, range2: Sequence, length: int):
     :param length: length of indexing array
     :return: tuple: (max of first iLims elements, min of last iLims elements)
     """
+
     # todo: update to: [
     # (lambda st, en: transpose([max(st), min(en)]))(*positiveInd([take(range1, [0, -1]), take(range2, [0, -1])], l).T)
     # ]
@@ -234,15 +231,16 @@ def minInterval(range1: Sequence, range2: Sequence, length: int):
 
 
 def check_time_diff(
-    t_queried: Union[pd.Series, np.ndarray],
-    t_found: Union[pd.Series, np.ndarray],
-    dt_warn: Union[pd.Timedelta, np.timedelta64, timedelta],
+    t_queried: pd.Series | np.ndarray,
+    t_found: pd.Series | np.ndarray,
+    dt_warn: pd.Timedelta | np.timedelta64 | timedelta,
     msg: str = (
-        "Bad nav. data time coverage at {n} points where ∆time[{units}] to nearest data exceeds {dt_warn}:"
+        "Bad nav. data time coverage at {} points where time difference [{units}] to nearest data exceeds "
+        "{dt_warn}:"
     ),
     return_diffs: bool = False,
     max_msg_rows=1000,
-) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
+) -> np.ndarray | tuple[np.ndarray, np.ndarray]:
     """
     Check time difference between found and requested time points and prints info if big difference is found
 
@@ -258,28 +256,28 @@ def check_time_diff(
     :return: mask where time difference is bigger than ``dt_warn`` and time differences if return_diffs=True
     """
     try:
-        if not np.issubdtype(t_queried.dtype, np.dtype('datetime64[ns]')):  # isinstance(, ) pd.Ti
+        if not np.issubdtype(t_queried.dtype, np.dtype("datetime64[ns]")):  # isinstance(, ) pd.Ti
             t_queried_values = t_queried.values
         else:
             t_queried_values = t_queried
     except TypeError:  # not numpy 'datetime64[ns]'
         t_queried_values = t_queried.values
 
-    dt_arr = np.array(t_found - t_queried_values, 'timedelta64[ns]')
+    dt_arr = np.array(t_found - t_queried_values, "timedelta64[ns]")
     bbad = abs(dt_arr) > np.timedelta64(dt_warn)
     if msg:
-        n = bbad.sum().item()
+        n = bbad.sum()
         if n:
             if dt_warn > timedelta(minutes=1):
-                units = 'min'
+                units = "min"
                 dt_div = 60
             else:
-                units = 's'
+                units = "s"
                 dt_div = 1
             msg = "\n".join(
                 [msg.format(n=n, dt_warn=dt_warn, units=units)]
                 + [
-                    "{}. {}:\t{}{:.1f}".format(i, tdat, m, dt / dt_div)
+                    f"{i}. {tdat}:\t{m}{dt / dt_div:.1f}"
                     for i, tdat, m, dt in zip(
                         np.flatnonzero(bbad)[:max_msg_rows],
                         t_queried[bbad],
@@ -297,6 +295,7 @@ def check_time_diff(
 # timeUTC= r.Index.tz_convert(None).to_datetime()
 # @jit(nopython=True)  # astype(datetime64[ns]) not supported on array(float64, 1d, C)
 
+
 def matlab2datetime64ns(matlab_datenum: np.ndarray) -> np.ndarray:
     """
     Matlab serial day to numpy datetime64[ns] conversion
@@ -308,12 +307,13 @@ def matlab2datetime64ns(matlab_datenum: np.ndarray) -> np.ndarray:
     day_ns = 24 * 60 * 60 * 1e9
 
     # LOCAL_ZONE_m8= np.timedelta64(tzlocal().utcoffset(datetime.now()))
-    return ((matlab_datenum + origin_day) * day_ns).astype('datetime64[ns]')  # - LOCAL_ZONE_m8
+    return ((matlab_datenum + origin_day) * day_ns).astype("datetime64[ns]")  # - LOCAL_ZONE_m8
 
 
 # assert matlab2datetime64ns.nopython_signatures  # this was compiled in nopython mode
 
-def date_from_filename(file_stem: str, century: str = '20'):
+
+def date_from_filename(file_stem: str, century: str = "20"):
     """
     Reformat string from "%y%d%m" (format usually used to record dates in file names) to "%y-%d-%m" ISO 8601 format
     :param file_stem: str of length >= 6, should start from date in "%y%d%m" format
@@ -321,3 +321,82 @@ def date_from_filename(file_stem: str, century: str = '20'):
     :return:
     """
     return f"{century}{'-'.join(file_stem[(slice(k, k + 2))] for k in (6, 3, 0))}"
+
+
+# ---------------------------------------------------------------------------
+# Date parsing helpers
+# ---------------------------------------------------------------------------
+
+
+def chars_array_to_datetimeindex(
+    date: np.ndarray | pd.Series, dtype: np.dtype, format: str = "%Y-%m-%dT%H:%M:%S"
+) -> pd.DatetimeIndex:
+    """
+    Error-corrected date-string → DatetimeIndex conversion.
+
+    Bad values (unparseable) are forward-filled from the previous good value.
+
+    Parameters
+    ----------
+    date
+        Numpy array or pandas Series of date strings (may include ``bytes``).
+    dtype
+        Destination numpy datetime type (e.g. ``np.dtype("datetime64[ns]")``).
+    format
+        :func:`pandas.to_datetime` format string.
+
+    Returns
+    -------
+    pd.DatetimeIndex
+    """
+    try:
+        is_series = isinstance(date, pd.Series)
+        first = date.iat[0] if is_series else date[0]
+        if isinstance(first, bytes):
+            decode = date.str.decode if is_series else (lambda **kw: np.char.decode(date, **kw))
+            date = decode(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+    try:
+        date = date.astype(dtype)
+    except TypeError as e:
+        print(f"Date strings converting to {dtype} error: ", errors.standard_error_info(e))
+    except ValueError as e:
+        print("Bad date: ", errors.standard_error_info(e))
+
+    try:
+        date = pd.to_datetime(date, format=format, errors="coerce")
+        t_is_bad = date.isna()
+        n_bad = t_is_bad.sum()
+        if n_bad:
+            lf.warning("replacing {:d} bad strings with previous", n_bad)
+            date.ffill(inplace=True)
+        if date.dtype != dtype:
+            date = date.astype(dtype)
+    except Exception as e:
+        print("to_datetime not works", errors.standard_error_info(e))
+        raise
+    return pd.DatetimeIndex(date)
+
+
+def concat_to_iso8601(a: pd.DataFrame) -> pd.Series:
+    """
+    Concatenate date/time byte-string parts to ISO8601 strings.
+
+    Parameters
+    ----------
+
+    DataFrame with columns ``yyyy``, ``mm``, ``dd``, ``HH``, ``MM``, ``SS``
+    containing byte strings.
+
+    Returns
+    -------
+    pd.Series
+        ISO8601 date-time strings.
+    """
+    d = a["yyyy"].str.decode("utf-8")
+    d = d.str.cat([a[c].str.decode("utf-8").str.zfill(2) for c in ["mm", "dd"]], sep="-")
+    t = a["HH"].str.decode("utf-8").str.zfill(2)
+    t = t.str.cat([a[c].str.decode("utf-8").str.zfill(2) for c in ["MM", "SS"]], sep=":")
+    return d.str.cat(t, sep="T")

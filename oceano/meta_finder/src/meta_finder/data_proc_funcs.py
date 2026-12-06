@@ -8,6 +8,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import pandas as pd
+
 from meta_finder.parse_data_file_name import parse_device_id_groups, parse_filename_for_metadata
 
 from . import config, utils_sys
@@ -842,7 +844,6 @@ def _extract_burst_info_from_lines(
             gap_j = gaps[i + 1]
 
             # Extract timestamps from gaps
-            time_before_gap_i = datetime.strptime(gap_i["prev_timestamp"], "%Y-%m-%d %H:%M:%S")
             time_after_gap_i = datetime.strptime(gap_i["curr_timestamp"], "%Y-%m-%d %H:%M:%S")
             time_before_gap_j = datetime.strptime(gap_j["prev_timestamp"], "%Y-%m-%d %H:%M:%S")
             time_after_gap_j = datetime.strptime(gap_j["curr_timestamp"], "%Y-%m-%d %H:%M:%S")
@@ -1098,6 +1099,39 @@ def _full_span_time_minmax(
     return (lo, hi, lo_n, hi_n) if lo is not None else None
 
 
+def _read_edges_shared(path: Path) -> tuple[datetime, datetime] | None:
+    """Read loose TCM edges through the shared ``csv_io`` reader.
+
+    Returns ``None`` when the shared reader cannot map the file to the TCM
+    instrument (archive members, generic TSV/UTF-16, malformed dates), so the
+    caller keeps the line-parser path as the compatibility fallback.
+    """
+    try:
+        from csv_io.read import read_csv_io
+
+        from meta_finder.instruments import tcm as tcm_instrument
+
+        if not (identity := tcm_instrument.probe_from_name(path.stem.lower())):
+            return None
+        df = read_csv_io(
+            path,
+            cfg_in={"text_type": identity[0]},
+            instrument=tcm_instrument,
+        )
+        if df is None or "Time" not in df.columns:
+            return None
+        times = pd.to_datetime(df["Time"], errors="coerce").dropna()
+        if times.empty:
+            return None
+        return (
+            to_utc_naive(times.min().to_pydatetime()),
+            to_utc_naive(times.max().to_pydatetime()),
+        )
+    except Exception:
+        logger.debug(f"Shared edge read failed for {path}", exc_info=True)
+        return None
+
+
 def extract_time_info_from_text_file(
     dir_archive: Path,
     rel_path: PurePosixPath,
@@ -1106,11 +1140,14 @@ def extract_time_info_from_text_file(
     encoding: str | None = None,
     sep: str | None = None,
     skip_header: int | None = None,
+    known_edges: list[str] | None = None,
+    edges: bool = True,
 ) -> tuple[str, str, int | str, int | str] | None:
     """
     Extracts the time range from a text file, excluding trailing NaN data rows.
 
-    Unified time-column reader (loose + archive, no probe awareness): edges are the
+    Unified time-column reader (loose + archive): loose TCM files use the shared
+    ``csv_io`` edge reader first; archive/generic files use the line parser.  Edges are the
     outermost lines of edge-anchored contiguous timestamp-valid runs (top window 50
     scanned in reverse, bottom window 10 scanned forward), so leading garbage and
     trailing NaN/blank rows are skipped by parse-gating, not blank checks.
@@ -1128,12 +1165,15 @@ def extract_time_info_from_text_file(
         skip_header: Optional explicit header-line count for burst budgeting (default 4 if raw else 0)
 
     Returns:
-        A tuple containing the start and end time strings, and burst info (bursts_t, burst_dt),
-        or None if not found. Burst values are integers or "-" if not found.
+        ``(start, end, burst_dt, bursts_t)`` or ``None``.  Burst values are
+        integers or ``"-"``.  Edges are ``("", "")`` for burst-only calls.
     """
     start_time, end_time = None, None
     bursts_t, burst_dt = "-", "-"
 
+    # Known edges take precedence; without burst work there is nothing to read.
+    if known_edges and len(known_edges) >= 2 and averaging_interval is None:
+        return (str(known_edges[0]), str(known_edges[1]), burst_dt, bursts_t)
     try:
         # For burst detection, use time-based calculation via max_burst_time_detection
         # The read_file_lines_universal function will read lines 1 and 20 to calculate
@@ -1159,34 +1199,31 @@ def extract_time_info_from_text_file(
         # Determine if this is a raw inclinometer format file based on path
         is_raw = _is_raw_format(dir_archive, rel_path)
 
-        # Extract time range from lines first
+        # Fast path: shared loose-file reader (TCM instrument only).  Archive
+        # members and non-TCM layouts keep the line parser.
+        if edges and not known_edges and dir_archive.is_dir():
+            if shared := _read_edges_shared(dir_archive / rel_path):
+                start_time, end_time = shared
+                logger.debug(
+                    f"Shared CSV reader edges for {dir_archive.name}/{rel_path}: {start_time} - {end_time}"
+                )
+
+        # Line parser: compatibility path and burst detection source.
         sep = _detect_sep(lines, sep)
+        if start_time is None:
+            window = lines[:EDGE_TOP_WINDOW]
+            while window and parse_datetime_from_row(window[-1], is_raw=is_raw, sep=sep) is None:
+                window.pop()
+            if edge_line := _run_edge(window, is_raw, sep):
+                if edge_dt := parse_datetime_from_row(edge_line, is_raw=is_raw, sep=sep):
+                    start_time = to_utc_naive(edge_dt)
 
-        # Start = topmost line of the edge-anchored adjacent-good run in the top window.
-        # Strip trailing parse failures first: small files end the window with blanks/footers
-        # that must not abort the reverse scan (NaN rows parse fine and stay — run decides).
-        window = lines[:EDGE_TOP_WINDOW]
-        while window and parse_datetime_from_row(window[-1], is_raw=is_raw, sep=sep) is None:
-            window.pop()
-        if edge_line := _run_edge(window, is_raw, sep):
-            if edge_dt := parse_datetime_from_row(edge_line, is_raw=is_raw, sep=sep):
-                start_time = to_utc_naive(edge_dt)
+            if last_line and (end_result := parse_datetime_from_row(last_line, is_raw=is_raw, sep=sep)):
+                end_time = to_utc_naive(end_result)
+            if start_time is None and end_time is not None:
+                start_time = end_time
 
-        # Find end time from last_line (which is now validated to have a valid timestamp)
-        # The _get_last_line_efficiently function already searched through multiple lines
-        # to find one with a valid timestamp, so we can directly parse it
-        if last_line and (end_result := parse_datetime_from_row(last_line, is_raw=is_raw, sep=sep)):
-            end_time = to_utc_naive(end_result)
-
-        # If start_time is None but end_time is found, use end_time as start_time
-        if start_time is None and end_time is not None:
-            start_time = end_time
-
-        # Inverted edges (start > end) match nothing downstream: the file is not
-        # time-monotonic, so first/last-row semantics cannot order it — repair to
-        # min/max over timestamp-parseable rows via a full scan (rare path only;
-        # the fast edge path above never pays for a full read). Unparseable file
-        # degrades to None (no time_ranges → full load at Run, never a silent empty).
+        # Inverted edges cannot order the file: repair to min/max over parsed rows.
         if start_time is not None and end_time is not None and start_time > end_time:
             bad_s, bad_e = start_time, end_time
             if repaired := _full_span_time_minmax(
@@ -1205,18 +1242,23 @@ def extract_time_info_from_text_file(
                 )
                 return None
 
-        # Only extract burst information if we have a valid start time
-        if start_time and averaging_interval is not None and len(lines) > 1:
+        if (edges is False or start_time) and averaging_interval is not None and len(lines) > 1:
             bursts_t, burst_dt = _extract_burst_info_from_lines(lines, averaging_interval, is_raw=is_raw)
 
-        if start_time and end_time:
+        if known_edges and len(known_edges) >= 2:
+            out = (str(known_edges[0]), str(known_edges[1]), burst_dt, bursts_t)
+        elif edges is False and lines:
+            out = ("", "", burst_dt, bursts_t)
+        elif start_time and end_time:
             out = (
                 start_time.strftime("%Y-%m-%d %H:%M:%S"),
                 end_time.strftime("%Y-%m-%d %H:%M:%S"),
                 burst_dt,
                 bursts_t,
             )
-            # Log the extracted time range and burst info (always show all values)
+        else:
+            out = None
+        if out is not None:
             logger.debug(
                 f"Extracted from {dir_archive.name}/{rel_path}: "
                 f"time_st={out[0]}, time_en={out[1]}, burst_dt={burst_dt}, bursts_t={bursts_t}"
@@ -1903,3 +1945,37 @@ def process_text_output_directory(
                     device_results[dev_id] = {"time_info": None, "data_paths": {}}
                     for path_tuple, metadata in sorted_candidates:
                         device_results[dev_id]["data_paths"][path_tuple] = metadata
+
+
+def extract_time_info_from_path(
+    path,
+    averaging_interval=None,
+    *,
+    known_edges=None,
+    edges=True,
+    **kw,
+):
+    """Resolve a loose or archive-composite path and extract its time info."""
+    from data_layout import archive_paths as dlap
+
+    p = Path(path)
+    if dlap.is_archive_composite(p) and (split := dlap.split_archive_path(p)):
+        dir_archive, rel = split
+        return extract_time_info_from_text_file(
+            dir_archive,
+            rel,
+            averaging_interval=averaging_interval,
+            known_edges=known_edges,
+            edges=edges,
+            **kw,
+        )
+    if p.is_file():
+        return extract_time_info_from_text_file(
+            p.parent,
+            PurePosixPath(p.name),
+            averaging_interval=averaging_interval,
+            known_edges=known_edges,
+            edges=edges,
+            **kw,
+        )
+    return None

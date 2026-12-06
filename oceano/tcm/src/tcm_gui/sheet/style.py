@@ -55,7 +55,7 @@ def _path_exists(path_str: str) -> bool:
     p = Path(path_str).expanduser()
     try:
         from tcm.config_yaml import input_path_exists
-        from tcm.search import is_archive_composite
+        from data_layout.archive_paths import is_archive_composite
     except ImportError:
         pass
     else:
@@ -397,6 +397,9 @@ class SheetStylesMixin:
         """Red fg on any cell whose ``check`` validation fails.
 
         Called after every edit commit and at the end of ``load()``.
+        The failing row iids are tracked in ``_invalid_iids`` so
+        :meth:`SheetTintMixin._node_has_error` can propagate the error to every
+        ancestor header (``input`` reddens for an invalid ``time_ranges``).
         ``check: "exists"`` rows (``input.path``, ``input.coefs`` path cell) are
         marked red when the path doesn't exist on disk; glob patterns are red
         only when zero matches; ``~`` is expanded.  ``check: "sorted"`` rows
@@ -409,6 +412,14 @@ class SheetStylesMixin:
         sh = self.sh
         row_of = self._row_map()
 
+        invalid = getattr(self, "_invalid_iids", None)
+        if invalid is None:
+            self._invalid_iids = set()
+            invalid = self._invalid_iids
+        full_pass = target_iid is None
+        if full_pass:
+            invalid.clear()
+
         for iid, m in self._meta.items():
             if not (check := m.get("check")):
                 continue
@@ -417,9 +428,11 @@ class SheetStylesMixin:
             if (r := row_of.get(iid)) is None:
                 continue
 
+            row_invalid = False
             if check == "exists":
                 path_str = self._cell_str(iid, 0)
                 if not path_str or path_str.startswith("<"):
+                    invalid.discard(iid)
                     continue
 
                 exists = _path_exists(path_str)
@@ -427,6 +440,7 @@ class SheetStylesMixin:
                 # path" case — not an error, so keep normal color (part 1).
                 if m.get("is_metadata_root") and not exists:
                     sh.highlight_cells(row=r, column=0, fg=self._fg_default, redraw=False)
+                    invalid.discard(iid)
                     continue
 
                 if exists:
@@ -443,16 +457,27 @@ class SheetStylesMixin:
                     else:
                         restore_fg = self._fg_default
                     sh.highlight_cells(row=r, column=0, fg=restore_fg, redraw=False)
+                    invalid.discard(iid)
                 else:
                     sh.highlight_cells(row=r, column=0, fg=tcm_gui.theme.INVALID_FG, redraw=False)
+                    row_invalid = True
             elif check == "sorted":
-                self._validate_dates(iid, m, r)
+                row_invalid = bool(self._validate_dates(iid, m, r))
 
-        sh.redraw()
+            if row_invalid:
+                invalid.add(iid)
+            else:
+                invalid.discard(iid)
+
+        apply_labels = getattr(self, "_apply_node_label_colors", None)
+        if callable(apply_labels):
+            apply_labels()  # repaints index labels and redraws once
+        else:
+            sh.redraw()
         if self.on_validity_change:
             self.on_validity_change()
 
-    def _validate_dates(self, iid: Any, m: Mapping[str, Any], r: int) -> None:
+    def _validate_dates(self, iid: Any, m: Mapping[str, Any], r: int) -> bool:
         """Red fg on date cells of a ``check: "sorted"`` row failing format or order.
 
         ``input.time_ranges`` / ``metadata.time_range`` hold ordered ISO dates.
@@ -460,13 +485,16 @@ class SheetStylesMixin:
         gets :data:`~tcm_gui.theme.INVALID_FG` — the same format error that
         makes the write path skip the row (see ``sheet.patch.build_patch``).
         A parseable cell breaking the sequence against its parseable neighbors
-        gets the same error fg.  Valid cells restore gray (at default,
-        compared via :func:`~tcm_gui._cell_spec.iso_secs` so display spelling
-        never masks equality) / warning (broader input window — keeps the tint
-        :meth:`SheetTintMixin._apply_time_ranges_tint` painted before this) /
-        normal fg.
+        gets the same error fg.  ``input.time_ranges`` and metadata ``time_range``
+        cells are also red when the whole interval misses the newly determined
+        data edges (:meth:`SheetTintMixin._outside_edges`).  Valid cells restore
+        gray (at default, compared via :func:`~tcm_gui._cell_spec.iso_secs` so
+        display spelling never masks equality) / warning (broader input window —
+        keeps the tint :meth:`SheetTintMixin._apply_time_ranges_tint` painted
+        before this) / normal fg.  Returns ``True`` when any cell was invalid.
         """
         sh = self.sh
+        invalid = False
         # Collect (col, str, datetime) — non-empty, parseable, non-sentinel cells
         parsed: list[tuple[int, str, datetime]] = []
         for c in range(self._own_cols(m)):
@@ -476,10 +504,11 @@ class SheetStylesMixin:
             if (dt := as_date(s)) is None:
                 # Format error — red now; the row stays out of the YAML write.
                 sh.highlight_cells(row=r, column=c, fg=tcm_gui.theme.INVALID_FG, redraw=False)
+                invalid = True
                 continue
             parsed.append((c, s, dt))
         if not parsed:
-            return
+            return invalid
 
         # input.time_ranges — broader start/end endpoints warn independently;
         # warning wins over the default-blue tint, but invalid dates win over both.
@@ -489,11 +518,17 @@ class SheetStylesMixin:
             else (False, False)
         )
         last_col = max((c for c in range(self._own_cols(m)) if self._cell_str(iid, c)), default=None)
+        # Whole interval outside the data edges is an error, like an inverted pair.
+        # Labels are unique to the two edge-scoped rows; calib rows use ``time_ranges_*``.
+        disjoint = bool(
+            m.get("label") in ("time_ranges", "time_range") and self._outside_edges([s for _, s, _ in parsed])
+        )
 
         for i, (c, s, dt) in enumerate(parsed):
             is_unsorted = (i > 0 and dt < parsed[i - 1][2]) or (i < len(parsed) - 1 and dt > parsed[i + 1][2])
-            if is_unsorted:
+            if disjoint or is_unsorted:
                 sh.highlight_cells(row=r, column=c, fg=tcm_gui.theme.INVALID_FG, redraw=False)
+                invalid = True
             else:
                 dv = self._default_for_cell(iid, m, c)
                 endpoint_broader = (c == 0 and start_broader) or (c == last_col and end_broader)
@@ -504,3 +539,4 @@ class SheetStylesMixin:
                 else:
                     fg = self._fg_default
                 sh.highlight_cells(row=r, column=c, fg=fg, redraw=False)
+        return invalid

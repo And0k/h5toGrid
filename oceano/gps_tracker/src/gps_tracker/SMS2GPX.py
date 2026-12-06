@@ -11,10 +11,12 @@ import re
 import logging
 from datetime import datetime as datetime
 import xml.etree.ElementTree as ET
+
+from utils.errors import Ex_nothing_done, standard_error_info
 import gpxpy.gpx as GPX
 # from codecs import
 
-from utils.init import Ex_nothing_done, cfg_from_args, my_argparser_common_part, this_prog_basename, standard_error_info
+from utils.init import cfg_from_args, my_argparser_common_part, this_prog_basename
 from utils.log_init import init_logging
 
 if __name__ == '__main__':

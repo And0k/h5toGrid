@@ -1,16 +1,16 @@
 from pathlib import Path
+from re import match, sub
+
 import numpy as np
-import scipy.signal as sp
 import pandas as pd
-from pandas.tseries.frequencies import to_offset
-from datetime import datetime
-from re import sub, match
-from contextlib import contextmanager
+
 # my
 import plot
-import sys_path_tcm
-from tcm.spectr_clc import h5_velocity_by_intervals_gen, df_interp, init_psd_nc_file
-from tcm.utils2init import standard_error_info
+import scipy.signal as sp
+from pandas.tseries.frequencies import to_offset
+from tcm.post_proc.spectr_clc import df_interp, h5_velocity_by_intervals_gen
+
+from utils.errors import standard_error_info
 
 if __debug__:
     import matplotlib
@@ -27,8 +27,9 @@ if __debug__:
         )  # must be before importing plt (raises error after although documentation sed no effect)
     except ImportError:
         pass
-    from matplotlib import pyplot as plt, dates as mdates, ticker as mticker
-    from matplotlib.colors import LogNorm
+    from matplotlib import dates as mdates
+    from matplotlib import pyplot as plt
+    from matplotlib import ticker as mticker
     matplotlib.interactive(True)
 
 plt.style.use('bmh')
@@ -193,8 +194,7 @@ class CustomMinorLocator(mticker.LogLocator):
 
         # Find the index of the major interval just less than or equal to vmin
         index = np.searchsorted(self.major_intervals, vmin, side="right") - 1
-        if index < 0:
-            index = 0
+        index = max(index, 0)
 
         # Get the unit based on the major interval
         unit = self.units[self.major_intervals[index]]
@@ -666,7 +666,7 @@ if cfg["out"].get("db_path"):
                 psd,
                 index="freq",
             )
-            print(r'original signal\'s PSD to "{} / {}"'.format(file_psd, table))
+            print(rf'original signal\'s PSD to "{file_psd} / {table}"')
             df_psd.to_hdf(
                 store,
                 key=table,

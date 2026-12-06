@@ -50,7 +50,7 @@ def collect_anchors(path_in: Path, dir_raw: Path) -> list[Path]:
     """Return ``_raw`` anchors for *path_in*: one element normally, several when trigger dir holds N>1 ``_raw`` descendants."""
     path_in = Path(path_in)
     dir_raw = Path(dir_raw)
-    lf.info("collect_anchors trigger={} dir_raw={}", path_in, dir_raw)
+    lf.debug("collect_anchors trigger={} dir_raw={}", path_in, dir_raw)
     # Single _raw anchor — no meta_finder, just return it (tab-fill must not trigger device discovery)
     try:
         resolved_in = path_in.expanduser().resolve()

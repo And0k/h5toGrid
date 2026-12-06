@@ -12,13 +12,25 @@ import pandas as pd
 from numpy.typing import NDArray
 from utils import log_init
 
-from tcm.utils_time_corr import _ROW_MASKS, NS_F, DiagBit
+from csv_io import time_corr
 
 lf = log_init.LoggingStyleAdapter(__name__)
 # BACKWARD (clock jump) and OUT_OF_RANGE (excluded window) span arbitrary, unbounded gaps —
 # unlike TRIM/SPIKE (single-sample, bounded local interpolation, safe to accumulate). Used by
 # plot_time_corr_diagnostics's Panel 3 to reset the cumulative-correction sum at each boundary.
-_RESET_BITS: Final[int] = int(DiagBit.BACKWARD | DiagBit.OUT_OF_RANGE)
+_RESET_BITS: Final[int] = int(time_corr.DiagBit.BACKWARD | time_corr.DiagBit.OUT_OF_RANGE)
+
+
+def _finite_scalar(value: float) -> float:
+    """Return *value* when finite, else 0.0 (degenerate all-out-of-range runs store 0/NaN)."""
+    return value if np.isfinite(value) else 0.0
+
+
+def _finite_max(values: NDArray[np.float64]) -> float:
+    """Max of the finite entries, or 0.0 when empty/all-NaN."""
+    finite = values[np.isfinite(values)]
+    return float(finite.max()) if finite.size else 0.0
+
 
 # =============================================================================
 # Diagnostics – two-row event matrix + colormap  (feeds Panel 2 of the plot below)
@@ -38,7 +50,7 @@ def build_show_diag(n: int, idx: NDArray[np.intp], act: NDArray[np.uint8]) -> ND
     for 2D targets and broadcasts _ROW_MASKS[:, None] natively over the idx columns.
     """
     show_diag = np.zeros((2, n), dtype=np.uint8)
-    show_diag[:, idx] = act & _ROW_MASKS[:, None]
+    show_diag[:, idx] = act & time_corr._ROW_MASKS[:, None]
     return show_diag
 
 
@@ -158,50 +170,59 @@ def plot_time_corr_diagnostics(
     index = d["index"].astype(np.int64)
     act = d["action"]
     dt_s = d["dt_s"].astype(np.float64)
-    freq = d["freq"].item()
-    rms_q = d["rms_theory"].item()
-    n = d["n"].item()  # full series length — exact column↔index map in Panel 2
+    freq, rms_q = _finite_scalar(d["freq"].item()), _finite_scalar(d["rms_theory"].item())
+    n = max(int(d["n"].item()), 1)  # full series length — exact column↔index map in Panel 2
     # Must match _correct_time's DiagBit.ALARM formula exactly (see that function's comment)
-    alarm_thr = (round(freq) - 1) * (1.0 / freq) if freq else 0.0
+    alarm_thr = (round(freq) - 1) / freq if freq else 0.0
+
+    # Skip only the truly degenerate case: every event is merely OUT_OF_RANGE (a
+    # misconfigured time_ranges window).  Row-1 fate events (BACKWARD/SPIKE/TRIM) and
+    # mixed flags still carry useful Panels 2–3 even when no positive correction exists.
+    corr = (act & time_corr._ROW_MASKS[1]) == 0  # row-1 unbounded-gap points, corrected
+    peak_corr = _finite_max(np.abs(dt_s[corr]))
+    if index.size == 0 or np.all(act == np.uint8(time_corr.DiagBit.OUT_OF_RANGE)):
+        lf.debug("plot_time_corr_diagnostics: all events OUT_OF_RANGE — skip plot")
+        return None
 
     # Event-only x positions (panels 1 & 3, scatter/line — irregular spacing handled natively)
     x_ev = (
-        (t_obs_ns[index] - t_obs_ns[0]).astype(float) / (NS_F * 3600)
+        (t_obs_ns[index] - t_obs_ns[0]).astype(float) / (time_corr.NS_F * 3600)
         if t_obs_ns is not None
         else index.astype(float)
     )
     # Full-series x domain (panel 2 imshow extent — must span all n columns, not just events)
     x_full = (
-        (0.0, (t_obs_ns[-1] - t_obs_ns[0]).astype(float) / (NS_F * 3600))
+        (0.0, (t_obs_ns[-1] - t_obs_ns[0]).astype(float) / (time_corr.NS_F * 3600))
         if t_obs_ns is not None
         else (0.0, float(n - 1))
     )
     xlabel = "Wall-clock (h from start)" if t_obs_ns is not None else "Sample index"
 
-    corr = (act & _ROW_MASKS[1]) == 0  # row-1 unbounded-gap points, corrected
-
     fig, axes = plt.subplots(3, 1, figsize=(14, 10), sharex=True)
-    alarm_flag = (act & DiagBit.ALARM).any()
+    alarm_flag = (act & time_corr.DiagBit.ALARM).any()
+    peak_all = _finite_max(np.abs(dt_s))
     fig.suptitle(
         f"Time-correction diagnostics | freq={freq:.4g}Hz | "
-        f"RMS_max={np.nanmax(np.abs(dt_s)):.3f}s (×{np.nanmax(np.abs(dt_s)) / max(rms_q, 1e-9):.1f}·RMS_q)"
+        f"RMS_max={peak_all:.3f}s (×{peak_all / max(rms_q, 1e-9):.1f}·RMS_q)"
         + (" | ALARM" if alarm_flag else ""),
         fontsize=11,
         fontweight="bold",
         color="red" if alarm_flag else "black",
     )
 
-    # Panel 1: correction magnitude
+    # Panel 1: correction magnitude — colour scale only when a positive correction exists
+    # (all-fate or zero-correction runs would give LogNorm vmax <= vmin).
     ax1 = axes[0]
-    if corr.any():
-        vmax = max(np.nanmax(np.abs(dt_s[corr])), alarm_thr * 2)
+    if corr.any() and peak_corr > 0.0:
+        vmin = max(1e-4, rms_q * 0.1)  # LogNorm lower bound; clipping hides zero-magnitude points
+        vmax = max(peak_corr, alarm_thr * 2, vmin * 10.0)  # ensure vmax > vmin for a valid norm
         sc = ax1.scatter(
             x_ev[corr],
             dt_s[corr],
-            c=np.abs(dt_s[corr]),
+            c=np.clip(np.abs(dt_s[corr]), vmin, None),
             cmap="RdYlGn_r",
             s=1.5,
-            norm=mcolors.LogNorm(vmin=max(1e-4, rms_q * 0.1), vmax=vmax),
+            norm=mcolors.LogNorm(vmin=vmin, vmax=vmax),
         )
         plt.colorbar(sc, ax=ax1, label="|dt|, s")
     for val, col, ls, lbl in (
@@ -231,7 +252,7 @@ def plot_time_corr_diagnostics(
     ax2.set_yticks([0, 1])
     ax2.set_yticklabels(["properties", "fate"])
     handles = [
-        mpatches.Patch(color=cmap.colors[bit.value], label=bit.name) for bit in DiagBit if (act & bit).any()
+        mpatches.Patch(color=cmap.colors[bit.value], label=bit.name) for bit in time_corr.DiagBit if (act & bit).any()
     ]  # legend limited to bits present
     ax2.legend(handles=handles, fontsize=7, loc="upper right", ncol=len(handles) or 1)
     ax2.set_title("Row 0 properties (blend on co-occurrence) · Row 1 fate (exclusive hue)", fontsize=9)

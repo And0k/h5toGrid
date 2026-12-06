@@ -249,6 +249,8 @@ time_ranges.hover.broader: "broader than info_devices [{s}, {e}] — {#sheet_war
 time_ranges.hover.differs: "differs from info_devices [{s}, {e}] — narrowed or shifted"
 time_ranges.hover.written: "filled from info_devices [{s}, {e}]"
 time_ranges.hover.kept: "matches info_devices [{s}, {e}]"
+time_ranges.hover.outside: "outside the source data range [{s}, {e}] — {#sheet_invalid}fix{/}"
+time_ranges.error.outside: "{stem}: time_ranges are outside the source data range [{s}, {e}]. Fix them before running."
 metadata.status: "Device deployment metadata (info_devices.yaml) — edit before Run"
 metadata.tree_suffix: ", …"
 

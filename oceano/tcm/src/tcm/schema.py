@@ -12,6 +12,7 @@ from typing import Annotated, Any
 
 from hydra.core.config_store import ConfigStore
 from omegaconf import MISSING, OmegaConf
+
 from tcm import _constants
 
 
@@ -82,18 +83,16 @@ class ConfigInCoefs_InclProc:
     )
     azimuth_shift_deg: float | None = 180
     kVabs: list[float] | None = field(default_factory=lambda: [10, -10, -10, -3, 3])
-    kVabs_switch_to_linear: float | None = (
-        70.0  # Θ_last°: linear-tangent start; legacy kVabs[5] migrates here on load
-    )
+    # Θ_last°: linear-tangent start; legacy kVabs[5] migrates here on load:
+    kVabs_switch_to_linear: float | None = 70.0
     P_t: Annotated[list[list[float]], (3, 3)] | None = None  # override only (file-provided); see docs table
-    P: list[float] | None = field(
-        default_factory=lambda: [0, 1]
-    )  # UNUSED — legacy scalar triple superseded by P_t
+    # UNUSED — legacy scalar triple superseded by P_t:
+    P: list[float] | None = field(default_factory=lambda: [0, 1])
     PBattery: list[float] | None = field(default_factory=lambda: [0, 1])  # UNUSED — legacy, see P
     PTemp: list[float] | None = field(default_factory=lambda: [0, 1])  # UNUSED — legacy, see P
-    dates: dict[str, str] | None = field(  # struct=False to allow dynamic keys
+    dates: dict[str, str] | None = field(
         default_factory=lambda: OmegaConf.create({}, flags={"struct": False})
-    )
+    )  # struct=False to allow dynamic keys
     date: str | None = None
     calc_version: str = "trigonometric(incl)"
 
@@ -155,6 +154,9 @@ class ConfigIn_InclProc:
 @dataclass
 class ConfigFilter_InclProc:
     """``filter`` — see ``config_reference.md#filter--process-stage-quality-thresholds``."""
+
+
+
 
     min: dict[str, float] | None = field(default_factory=dict)
     max: dict[str, float] | None = field(

@@ -1,13 +1,13 @@
 from pathlib import Path
-import numpy as np
-from numpy.lib.stride_tricks import sliding_window_view
-import pandas as pd
-from pandas.tseries.frequencies import to_offset
-from datetime import datetime
-import pywt  # PyWavelets (PyWT)
-from tcm.spectr_clc import h5_velocity_by_intervals_gen, df_interp, init_psd_nc_file
-from tcm.utils2init import standard_error_info
 from re import sub
+
+import numpy as np
+import pandas as pd
+import pywt  # PyWavelets (PyWT)
+from numpy.lib.stride_tricks import sliding_window_view
+from pandas.tseries.frequencies import to_offset
+from tcm.post_proc import spectr_clc
+from utils.errors import standard_error_info
 
 if __debug__:
     import matplotlib
@@ -15,14 +15,14 @@ if __debug__:
     matplotlib.rcParams['figure.figsize'] = (16, 7)
     matplotlib.rcParams['font.size'] = 12
     try:
-        matplotlib.use(
-            "Qt5Agg"
-        )  # must be before importing plt (raises error after although documentation said no effect)
+        # must be before importing plt (raises error after although docs said no effect?)
+        matplotlib.use("Qt5Agg")
     except ImportError:
         pass
-    from matplotlib import pyplot as plt, dates as mdates
-    from matplotlib.ticker import LogLocator, LogFormatter
+    from matplotlib import dates as mdates
+    from matplotlib import pyplot as plt
     from matplotlib.colors import LogNorm
+    from matplotlib.ticker import LogFormatter, LogLocator
     # from matplotlib import rc
 
     # rc('text',usetex=True)
@@ -248,7 +248,7 @@ def plot_wavelet_spectrogram(
 
     im = ax.imshow(
         magnitudes,
-        extent=[*time_edges[[0, -1]], *inverse((freq_edges[[0, -1]]))],
+        extent=[*time_edges[[0, -1]], *inverse(freq_edges[[0, -1]])],
         # vmin=magnitudes.min(),
         # vmax=magnitudes.max(),
         **imshow_kwargs
@@ -267,7 +267,7 @@ def plot_wavelet_spectrogram(
             0.5, 1.05, "|W(z)|²",
             transform=cbar.ax.transAxes,  # Use axes coordinates
             ha='center', va='bottom', fontsize=14
-        )  #
+        )
     else:
         cbar.update_normal(im)
         # Manually set the colorbar attribute of new im to can find it next time function calling
@@ -331,7 +331,7 @@ if not b_dwt:
 
 # open and start saving to NetCDF
 if cfg["out"].get("db_path"):
-    nc_root, nc_psd = init_psd_nc_file(**cfg["out"], dt_interval=cfg["proc"].get("dt_interval"))
+    nc_root, nc_psd = spectr_clc.init_psd_nc_file(**cfg["out"], dt_interval=cfg["proc"].get("dt_interval"))
     nc_psd.createDimension('freq', len(freqs))
     # nv_... - variables to be used as ``NetCDF variables``
     nv_freq = nc_psd.createVariable('freq', 'f4', ('freq',), zlib=True)
@@ -343,12 +343,12 @@ else:
 time_good_min, time_good_max = pd.Timestamp.max, pd.Timestamp.min
 
 fig = None
-for df, tbl, dataname in h5_velocity_by_intervals_gen(cfg, cfg['out']):
+for df, tbl, dataname in spectr_clc.h5_velocity_by_intervals_gen(cfg, cfg['out']):
     cols = df.columns.to_list()
     print(f"{tbl}:", cols)
 
     bad_source_index = df.index.values
-    df, bads = df_interp(df, cfg["in"]["fs"], cols=cols, method="pchip")
+    df, bads = spectr_clc.df_interp(df, cfg["in"]["fs"], cols=cols, method="pchip")
     out = {}
     for col, bad_source in bads.items():
         if fs_desired:

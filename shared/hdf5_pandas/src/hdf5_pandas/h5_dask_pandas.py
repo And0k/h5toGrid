@@ -13,6 +13,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from utils.errors import Ex_nothing_done, standard_error_info
 from utils.log_init import LoggingStyleAdapter
 
 try:
@@ -25,7 +26,7 @@ except ImportError:
     dd = pd
     da = np
 # my
-from utils.init import Ex_nothing_done, dir_create_if_need, standard_error_info
+from utils.init import dir_create_if_need
 
 pd.set_option('io.hdf.default_format', 'table')
 

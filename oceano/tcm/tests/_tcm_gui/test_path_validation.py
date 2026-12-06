@@ -17,7 +17,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import tcm_gui.sheet as sheet_mod
-import tcm_gui.theme as theme
+from tcm_gui import theme
 
 
 def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = None):
@@ -26,7 +26,7 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     ``insert`` records per-row cell values so ``sh.item(iid).get("values")``
     (the read used by ``_apply_validations`` / ``is_path_valid``) resolves.
     """
-    from tcm.schema import Config, Return
+    from tcm.schema import Config
     from tcm_gui.sheet import ConfigSheet
 
     cfg = {
@@ -79,8 +79,16 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
 
 
 def _red_calls(mock_sh) -> list:
-    """``highlight_cells`` calls painted with the error foreground."""
-    return [c for c in mock_sh.highlight_cells.call_args_list if c.kwargs.get("fg") == theme.INVALID_FG]
+    """``highlight_cells`` calls painted with the error foreground on data cells.
+
+    Node-label repaints (``canvas='index'``) are excluded: they are covered by
+    the dedicated propagation tests in ``TestNodeLabelPropagation``.
+    """
+    return [
+        c
+        for c in mock_sh.highlight_cells.call_args_list
+        if c.kwargs.get("fg") == theme.INVALID_FG and c.kwargs.get("canvas") != "index"
+    ]
 
 
 def _iid(cs, **meta) -> Any:
@@ -274,7 +282,9 @@ class TestDateChecks:
         restored = [
             c
             for c in mock_sh.highlight_cells.call_args_list
-            if c.kwargs.get("row") == row and c.kwargs.get("fg") == theme.CELL_DEFAULT_VAL_FG
+            if c.kwargs.get("row") == row
+            and c.kwargs.get("fg") == theme.CELL_DEFAULT_VAL_FG
+            and c.kwargs.get("canvas") != "index"
         ]
         assert len(restored) == 2, f"expected 2 default-fg cells, got: {restored}"
 
@@ -327,6 +337,59 @@ class TestDateChecks:
         cs._apply_validations(_iid(cs, label="time_ranges"))
         assert _red_calls(mock_sh) == []
 
+    def test_interval_outside_data_edges_red(self, tmp_path):
+        """A window completely outside the lazy-read file edges marks both cells red."""
+        cs, mock_sh = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2025-01-01T00:00:00", "2025-01-02T00:00:00"]
+        )
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-02T00:00:00"]
+        tr = _iid(cs, label="time_ranges")
+        cs._apply_validations(tr)
+        cells = {(c.kwargs["row"], c.kwargs["column"]) for c in _red_calls(mock_sh)}
+        row = cs._row_map()[tr]
+        assert cells == {(row, 0), (row, 1)}, f"expected both cells red, got: {cells}"
+
+    def test_interval_inside_data_edges_not_red(self, tmp_path):
+        """A narrowed window inside the file edges is valid → no red."""
+        cs, mock_sh = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2026-01-01T01:00:00", "2026-01-01T02:00:00"]
+        )
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-01T03:00:00"]
+        cs._apply_validations(_iid(cs, label="time_ranges"))
+        assert _red_calls(mock_sh) == []
+
+    def test_outside_detail_names_edge_window(self, tmp_path):
+        """Hover detail reports the edge window when the interval is disjoint."""
+        cs, _ = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2025-01-01T00:00:00", "2025-01-02T00:00:00"]
+        )
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-02T00:00:00"]
+        assert "2026-01-01" in cs._time_ranges_detail()
+
+    def test_metadata_time_range_outside_edges_red(self, tmp_path):
+        """metadata.time_range completely outside the data edges → both cells red."""
+        cs, mock_sh = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2026-01-01T01:00:00", "2026-01-01T02:00:00"]
+        )
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-01T03:00:00"]
+        md = cs.sh.insert(values=("2025-01-01T00:00:00", "2025-01-02T00:00:00"))
+        cs._meta[md] = {"label": "time_range", "is_metadata": True, "max_col": 2, "check": "sorted"}
+        cs._apply_validations(md)
+        cells = {(c.kwargs["row"], c.kwargs["column"]) for c in _red_calls(mock_sh)}
+        row = cs._row_map()[md]
+        assert cells == {(row, 0), (row, 1)}, f"expected both metadata cells red, got: {cells}"
+
+    def test_metadata_time_range_overlapping_edges_not_red(self, tmp_path):
+        """metadata.time_range overlapping the data edges is valid → no red."""
+        cs, mock_sh = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2026-01-01T01:00:00", "2026-01-01T02:00:00"]
+        )
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-01T03:00:00"]
+        md = cs.sh.insert(values=("2025-12-31T00:00:00", "2026-01-01T01:00:00"))
+        cs._meta[md] = {"label": "time_range", "is_metadata": True, "max_col": 2, "check": "sorted"}
+        cs._apply_validations(md)
+        assert _red_calls(mock_sh) == []
+
     def test_is_dates_valid_gates_unparseable_window(self, tmp_path):
         """Run gate: unparseable input.time_ranges cell → False; metadata stays visual-only."""
         cs, _ = _make_sheet(str(tmp_path), str(tmp_path), time_ranges=["2024-01-01T00:00:00", "oops"])
@@ -337,3 +400,69 @@ class TestDateChecks:
         md = cs2.sh.insert(values=("2024-01-02", "oops"))
         cs2._meta[md] = {"label": "time_range", "is_metadata": True, "max_col": 2, "check": "sorted"}
         assert cs2.is_dates_valid() is True
+
+
+def _label_rows(mock_sh, fg: str) -> set[int]:
+    """Rows whose index-column label was painted with *fg*."""
+    return {
+        c.kwargs["row"]
+        for c in mock_sh.highlight_cells.call_args_list
+        if c.kwargs.get("canvas") == "index" and c.kwargs.get("fg") == fg
+    }
+
+
+class TestNodeLabelPropagation:
+    """Validation errors propagate child → parent header (error > warning > dirty > default)."""
+
+    @staticmethod
+    def _isolate_validation(cs) -> None:
+        """Keep calib triggers complete so only validation errors drive the labels."""
+        cs.apply_state = lambda _kind: "default"  # type: ignore[method-assign]
+
+    def test_invalid_time_ranges_reddens_input_header(self, tmp_path):
+        cs, mock_sh = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2024-01-02T00:00:00", "2024-01-01T00:00:00"]
+        )
+        self._isolate_validation(cs)
+        tr, inp = _iid(cs, label="time_ranges"), _iid(cs, type="input")
+        cs._apply_validations(tr)
+        row_of = cs._row_map()
+        assert row_of[inp] in _label_rows(mock_sh, theme.INVALID_FG), (
+            f"invalid time_ranges child must redden input header; red rows="
+            f"{_label_rows(mock_sh, theme.INVALID_FG)}, input row={row_of[inp]}"
+        )
+
+    def test_valid_time_ranges_clears_input_header(self, tmp_path):
+        cs, mock_sh = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2024-01-02T00:00:00", "2024-01-01T00:00:00"]
+        )
+        self._isolate_validation(cs)
+        tr, inp = _iid(cs, label="time_ranges"), _iid(cs, type="input")
+        row_of = cs._row_map()
+        cs._apply_validations(tr)
+        assert row_of[inp] in _label_rows(mock_sh, theme.INVALID_FG), "precondition: header red"
+
+        # Simulate the edit fixing the pair: sorted values now satisfy the row.
+        mock_sh.item.side_effect = lambda iid: {
+            "values": ("2024-01-01T00:00:00", "2024-01-02T00:00:00") if iid == tr else (str(tmp_path),)
+        }
+        mock_sh.reset_mock()
+        cs._apply_validations(tr)
+        assert row_of[inp] not in _label_rows(mock_sh, theme.INVALID_FG), (
+            f"fixed time_ranges must clear input header error; red rows="
+            f"{_label_rows(mock_sh, theme.INVALID_FG)}"
+        )
+
+    def test_error_beats_broader_warning_on_parent(self, tmp_path):
+        cs, _ = _make_sheet(
+            str(tmp_path), str(tmp_path), time_ranges=["2024-01-03T00:00:00", "2024-01-01T00:00:00"]
+        )
+        self._isolate_validation(cs)
+        tr, inp = _iid(cs, label="time_ranges"), _iid(cs, type="input")
+        # Stored window later than the live start → the live (unsorted) window is "broader".
+        cs._sync_status = {"meta_tr": ["2024-01-04T00:00:00", "2024-01-04T00:00:00"]}
+        cs._apply_validations(tr)
+        assert cs._node_has_warning(inp) is True, "precondition: parent also warns"
+        assert cs._node_label_fg(inp) == theme.INVALID_FG, (
+            f"error must beat warning on the parent header, got {cs._node_label_fg(inp)!r}"
+        )

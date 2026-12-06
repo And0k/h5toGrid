@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import numpy as np
-from utils import init
+from utils import errors
 
 from tcm.calibration.vis_common import _attach_external_colorbar, residual_colors, to_lonlat
 import utils.log_init
@@ -500,6 +500,6 @@ def plot_despiked_channels(
             try:
                 fig.savefig(f"{fig_save_prefix}despike({label}).png", dpi=300, bbox_inches="tight")
             except Exception as e:
-                lf.warning("Cannot save fig: {}", init.standard_error_info(e))
+                lf.warning("Cannot save fig: {}", errors.standard_error_info(e))
 
     return fig, np.array(axes)

@@ -3,11 +3,12 @@ from os import path as os_path
 import numpy as np
 import pandas as pd
 
+from utils.errors import Ex_nothing_done, standard_error_info
 from utils.h5_to_gpx import init_gpx_symbols_fun, save_to_gpx, my_argparser as h5_to_gpx_parser
 from hdf5_pandas.csv_specific_proc import chars_array_to_datetimeindex
 from hdf5_pandas import h5
 # my:
-from utils.init import init_file_names, cfg_from_args, this_prog_basename, Ex_nothing_done, standard_error_info
+from utils.init import init_file_names, cfg_from_args, this_prog_basename
 
 
 def my_argparser():

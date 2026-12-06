@@ -142,7 +142,7 @@ Averaging defaults are always the full-mode `schema.ConfigOut_InclProc` values (
 
 ### **Header fg priority**
 
-`_node_label_fg`: `INVALID_FG` (error) > `TAG_COLORS["warning"]` (broader `time_ranges` / combine-disabled `out`, propagated from descendants) > `NODE_DEFAULT_VALS_FG` (subtree at default) > `_fg_default`.  Used by load styling, edit ancestry and the bulk `_apply_node_label_colors` repaint after paste/undo and time-range sync
+`_node_label_fg`: `INVALID_FG` (error — incomplete calib trigger or any `_invalid_iids` row from `_apply_validations`) > `TAG_COLORS["warning"]` (broader `time_ranges` / combine-disabled `out`, propagated from descendants) > `NODE_DEFAULT_VALS_FG` (subtree at default) > `_fg_default`.  Error and warning states recurse through ancestors, so a child error reddens its parent header.  Used by load styling, edit ancestry and the bulk `_apply_node_label_colors` repaint after paste/undo, validation and time-range sync
 
 ### **Input row styling**
 
@@ -306,7 +306,7 @@ edit-time restylers pass only `fg` to `highlight_cells`; `overwrite=False` prese
 
 ### `_apply_validations` — red fg on failed `check`
 
-any cell with `meta["check"] == "exists"` (`input.path`, `input.coefs.path`) gets `theme.INVALID_FG` when the path doesn't exist on disk (glob = red only on zero matches, `~` expanded); empty / `<…>` sentinel values never marked invalid; valid cells restore default-or-normal fg.  Runs at the end of `load()` and after every committed edit / browse — `_on_end_edit_cell` and `_hover_write` gate on `m.get("check")`, so any future `check` on any cell is colored automatically
+any cell with `meta["check"] == "exists"` (`input.path`, `input.coefs.path`) gets `theme.INVALID_FG` when the path doesn't exist on disk (glob = red only on zero matches, `~` expanded); empty / `<…>` sentinel values never marked invalid; valid cells restore default-or-normal fg.  `check == "sorted"` rows (`input.time_ranges`, `metadata.time_range`) redden unparseable, order-breaking, or edge-disjoint dates via `_validate_dates`.  The failing row iids land in `_invalid_iids`, so `_node_has_error` propagates the error to every ancestor header (the `input` header reddens for a bad child).  Runs at the end of `load()` and after every committed edit / browse — `_on_end_edit_cell` and `_hover_write` gate on `m.get("check")`, so any future `check` on any cell is colored automatically
 
 ### `_on_end_edit` → cascade toggle
 

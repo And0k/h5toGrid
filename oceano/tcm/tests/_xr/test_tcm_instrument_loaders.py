@@ -1,4 +1,4 @@
-"""Tests for format_loaded.py (pure pandas/numpy; no dask)."""
+"""Tests for the TCM instrument row loaders and naming."""
 
 from __future__ import annotations
 
@@ -8,12 +8,10 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import pandas as pd
 import pytest
-
-from tcm.format_loaded import (
+from csv_io.correct import correct_txt, f_repl_by_dict
+from meta_finder.instruments.tcm import (
     chars_array_to_datetimeindex,
     concat_to_iso8601,
-    correct_txt,
-    f_repl_by_dict,
     fill0,
     loaded_corr,
     loaded_tcm,

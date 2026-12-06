@@ -15,7 +15,7 @@ load cause noticeable variance (headless runs skip display tests).
 
 **Marker:** `core` · **Typical run:** ~7 s · **Package:** `tcm` top-level modules.
 
-- discovery → `test_search.py`
+- discovery → `test_search.py` + `meta_finder/tests/test_discovery.py`
 - CSV correction/columns → `test_csv_columns.py`
 - identity core → `test_format.py`
 - anchors → `test_anchors.py`
@@ -32,7 +32,7 @@ load cause noticeable variance (headless runs skip display tests).
 
 - entry/parse → `test_entry_point.py`, `test_cli_args_and_return.py`
 - discovery + orchestrator → `test_run_pipeline.py`
-- CSV correction/columns → `test_format_loaded.py`
+- CSV correction/columns → `shared/csv_io/tests` + `test_tcm_instrument_loaders.py` (TCM instrument spec)
 - chunked load → `test_estimate_n_chunks.py`, `test_io.py`
 - time correction → `test_time_ranges_sanitize.py`
 - config gen/stale → `test_run_yaml.py`, `test_stale_cfgs.py`, `test_integration.py`
@@ -167,7 +167,7 @@ running those suites — they are not distribution dependencies.
 - **Theme restore**: `_restore_theme_globals` snapshots `tcm_gui.theme`
   globals + `TAG_COLORS` (`apply_theme_defaults` mutates in place).
 - **Mixin/headless GUI tests**: bind mixin methods onto a `SimpleNamespace`
-  (`AppPagesMixin._read_edges_and_burst.__get__(ns)`); fake threads by
+  (`AppPagesMixin._lazy_fill_for_stem.__get__(ns)`); fake threads by
   monkeypatching `threading.Thread` with a synchronous `start()`; fake
   `sheet`/`MT` with attribute recorders (`test_sheet_resize.py`,
   `test_lazy_fill.py`, `test_log_bridge.py`).

@@ -1,2 +1,0 @@
-setup_name	device_id	point	sea_depth	height_above_bottom	lat	lon	time_st	time_en	burst_dt	bursts_t	data_file_path	quality	comment	modification_symbol	coef_date	time_raw_st	time_raw_en
-	device1	T3	115.8	0	5.9129516	19.072616	2023-05-08 23:24:04	2023-05-23 15:41:30	-	-	?	-		?	?	?	?

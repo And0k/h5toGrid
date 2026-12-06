@@ -19,6 +19,7 @@ from collections import namedtuple
 
 import numpy as np
 import pandas as pd
+from utils.errors import Ex_nothing_done, standard_error_info
 
 from osgeo import gdal, ogr  # I have to add OSError to try-except in module's __init__ to ignore "." in sys.path
 # except ModuleNotFoundError as e:
@@ -41,7 +42,7 @@ from hdf5_pandas.ctd_calc import add_ctd_params
 from hdf5_pandas import h5
 # my
 from utils.init import (
-    Ex_nothing_done, standard_error_info, my_argparser_common_part,
+    my_argparser_common_part,
     init_file_names, cfg_from_args,
     dir_create_if_need, this_prog_basename
 )

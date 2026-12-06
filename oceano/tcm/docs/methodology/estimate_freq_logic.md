@@ -1,4 +1,4 @@
-# Algorithm of frequency estimation `utils_time_corr._estimate_freq_np`
+# Algorithm of frequency estimation `csv_io.time_corr._estimate_freq_np`
 
 ## Regime B
 

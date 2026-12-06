@@ -93,7 +93,7 @@ def load_raw(
         path = cfg_in["path"]
     path = Path(path)
     if (suffix := path.suffix.lower()) in _constants.EXT_BINARY:
-        from tcm.search import is_archive_composite
+        from data_layout.archive_paths import is_archive_composite
 
         if is_archive_composite(path):
             raise ValueError("Binary archive members are not supported; extract them first")

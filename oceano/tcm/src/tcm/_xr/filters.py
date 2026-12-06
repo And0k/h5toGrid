@@ -13,9 +13,9 @@ from typing import Any
 
 import numpy as np
 import xarray as xr
+from csv_io import time_corr
 from utils import log_init
 
-from tcm import utils_time_corr
 from tcm._xr.calc import _time_values_to_int64
 
 lf = log_init.LoggingStyleAdapter(__name__)
@@ -200,7 +200,7 @@ def apply_load_time_ranges(
 
     t_ns = _time_values_to_int64(ds["time"])  # tz-aware safe; int64 ns for make_range_mask
 
-    if (mask := utils_time_corr.make_range_mask(t_ns, time_ranges)).all():
+    if (mask := time_corr.make_range_mask(t_ns, time_ranges)).all():
         lf.debug("subset already valid -> no-op")
         return ds
 

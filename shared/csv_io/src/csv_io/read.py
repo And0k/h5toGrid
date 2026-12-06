@@ -1,0 +1,274 @@
+"""Generic CSV loading, edge extraction and time-filter application."""
+
+from __future__ import annotations
+
+import io
+from collections.abc import Callable, Iterable, Mapping
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from itertools import chain, dropwhile, groupby, islice
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from utils import errors, log_init
+
+from csv_io import time_corr
+
+lf = log_init.LoggingStyleAdapter(__name__)
+
+
+class NoTimeSelectedError(errors.UserInputError):
+    """Every timestamp in a CSV chunk falls outside ``input.time_ranges``.
+
+    Raised per chunk by :func:`csv_process`; callers treat it as an empty chunk
+    and re-raise only when the whole input yields no in-range data.
+    """
+
+
+def _compress_times(times: Iterable[Any], limit: int = 20, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    """RLE consecutive duplicates, cap output groups, suffix tz once."""
+    ns = 1_000_000_000
+    ts_iter = (datetime.fromtimestamp(int(t) // ns, tz=UTC) for t in times)
+    try:
+        first = next(ts_iter)
+    except StopIteration:
+        return ""
+
+    def _fmt(v):
+        return v.strftime(fmt)
+
+    parts = []
+    for i, (s, g) in enumerate(groupby(chain([first], ts_iter), key=_fmt), start=1):
+        if i == limit:
+            total = f"… (first {limit} distinct)"
+            break
+        parts.append(f"{s}(×{n})" if (n := sum(1 for _ in g)) > 1 else s)
+    else:
+        total = f"(total {i} distinct)"
+    rle = ", ".join(parts)
+    return f"{rle} [{tz}] {total}" if (tz := first.tzinfo) else f"{rle} {total}"
+
+
+def range_message(range_source, n_ok_time: int, n_all_rows: int) -> None:
+    """Log the loaded time range in one line."""
+    t = range_source() if isinstance(range_source, Callable) else range_source
+    lf.info(
+        "loaded source range: {:s}",
+        f"{t['min']:%Y-%m-%d %H:%M:%S} - {t['max']:%Y-%m-%d %H:%M:%S %Z}, {n_ok_time:d}/{n_all_rows:d} rows",
+    )
+
+
+@contextmanager
+def _open_binary(path: Path):
+    with Path(path).open("rb") as f:
+        yield f
+
+
+def extract_csv_io(
+    path: Path,
+    mult: int = 5,
+    skiprows: int | None = 0,
+    chunksize: int | None = None,
+    *,
+    open_seekable: Callable[[Path], Any] | None = None,
+    **read_csv_args,
+) -> pd.DataFrame:
+    """Extract the first and last non-blank rows of a delimited file as a <=2-row frame.
+
+    ``open_seekable`` lets archive-aware callers provide a buffered stream; the
+    default opens the loose file directly.  Read arguments are forwarded to
+    :func:`pandas.read_csv`; the edge reader clears ``chunksize`` and uses
+    ``index_col=False`` unless overridden.
+    """
+    read_csv_args.setdefault("index_col", False)
+    enc = read_csv_args.get("encoding", "utf-8")
+    opener = open_seekable or _open_binary
+
+    with opener(path) as f:
+        deque_ = islice(f, skiprows or 0)
+        for _ in deque_:
+            pass
+        first = next(dropwhile(lambda ln: not ln.strip(), islice(f, mult)), b"")
+
+        size = f.seek(0, io.SEEK_END)
+        f.seek(max(0, size - (first_size := len(first)) * mult))
+        last = next(dropwhile(lambda ln: len(ln) < first_size / 2, reversed(f.readlines())), b"")
+
+    lf.debug(
+        "{}: size={:d}B skip={:d} mult={:d} first={:d}B last={:d}B",
+        path.name,
+        size,
+        skiprows or 0,
+        mult,
+        first_size,
+        len(last),
+    )
+    buf = first if first == last else b"\n".join([first, last])
+    if not buf:
+        return pd.DataFrame()
+    try:
+        return pd.read_csv(io.StringIO(buf.decode(enc)), **read_csv_args)
+    except Exception:
+        lf.exception(
+            "{}: failed decoding/parsing extremes (skip={:d} mult={:d})", path.name, skiprows or 0, mult
+        )
+        raise
+
+
+def read_csv_io(
+    path: str | Path,
+    *,
+    cfg_in: Mapping[str, Any] | None = None,
+    instrument,
+    correct_raw: bool = False,
+    encoding: str | None = None,
+    sep: str | None = None,
+) -> pd.DataFrame | None:
+    """Read a loose CSV's edges into a DataFrame without writing diagnostics.
+
+    This is the metadata-oriented entry point: it detects the column layout via
+    the instrument's ``column_formats``, reads only the first/last data rows and
+    applies the instrument row loader.  ``correct_raw`` is accepted for API
+    symmetry but never rewrites files here; raw-file correction remains a TCM
+    run concern.  Returns ``None`` when the file cannot be parsed with the
+    shared reader, so callers may fall back to their line parser.
+    """
+    from csv_io.formats import config_text_params, init_input_cols
+
+    p = Path(path)
+    if not p.is_file():
+        return None
+    cfg = dict(cfg_in or {})
+    text_type = cfg.get("text_type") or ""
+    params = config_text_params(
+        text_type,
+        p,
+        instrument.column_formats,
+        default_parts=instrument.format_parts_select(text_type) if text_type else None,
+    )
+    if not params:
+        return None
+    cfg.setdefault("text_type", text_type)
+    cfg.update({key: value for key, value in params.items() if key in ("header", "dtype", "skiprows")})
+    if encoding:
+        cfg["encoding"] = encoding
+    if sep:
+        cfg["delimiter"] = sep
+    cfg = init_input_cols(cfg)
+    read_args = {
+        "dtype": cfg["dtype_raw"],
+        "names": cfg["cols"],
+        "skiprows": cfg["skiprows"],
+        "header": None,
+        "usecols": cfg["dtype"].names,
+        "index_col": False,
+        "skipinitialspace": True,
+    }
+    if encoding:
+        read_args["encoding"] = encoding
+    if cfg.get("delimiter"):
+        read_args["delimiter"] = cfg["delimiter"]
+    try:
+        df = extract_csv_io(p, **read_args)
+        if df is None or df.empty:
+            return None
+        loaded = instrument.loaded_row(df, cfg)
+        return loaded if isinstance(loaded, pd.DataFrame) else None
+    except Exception:
+        lf.debug("read_csv_io failed for {}", p, exc_info=True)
+        return None
+
+
+def csv_process(
+    df: pd.DataFrame,
+    cfg_in: Mapping[str, Any],
+    t_prev=None,
+    *,
+    first_last_row: bool = False,
+    path_save_diagnostics=None,
+    stage_cb: Callable[[], None] | None = None,
+) -> tuple[pd.DataFrame | None, pd.Series | None]:
+    """Apply the configured row processor, correct Time and filter bad rows.
+
+    :param df: input chunk.
+    :param cfg_in: loader configuration (``fun_proc_loaded``, ``dtype_out``,
+        ``time_ranges`` and ``time_corr`` fields).
+    :param t_prev: tail of the previous chunk, prepended for continuity.
+    :param first_last_row: edge mode — skip correction/refusal.
+    :param path_save_diagnostics: optional NPZ path for time diagnostics.
+    :param stage_cb: optional progress hook before time correction.
+    :raises NoTimeSelectedError: when every timestamp is outside ``time_ranges``.
+    """
+    if df is None or getattr(df, "empty", False) or len(df) == 0:
+        return None, t_prev
+    n_overlap = 2 * int(np.ceil(cfg_in["fs"])) if cfg_in.get("fs") else 50
+    b_overlap = t_prev is not None
+    try:
+        df_cnv = cfg_in["fun_proc_loaded"](df, cfg_in)
+    except Exception:
+        if first_last_row:
+            lf.debug(
+                "csv_process: fun_proc_loaded failed in first_last_row mode — return None edges",
+                exc_info=True,
+            )
+            return None, t_prev
+        raise
+    try:
+        date = df_cnv.Time
+        df = df_cnv
+        lf.debug("converted csv columns with time correction")
+    except AttributeError:
+        lf.debug("time correction (Time column only)")
+        date = df_cnv
+
+    if b_overlap:
+        date = pd.concat([t_prev, date])
+    if stage_cb:
+        stage_cb()
+    time_cor, b_ok = time_corr.time_corr(
+        date,
+        cfg_in,
+        process=not first_last_row,
+        diag_first=t_prev.shape[0] if b_overlap else 0,
+        path_save_diagnostics=path_save_diagnostics,
+    )
+    if b_overlap:
+        overlap = t_prev.shape[0]
+        time_cor = time_cor[overlap:]
+        b_ok = b_ok[overlap:]
+
+    time_arr = np.asarray(time_cor, dtype="datetime64[ns]")
+    b_filtered = ~np.asarray(b_ok, dtype=bool) & ~np.isnat(time_arr)
+    out_of_range = np.zeros(time_arr.size, dtype=bool)
+    if b_filtered.any() and (time_ranges := cfg_in.get("time_ranges")):
+        out_of_range[b_filtered] = ~time_corr.make_range_mask(
+            time_arr.view(np.int64)[b_filtered], time_ranges
+        )
+    bad_times = time_cor[out_of_range]
+    if n_out := int(out_of_range.sum()):
+        lf.info(
+            "outside time range {:.1%} filtered out: {:s}",
+            n_out / b_ok.size,
+            _compress_times(bad_times, limit=10),
+        )
+    if not first_last_row and not b_ok.any() and bad_times.size:
+        t_start = pd.Timestamp(bad_times.min())
+        raise NoTimeSelectedError(
+            f"No time selected: all {b_ok.size} points outside input.time_ranges"
+            f"={list(cfg_in.get('time_ranges') or [])} "
+            f"while file times start {t_start:%Y-%m-%d %H:%M:%S} (UTC). "
+            "Fix time_ranges in cfg_proc/run YAML or metadata."
+        )
+
+    t_prev = df.loc[df.index[-n_overlap:], "Time"]
+    df_filt = df.loc[b_ok, list(cfg_in["dtype_out"].names)]
+    time_filt = time_cor[b_ok]
+    if (dup_mask := pd.DatetimeIndex(time_filt).duplicated()).any():
+        raise ValueError(
+            f"csv_process: {int(dup_mask.sum())} duplicate time(s) after b_ok filter. "
+            f"First dup at index {int(dup_mask.argmax())}"
+        )
+    df_filt = df_filt.set_index(time_filt).rename_axis("Time")
+    return df_filt, t_prev

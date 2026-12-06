@@ -145,7 +145,7 @@ def veusz_load_hdf5_cmems(file, time_range, time_shift_s: int = 0, load_map=Fals
     )
     ctx.SetDataExpression(
         "time_Wind",
-        "timeUnix_Wind[sl_(iu_Wind if diff(iu_Wind) > 1 else iu_Wind + [0, 1])] "
+        "timeUnix_Wind[vf.sl(iu_Wind if diff(iu_Wind) > 1 else iu_Wind + [0, 1])] "
         "- 599616000 + Wind_timeShift_s",
         linked=True,
     )
@@ -346,7 +346,7 @@ def veusz_load_hdf5_ecmwf(file, time_range, time_shift_s: int = 0, load_map=Fals
             + ([f"{t_shift_to_unix} + "] if t_shift_to_unix != 0 else [])
             + ([f"{time_scaler[0]}*"] if time_scaler[0] != 1 else [])
             + [var_prefix, var_time, var_suffix]
-            + ["[sl_(iu_Wind if diff(iu_Wind) > 1 else iu_Wind + [0, 1])]) + Wind_timeShift_s"]
+            + ["[vf.sl(iu_Wind if diff(iu_Wind) > 1 else iu_Wind + [0, 1])]) + Wind_timeShift_s"]
         ),
         linked=True,
     )
@@ -569,7 +569,7 @@ def veusz_load_meteo(
             )
             ctx.SetDataExpression(
                 "time_Wind",
-                "stimeUTC_Wind[sl_(iu_Wind)] + Wind_timeShift_s",
+                "stimeUTC_Wind[vf.sl(iu_Wind)] + Wind_timeShift_s",
                 linked=True,
             )
             dev_wind = "'ECMWF ERA5'"  # for "info_wind" Custom Definition
@@ -588,12 +588,12 @@ def veusz_load_meteo(
         ctx.SetDataExpression(f"{bin}t0st{pid}", f"time{pid}[int32({bin}i0st{pid})]", linked=True)
         ctx.SetDataExpression(
             f"{bin}u{pid}",
-            f"vf.bin_avg(u{pid}[sl_(iu{pid})], {bin}i0st{pid})",
+            f"vf.bin_avg(u{pid}[vf.sl(iu{pid})], {bin}i0st{pid})",
             linked=True,
         )
         ctx.SetDataExpression(
             f"{bin}v{pid}",
-            f"vf.bin_avg(v{pid}[sl_(iu{pid})], {bin}i0st{pid})",
+            f"vf.bin_avg(v{pid}[vf.sl(iu{pid})], {bin}i0st{pid})",
             linked=True,
         )
         ctx.SetDataExpression(f"{bin}iu{pid}", "None", linked=True)  # to plot all wind?
@@ -604,7 +604,7 @@ def veusz_load_meteo(
             linked=True,
         )
 
-    return dev_wind, time_range_raw_wind, wind_stats
+    return dev_wind, np.asarray(time_range_raw_wind, "M8[s]"), wind_stats
 
 
 def veusz_load_csv_gmx500(

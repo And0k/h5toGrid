@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# coding:utf-8
 """
   Author:  Andrey Korzh <ao.korzh@gmail.com>
   Purpose: Convert (multiple) csv and alike text files to vaex hdf5 store with
@@ -10,22 +9,22 @@
 import logging
 import re
 import warnings
-from codecs import open
 from collections import OrderedDict
-from datetime import datetime
-from functools import partial
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path, PurePath
-from time import sleep
-from typing import Any, Callable, Iterator, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
+from typing import Any
 
 import numpy as np
 import pandas as pd
-from utils.log_init import init_logging
 import vaex
-
-from utils.init import init_file_names, Ex_nothing_done, set_field_if_no, cfg_from_args, my_argparser_common_part, \
-    this_prog_basename, standard_error_info
-from utils import time_corr as utils_time_corr
+from utils import time_corr_old as utils_time_corr
+from utils.errors import Ex_nothing_done, standard_error_info
+from utils.init import (
+    init_file_names,
+    set_field_if_no,
+    this_prog_basename,
+)
+from utils.log_init import init_logging
 
 if __name__ == '__main__':
     l = None  # see main(): l = init_logging('', cfg['program']['log'], cfg['program']['verbose'])
@@ -35,7 +34,7 @@ else:
 VERSION = '0.0.1'
 
 def cmdline_help_mod(version, info):
-    'csv2h5 version {}'.format(version) + info
+    f'csv2h5 version {version}' + info
 
 def argparser_files(
         # "in" default parameters
@@ -145,7 +144,7 @@ def init_input_cols(*, header=None, dtype, converters=None, cols_load, max_text_
     header= u'`Ensemble #`,txtYY_M_D_h_m_s_f(text),,,Top,`Average Heading (degrees)`,`Average Pitch (degrees)`,stdPitch,`Average Roll (degrees)`,stdRoll,`Average Temp (degrees C)`,txtu_none(text) txtv_none(text) txtVup(text) txtErrVhor(text) txtInt1(text) txtInt2(text) txtInt3(text) txtInt4(text) txtCor1(text) txtCor2(text) txtCor3(text) txtCor4(text),,,SpeedE_BT SpeedN_BT SpeedUp ErrSpeed DepthReading `Bin Size (m)` `Bin 1 Distance(m;>0=up;<0=down)` absorption IntScale'.strip()
     """
     cfg_in = locals()   # must be 1st row in function to be dict of input args
-    dtype_text_max = '|S{:.0f}'.format(max_text_width)  # np.str
+    dtype_text_max = f'|S{max_text_width:.0f}'  # np.str
 
     if header:  # if header specified
         re_sep = ' *(?:(?:,\n)|[\n,]) *'  # not isolate "`" but process ",," right
@@ -171,8 +170,7 @@ def init_input_cols(*, header=None, dtype, converters=None, cols_load, max_text_
         # prevent numpy array(list) guess minimal dtype because otherwise dtype will take maximum memory of length dtype_text_max
         numpy_cur_dtype = np.min_scalar_type(cfg_in['dtype'])
         numpy_cur_dtype_len = numpy_cur_dtype.itemsize / np.dtype((numpy_cur_dtype.kind, 1)).itemsize
-        cfg_in['dtype'] = np.array(cfg_in['dtype'], '|S{:.0f}'.format(
-            max(len(dtype_text_max), numpy_cur_dtype_len)))
+        cfg_in['dtype'] = np.array(cfg_in['dtype'], f'|S{max(len(dtype_text_max), numpy_cur_dtype_len):.0f}')
 
     for sCol, sDefault in (['coltime', 'Time'], ['coldate', 'Date']):
         if (sCol not in cfg_in):
@@ -284,7 +282,7 @@ def init_input_cols(*, header=None, dtype, converters=None, cols_load, max_text_
 
 
 
-def read_csv(paths: Sequence[Union[str, Path]], cfg_in: Mapping[str, Any]) -> Union[pd.DataFrame, vaex.dataframe.DataFrame]:
+def read_csv(paths: Sequence[str | Path], cfg_in: Mapping[str, Any]) -> pd.DataFrame | vaex.dataframe.DataFrame:
     """
     Reads csv in dask DataFrame
     Calls cfg_in['fun_proc_loaded'] (if specified)
@@ -355,7 +353,7 @@ def read_csv(paths: Sequence[Union[str, Path]], cfg_in: Mapping[str, Any]) -> Un
             #      warn_bad_lines=True, skipfooter=0, skip_footer=0, doublequote=True,
             #     delim_whitespace=False, as_recarray=None, compact_ints=None, use_unsigned=None,
             #     low_memory=True, buffer_lines=None, memory_map=False, float_precision=None)
-        except ValueError as e:
+        except ValueError:
             l.exception('dask lib can not load data. Trying pandas lib...')
             for i, nf in enumerate(paths):
                 df = pd.read_csv(
@@ -367,8 +365,8 @@ def read_csv(paths: Sequence[Union[str, Path]], cfg_in: Mapping[str, Any]) -> Un
                     header=None)
                 if i > 0:
                     raise NotImplementedError('list of files => need concatenate data')
-            ddf = vaex.from_pandas(df, chunksize=cfg_in['blocksize'])  #
-    except Exception as e:  # for example NotImplementedError if bad file
+            ddf = vaex.from_pandas(df, chunksize=cfg_in['blocksize'])
+    except Exception:  # for example NotImplementedError if bad file
         msg = '- Bad file. skip!'
         ddf = None
         if cfg_in['on_bad_lines'] == 'error':
@@ -398,7 +396,7 @@ def read_csv(paths: Sequence[Union[str, Path]], cfg_in: Mapping[str, Any]) -> Un
             date = ddf.map_partitions(lambda *args, **kwargs: pd.Series(
                 cfg_in['fun_proc_loaded'](*args, **kwargs)), cfg_in, meta=meta_time)  # meta_time_index
             # date = date.to_series()
-        except (TypeError, Exception) as e:
+        except (TypeError, Exception):
             # fun_proc_loaded retuns tuple (date, a)
             changing_size = False  # ? True  # ?
             if changing_size:
@@ -480,7 +478,7 @@ def read_csv(paths: Sequence[Union[str, Path]], cfg_in: Mapping[str, Any]) -> Un
     try:
         df_time_ok = df_time_ok.persist()
 
-    except Exception as e:
+    except Exception:
         l.exception('Can not speed up by persist')
         # # something that can trigger error to help it identificate ???
         # date = date.persist()
@@ -518,9 +516,9 @@ def read_csv(paths: Sequence[Union[str, Path]], cfg_in: Mapping[str, Any]) -> Un
 
 
 def get_fun_loaded_converters(
-        fun_proc_loaded: Optional[Callable[[Any], Any]],
-        converters: Optional[Mapping[str, Callable[[Any], Any]]],
-        cfgFile: Union[str, PurePath],
+        fun_proc_loaded: Callable[[Any], Any] | None,
+        converters: Mapping[str, Callable[[Any], Any]] | None,
+        cfgFile: str | PurePath,
         coltime):
     """
     Assign castom prep&proc based on args.cfgFile name
@@ -563,7 +561,7 @@ import hydra
 from omegaconf import DictConfig
 
 try:
-    from clize import run, converters, parameters
+    from clize import converters, parameters, run
     from sigtools.wrappers import decorator
 
     @decorator
@@ -649,7 +647,7 @@ try:
 
     def version():
         """Show the version"""
-        return 'version {0}'.format(VERSION)
+        return f'version {VERSION}'
 
 
     if __name__ == '__main__':

@@ -29,17 +29,15 @@ from typing import Any
 from dateutil.tz import tzlocal, tzoffset
 
 # my
+from utils import errors, log_init
 from utils.init import (
-    Ex_nothing_done,
     cfg_from_args,
     dir_from_cfg,
     import_file,
     init_file_names,
     my_argparser_common_part,
-    standard_error_info,
     this_prog_basename,
 )
-from utils.log_init import LoggingStyleAdapter, init_logging
 
 # Globals
 to_mytz_offset = tzoffset(None, -tzlocal()._dst_offset.total_seconds())
@@ -47,7 +45,7 @@ to_mytz_offset = tzoffset(None, -tzlocal()._dst_offset.total_seconds())
 load_vsz = None  # must be corrected later
 
 if __name__ != '__main__':
-    lf = LoggingStyleAdapter(__name__)
+    lf = log_init.LoggingStyleAdapter(__name__)
 else:
     lf = None  # will set in main()
 
@@ -719,7 +717,7 @@ def load_to_veusz(in_fulls: Iterable, cfg, veusze=None):
         try:
             veusze = do_load_vsz(in_full, veusze, load_vsz)
         except TimeoutError as e:
-            lf.warning('Recreating window because of {:s}', standard_error_info(e))
+            lf.warning('Recreating window because of {:s}', errors.standard_error_info(e))
             veusze.remote.terminate()
             veusze.remote = None
 
@@ -848,7 +846,7 @@ def co_send_data(gen_veusz_and_logs, cfg, cor_savings):
             print(f"{datetime.now():%Y-%m-%d %H:%M:%S} Ok>")
             break
         except Exception as e:
-            print('There are error ', standard_error_info(e))
+            print('There are error ', errors.standard_error_info(e))
             continue
 
         # ... do some calculations to prepare custom_expressions ...
@@ -896,7 +894,7 @@ def main(new_arg=None, veusze=None, **kwargs):
     elif cfg['program']['return'] == '<cfg_from_args>':  # to help testing
         return cfg
 
-    lf = LoggingStyleAdapter(init_logging('', cfg['program']['log'], cfg['program']['verbose']))
+    lf = log_init.LoggingStyleAdapter(log_init.init_logging('', cfg['program']['log'], cfg['program']['verbose']))
     cfg['program']['log'] = lf.logger.root.handlers[0].baseFilename  # synchronize obtained absolute file name
 
     print('\n' + this_prog_basename(__file__), 'started', end=' ')
@@ -922,7 +920,7 @@ def main(new_arg=None, veusze=None, **kwargs):
                 cfg['out']['path'] = cfg['in']['pattern_path']
                 cfg['out']['paths'], cfg['out']['nfiles'], cfg['out']['path'] = init_file_names(
                     **cfg['out'], b_interact=False)
-            except Ex_nothing_done as e:
+            except errors.Ex_nothing_done as e:
                 if not cfg['out']['b_images_only']:
                     lf.warning(f'{e.message} - no pattern. Specify it or use "b_images_only" mode!')
                     return  # or raise FileNotFoundError?
@@ -934,7 +932,7 @@ def main(new_arg=None, veusze=None, **kwargs):
         try:
             cfg['in']['paths'], cfg['in']['nfiles'], cfg['in']['path'] = init_file_names(
                 **cfg['in'], b_interact=cfg['program']['b_interact'])
-        except Ex_nothing_done as e:
+        except errors.Ex_nothing_done as e:
             print(e.message)
             return  # or raise FileNotFoundError?
         except TypeError:  # expected str, bytes or os.PathLike object, not NoneType
@@ -969,7 +967,7 @@ def main(new_arg=None, veusze=None, **kwargs):
 
 
     if cfg['in']['db_path']:
-        from ....utils.src.utils import h5
+        from hdf5_pandas import h5
         if cfg['in']['table_log'] and not (
                 cfg['out']['b_images_only'] and len(cfg['in']['paths']) > 1):
             # load data by ranges from table log rows
@@ -1013,7 +1011,7 @@ def main(new_arg=None, veusze=None, **kwargs):
                 try:
                     vsz_data, log = co_send_data.send(cfgin_update)
                     nfiles += 1
-                except (GeneratorExit, StopIteration, Ex_nothing_done):
+                except (GeneratorExit, StopIteration, errors.Ex_nothing_done):
                     break
                 if 'f_custom_in_cycle' in cfg['program']:
                     cfgin_update = cfg['program']['f_custom_in_cycle'](vsz_data, log)

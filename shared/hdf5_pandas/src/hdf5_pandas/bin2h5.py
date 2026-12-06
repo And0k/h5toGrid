@@ -18,12 +18,12 @@ from typing import Any, Mapping
 
 import numpy as np
 import pandas as pd
+from utils.errors import Ex_nothing_done
 
 from hdf5_pandas.csv2h5 import init_input_cols, set_filter_drop_rows
 from hdf5_pandas.h5_dask_pandas import h5
 from hdf5_pandas import h5
-from utils.init import my_argparser_common_part, cfg_from_args, init_file_names, Ex_nothing_done, \
-    set_field_if_no, this_prog_basename
+from utils.init import my_argparser_common_part, cfg_from_args, init_file_names, set_field_if_no, this_prog_basename
 from utils.log_init import init_logging
 
 if __name__ == '__main__':

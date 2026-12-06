@@ -6,7 +6,6 @@ Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run
 from __future__ import annotations
 
 import copy
-import logging
 import re
 import threading
 import tkinter as tk
@@ -387,15 +386,33 @@ class AppPagesMixin:
             and len(md) >= 10
             and not any(_meta_pairs.is_placeholder(md[i]) for i in (8, 9))
         )
-        if getattr(cs, "_data_time_ranges", None) is not None and (
-            burst_known or getattr(cs, "_lazy_burst_checked", False)
-        ):
+        # Edges may already be known: ``_edge_time_range`` from scan generation or
+        # ``_data_time_ranges`` from an earlier lazy read.  Never re-read the file
+        # for them — only burst may still be missing.
+        known_edges = getattr(cs, "_edge_time_range", None) or getattr(cs, "_data_time_ranges", None)
+        if known_edges is not None and (burst_known or getattr(cs, "_lazy_burst_checked", False)):
             return  # both file edges and burst are already known for this path
         cfg = getattr(cs, "_cfg", None) or getattr(cs, "_data", None) or {}
         cs._lazy_pending = True  # type: ignore[attr-defined]
 
         def _work() -> None:
-            _deliver_lazy_fill(self, stem, *self._read_edges_and_burst(stem, cfg))
+            input_cfg = (cfg.get("input") or {}) if isinstance(cfg, dict) else {}
+            path_str = input_cfg.get("path", "")
+            time_ranges = list(known_edges) if known_edges else None
+            bdt = bst = None
+            if path_str:
+                try:
+                    from meta_finder.data_proc_funcs import extract_time_info_from_path as _eti_path
+
+                    avg = input_cfg.get("averaging_interval") or 2
+                    info = _eti_path(path_str, averaging_interval=avg, known_edges=known_edges)
+                    if info:
+                        st, en, bdt, bst = info
+                        if st and en:
+                            time_ranges = [str(st).replace(" ", "T"), str(en).replace(" ", "T")]
+                except Exception:
+                    _lf.debug("Lazy edge/burst read failed for {}", stem, exc_info=True)
+            _deliver_lazy_fill(self, stem, time_ranges, bdt, bst)
 
         threading.Thread(target=_work, daemon=True).start()
 
@@ -415,71 +432,6 @@ class AppPagesMixin:
             self._apply_lazy_fill(stem, time_ranges, bdt, bst)
         except Exception:
             _lf.exception("Lazy fill apply failed for {}", stem)
-
-    def _read_edges_and_burst(self, stem: str, cfg: dict) -> tuple[list[str] | None, str | None, str | None]:
-        """Read file edges + burst for a single config (pure, thread-safe).
-
-        Returns ``(time_ranges, burst_dt, burst_st)`` — any may be None on failure.
-        Archive composites skip edge read (burst via meta_finder handles them).
-        """
-        path_str = (cfg.get("input", {}) or {}).get("path", "") if isinstance(cfg, dict) else ""
-        if not path_str:
-            return None, None, None
-        p = Path(str(path_str))
-        time_ranges: list[str] | None = None
-        bdt: str | None = None
-        bst: str | None = None
-        try:
-            from tcm import csv_load as _cl
-
-            cfg_in = {
-                **_cl.cfg_default["in"],
-                **(cfg.get("input", {}) if isinstance(cfg, dict) else {}),
-            }
-            cfg_in["corr_time_mode"] = cfg_in.get("corr_time_mode", True)
-            # Archive composites — skip edge read (burst via meta_finder handles)
-            if p.as_posix().lower().find(".zip/") == -1 and p.as_posix().lower().find(".7z/") == -1:
-                try:
-                    files_dict = _cl.search_csv_files(p) if p.is_file() else {}
-                    if files_dict:
-                        for _k, _flist in files_dict.items():
-                            for _f in _flist:
-                                if Path(_f).resolve() == p.resolve() or Path(_f).name == p.name:
-                                    for df_edges, *_rest in _cl.load_from_csv_gen(
-                                        csv_files_dict={_k: [_f]},
-                                        cfg_in=cfg_in,
-                                        return_="first_last_row",
-                                    ):
-                                        if df_edges is not None and len(df_edges) >= 1:
-                                            time_ranges = [dt.isoformat() for dt in df_edges.index]
-                                    break
-                except Exception:
-                    _lf.debug("Lazy edge read failed for {}", stem, exc_info=True)
-            # Burst via meta_finder (same as bursts.collect but single)
-            try:
-                from pathlib import PurePosixPath as _PP
-
-                from meta_finder.data_proc_funcs import extract_time_info_from_text_file as _eti
-
-                from tcm.search import is_archive_composite, split_archive_path
-
-                avg = cfg_in.get("averaging_interval") or 2
-                if is_archive_composite(p):
-                    if sp := split_archive_path(p):
-                        da, rel = sp
-                        if info := _eti(da, rel, averaging_interval=avg):
-                            _, _, bdt, bst = info
-                else:
-                    da, rel = p.parent, _PP(p.name)
-                    if da.is_dir() and (info := _eti(da, rel, averaging_interval=avg)):
-                        _, _, bdt, bst = info
-            except ImportError:
-                pass
-            except Exception:
-                _lf.debug("Lazy burst read failed for {}", stem, exc_info=True)
-        except Exception:
-            _lf.debug("Lazy fill pre-check failed for {}", stem, exc_info=True)
-        return time_ranges, bdt, bst
 
     def _apply_lazy_fill(
         self, stem: str, time_ranges: list[str] | None, bdt: str | None, bst: str | None
@@ -1072,7 +1024,7 @@ class AppPagesMixin:
                     reader.ended,
                 )
             self._stage_tree_h = 0
-            self._restore_stage_tree(log_level=logging.INFO)
+            self._restore_stage_tree()
         except Exception:
             _lf.exception("Journal: scan-time restore failed")
         self._cfg_state = ScanStage.DONE

@@ -2015,7 +2015,7 @@ def pg_1d(
             # hide if interval ~< 0.1cm:
             Set(
                 "hide",
-                cur_graph_width / (dtime_range_s / cfg.bins.get("binB_", 1e15)) < 0.1,
+                cur_graph_width / (disp_dtime_range_s / cfg.bins.get("binB_", 1e15)) < 0.1,
             )
             To("..")
 

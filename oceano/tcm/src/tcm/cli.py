@@ -20,18 +20,24 @@ from io import StringIO
 from pathlib import Path, PurePath
 from types import FrameType, ModuleType
 from typing import Any, NamedTuple
-from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
 
-from tcm import format, policy, recovery, schema
-from tcm.utils_time_corr import drop_inverted_pairs
-from utils.log_init import LoggingStyleAdapter
-from utils.logging_config import SafeStringFormatter, upgrade_loggers
+from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
+from utils import errors, init, log_init, logging_config
+
+from csv_io import time_corr
+
+from . import format, policy, recovery, schema
 
 # Optional GUI bridge for scan progress — no-op when GUI is not installed.
 try:
     from tcm_gui import progress_bridge as _pb
 except ImportError:
     _pb = None  # type: ignore[assignment]
+
+# Failed (pcid, stem) pairs from the most recent process_loading_yaml call.
+# Consumed by processing.run to make the terminal [# Done] summary less vague
+# when several configs share one probe: stems are listed instead of pcids.
+_FAILED_CFGS: list[tuple[str, str]] = []
 
 # ---------------------------------------------------------------------------
 # argparse compatibility for Python 3.14 — must run before Hydra builds parser
@@ -53,18 +59,11 @@ def _patched_get_help_string(self, action) -> str | None:
 
 argparse.HelpFormatter._get_help_string = _patched_get_help_string
 
-import hydra  # noqa: E402
+import hydra
 
-from tcm import _constants, config_yaml, paths, stage_ctx, to_omegaconf  # noqa: E402
-from utils.init import (  # noqa: E402
-    Ex_nothing_done,
-    ini2dict,
-    standard_error_info,
-    this_prog_basename,
-    update_cfg_time_ranges,
-)  # noqa: E402
+from tcm import _constants, config_yaml, paths, stage_ctx, to_omegaconf
 
-lf = LoggingStyleAdapter(__name__)
+lf = log_init.LoggingStyleAdapter(__name__)
 
 
 # Default glob pattern (Windows-first: uppercase I).
@@ -101,7 +100,7 @@ _FILE_LOG_FMT = "%(asctime)s|%(name)s.%(funcName)s:%(lineno)d|%(levelname)s|%(me
 _FILE_LOG_DATEFMT = "%H:%M:%S"
 
 
-class AnsiStrippedFormatter(SafeStringFormatter):
+class AnsiStrippedFormatter(logging_config.SafeStringFormatter):
     """File-safe formatter that strips ANSI colour codes from exception text.
 
     ``colorlog.ColoredFormatter`` (the *console* handler) colours tracebacks
@@ -116,7 +115,7 @@ class AnsiStrippedFormatter(SafeStringFormatter):
     def __init__(self, **kwargs):
         super().__init__(package_prefix="tcm.", **kwargs)
 
-    def formatException(self, exc_info) -> str:  # noqa: D401
+    def formatException(self, exc_info) -> str:
         return _ANSI_RE.sub("", super().formatException(exc_info))
 
     def format(self, record: logging.LogRecord) -> str:
@@ -171,7 +170,7 @@ def _setup_file_handler(cfg: Mapping[str, Any], enable: bool = True) -> None:
     fh.setLevel(logging.DEBUG)
     fh.addFilter(stage_ctx.StageContextFilter())
     root.addHandler(fh)
-    upgrade_loggers("tcm.")  # CustomLogger: exception-origin lineno, caller>callee
+    logging_config.upgrade_loggers("tcm.")  # CustomLogger: exception-origin lineno, caller>callee
     # lf.debug("Log file: {}", run_dir / filename)
 
 
@@ -682,6 +681,7 @@ def process_loading_yaml(
     failed_pcids: list[str] = []
     last_cfg: DictConfig | None = None
     collected: list[tuple[str, str, Any]] = []
+    _FAILED_CFGS.clear()  # reset per-call failed-config tracking
     if not cfgs:
         lf.info("No configs to run (available: {}, requested: {})", n_cfgs_existed, len(cfgs))
         return processed_pcids, failed_pcids, last_cfg, collected
@@ -749,6 +749,7 @@ def process_loading_yaml(
                     exc_info=True,
                 )
                 failed_pcids.append(pcid)
+                _FAILED_CFGS.append((pcid, stem))
                 continue
             valid_stems.append(stem)
             loaded_cfgs[stem] = cfg_dc  # cache for processing loop
@@ -772,7 +773,7 @@ def process_loading_yaml(
             ", ".join(ignored_cfgs),
         )
     if explicit_cfgs:
-        lf.info(
+        lf.debug(
             "Skipping {} explicit-only config{} (-calib / -backup / -original) not selected: {}",
             len(explicit_cfgs),
             "" if len(explicit_cfgs) == 1 else "s",
@@ -781,6 +782,7 @@ def process_loading_yaml(
     for stem, pcid in missing_cfgs:
         lf.warning("Config missing for {}: {}", pcid, dir_cfgs / f"{stem}.yaml")
         failed_pcids.append(pcid)
+        _FAILED_CFGS.append((pcid, stem))
 
     cfgs = valid_cfgs
     n_cfgs = sum(len(s) for s in cfgs.values())
@@ -844,11 +846,16 @@ def process_loading_yaml(
                 if result is not None:
                     # CFG_FROM_ARGS (scan): result=DictConfig — no data processed
                     collected.append((stem, str(yaml_path), result))
+            except errors.UserInputError as exc:
+                # Known user-fixable problems: message only, no traceback.
+                lf.error("[{}/{}] Processing failed for {}: {}", stem_idx, n_cfgs, pcid, exc)
+                failed_pcids.append(pcid)
+                _FAILED_CFGS.append((pcid, stem))
             except Exception:
-                # Every stopping error is logged with its full traceback; no
-                # exception type gets a quieter, more specific message.
+                # Unexpected failures keep the full traceback for diagnosis.
                 lf.exception("[{}/{}] Processing failed for {}", stem_idx, n_cfgs, pcid)
                 failed_pcids.append(pcid)
+                _FAILED_CFGS.append((pcid, stem))
             finally:
                 if bank:
                     bank.finish(stem, ok=ok)
@@ -898,7 +905,7 @@ def sugar_condense_lim_date(cfg_dict: Mapping[str, Any]) -> Mapping[str, Any]:
 
     # # Build cfg_in: resolve input config, run sugar merge + M expansion
     # cfg_in = OmegaConf.to_container(cfg.input, resolve=True)
-    update_cfg_time_ranges(
+    init.update_cfg_time_ranges(
         cfg_dict,
         min_date=cfg_dict.pop("min_date", None),
         max_date=cfg_dict.pop("max_date", None),
@@ -982,8 +989,8 @@ def main_init(
             msg = s.getvalue()
         lf.debug(msg)
     except MissingMandatoryValue as e:
-        lf.error(standard_error_info(e))
-        raise Ex_nothing_done()
+        lf.error(utils.errors.standard_error_info(e))
+        raise utils.errors.Ex_nothing_done()
 
     if not cfg.program.return_:
         print("Can not initialise: provide non empty program.return_ value")
@@ -992,12 +999,12 @@ def main_init(
         return cfg
 
     hydra.verbose = cfg.program.verbose == "DEBUG"
-    print("\n" + this_prog_basename(__file__) if __file__ else program_name, end=" started. ")
+    print("\n" + init.this_prog_basename(__file__) if __file__ else program_name, end=" started. ")
     try:
-        cfg_t = ini2dict(cfg)
+        cfg_t = init.ini2dict(cfg)
     except MissingMandatoryValue as e:
-        lf.error(standard_error_info(e))
-        raise Ex_nothing_done()
+        lf.error(utils.errors.standard_error_info(e))
+        raise utils.errors.Ex_nothing_done()
     except Exception:
         lf.exception("startup error")
 
@@ -1008,7 +1015,7 @@ def main_init(
     # Fall back to full-file load for their scope and stash the dropped pairs so
     # run_processing can report file min/max in the warning.
     if tr := cfg_t["input"].get("time_ranges"):
-        valid_tr, dropped_tr = drop_inverted_pairs(tr)
+        valid_tr, dropped_tr = time_corr.drop_inverted_pairs(tr)
         if dropped_tr:
             lf.warning(
                 "Inverted time_ranges {} ignored for {} — full-file load to determine min/max",

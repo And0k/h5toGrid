@@ -2,8 +2,10 @@
 # coding:utf-8
 import csv
 import logging
+
+from utils.errors import Ex_nothing_done
 import lxml.etree
-from utils.init import init_file_names, Ex_nothing_done, cfg_from_args, my_argparser_common_part, \
+from utils.init import init_file_names, cfg_from_args, my_argparser_common_part, \
     this_prog_basename
 from utils.log_init import init_logging
 

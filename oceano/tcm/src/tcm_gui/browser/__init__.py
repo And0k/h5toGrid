@@ -16,7 +16,9 @@ from tcm_gui.browser.browser import (
     documentation_browser,
     get_documentation_browser,
     link_display,
+    open_file,
     open_md_link,
+    open_os_target,
 )
 
 __all__ = [
@@ -24,5 +26,7 @@ __all__ = [
     "documentation_browser",
     "get_documentation_browser",
     "link_display",
+    "open_file",
     "open_md_link",
+    "open_os_target",
 ]

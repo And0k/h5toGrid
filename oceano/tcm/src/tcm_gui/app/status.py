@@ -9,7 +9,7 @@ import re
 import tkinter as tk
 from contextlib import suppress
 
-from utils import log_init
+from utils import errors, log_init
 
 from tcm.states import HIER, THIN
 
@@ -535,7 +535,7 @@ class AppStatusMixin:
         ``path_field`` help)
         """
         self._error_active = True
-        short = f"{type(exc).__name__}: {exc}"
+        short = self._error_short(exc)
         self._log_err(fmt_status(log_prefix, p=short))
         # Append the error to the current stage text (e.g. "Генерация конфигураций"
         # → "Генерация конфигураций\nError \"FileNotFoundError: …\".") so the
@@ -552,9 +552,13 @@ class AppStatusMixin:
             self._hide_tip()
 
     @staticmethod
-    def _stage_error_text(exc: BaseException) -> str:
-        short = f"{type(exc).__name__}: {exc}"
-        return fmt_status(_S.get("stage.error", 'Error "{msg}".'), msg=short)
+    def _error_short(exc: BaseException) -> str:
+        """Message-only for known user errors; ``Type: message`` otherwise."""
+        return str(exc) if isinstance(exc, errors.UserInputError) else f"{type(exc).__name__}: {exc}"
+
+    @classmethod
+    def _stage_error_text(cls, exc: BaseException) -> str:
+        return fmt_status(_S.get("stage.error", 'Error "{msg}".'), msg=cls._error_short(exc))
 
     def _set_status(
         self, text: str, anchor: str | None = None, *, raw: bool = False, link_url: str | None = None

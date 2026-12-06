@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 
 import h5py
 import numpy as np
-from utils import init
+from utils import errors
 
 from tcm import h5inclinometer_coef
 import utils.log_init
@@ -282,7 +282,7 @@ def h5copy_coef(
             del h5dest[path]
             h5source.copy(path, h5dest[tbl_dest])
         else:
-            lf.error("Skip copy coef{}!", f": {init.standard_error_info(e)}" if e else "")
+            lf.error("Skip copy coef{}!", f": {errors.standard_error_info(e)}" if e else "")
 
     # try:
     with (

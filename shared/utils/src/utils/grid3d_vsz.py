@@ -25,7 +25,7 @@ from hdf5_pandas.h5_dask_pandas import filter_nan_out, filter_nan_out_arr
 from veusz_helpers.veuszPropagate import load_vsz_closure
 
 from utils.filters import inearestsorted
-from utils.init import standard_error_info
+from utils.errors import standard_error_info
 
 # idata_from_tpoints, runs_ilast_good, track_b_invert
 from utils.time import timezone_view
