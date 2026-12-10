@@ -165,7 +165,7 @@ class TestEmptyChunkSkipping:
         path = _write_probe_csv(tmp_path / "@i_01.txt", "2000-01-01 00:00:00", 4)
         mocker.patch("csv_io.time_corr.time_corr", side_effect=_mask_per_chunk(False, False))
 
-        with pytest.raises(csv_load.NoTimeSelectedError, match="No time selected.*input.time_ranges"):
+        with pytest.raises(csv_read.NoTimeSelectedError, match="No time selected.*input.time_ranges"):
             list(_load_gen(path))
 
     def test_real_range_mask_skips_chunk(self, tmp_path):

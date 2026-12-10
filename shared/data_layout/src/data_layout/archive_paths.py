@@ -26,3 +26,19 @@ def split_archive_path(path: Path) -> tuple[Path, PurePosixPath] | None:
         if idx != -1 and (inner := posix[idx + len(ext) + 1 :]):
             return Path(posix[: idx + len(ext)]), PurePosixPath(inner)
     return None
+
+
+def flat_member_name(archive: Path, inner: PurePosixPath) -> str:
+    """Flat file name of an archive member materialised next to its archive.
+
+    ``archive.name`` is the prefix (discovery maps ``archive.name-*`` back to the archive) and every
+    path separator of *inner* becomes ``-``; the member suffix is kept, lower-cased (created files use
+    lower-case extensions).
+
+    :param archive: archive file (its name is the prefix).
+    :param inner: member path inside the archive.
+    :return: flat file name, e.g. ``data.zip-sub-file.txt``.
+    """
+    flat = str(inner).replace("/", "-").replace("\\", "-")
+    name = Path(f"{Path(archive).name}-{flat}")
+    return name.with_suffix(name.suffix.lower()).name if name.suffix else name.name

@@ -398,7 +398,7 @@ class TestOnEndEditGrayToggle:
         """Editing a default-valued cell to a non-default value -> gray cleared.
 
         Clear side uses :attr:`_fg_default` explicitly (never ``fg=None`` —
-        that's a per-key merge no-op in tksheet 7.x: docs/project_developer_guide/GUI/decisions.md).
+        that's a per-key merge no-op in tksheet 7.x: docs/project_developer_guide/GUI/sheet.md).
         """
         cs, mock_sh = self._make_loaded_sheet()
         azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
@@ -582,7 +582,7 @@ class TestOnEndEditGrayToggle:
 
         The walk consults ``sh.get_children`` + the open-state bookkeeping in
         ``_meta[iid]["open"]`` (the ``item()`` wrapper); ``get_row_from_iid``
-        is NOT consulted here (see docs/project_developer_guide/GUI/decisions.md, two-row system).
+        is NOT consulted here (see docs/project_developer_guide/GUI/sheet.md, two row spaces).
         """
         cs, mock_sh = self._make_loaded_sheet()
         visible = list(cs._vis)

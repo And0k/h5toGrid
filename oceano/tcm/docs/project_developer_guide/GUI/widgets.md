@@ -3,8 +3,7 @@
 Interactive overlay widgets floating above the tksheet surfaces.
 
 Companion pages: [GUI Architecture](architecture.md) ·
-[GUI Help System](help_system.md) ·
-[GUI Key Decisions with Rationale](decisions.md) —
+[GUI Help System](help_system.md) —
 index: [GUI Internals](_index.md).
 
 ## Widget index

@@ -21,10 +21,10 @@ from pathlib import Path, PurePath
 from types import FrameType, ModuleType
 from typing import Any, NamedTuple
 
+from csv_io import time_corr
 from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
 from utils import errors, init, log_init, logging_config
-
-from csv_io import time_corr
+from utils import paths as upaths
 
 from . import format, policy, recovery, schema
 
@@ -567,7 +567,7 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     except KeyError:
         try:
             raw_input = str(hydra_main_kwargs["overrides"]["input"]["path"])
-        except (KeyError, AttributeError, TypeError):
+        except KeyError, AttributeError, TypeError:
             # If any '-' prefixed arg is present, it's a Hydra/argparse flag.
             # Delegate to Hydra directly without consuming positional args
             # (which might be flag values like --cfg's 'job' argument).
@@ -596,8 +596,8 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
         path_in = concrete.resolve()
         injected_path = path_in.as_posix()
     else:
-        root, rel_pattern = paths.split_path_pattern(raw_input)
-        root = root.expanduser().resolve()
+        root, rel_pattern = upaths.split_user_path_pattern(raw_input)
+        root = Path(root).expanduser().resolve()
         path_in = root
         injected_path = root.as_posix() if not rel_pattern else f"{root.as_posix()}/{rel_pattern}"
 
@@ -846,6 +846,8 @@ def process_loading_yaml(
                 if result is not None:
                     # CFG_FROM_ARGS (scan): result=DictConfig — no data processed
                     collected.append((stem, str(yaml_path), result))
+            except errors.ProcessingCancelled:
+                raise  # GUI cancel: stop the whole scan, not one config
             except errors.UserInputError as exc:
                 # Known user-fixable problems: message only, no traceback.
                 lf.error("[{}/{}] Processing failed for {}: {}", stem_idx, n_cfgs, pcid, exc)

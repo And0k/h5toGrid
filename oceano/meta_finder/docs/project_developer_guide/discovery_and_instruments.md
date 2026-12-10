@@ -40,10 +40,33 @@ contract (`column_formats`, `parse_name`, `probe_from_name`, `mod_name`,
 
 `shared/csv_io` is instrument-agnostic:
 
-- `formats.py` — column detection and pandas/numpy reader configuration.
-- `read.py` — edge extraction, `read_csv_io` (loose metadata reads) and `csv_process`.
+- `formats.py` — column detection and pandas/numpy reader configuration
+  (`select_header_and_data_lines`, `format_parts_select_from_header`,
+  `config_text_params_from_parts` reuse one head sample).
+- `read.py` — edge extraction, `read_csv_io` (loose metadata reads) and `csv_process`;
+  `read_csv_io(..., return_scan_stats=True)` returns `CsvScanStats` (canonical
+  columns, `skiprows`, file size and the same 1 MB newline sample used by
+  `tcm.csv_load.estimate_n_chunks`).
 - `correct.py` — regex-based raw-file correction.
 - `time_corr.py` — time correction and diagnostics.
+
+## Scan probe
+
+`meta_finder.data_proc_funcs.probe_text_file(path, ...) -> TextFileProbe` is the
+single scan-side sample: loose TCM files go through `read_csv_io` (edges,
+canonical columns and density), archive/generic files fall back to the line
+parser plus a head header sample.  The shared-reader path no longer runs a
+second generic header probe; its stats already carry the mapped layout.
+`tcm.csv_load` consumes it through `columns_from_text_probe`,
+`planned_chunks_from_probe` and the exact-loose-file fallbacks
+`scan_columns_for_path` / `planned_chunks_for_path`.
+
+`meta_finder.probe` adds the staged contract used by Scan/UI:
+`ProbeSnapshot` splits `layout` / `columns` / `edges` / `burst` into independent
+`StageOutcome`s; `snapshot_from_text_probe` maps the legacy flat probe without
+re-reading, `probe_path` is the one-call adapter, and `read_probe_sample` owns
+the bounded `FileSample` head/tail/density window.  A failed burst therefore
+leaves columns and edges available to the GUI.
 
 `csv_io` must not import `tcm` or `meta_finder`. Instrument behavior reaches it through
 parameters supplied by `meta_finder` or `tcm`.

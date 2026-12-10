@@ -27,7 +27,7 @@ Tab-separated text files in `text_output/` directories or archives (`.zip`, `.7z
 
 **Data files combining data from multiple devices** usually contain a smaller set of columns for each device; data columns have device name suffix. Example:
 
-```
+```text
 index  v_i03  u_i03  Temp_i03  v_i04  u_i04  Temp_i04
 ```
 

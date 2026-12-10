@@ -1,0 +1,234 @@
+"""Discovery of persisted plot sources (NC and TSV).
+
+The source selector must not depend on the stage-tree journal: existing output
+files are resolved from the config's output paths and the filesystem.  Scanning
+only stats files and reuses :mod:`tcm._xr.storage` group inspection; no plot
+arrays are read here.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+from tcm import paths, plan
+from tcm._xr import storage
+
+
+@dataclass(frozen=True, slots=True)
+class OutputSource:
+    """One selectable persisted result file/group.
+
+    ``paths`` holds all files for a split-period TSV group.  ``tbl`` is the NC
+    group for ``kind="nc"``; ``bin_s`` is the output bin (0 = noAvg).
+    """
+
+    kind: Literal["nc", "tsv"]
+    paths: tuple[Path, ...]
+    tbl: str
+    bin_s: int | None
+
+    @property
+    def name(self) -> str:
+        """Visible file name; split TSV groups use their newest file name."""
+        if not self.paths:
+            return ""
+        return self.paths[-1].name
+
+    @property
+    def mtime_ns(self) -> int:
+        """Newest modification time across the group (0 when unavailable)."""
+        return max((_mtime(path) for path in self.paths), default=0)
+
+    @property
+    def cache_key(self) -> tuple:
+        """Stable identity for page/cache lookup."""
+        return (self.kind, tuple((str(path), _mtime(path)) for path in self.paths), self.tbl, self.bin_s)
+
+
+def _mtime(path: Path) -> int:
+    try:
+        return path.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _out_path(cfg: dict, entity: str) -> Path | None:
+    """Configured/default output path resolved like the stage tree.
+
+    An explicit ``None`` still disables the file.  A relative configured path is
+    resolved through :class:`tcm.paths.PathLayout` (against ``proc_dir``), not
+    against the process working directory, so the dropdown and stage tree name
+    the same file.
+    """
+    out = cfg.get("out") or {}
+    key = f"{entity}_path"
+    if key in out and not out.get(key):
+        return None
+    try:
+        layout = paths.PathLayout.from_cfg(cfg.get("input") or {}, out)
+        if (resolved := layout.resolve(entity)) is not None:
+            return Path(resolved)
+    except OSError, TypeError, ValueError:
+        pass
+    value = paths.resolve_out_default(cfg, entity)
+    return Path(value) if value else None
+
+
+def _text_dir(cfg: dict) -> Path | None:
+    """Resolve the text-output directory from the config layout."""
+    out = cfg.get("out") or {}
+    if not out.get("text_path"):
+        return None
+    try:
+        return paths.PathLayout.from_cfg(cfg.get("input") or {}, out).resolve("text")
+    except OSError, TypeError, ValueError:
+        return None
+
+
+def _has_nc_group(path: Path | None, tbl: str) -> bool:
+    if path is None or not path.is_file():
+        return False
+    try:
+        return storage.has_time_group(path, tbl)
+    except OSError, KeyError, ValueError:
+        return False
+
+
+def _nc_sources(cfg: dict, pcid: str) -> list[OutputSource]:
+    """Existing per-probe noAvg and highest-resolution binned NC outputs."""
+    if not plan.resolve(cfg).has_nc:
+        return []
+    sources: list[OutputSource] = []
+    noavg = _out_path(cfg, "not_joined_db")
+    if _has_nc_group(noavg, pcid):
+        sources.append(OutputSource(kind="nc", paths=(noavg,), tbl=pcid, bin_s=0))
+
+    avg = _out_path(cfg, "avg_db")
+    if avg is not None and avg.is_file():
+        for dt_bin in sorted(plan.dt_bins(cfg.get("out") or {})):
+            bin_s = int(dt_bin.total_seconds())
+            if bin_s <= 0:
+                continue
+            tbl = f"{pcid}bin{bin_s}s"
+            if _has_nc_group(avg, tbl):
+                sources.append(OutputSource(kind="nc", paths=(avg,), tbl=tbl, bin_s=bin_s))
+                break
+    return sources
+
+
+def _probe_bin(group: str, pcid: str) -> int | None:
+    """Bin seconds for a group belonging to *pcid* (noAvg is 0), else ``None``."""
+    if group == pcid:
+        return 0
+    suffix = group.removeprefix(pcid)
+    if suffix.startswith("bin") and suffix.endswith("s") and suffix[3:-1].isdigit():
+        return int(suffix[3:-1])
+    return None
+
+
+def source_from_path(path: Path, pcid: str) -> OutputSource | None:
+    """Build one selectable processed source from an arbitrary file.
+
+    TSV is accepted as-is.  For NC/HDF5 only groups of the current probe
+    *pcid* are considered: the noAvg group when present, otherwise the
+    highest-resolution binned group.  Other probes in a shared file are never
+    selected.
+    """
+    path = Path(path)
+    if not path.is_file():
+        return None
+    if path.suffix.lower() == ".tsv":
+        return OutputSource(kind="tsv", paths=(path,), tbl=pcid, bin_s=None)
+    if not pcid or path.suffix.lower() not in {".nc", ".h5", ".hdf5"}:
+        return None
+    groups = (
+        (group, bin_s)
+        for group in storage.nc_time_groups(path)
+        if (bin_s := _probe_bin(group, pcid)) is not None
+    )
+    found = min(groups, key=lambda item: (item[1], item[0]), default=None)
+    if found is None:
+        return None
+    tbl, bin_s = found
+    return OutputSource(kind="nc", paths=(path,), tbl=tbl, bin_s=bin_s)
+
+
+def _tsv_sources(cfg: dict, pcid: str) -> list[OutputSource]:
+    """Existing TSV files grouped by bin; split-period files are one source."""
+    out = cfg.get("out") or {}
+    text_dir = _text_dir(cfg)
+    if text_dir is None or not text_dir.is_dir():
+        return []
+    min_save = plan.dt_min_save(out)
+    sources: list[OutputSource] = []
+    for dt_bin in sorted(plan.dt_bins(out)):
+        if dt_bin < min_save:
+            continue
+        bin_s = int(dt_bin.total_seconds())
+        suffix = f"bin{bin_s}s" if bin_s else ""
+        found = {
+            path
+            for pattern in (f"*{suffix}@{pcid}.tsv", f"*{suffix}@{pcid}_*.tsv")
+            for path in text_dir.glob(pattern)
+            if path.is_file()
+        }
+        if found:
+            paths_found = tuple(sorted(found, key=lambda p: (p.name, _mtime(p))))
+            sources.append(OutputSource(kind="tsv", paths=paths_found, tbl=pcid, bin_s=bin_s))
+    return sources
+
+
+def _source_rank(source: OutputSource) -> tuple:
+    """Best resolution first; NC wins a resolution tie, then newest.
+
+    ``noAvg`` (bin 0 / unknown TSV bin) is the finest result, followed by
+    increasing bins.  A TSV may therefore beat a coarser NC, while an equally
+    resolved NC is always preferred.
+    """
+    bin_s = source.bin_s or 0
+    return (bin_s != 0, bin_s, source.kind != "nc", -source.mtime_ns, source.name)
+
+
+def discover_output_sources(
+    cfg: dict,
+    pcid: str,
+    *,
+    extra_paths: tuple[Path | None, ...] = (),
+    extra_tbl: str = "",
+) -> tuple[OutputSource, ...]:
+    """All existing persisted outputs, best result first.
+
+    NC noAvg/binned are listed once per file (the binned NC file uses its
+    highest-resolution existing group).  TSV split-period files are grouped by
+    their bin.  All candidates are ranked by resolution, with NC winning a tie.
+    Explicitly disabled paths and missing groups are ignored; ``extra_paths``
+    accepts processed NC/TSV paths from the stage tree or a completed Run even
+    when the sheet config has no output paths yet.
+    """
+    has_nc = plan.resolve(cfg).has_nc
+    tbl = extra_tbl or pcid
+    parsed = tuple(
+        source
+        for candidate in extra_paths
+        if candidate is not None and (source := source_from_path(Path(candidate), tbl)) is not None
+    )
+    sources = [
+        *_nc_sources(cfg, pcid),
+        *_tsv_sources(cfg, pcid),
+        *(source for source in parsed if source.kind == "nc" and has_nc),
+        *(source for source in parsed if source.kind == "tsv"),
+    ]
+    sources.sort(key=_source_rank)
+    seen: set[Path] = set()
+    unique: list[OutputSource] = []
+    for source in sources:
+        if seen.intersection(source.paths):
+            continue  # a split TSV group already covers this explicit file
+        seen.update(source.paths)
+        unique.append(source)
+    return tuple(unique)
+
+
+__all__ = ["OutputSource", "discover_output_sources", "source_from_path"]

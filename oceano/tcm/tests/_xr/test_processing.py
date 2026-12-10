@@ -54,9 +54,7 @@ class TestGetCoefsFromCfg:
 
     def test_override_replaces_value(self, mocker):
         """Override values replace loaded coefs (delegated to get_coefs)."""
-        mock_get = mocker.patch.object(
-            _coefs, "get_coefs", return_value={"azimuth_shift_deg": 195.0, "Ag": np.eye(3)}
-        )
+        mocker.patch.object(_coefs, "get_coefs", return_value={"azimuth_shift_deg": 195.0, "Ag": np.eye(3)})
         coefs = _coefs.get_coefs_from_cfg({"coefs": {"azimuth_shift_deg": 195.0}}, "i_01")
         assert coefs["azimuth_shift_deg"] == 195.0
 
@@ -126,6 +124,31 @@ class TestGetCoefsArrayConversion:
         result = _coefs.get_coefs([], "i01", coefs_ovr={"kVabs": [-11.21, 19.88, 17.39, 6.35, -6.80, 71.45]})
         assert result["kVabs"].shape == (5,)
         assert float(np.asarray(result["kVabs_switch_to_linear"]).flat[0]) == pytest.approx(71.45)
+
+    def test_numpy_array_overrides_do_not_raise_ambiguous_truth(self):
+        """Resolved NumPy coefs must not hit array ``==`` in the default detector.
+
+        Regression: the GUI pager passes already-resolved coefs (NumPy arrays)
+        back through ``get_coefs_from_cfg``; comparing them to dataclass list
+        defaults raised ``ValueError: truth value ... is ambiguous``.
+        """
+        result = _coefs.get_coefs(
+            [],
+            "i01",
+            coefs_ovr={
+                "Ag": np.eye(3) * 0.01,
+                "Cg": np.zeros(3),
+                "Ah": np.eye(3),
+                "Ch": np.zeros(3),
+                "kVabs": np.array([10.0, -10.0, -10.0, -3.0, 3.0]),
+            },
+        )
+        assert np.array_equal(result["Ag"], np.eye(3) * 0.01), (
+            f"NumPy override must survive resolution: {result['Ag']=!r}"
+        )
+        assert np.array_equal(result["kVabs"], np.array([10.0, -10.0, -10.0, -3.0, 3.0])), (
+            f"NumPy kVabs override must survive resolution: {result['kVabs']=!r}"
+        )
 
 
 class TestCoefsPTsupersession:

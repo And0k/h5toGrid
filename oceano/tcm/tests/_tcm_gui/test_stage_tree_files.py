@@ -3,13 +3,30 @@
 from __future__ import annotations
 
 import logging
+from pathlib import Path
 
 import pytest
 
+from tcm import _constants
 from tcm.states import HIER
 from tcm_gui._i18n import STRINGS
 from tcm_gui.journal import Reader
 from tcm_gui.stage_tree import FileRoots, StageTree
+
+_TBL = "incl90"  # StageTree fixtures use pcid i90
+
+
+def _write_nc(path: Path, *groups: str) -> Path:
+    """Write a minimal NC/HDF5 stand-in with root table *groups*."""
+    if _constants.H5_AVAILABLE:
+        import h5py
+
+        with h5py.File(path, "w") as f:
+            for group in groups or (_TBL,):
+                f.create_group(group)
+    else:
+        path.write_text("x", encoding="utf-8")
+    return path
 
 
 @pytest.fixture(scope="module")
@@ -44,11 +61,68 @@ def _plan(tree: StageTree) -> None:
 def test_file_icons_use_text_and_netcdf_glyphs(tree, tmp_path, name, icon, comment):
     """Existing planned files get their type glyph after the row text."""
     path = tmp_path / name
-    path.write_text("x", encoding="utf-8")
+    if path.suffix.lower() in _constants.EXT_BINARY:
+        _write_nc(path)
+    else:
+        path.write_text("x", encoding="utf-8")
     _plan(tree)
     tree.set_files("s4:NC", [path])
 
     assert tree.item("s4:NC", "text") == f"NC {icon}", f"{comment}: {tree.item('s4:NC', 'text')!r}"
+
+
+@pytest.mark.skipif(not _constants.H5_AVAILABLE, reason="needs HDF5 group access")
+@pytest.mark.parametrize(
+    ("groups", "icon"),
+    [
+        (("incl_p05",), "\u25c7"),
+        ((_TBL,), "\U0001f9ca"),
+        (("i90",), "\U0001f9ca"),
+        (("i90bin600s",), "\U0001f9ca"),
+        (("i",), "\U0001f9ca"),
+        (("i_bin600s",), "\U0001f9ca"),
+    ],
+    ids=["other-probe-only", "raw-table", "proc-noavg", "proc-binned", "combined-noavg", "combined-binned"],
+)
+def test_nc_icon_requires_the_probe_group(tree, tmp_path, groups, icon):
+    """Every NC role's group name counts: raw table, pcid, binned pcid, combined type."""
+    nc = _write_nc(tmp_path / "shared.raw.nc", *groups)
+    _plan(tree)
+
+    tree.set_files("s4:NC", [nc])
+
+    assert tree.item("s4:NC", "text") == f"NC {icon}", (
+        "the existing-file glyph needs a group holding this probe's data, not just the file"
+    )
+
+
+@pytest.mark.skipif(not _constants.H5_AVAILABLE, reason="needs HDF5 group access")
+def test_journal_proc_noavg_group_is_existing(tree, tmp_path):
+    """A shared *.proc_noAvg.nc holding the probe's pcid group renders 🧊, not 💠."""
+    data = tmp_path / "data"
+    data.mkdir()
+    proc = _write_nc(data / "260502.proc_noAvg.nc", "i90")
+    log_dir = data / "cfg_proc" / "log" / "run1"
+    log_dir.mkdir(parents=True)
+    (log_dir / "proc.log").write_text(
+        "\n".join(
+            (
+                "[# Probe i90]",
+                f"[## Probe i90{HIER}Write]",
+                f"[### Probe i90{HIER}Write{HIER}NC] Stored processed in {proc.name}//i90 (group=i90)",
+            )
+        ),
+        encoding="utf-8",
+    )
+    reader = Reader.open(data)
+    _plan(tree)
+    tree.set_planned_files([proc])
+
+    tree.set_files_from_log(reader, "i90", FileRoots(raw=(str(data / "_raw"),), db=(str(data),)))
+
+    assert tree.item("s4:NC", "text") == "NC \U0001f9ca", (
+        "an existing pcid group in proc_noAvg must not read as a missing file"
+    )
 
 
 def test_missing_expected_file_warns_row_and_logs(tree, caplog):
@@ -69,9 +143,8 @@ def test_icon_hit_test_ignores_the_label_and_targets_each_icon(tree, tmp_path, m
     from tkinter import font as tkfont
     from tkinter import ttk
 
-    tsv, nc = tmp_path / "a.tsv", tmp_path / "b.nc"
+    tsv, nc = tmp_path / "a.tsv", _write_nc(tmp_path / "b.nc")
     tsv.write_text("x", encoding="utf-8")
-    nc.write_text("x", encoding="utf-8")
     _plan(tree)
     tree.set_files("s1", [tsv, nc])
     monkeypatch.setattr(tree, "bbox", lambda _iid: (0, 0, 300, 20))
@@ -88,8 +161,7 @@ def test_icon_hit_test_ignores_the_label_and_targets_each_icon(tree, tmp_path, m
 
 def test_live_done_record_attaches_saved_file_icon(tree, tmp_path):
     """A live Write-done record carries the saved path, so icons appear after a run."""
-    nc = tmp_path / "proc.nc"
-    nc.write_text("x", encoding="utf-8")
+    nc = _write_nc(tmp_path / "proc.nc")
     _plan(tree)
     record = logging.LogRecord(
         "tcm.run_processing",
@@ -169,6 +241,159 @@ def test_logged_files_attach_to_the_matching_rows(tree, tmp_path):
     assert tree.item("s1:read", "text") == "Read \u25aa", "existing non-planned input uses ▪"
     assert tree.item("s4:NC", "text") == "NC \U0001f9ca", "existing planned NetCDF uses 🧊"
     assert tree.item("s4:TSV", "text") == "TSV \U0001f4c4", "existing planned TSV uses 📄"
+
+
+def test_planned_raw_nc_attaches_to_coefficients_save(tree, tmp_path):
+    """The raw archive is owned by Coefficients›Save, not Write›NC."""
+    raw = _write_nc(tmp_path / "240730.raw.nc")
+    _plan(tree)
+
+    tree.set_planned_files([raw], raw_nc=[raw])
+
+    assert tree.item("s2:save", "text") == "Save \U0001f9ca", (
+        "existing planned raw archive uses the NetCDF glyph on its writer row"
+    )
+    assert tree.files_at("s4:NC") == [], "the raw archive must not be grouped with Write NC outputs"
+
+
+def test_planned_groups_attach_without_a_journal(tree, tmp_path):
+    """Config-planned input/NC/TSV/VSZ exist on their rows even with no journal."""
+    source = tmp_path / "probe.txt"
+    source.write_text("x", encoding="utf-8")
+    nc = _write_nc(tmp_path / "shared.proc_noAvg.nc")
+    tsv = tmp_path / "230101_0000@i90.tsv"
+    tsv.write_text("x", encoding="utf-8")
+    vsz = tmp_path / "@i90.vsz"
+    vsz.write_text("x", encoding="utf-8")
+    _plan(tree)
+
+    tree.set_planned_files(
+        [source, nc, tsv, vsz],
+        groups={"input": [source], "nc": [nc], "tsv": [tsv], "vsz": [vsz]},
+    )
+
+    assert tree.item("s1:read", "text") == "Read \U0001f4c4", "planned input must show on Load›Read"
+    assert tree.item("s4:NC", "text") == "NC \U0001f9ca", "planned NC must show without journal"
+    assert tree.item("s4:TSV", "text") == "TSV \U0001f4c4", "planned TSV must show without journal"
+    assert tree.files_at("s4") == [str(vsz)], "planned VSZ belongs to the Write row"
+
+
+def test_new_planned_set_replaces_config_only_files(tree, tmp_path):
+    """A refreshed config drops the old planned NC but keeps journal provenance."""
+    old = _write_nc(tmp_path / "old.proc_noAvg.nc")
+    new = _write_nc(tmp_path / "new.proc_noAvg.nc")
+    _plan(tree)
+    tree.set_planned_files([old], groups={"nc": [old]})
+
+    tree.set_planned_files([new], groups={"nc": [new]})
+
+    assert tree.files_at("s4:NC") == [str(new)], "the stale config-only path must disappear"
+
+
+def test_planned_and_journal_files_merge_without_dropping_or_duplicating(tree, tmp_path):
+    """A journal replay unions by path: two planned NC files stay two, not one."""
+    nc1 = _write_nc(tmp_path / "a.proc_noAvg.nc")
+    nc2 = _write_nc(tmp_path / "b.proc_noAvg.nc")
+    log_dir = tmp_path / "cfg_proc" / "log" / "run1"
+    log_dir.mkdir(parents=True)
+    (log_dir / "proc.log").write_text(
+        "\n".join(
+            (
+                "[# Probe i90]",
+                f"[## Probe i90{HIER}Write]",
+                f"[### Probe i90{HIER}Write{HIER}NC] Stored processed in {nc1.name} (group=incl90)",
+            )
+        ),
+        encoding="utf-8",
+    )
+    reader = Reader.open(tmp_path)
+    _plan(tree)
+    tree.set_planned_files([nc1, nc2], groups={"nc": [nc1, nc2]})
+
+    tree.set_files_from_log(reader, "i90", FileRoots(db=(str(tmp_path),)))
+
+    assert tree.files_at("s4:NC") == [str(nc1), str(nc2)], (
+        "journal merge must keep the second planned file and not repeat the first"
+    )
+
+
+def test_reset_can_keep_planned_groups(tree, tmp_path):
+    """A restore reset keeps planned groups when the caller asks for it."""
+    nc = _write_nc(tmp_path / "shared.proc_noAvg.nc")
+    _plan(tree)
+    tree.set_planned_files([nc], groups={"nc": [nc]})
+
+    tree.reset(["load", "coefs", "proc", "write"], ["NC"], preserve_planned=True)
+
+    assert tree.files_at("s4:NC") == [str(nc)], "preserve_planned must reattach the NC group"
+
+
+def test_journal_raw_nc_attaches_to_coefficients_save_under_raw_root(tree, tmp_path):
+    """A Coefficients›Save line names the raw archive; it resolves under the raw anchor."""
+    data = tmp_path / "data"
+    raw_dir, text_dir = data / "_raw", data / "text_output"
+    raw_dir.mkdir(parents=True)
+    log_dir = data / "cfg_proc" / "log" / "run1"
+    log_dir.mkdir(parents=True)
+    name = "240730.raw.nc"
+    (log_dir / "proc.log").write_text(
+        "\n".join(
+            (
+                "[# Probe i90]",
+                f"[## Probe i90{HIER}Coefficients]",
+                f"[### Probe i90{HIER}Coefficients{HIER}Save] Coefs saved to {name}//incl_p5: 3 datasets",
+            )
+        ),
+        encoding="utf-8",
+    )
+    reader = Reader.open(data)
+    expected = (raw_dir / name).absolute()
+    _plan(tree)
+    tree.set_planned_files([expected])
+
+    tree.set_files_from_log(
+        reader,
+        "i90",
+        FileRoots(raw=(str(raw_dir),), text=(str(text_dir),), db=(str(data),)),
+    )
+
+    assert tree.files_at("s2:save") == [str(expected)], "raw archive must resolve under the raw anchor"
+    assert tree.item("s2:save", "text") == "Save \U0001f4a0", (
+        "planned missing journal raw NC uses the journal diamond"
+    )
+
+
+def test_coefficients_save_ignores_the_coef_source_h5(tree, tmp_path):
+    """Stage-level coef-source names must not land on Coefficients›Save."""
+    data = tmp_path / "data"
+    raw_dir = data / "_raw"
+    raw_dir.mkdir(parents=True)
+    source_h5 = tmp_path / "calibration.h5"
+    source_h5.write_text("x", encoding="utf-8")
+    log_dir = data / "cfg_proc" / "log" / "run1"
+    log_dir.mkdir(parents=True)
+    name = "240730.raw.nc"
+    (log_dir / "proc.log").write_text(
+        "\n".join(
+            (
+                "[# Probe i90]",
+                f"[## Probe i90{HIER}Coefficients] Coef sources for incl76: from file={source_h5} (0)",
+                f"[### Probe i90{HIER}Coefficients{HIER}Prepare] preparing",
+                f"[### Probe i90{HIER}Coefficients{HIER}Save] Coefs saved to {name}//incl_p5: 3 datasets",
+            )
+        ),
+        encoding="utf-8",
+    )
+    reader = Reader.open(data)
+    expected = (raw_dir / name).absolute()
+    _plan(tree)
+    tree.set_planned_files([expected])
+
+    tree.set_files_from_log(reader, "i90", FileRoots(raw=(str(raw_dir),), db=(str(data),)))
+
+    assert tree.files_at("s2:save") == [str(expected)], (
+        "only files written by Coefficients›Save belong on its row"
+    )
 
 
 @pytest.mark.parametrize(

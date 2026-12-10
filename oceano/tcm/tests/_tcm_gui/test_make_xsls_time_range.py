@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 
 from tcm_gui import make_xsls_calculator as xls
+from tcm_gui import tcm_power_query, tcm_schema
 from tcm_gui.app.run import _edited_time_bounds
 
 _CSV_PREFIX = (
@@ -80,9 +81,8 @@ def test_load_tcm_csv_rows_filters_by_time_window(
 def test_power_query_adds_datetime_and_uses_sorted_skip_firstn(tmp_path: Path) -> None:
     """Power Query computes DateTime and filters sorted rows without a full scan."""
     path = _write_csv(tmp_path / "time_range.TXT", (datetime(2026, 6, 25, 17, 10, 0),))
-    power_query = xls._load_tcm_power_query_module()
 
-    query = power_query.build_tcm_m_query(
+    query = tcm_power_query.build_tcm_m_query(
         path,
         time_start="2026-06-25T17:10:00",
         time_end="2026-06-25T17:11:00",
@@ -97,26 +97,25 @@ def test_power_query_adds_datetime_and_uses_sorted_skip_firstn(tmp_path: Path) -
         "bad numeric rows must be dropped before DateTime is built"
     )
     assert '#"Added DateTime" = Table.AddColumn' in query, "DateTime must be computed in Power Query"
-    assert '#"Valid DateTime" = Table.RemoveRowsWithErrors(#"Added DateTime", {"DateTime"})' in query, (
+    assert 'Table.RemoveRowsWithErrors(\n        #"Added DateTime", {"DateTime"}\n    )' in query, (
         "invalid date/time rows must be dropped"
     )
     assert (
-        '#"After Time Start" = Table.Skip(#"Valid DateTime", each [DateTime] < #datetime(2026, 6, 25, 17, 10, 0))'
-        in query
-    ), "time_start must skip rows before the inclusive boundary"
+        '#"After Time Start" = Table.Skip(#"Valid DateTime", '
+        "each [DateTime] < #datetime(2026, 6, 25, 17, 10, 0))"
+    ) in query, "time_start must skip rows before the inclusive boundary"
     assert (
-        '#"Before Time End" = Table.FirstN(#"After Time Start", each [DateTime] < #datetime(2026, 6, 25, 17, 11, 0))'
-        in query
-    ), "time_end must stop at the exclusive boundary"
+        '#"Before Time End" = Table.FirstN(#"After Time Start", '
+        "each [DateTime] < #datetime(2026, 6, 25, 17, 11, 0))"
+    ) in query, "time_end must stop at the exclusive boundary"
     assert query.rstrip().endswith('#"Before Time End"'), "filtered table must remain the final step"
 
 
 def test_power_query_keeps_row_bounds_before_dropping_errors(tmp_path: Path) -> None:
     """Row bounds address the original measurement sequence, then bad rows are removed."""
     path = _write_csv(tmp_path / "row_bounds.TXT", (datetime(2026, 6, 25, 17, 10, 0),))
-    power_query = xls._load_tcm_power_query_module()
 
-    query = power_query.build_tcm_m_query(path, row_start=2, row_end=4)
+    query = tcm_power_query.build_tcm_m_query(path, row_start=2, row_end=4)
 
     assert '#"Skipped Measurement Rows" = Table.Skip(#"Changed Type", 1)' in query
     assert '#"Selected Measurement Rows" = Table.FirstN(#"Skipped Measurement Rows", 3)' in query
@@ -128,9 +127,8 @@ def test_power_query_keeps_row_bounds_before_dropping_errors(tmp_path: Path) -> 
 def test_power_query_preview_returns_one_valid_row(tmp_path: Path) -> None:
     """Preview ignores user bounds and initializes formulas only after error guards."""
     path = _write_csv(tmp_path / "preview.TXT", (datetime(2026, 6, 25, 17, 10, 0),))
-    power_query = xls._load_tcm_power_query_module()
 
-    query = power_query.build_tcm_m_query(
+    query = tcm_power_query.build_tcm_m_query(
         path,
         row_start=10,
         row_end=20,
@@ -150,6 +148,14 @@ def test_datetime_is_loaded_not_an_excel_formula() -> None:
     assert xls.LOADED_HEADERS[-1] == "DateTime", "DateTime must be the 17th loaded column"
     assert "DateTime" not in xls.CALC_HEADERS, "DateTime must not be a calculated Excel column"
     assert "DateTime" not in xls.table_formulas(), "DateTime must have no Excel formula"
+
+
+def test_schema_layout_matches_workbook_contract() -> None:
+    """The shared schema keeps Power Query and Excel column counts aligned."""
+    assert len(tcm_schema.RAW_HEADERS) == 16, "raw input must stay 16 columns"
+    assert len(tcm_schema.LOADED_HEADERS) == 17, "raw plus DateTime must stay 17 loaded columns"
+    assert len(tcm_schema.CALC_HEADERS) == 24, "24 calculated columns are expected"
+    assert len(tcm_schema.TABLE_HEADERS) == 41, "tblTCM must stay 41 columns"
 
 
 @pytest.mark.parametrize(

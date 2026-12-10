@@ -58,8 +58,8 @@ tksheet mechanism for custom editor implementations.
 ### Edit lifecycle
 
 ```
-_double-click / keypress / Ctrl+V (single click)_.
-  → tksheet fires begin_edit_cell (typing/Return/F2/click) or _on_paste (Ctrl+V)
+_double-click / keypress / Ctrl+V / Delete / Ctrl+X (single click)_.
+  → tksheet fires begin_edit_cell (typing/Return/F2/click), _on_paste or _on_edit_key
   → _on_begin_edit / _begin_entry_edit:
       _is_dropdown_expand?       # click + pointer in arrow band + dropdown kwargs
         → return get()           # YIELD: tksheet opens its editor + list, no Entry
@@ -74,6 +74,15 @@ _double-click / keypress / Ctrl+V (single click)_.
   routes <<Paste>> here - opens the Entry and inserts the clipboard at the
   cursor; the underlying cell stays untouched until commit. tksheet's paste
   would otherwise silently overwrite the path and never _notify (no rescan).
+
+  Delete / Ctrl+X path: tksheet's native delete_key / ctrl_x would blank the
+  cell directly and never _notify (the app keeps scanning the old path while
+  the field shows nothing).  Both sequences are unbound and <<Delete>>/<<Cut>>
+  route to _on_edit_key, which opens the Entry (same lifecycle as above) with
+  the whole path selected - Delete / Cut then act there natively; Enter
+  commits (one rescan), Esc restores.  Undo/redo are disabled as well: a
+  tksheet undo (e.g. after a list pick, which pushes an undo entry) would
+  revert the displayed path without a rescan, and the Entry has no undo.
 
 _Enter_ → _commit_entry:
       read Entry value
@@ -121,6 +130,11 @@ canvas), placed via `place(in_=self, relx=1.0, x=-2, anchor="ne")`.
 Destroys the Entry if open (no-op otherwise).  Used by
 `ConfigSheet._hide_hover_field` and `_show_hover_field` to hand off
 between rows cleanly.
+
+### `set_error(flag)` — search path red on failed scan
+
+`_on_scan_error` → `set_error(True)` (`INVALID_FG` on the 1×1 cell);
+`_on_scan_ok` / `_on_path_changed` → `set_error(False)` restores `FG_DEFAULT`.
 
 ## Numbered anchor dropdown (`_numbered_dropdown.py`)
 

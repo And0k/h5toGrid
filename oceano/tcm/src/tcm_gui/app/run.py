@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import threading
 import time
+import tkinter as tk
 from contextlib import suppress
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
 from utils import errors, log_init
@@ -43,7 +44,7 @@ def _ts_ns(value: Any) -> int | None:
         if pd.isna(ts):
             return None
         return ts.tz_localize("UTC").value if ts.tzinfo is None else ts.tz_convert("UTC").value
-    except (ValueError, TypeError, OverflowError):
+    except ValueError, TypeError, OverflowError:
         return None
 
 
@@ -148,6 +149,8 @@ def _retarget_generated_yaml(app: Any, stem: str, yp: Path, time_ranges: Any, pa
 class AppRunMixin:
     """Run/Pause/Resume driver + pre-Run writes (coefs YAML, instant-apply triggers)."""
 
+    _RUN_BTN_EDGE_X = -24  # right edge offset from the log's right border
+
     def _update_run_btn_state(self) -> None:
         """Enable Run iff runnable pages exist (muted tabs excluded like on Run)."""
         runnable = [cs for s, cs in self._pages.items() if s not in self._disabled_tabs]
@@ -157,6 +160,62 @@ class AppRunMixin:
             and not any(cs.calib_blocking() for cs in runnable)
         )
         self._run_btn.config(state="normal" if ok else "disabled")
+
+    def _run_overlay_top(self) -> int:
+        """Run's top in log coordinates: 1 px below the plot area's bottom.
+
+        The plot canvas spans the tksheet free area, so its bottom is the
+        xscroll top when that scrollbar is mapped, else the main table bottom.
+        """
+        log = getattr(self, "_log", None)
+        if log is None:
+            return 0
+        cs = getattr(self, "_pages", {}).get(getattr(self, "_current", None))
+        sh = getattr(cs, "sh", None)
+        with suppress(Exception):
+            mt = sh.MT
+            bottom = sh.xscroll.winfo_y() if sh.xscroll.winfo_ismapped() else mt.winfo_y() + mt.winfo_height()
+            return sh.winfo_rooty() + bottom - log.winfo_rooty() + 1
+        return 0
+
+    def _run_overlay_drop(self) -> int:
+        """Downward shift from the old 20 %-above placement to ``_run_overlay_top``."""
+        btn = getattr(self, "_run_btn", None)
+        height = (btn.winfo_reqheight() if btn is not None else 0) or 28
+        old_top = -int(0.2 * height) - height // 2
+        return self._run_overlay_top() - old_top
+
+    def _run_button_left(self) -> int:
+        """Left edge of Run in log coordinates (the checkbox frame ends there)."""
+        btn, log = getattr(self, "_run_btn", None), getattr(self, "_log", None)
+        if btn is None or log is None:
+            return 0
+        left = 0
+        with suppress(Exception):
+            width = (
+                btn.winfo_width() if btn.winfo_ismapped() and btn.winfo_width() > 1 else btn.winfo_reqwidth()
+            )
+            left = max(0, log.winfo_width() + self._RUN_BTN_EDGE_X - width)
+        return left
+
+    def _place_run_button(self) -> None:
+        """Put Run's top 1 px below the tksheet free area bottom.
+
+        The button is parented on root for z-order, so it is placed relative to
+        the log; ``_run_overlay_top`` maps the table/scrollbar bottom into that
+        space without waiting for the plot canvas.
+        """
+        btn, log = getattr(self, "_run_btn", None), getattr(self, "_log", None)
+        if btn is None or log is None or not btn.winfo_exists() or not log.winfo_exists():
+            return
+        with suppress(Exception):
+            btn.place(
+                in_=log,
+                relx=1.0,
+                y=self._run_overlay_top(),
+                x=self._RUN_BTN_EDGE_X,
+                anchor="ne",
+            )
 
     def _raise_overlays(self) -> None:
         """Root `<Configure>` stacking: Run above pages, open anchor list above Run.
@@ -187,9 +246,29 @@ class AppRunMixin:
             ctrl = _is_ctrl_pressed()
         if self.wk.busy:
             gate = self.rt.pause_gate
-            (gate.resume if gate.paused else gate.pause)()
+            if getattr(self, "_scan_cancel_requested", False):
+                return  # already stopping: the cancelled-scan handler decides what runs next
+            if gate.paused:
+                if getattr(self, "_run_active", False):
+                    gate.resume()
+                else:
+                    self._choose_after_paused_scan()  # Scan paused: continue / stop / Run
+                    return
+            else:
+                gate.pause()
+                # A paused Run must not keep a plot pager reading the same file
+                # and logging through the paused handler.  Workers exit at their
+                # next cancel check; the token still discards racing results.
+                for cs in getattr(self, "_pages", {}).values():
+                    with suppress(Exception):
+                        cs._cancel_plot_worker()
+                    with suppress(Exception):
+                        cs._cancel_output_worker()
             self._run_btn.config(text=_S["run_btn.resume"] if gate.paused else _S["run_btn.pause"])
             return
+        # Run is the user's "stop probing, use what we already know" action.
+        with suppress(Exception):
+            self._cancel_probe_tasks()
         # Removed/muted tabs never run: removed left _pages, muted stay visible but skip save+stems.
         stems = [s for s in self._pages if s not in self._disabled_tabs]
         if (
@@ -247,6 +326,7 @@ class AppRunMixin:
         # the drop-down list remains expandable, picks are muted.  No cursor
         # change — Run keeps the UI inspectable and metadata editable.
         self._set_search_locked(True)
+        self._plot_run_begin()
         try:
             self.wk.run(
                 self._path_field.get(),
@@ -256,11 +336,71 @@ class AppRunMixin:
         except BaseException:
             self._run_active = False
             self._set_search_locked(False)
+            self._plot_run_end()
             with suppress(Exception):
                 motion = getattr(self, "_on_stage_tree_motion", None)
                 if callable(motion):
                     motion()
             raise
+
+    def _choose_after_paused_scan(self) -> None:
+        """Paused Scan: continue it, stop it, or Run on the configs already found."""
+        choice = self._ask_scan_action()
+        gate = self.rt.pause_gate
+        if choice == "continue":
+            gate.resume()
+            with suppress(Exception):
+                self._run_btn.config(text=_S["run_btn.pause"])
+            return
+        if choice not in ("stop", "run"):  # dialog dismissed: stay paused
+            return
+        self._scan_cancel_requested = True
+        self._pending_run = choice == "run"
+        self.rt.scan_cancel.set()
+        gate.resume()  # the worker reaches its next cancel checkpoint
+        for cs in getattr(self, "_pages", {}).values():
+            with suppress(Exception):
+                cs._cancel_plot_worker()
+            with suppress(Exception):
+                cs._cancel_output_worker()
+        with suppress(Exception):
+            self._cancel_probe_tasks()
+        with suppress(Exception):
+            self._run_btn.config(text=_S["run_btn.stopping"])
+
+    def _start_pending_run(self) -> None:
+        """Start the Run queued after a cancelled Scan once the worker thread is gone."""
+        if self.wk.busy:  # the thread can outlive its queued result by a moment
+            self.root.after(100, self._start_pending_run)
+            return
+        self._pending_run = False
+        self._on_run()
+
+    def _ask_scan_action(self) -> str:
+        """Modal three-way choice for a paused Scan ⇒ ``continue``/``stop``/``run``/``cancel``."""
+        top = tk.Toplevel(self.root)
+        top.title(_S["dialog.scan_action.title"])
+        top.transient(self.root)
+        top.resizable(False, False)
+        choice = {"value": "cancel"}
+        ttk.Label(top, text=_S["dialog.scan_action.text"], wraplength=420, padding=12).pack()
+
+        def pick(value: str) -> None:
+            choice["value"] = value
+            top.destroy()
+
+        row = ttk.Frame(top, padding=(12, 0, 12, 12))
+        row.pack(fill="x")
+        for text, value in (
+            (_S["dialog.scan_action.continue"], "continue"),
+            (_S["dialog.scan_action.stop"], "stop"),
+            (_S["dialog.scan_action.run"], "run"),
+        ):
+            ttk.Button(row, text=text, command=lambda v=value: pick(v)).pack(side="left", padx=(0, 6))
+        top.bind("<Escape>", lambda _e: pick("cancel"))
+        top.grab_set()
+        top.wait_window()
+        return choice["value"]
 
     def _write_coefs(self, stem: str, cs: sheet.ConfigSheet) -> str:
         """Write sheet edits back to the run YAML — only if user changed something.
@@ -523,6 +663,7 @@ class AppRunMixin:
                 chunk.set(0, 0, "")
         finally:
             self._set_search_locked(False)
+            self._plot_run_end()
             with suppress(Exception):
                 motion = getattr(self, "_on_stage_tree_motion", None)
                 if callable(motion):

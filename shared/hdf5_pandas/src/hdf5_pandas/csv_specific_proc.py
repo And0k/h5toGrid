@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 from utils.errors import standard_error_info
 from utils.init import FakeContextIfOpen, dir_create_if_need, set_field_if_no
-from utils.log_init import my_logging
+from utils.log_init import context_tag, my_logging
 from utils.time import date_from_filename, matlab2datetime64ns
 from utils.time_corr_old import plot_bad_time_in_thread
 
@@ -865,19 +865,18 @@ def loaded_tcm(
 
     tim_index = chars_array_to_datetimeindex(date, 'datetime64[ns]')  # a['Time']
     try:
-        lf.info('Time {:%y-%m-%d %H:%M} – {:%d %H:%M} converted', *tim_index[[0, -1]].to_pydatetime())
+        lf.debug('Time {:%y-%m-%d %H:%M} – {:%d %H:%M} converted{}', *tim_index[[0, -1]].to_pydatetime(), context_tag('file'))
     except KeyError:
-        lf.warning('Time of block size {} converted', tim_index.size)
+        lf.warning('Time of block size {} converted{}', tim_index.size, context_tag('file'))
 
     try:
         key = 'invert_magnetometer'
         if csv_specific_param[key]:
             magnetometer_channels = ['Mx', 'My', 'Mz']
-            # Log csv_specific_param operation with message to indicate how meny redundant calls of this have been made.
-            # (possible side effect of this is canceled by copy() below, except a long calculation time)
-            lf.info('{key} applied',  # almost now
-                    {'key': key, 'add_same_counter': 1, 'id': id(a.loc[:, magnetometer_channels[0]].values)  # Is id() always detects same input data?
-                     }
+            # Once per file: "once" keys on the message and the log_context scope,
+            # so repeated chunks of one file are suppressed by the duplicates filter.
+            lf.info('{key} applied{file}',
+                    {'key': key, 'file': context_tag('file'), 'filter_same': 'once'}
                     )
             a.loc[:, magnetometer_channels] = -a.loc[:, magnetometer_channels].values           # Is "*= -1" better?
             a = a.copy()  # make function idempotent for use with dask without side effects     # Comment and check above message changes?

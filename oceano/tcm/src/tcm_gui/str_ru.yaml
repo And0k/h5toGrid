@@ -12,6 +12,8 @@ default_page.stem: "Конфигурация не инициализирован
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Путь поиска"
+# Подсказка подписи, пока она показывает прогресс (заменяет path_field.tooltip).
+path_lbl.progress_tooltip: "Общий прогресс"
 path_state.scan: "сканирование"
 path_state.probe: "Probe {id}"
 path_state.done: "завершено: {summary}"
@@ -81,6 +83,26 @@ empty_area.unsaved_full: |-
   Значения: {#sheet_default}по умолчанию{/}/{#sheet_placeholder}подсказка{/}/{#sheet_changed}изменено{/}/
   {#sheet_invalid}ошибка{/}/{#sheet_warning}предупреждение{/}
 rail.status: "Панель конфигураций — щёлкните по вкладке; вертикальная заливка = прогресс обработки (сверху→вниз)"
+# ── Plot legend help (checkboxes and their frame) ─────────────────────────
+plot.legend.tooltip: |-
+  **Управление на графике** (клавиши активируются после нажатия мышью)
+
+  - метка X по клику;
+  - тянуть границы input.time_ranges и добавление новых при выделении соотв. ячеек таблице;
+  - панорама: тянуть/СКМ (на осях — только по ним; с `Ctrl` — X); или клавиши `←→↑↓` (`Shift` ×5); `в начало/конец —`Home`/`End` с `Ctrl` — по X, с `Shift` — по Y; на экран — `PgUp`/`PgDn` (Ctrl ×10, `Shift` ×100, оба ×1000);
+  - увеличение с подгонкой Y под видимые данные: тянуть с `Shift` или колесо — зум X+Y  (Ctrl — X, Shift — Y); или `+`/`-`; двойной клик на осях — их диапазон; `F` — тоже диапазон Y, весь вид - `Home` или через правое меню;
+  - предыдущий вид: `Backspace`, с `Shift` — следующий.
+plot.legend.channel.status: "Легенда: клик — канал вкл/выкл и всё по Y; Shift+клик — без смены масштаба"
+plot.legend.source.status: "Источник данных для рисунка (сырые / расчет по ним / ранее рассчитанные)"
+plot.source.raw: "исходный"
+plot.source.live_calc: "по исходному"
+plot.source.result: "результат"
+plot.source.custom: "другой обработанный файл…"
+plot.source.custom_title: "Открыть обработанный источник"
+plot.source.custom_filter: "Обработанные NC/TSV"
+plot.drawing: "Рисую…"
+plot.loading_hint: "график еще загружается, можете продолжать без него"
+plot.menu.link_plots: "Совместить все графики по времени"
 help_btn.tooltip: "Справка / О программе"
 help_btn.status: "Открыть окно «О программе» с версией и документацией"
 
@@ -113,6 +135,13 @@ dialog.close_dirty.tabs_join: ", "
 dialog.close_dirty.configs: "конфигурации"
 dialog.close_dirty.metadata: "метаданные"
 dialog.close_dirty.both: "конфигурации и метаданные"
+
+# ── Paused Scan choice ────────────────────────────────────────────────────
+dialog.scan_action.title: "Скан приостановлен"
+dialog.scan_action.text: "Скан приостановлен. Продолжить его, прервать или запустить Run по уже найденному?"
+dialog.scan_action.continue: "Продолжить Scan"
+dialog.scan_action.stop: "Прервать Scan"
+dialog.scan_action.run: "Запустить Run"
 
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Обзор пути данных"
@@ -156,6 +185,7 @@ sheet.combine.no_bins: "нет положительных out.dt_bins (noAvg с�
 run_btn.text: "Запуск"
 run_btn.pause: "Пауза"
 run_btn.resume: "Продолжить"
+run_btn.stopping: "Останавливаю…"
 run_btn.disabled_no_pages: "Нет конфигураций — сначала укажите путь к данным"
 run_btn.disabled_invalid_path: "Запуск обработки (не активен: конфигурации не должны содержать {#error}ошибок{/})"
 
@@ -204,12 +234,12 @@ stage_tree.heading.status: "Статус"
 stage_tree.status: "Журнал этапов: {pcid}"
 stage_tree.tooltip: "Щёлкните этап или подуровень, чтобы перейти к его началу; повторный щелчок переключает его предупреждения и ошибки."
 stage_tree.warning_hover_suffix: "{#warning}щелчок прокручивает к следующему предупреждению/ошибке{/}"
-stage_tree.file_missing_hover_suffix: "{#warning}файл не существует{/}"
+stage_tree.file_missing_hover_suffix: "{#warning}данные не найдены{/}"
 stage_tree.file_status.kind_text: "текстовый"
 stage_tree.file_status.kind_binary: "NetCDF/двоичный"
 stage_tree.file_status.kind_vsz: "шаблон Veusz"
-stage_tree.file_status.exists: "существующий файл"
-stage_tree.file_status.missing: "отсутствующий файл"
+stage_tree.file_status.exists: "существующие данные"
+stage_tree.file_status.missing: "отсутствующие данные"
 stage_tree.file_status.planned: "запланирован текущей конфигурацией"
 stage_tree.file_status.unplanned: "не запланирован текущей конфигурацией"
 stage_tree.file_status.journal: "назван в журнале"

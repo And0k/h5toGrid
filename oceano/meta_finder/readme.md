@@ -28,9 +28,9 @@ validate paths and device-directory structure. Full options are in
 - [Configuration Guide](docs/user_guide/configuration.md)
 - [Input / Output Guide](docs/user_guide/input_output.md)
 - [Processing Guide](docs/user_guide/processing.md)
-- [Path Checker](src/meta_finder/post_processing/README.md)
+- [Path Availability Checker](src/meta_finder/post_processing/README.md)
 - [Console Messages](docs/user_guide/console_messages.md)
-- [Metadata Table Description](docs/user_guide/metadata_table.md)
+- [Metadata table description](docs/user_guide/metadata_table.md)
 
 ### [Reference](docs/reference/)
 
@@ -48,9 +48,9 @@ Exact, authoritative specs.
 Internal architecture and build instructions.
 
 - [CLI Internals](docs/project_developer_guide/CLI.md)
+- [Discovery and instrument registry](docs/project_developer_guide/discovery_and_instruments.md)
 - [Documentation Authoring Contract](docs/project_developer_guide/doc_authoring.md)
 - [Testing the meta_finder Suites](docs/project_developer_guide/testing.md)
-- [Codebase Analysis](docs/project_developer_guide/codebase_analysis.md)
 - [Binary Functionality (HDF5/MAT/NC)](docs/project_developer_guide/binary_functionality.md)
 - [Multiple Intervals Handling](docs/project_developer_guide/multiple_intervals.md)
 - [Workflow Tree](docs/project_developer_guide/workflow_tree.md)
@@ -60,4 +60,4 @@ Internal architecture and build instructions.
 `meta_finder` is the discovery and metadata layer for
 [tcm](../tcm/) — the TCM data processing pipeline. `tcm` reuses
 `meta_finder`'s device discovery, metadata I/O, and file enumeration. For
-details, see [tcm's meta_finder Integration](../tcm/docs/reference/meta_finder_integration.md).
+details, see [meta_finder Integration](../tcm/docs/reference/meta_finder_integration.md).

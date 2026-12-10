@@ -705,3 +705,34 @@ def test_run_level_combine_done_closes_substage_only(tree):
 
     tree.observe(_record("Write done"))
     assert tree.item("s4", "tags") == ("done",), "stage-level Write done closes the stage"
+
+
+def test_load_chunk_channel_updates_read_row(tree):
+    """CSV chunk counts live on Load.Read, seeded immediately by the scan plan."""
+    tree.reset(["load", "coefs", "proc", "write"], load_work=13)
+    assert tree.item("s1:read", "text") == "Read 0/13", "scan plan must seed Load.Read before Run"
+    assert tree.item("s1", "text") == "Load", "the Load stage row must not duplicate the chunk count"
+
+    tree.enter_stage(1, "load")
+    tree.set_live_progress("load", 0, 13)
+    assert tree.item("s1:read", "text") == "Read 0/13", "Run start must keep the counter on Read"
+
+    tree.set_live_progress("read", 4, 13)
+    assert tree.item("s1:read", "text") == "Read 4/13", "Read must advance with merged CSV chunks"
+    assert tree.item("s1", "text") == "Load", "Load must stay free of the chunk counter"
+
+    tree.finish_stage("load", count=13, total=13)
+    assert tree.item("s1:read", "text") == "Read 13", "the Load done marker must complete Read"
+    assert tree.item("s1", "text") == "Load", "Load completion must not gain a chunk count"
+
+
+def test_journal_restore_keeps_scan_load_work(tree):
+    """A done Load stage in the journal must not erase the Scan-seeded 0/N."""
+    tree.reset(["load", "coefs", "proc", "write"], load_work=13)
+    ps = _probe_state({1: "load"}, {1: ["read"]}, done_stages=True)
+
+    tree.apply_snap(ps, ended=True, plan=["load", "coefs", "proc", "write"], load_work=13)
+
+    assert tree.item("s1:read", "text") == "Read 0/13", (
+        "journal replay must keep the pre-Run chunk plan visible on Load.Read"
+    )

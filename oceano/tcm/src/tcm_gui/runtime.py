@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from queue import Queue
+from typing import Any
 
 from tcm import _constants
 
@@ -32,6 +34,14 @@ class PauseGate:
         self._ev.set()
 
     def wait(self, timeout: float | None = None) -> bool:
+        """Block workers at a checkpoint; the Tk main thread is never frozen.
+
+        PauseGate is also used from the logging handler.  A main-thread log must
+        never wait here: Tk has to keep repainting the Pause/Resume label and
+        processing input even while every worker is parked.
+        """
+        if threading.current_thread() is threading.main_thread():
+            return True
         return self._ev.wait(timeout)
 
     @property
@@ -88,6 +98,14 @@ class Runtime:
 
     log_queue: Queue = field(default_factory=Queue)
     result_queue: Queue[WorkerEvent] = field(default_factory=Queue)
+    # ``Return.PLOT`` headless contract: the sink is invoked in the worker and
+    # must not touch Tk.  Normal GUI Run no longer publishes plot arrays here.
+    plot_queue: Queue = field(default_factory=Queue)
+    plot_sink: Callable[[Any, dict, str], None] | None = field(default=None, repr=False)
+    # Post-Write output descriptors (``tcm._xr.plot.RunPlotMeta``); small,
+    # immutable and keyed by pcid so multi-probe runs do not cross-wire tabs.
+    run_plot_meta: Any | None = None
+    run_plot_meta_by_pcid: dict[str, Any] = field(default_factory=dict)
     progress_overall: ProgressState = field(default_factory=ProgressState)
     progress_stage: ProgressState = field(default_factory=ProgressState)
     # Stage-owned chunk counter for the stage tree: unlike progress_stage it is
@@ -96,6 +114,9 @@ class Runtime:
     progress_chunk: ProgressState = field(default_factory=ProgressState)
     progress_bank: ProgressBank = field(default_factory=ProgressBank)
     pause_gate: PauseGate = field(default_factory=PauseGate)
+    # Set to stop a running Scan at its next checkpoint (Run preemption from the
+    # paused-Scan dialog).  Cleared when a new Scan or Run starts.
+    scan_cancel: threading.Event = field(default_factory=threading.Event)
     # Summary tail of the terminal ``[# Done]`` boundary, reused by the path caption.
     run_summary: str = ""
     # Cross-thread probe identity for the search-path caption.
@@ -113,3 +134,12 @@ class Runtime:
     # (Scan), never to the base config that existing YAMLs merge over.  Empty
     # in Run/full mode, so omitted YAML keys keep the structured defaults.
     config_gen_out: dict = field(default_factory=dict)
+    # Scan sidecars keyed by exact ``input.path``: canonical data columns for
+    # ``input.min``/``input.max`` and the pre-Run Load chunk plan.  Cleared at
+    # Scan start so a failed scan cannot leave stale values.
+    scan_columns: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    scan_chunks: dict[str, int] = field(default_factory=dict)
+    # Per-scan staged probe snapshots keyed by exact ``input.path``.  This is
+    # the source of truth for partial GUI fill and re-probe avoidance; derived
+    # scan_columns/scan_chunks are kept for existing consumers.
+    scan_metadata: dict[str, object] = field(default_factory=dict)

@@ -17,6 +17,11 @@ Both `.raw.nc` and `.raw.h5` carry embedded coefficients — the processing
 pipeline runs identically regardless of input format. `.raw.h5` requires
 pytables (`TABLES_AVAILABLE`).
 
+Text inputs are sanitised before loading: the raw file is replaced by its `@`-prefixed sibling
+(last 3 header rows kept, malformed lines removed) and `<original stem>(@name).diff` holds the undo patch of changed
+lines.  A healthy file is only renamed.  Details:
+[CSV correction](../project_developer_guide/CLI.md#csv-correction).
+
 ## Probe identity (pcid)
 
 Each probe is identified by a canonical string (`pcid`) that links raw data,

@@ -5,8 +5,9 @@ Design:
     * One Excel Table spans the raw input and calculated columns. This is the key
       to automatic formula propagation: Excel Table formulas auto-fill only
       inside the same table, not into a separate table on another worksheet.
-    * Calculated intermediates Q:AF are grouped and hidden initially; visible
-      final outputs follow in AG:AO. Expand the outline on Data to inspect them.
+    * DateTime is loaded in Q; calculated intermediates R:AG are grouped and
+      hidden initially; visible final outputs follow in AH:AO. Expand the outline
+      on Data to inspect the intermediates.
     * Calculations is a selected-record inspector. Set the 1-based table row in
       Calculations!B2 to inspect intermediate calculations.
     * Final outputs are visible calculated columns in the SAME Data Table.
@@ -37,7 +38,6 @@ Examples:
 
 import argparse
 import csv
-import importlib.util
 import io
 import locale
 import sys
@@ -46,16 +46,17 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from utils import log_init
-
-lf = log_init.LoggingStyleAdapter(__name__)
-
 from openpyxl import Workbook, load_workbook
 from openpyxl.formula.translate import Translator
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table, TableFormula, TableStyleInfo
+from utils import log_init
+
+from tcm_gui import tcm_power_query, tcm_schema
+
+lf = log_init.LoggingStyleAdapter(__name__)
 
 # Default coefficient source exported from the TCM calibration pipeline.
 DEFAULT_COEFFICIENTS_PATH = (
@@ -155,64 +156,13 @@ kVabs_switch_to_linear = COEFFICIENTS["kVabs_switch_to_linear"]
 azimuth_shift_deg = COEFFICIENTS["azimuth_shift_deg"]
 P_t = COEFFICIENTS["P_t"]
 
-# Unique table headings avoid the duplicated M field names in the firmware CSV.
-RAW_HEADERS = (
-    "Year",
-    "Month",
-    "Day",
-    "Hour",
-    "Minute",
-    "Second",
-    "Ax",
-    "Ay",
-    "Az",
-    "Mx",
-    "My",
-    "Mz",
-    "P_counts",
-    "Temp",
-    "TempP",
-    "Battery",
-)
-# Power Query (and the embedded fallback) provide the raw 16 columns plus a
-# DateTime column computed from Year..Second.  Excel therefore no longer
-# calculates DateTime; the remaining 24 columns are formulas.
-LOADED_HEADERS = RAW_HEADERS + ("DateTime",)
-
-# Hidden intermediates stay in calculation order; visible outputs follow them.
-# Vabs needs inclination, so inclination precedes Vabs.  Vabs/Vdir precede v/u,
-# therefore every formula only references earlier columns.
-INTERMEDIATE_HEADERS = (
-    "Gx",
-    "Gy",
-    "Gz",
-    "Hx",
-    "Hy",
-    "Hz",
-    "G_norm",
-    "GsumMinus1",
-    "incl_rad",
-    "Bearing_y",
-    "Bearing_x",
-    "Trig_S",
-    "Vtrig",
-    "Linear_k",
-    "PT_u",
-    "PT_t",
-)
-CALC_OUTPUT_HEADERS = (
-    "inclination",
-    "Pressure",
-    "Vabs",
-    "Vdir",
-    "v",
-    "u",
-    "QC",
-    "QC_detail",
-)
-OUTPUT_HEADERS = ("DateTime",) + CALC_OUTPUT_HEADERS
-CALC_HEADERS = INTERMEDIATE_HEADERS + CALC_OUTPUT_HEADERS
-TABLE_HEADERS = LOADED_HEADERS + CALC_HEADERS
+# Keep local names readable while the canonical schema stays in one module.
+RAW_HEADERS = tcm_schema.RAW_HEADERS
+LOADED_HEADERS = tcm_schema.LOADED_HEADERS
+INTERMEDIATE_HEADERS = tcm_schema.INTERMEDIATE_HEADERS
+OUTPUT_HEADERS = tcm_schema.OUTPUT_HEADERS
+CALC_HEADERS = tcm_schema.CALC_HEADERS
+TABLE_HEADERS = tcm_schema.TABLE_HEADERS
 
 
 def _column_letter(header: str) -> str:
@@ -228,12 +178,6 @@ def _row_ref(header: str, row: int = 3) -> str:
 def _row_range(first: str, last: str, row: int = 3) -> str:
     """Return an A1 range spanning two table headers in one row."""
     return f"{_row_ref(first, row)}:{_row_ref(last, row)}"
-
-
-def _data_column_range(header: str, max_row: int = 1_048_576) -> str:
-    """Return the full Data-column range used by Power Query Summary formulas."""
-    letter = _column_letter(header)
-    return f"Data!${letter}$3:${letter}${max_row}"
 
 
 def _decode_tcm_text(csv_path: Path) -> str:
@@ -347,6 +291,8 @@ GREEN = "E2F0D9"
 WHITE = "FFFFFF"
 LINE = "B7C9D6"
 SCI_FORMAT = "0.000000000000000E+00"
+SOURCE_HEADER_COLOR = 0x5D3617
+CALC_HEADER_COLOR = 0x3A6B1F
 BORDER = Border(bottom=Side(style="thin", color=LINE))
 
 
@@ -1457,95 +1403,31 @@ def build_workbook(
     return wb
 
 
-def _load_tcm_power_query_module():
-    """Import ``oceano/tcm/tmp/tcm_power_query.py`` without installing it as a package."""
-    module_path = Path(__file__).resolve().parents[2] / "tmp" / "tcm_power_query.py"
-    if not module_path.is_file():
-        raise FileNotFoundError(f"tcm_power_query.py not found: {module_path}")
-    spec = importlib.util.spec_from_file_location("tcm_power_query", module_path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"Cannot load {module_path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def _finalize_power_query_workbook(workbook: Any, worksheet: Any, list_object: Any) -> None:
+    """Restore workbook presentation after Power Query replaces the table.
 
+    Power Query can reset column hiding while recreating ``ListColumns``. This
+    callback re-asserts header colours, hidden intermediates, and Summary
+    formulas that must span the full Data columns after refresh.
+    """
+    for column_index in range(1, len(RAW_HEADERS) + 1):
+        worksheet.Cells(2, column_index).Interior.Color = SOURCE_HEADER_COLOR
+    for column_index in range(len(RAW_HEADERS) + 1, len(TABLE_HEADERS) + 1):
+        worksheet.Cells(2, column_index).Interior.Color = CALC_HEADER_COLOR
 
-def _set_query_refresh_on_open(
-    workbook_path: Path | str,
-    *,
-    sheet_name: str = "Data",
-    table_name: str = "tblTCM",
-) -> None:
-    """Enable ``RefreshOnFileOpen`` for the Power Query table in a saved workbook."""
+    for column_index in range(len(LOADED_HEADERS) + 1, len(TABLE_HEADERS) + 1):
+        column = list_object.ListColumns.Item(column_index)
+        is_hidden = str(column.Name) in INTERMEDIATE_HEADERS
+        worksheet.Columns(int(column.Range.Column)).Hidden = is_hidden
+
     try:
-        import pythoncom
-        import win32com.client
-    except ImportError as exc:
-        raise RuntimeError(
-            "Setting RefreshOnFileOpen requires Excel automation via pywin32: python -m pip install pywin32"
-        ) from exc
-
-    pythoncom.CoInitialize()
-    excel = workbook = None
-    try:
-        excel = win32com.client.DispatchEx("Excel.Application")
-        excel.Visible = False
-        excel.DisplayAlerts = False
-        workbook = excel.Workbooks.Open(
-            str(Path(workbook_path).expanduser().resolve()), UpdateLinks=0, ReadOnly=False
-        )
-        worksheet = workbook.Worksheets.Item(sheet_name)
-        list_object = worksheet.ListObjects.Item(table_name)
-        query_table = list_object.QueryTable
-        query_table.RefreshOnFileOpen = True
-        query_table.SaveData = False
-        try:
-            query_table.EnableRefresh = True
-        except Exception:
-            pass
-        # Color source (1-16) and calculated (17-41) header cells differently.
-        for column_index in range(1, 17):
-            worksheet.Cells(2, column_index).Interior.Color = 0x5D3617
-        for column_index in range(17, 42):
-            worksheet.Cells(2, column_index).Interior.Color = 0x3A6B1F
-        # Keep the workbook small: remove cached query rows. They are rebuilt
-        # from the CSV the next time the workbook is opened.
-        while list_object.ListRows.Count:
-            list_object.ListRows(list_object.ListRows.Count).Delete()
-        # Power Query can reset column hiding while recreating ListColumns.
-        # Re-assert the template outline so intermediates stay hidden.
-        for column_index in range(len(RAW_HEADERS) + 1, len(TABLE_HEADERS) + 1):
-            column = list_object.ListColumns.Item(column_index)
-            hidden = str(column.Name) in INTERMEDIATE_HEADERS
-            worksheet_column = worksheet.Columns(int(column.Range.Column))
-            worksheet_column.Hidden = hidden
-        # Summary must follow the full Data columns after refresh, not a single row.
-        try:
-            summary = workbook.Worksheets("Summary")
-            summary_formulas = {
-                "B4": f"=COUNT({_data_column_range('Vabs')})",
-                "B5": f'=IFERROR(AVERAGE({_data_column_range("Vabs")}),"")',
-                "B6": f'=IFERROR(AVERAGE({_data_column_range("v")}),"")',
-                "B7": f'=IFERROR(AVERAGE({_data_column_range("u")}),"")',
-                "B8": f'=IFERROR(AVERAGE({_data_column_range("Pressure")}),"")',
-                "B9": f'=IFERROR(AVERAGE({_data_column_range("Vdir")}),"")',
-                "B10": f'=IFERROR(AVERAGE({_data_column_range("inclination")}),"")',
-                "B11": f'=COUNTIFS({_data_column_range("QC")},"<>OK",{_data_column_range("QC")},"<>")',
-            }
-            for address, formula in summary_formulas.items():
-                summary.Range(address).Formula = formula
-        except Exception:
-            pass
-        workbook.Save()
-    finally:
-        try:
-            if workbook is not None:
-                workbook.Close(SaveChanges=False)
-        finally:
-            if excel is not None:
-                excel.DisplayAlerts = True
-                excel.Quit()
-            pythoncom.CoUninitialize()
+        summary = workbook.Worksheets("Summary")
+    except Exception:
+        lf.warning("Summary sheet is unavailable; skipping its post-refresh formulas", exc_info=True)
+        return
+    for offset, (_, formula, _) in enumerate(METRICS_EN, start=4):
+        summary.Range(f"B{offset}").Formula = formula
+    lf.debug("Finalized Power Query presentation for {} columns", len(TABLE_HEADERS))
 
 
 def integrate_tcm_power_query(
@@ -1557,29 +1439,24 @@ def integrate_tcm_power_query(
 ) -> dict[str, Any]:
     """Attach a CSV Power Query to a generated workbook and refresh it on open.
 
-    Thin wrapper around ``oceano/tcm/tmp/tcm_power_query.integrate_tcm_power_query``.
-    The wrapped helper creates/updates the query and restores all calculated
-    columns; this wrapper then sets ``RefreshOnFileOpen`` so the CSV is reloaded
-    whenever the workbook is opened.
+    ``tcm_power_query`` owns the Excel session: it creates or updates the query,
+    restores calculated columns, applies ``refresh_on_open``, and calls
+    :func:`_finalize_power_query_workbook` before saving. No second Excel
+    session is opened.
 
     Requires Windows desktop Excel and ``pywin32``.
     """
-    result = _load_tcm_power_query_module().integrate_tcm_power_query(
+    return tcm_power_query.integrate_tcm_power_query(
         workbook_path,
         csv_path,
+        refresh_on_open=refresh_on_open,
+        post_refresh=_finalize_power_query_workbook,
         row_start=kwargs.pop("row_start", None),
         row_end=kwargs.pop("row_end", None),
         time_start=kwargs.pop("time_start", None),
         time_end=kwargs.pop("time_end", None),
         **kwargs,
     )
-    if refresh_on_open:
-        _set_query_refresh_on_open(
-            workbook_path,
-            sheet_name=kwargs.get("sheet_name", "Data"),
-            table_name=kwargs.get("table_name", "tblTCM"),
-        )
-    return result
 
 
 def validate(path: Path, *, power_query: bool = False) -> None:

@@ -2,15 +2,17 @@
 
 ## Архитектура модуля
 
-```
+```text
 src/meta_finder/
 ├── __init__.py
 ├── config.py              ← Настройки конфигурации, аргументы CLI, константы
 ├── collect.py             ← Основная точка входа приложения, process_all_metadata()
+├── discovery.py           ← Поверхностный и рекурсивный поиск файлов данных
 ├── file_finder.py         ← Обнаружение файлов в структурах директорий
 ├── metadata_extractor.py  ← Извлечение метаданных из YAML/JSON и GPX файлов
 ├── data_processor.py      ← Высокоуровневая оркестрация обработки данных
 ├── data_proc_funcs.py     ← Конкретные функции обработки файлов (извлечение времени)
+├── probe.py               ← Поэтапный контракт однократного probe для Scan/UI
 ├── file_writer.py         ← Генерация выходных файлов (TSV)
 ├── binary_processor/      ← Извлечение метаданных HDF5/MAT/NC
 │   ├── discovery.py         ← Правила расширений/категорий и ранжирование
@@ -21,12 +23,18 @@ src/meta_finder/
 │   ├── time_ranges.py       ← Временные границы групп/комбинированных таблиц
 │   ├── coef.py              ← Кандидаты дат коэффициентов
 │   └── metadata.py          ← Оркестрация по приоритету категорий
+├── instruments/           ← Реестр инструментов (tcm.py = каноническая спецификация TCM)
 ├── io_info_files.py       ← Ввод/вывод YAML/JSON info файлов
 ├── parse_data_file_name.py ← Анализ имён файлов и нормализация идентификаторов устройств
 ├── parse_cruise_dir_name.py ← Анализ имён директорий экспедиций и построение имён наборов данных
 ├── create_info_files.py   ← Создание/обновление info_devices@meta_finder.yaml
+├── similarity.py          ← Вендорное иерархическое сходство имён папок (без внешних зависимостей)
+├── post_processing/       ← Формально интегрированные утилиты (входят в wheel)
+│   ├── path_checker.py      ← Проверка доступности путей TSV + mapping переименованных папок
+│   ├── path_checker_main.py ← CLI `check-paths` (`python -m meta_finder.post_processing.path_checker_main`)
+│   └── check_device_dirs.py ← Отчёт о доступности device-директорий + иерархия symlink (`check-device-dirs`)
 ├── utils_sys.py           ← Системные утилиты для обработки архивов
-└── README.md              ← Устаревший (содержание перераспределено в docs/)
+└── README.md              ← Указатель пакета на docs/
 ```
 
 ## Точка входа
@@ -91,9 +99,12 @@ main(
 ### Извлечение метаданных
 
 - `metadata_extractor.read_metadata_files_to_dict(json_path)` — Извлекает метаданные из файлов метаданных в порядке приоритета: `info_devices@meta_finder.yaml`, `info_devices.yaml`, или `info_devices.json`.
+- `data_proc_funcs.read_file_lines_universal(dir_archive, rel_path, max_lines=None, ...)` — Выборка головных/хвостовых строк одного файла или группы файлов, разделённых по времени (голова первого файла + хвост последнего). Сопоставление имён группы идёт по маске датированного префикса (`_build_dated_mask_pattern`, без учёта регистра); при отсутствии датированного префикса используется точное совпадение без учёта регистра, так как файловая система возвращает сохранённое написание (`@i_79.TXT` для запрошенного `@i_79.txt`).
 - `data_proc_funcs.extract_time_info_from_text_file(dir_archive, rel_path, averaging_interval)` — Извлекает начальное, конечное время из текстового файла данных. Также извлекает информацию о burst-режиме, когда задан интервал осреднения.
 - `data_proc_funcs.extract_time_ranges_from_combined_file(file_path, device_ids)` — Извлекает временные диапазоны для каждого устройства из комбинированного файла данных.
 - `binary_processor.extract_time_range_from_binary_table()` — Извлекает временные метаданные из двоичных групп/таблиц.
+
+**Ключевой контракт:** `parse_datetime_from_row` сам определяет формат: сырые столбцы времени инклинометра (Year,Month,Day,H[,M,S]) спасаются **до** fallback на последовательную дату Excel/MATLAB даже без предка `_raw` в пути (произвольные каталоги сканирования) — с проверкой правдоподобия (≥6 полей, целый год 1850–2200, календарно корректная дата), поэтому обычные числовые строки остаются последовательными/мусором. Без этого спасения голый первый столбец (год `2000`) преобразовывался как последовательная дата Excel → `1905-06-22`, и probe ничего не загружал (`test_extract_time_info_unified.py::test_raw_columns_outside_raw_dir`).
 
 ### Обработка данных
 
@@ -106,6 +117,13 @@ main(
 
 - `file_writer.write_files_list(json_metadata, out_path, write_1st_paths)` — Записывает список всех собранных путей в `{yymmdd_HHMM}_files_TCM.tsv`.
 - `file_writer.write_metadata_table(metadata_list, meta_tcm_path, write_1st_paths)` — Записывает таблицу метаданных в `{yymmdd_HHMM}_meta_TCM.tsv`.
+
+### Info файлы и пост-обработка
+
+- `io_info_files.read_metadata_file(file_path)` / `write_metadata_file(device_dir, info_file, content)` — Ввод/вывод метаданных YAML/JSON; значения хранятся в раскладке массива метаданных, порядок устройств сохраняется при обновлении.
+- `create_info_files.update_devices_meta_file(device_dir, content)` — Сливает обнаруженные устройства в `info_devices@meta_finder.yaml`, сохраняя не-заполнительные значения.
+- `similarity.hierarchical_weighed_similarity(s1, s2)` — Вендорное иерархическое сходство имён папок, используемое `post_processing`; без внешних зависимостей.
+- `post_processing/` поставляет CLI `check-paths` и `check-device-dirs` — см. [Path Availability Checker](../../src/post_processing/README.md).
 
 ### Вспомогательные функции
 
@@ -138,5 +156,5 @@ cruise_path: {
 
 - [Руководство по началу работы](../user_guide/getting_started_Ru.md)
 - [Руководство по обработке](../user_guide/processing_Ru.md)
-- [Анализ кодовой базы](codebase_analysis_Ru.md)
+- [Testing the meta_finder Suites](testing.md)
 - [Дерево workflow](workflow_tree_Ru.md)

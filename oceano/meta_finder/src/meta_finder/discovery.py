@@ -12,7 +12,7 @@ from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
 from data_layout import ancestors as dla
-from data_layout import archive_paths as dlap
+from data_layout import archive_paths as layout_ap
 from data_layout import constants as dlc
 from utils import log_init
 from utils import paths as upaths
@@ -83,7 +83,7 @@ def _entry_rel_to_root(dir_archive: Path, rel: PurePosixPath, root: Path) -> Pur
 
 def _name_for_mod(path: Path) -> str:
     """Inner filename for archive composites, otherwise the ordinary name."""
-    if dlap.is_archive_composite(path) and (split := dlap.split_archive_path(path)):
+    if layout_ap.is_archive_composite(path) and (split := layout_ap.split_archive_path(path)):
         return split[1].name
     return path.name
 
@@ -241,8 +241,8 @@ def search_csv_files(
     else:
         raw_in = Path(path_in)
         trigger = trigger if trigger is not None else path_in
-        if dlap.is_archive_composite(raw_in):
-            split = dlap.split_archive_path(raw_in)
+        if layout_ap.is_archive_composite(raw_in):
+            split = layout_ap.split_archive_path(raw_in)
             if split is None or not split[0].expanduser().is_file():
                 raise FileNotFoundError(f"Archive not found for {path_in} (trigger={trigger})")
             if identity := instrument.probe_from_name(raw_in.stem.lower()):
@@ -251,9 +251,9 @@ def search_csv_files(
             raise FileNotFoundError(
                 f"No input files found matching {path_in} (no probe identity) (trigger={trigger})"
             )
-        root, rel_pattern = upaths.split_path_pattern(path_in)
+        root, rel_pattern = upaths.split_user_path_pattern(path_in)
 
-    parent = root.expanduser().resolve()
+    parent = Path(root).expanduser().resolve()
     regex_str = _pattern_to_regex(rel_pattern) if rel_pattern else _DIR_DEFAULT_REGEX
     lf.debug("Pattern '{}' => regex /{}/i", rel_pattern or "<directory>", regex_str)
     ptn = re.compile(regex_str, re.IGNORECASE)

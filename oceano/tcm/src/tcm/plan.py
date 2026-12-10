@@ -67,8 +67,8 @@ def dt_min_proc(cfg_in: Any) -> timedelta:
     """``input.dt_min_binning_proc`` as timedelta, default 2 s.
 
     Bins at or below this threshold are binned on raw data before the physical
-    calculation; larger bins are binned after it.  The value only affects the
-    ``binning_raw`` progress row and its label.
+    calculation; larger bins are binned after it (the ``binning_raw`` progress
+    row and its label follow the same split).
     """
     val = (cfg_in or {}).get("dt_min_binning_proc", _DEFAULT_MIN_BINNING_PROC)
     return val if isinstance(val, timedelta) else timedelta(seconds=int(val or _DEFAULT_MIN_BINNING_PROC))

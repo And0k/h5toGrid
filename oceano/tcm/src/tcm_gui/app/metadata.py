@@ -4,9 +4,13 @@ Device metadata I/O (``_load_device_meta``/``_write_metadata``) + allowed-dir co
 """
 
 from __future__ import annotations
-from utils import log_init
+
 from contextlib import suppress
 from pathlib import Path
+
+from utils import log_init
+from utils import paths as upaths
+
 from tcm import format, paths
 
 from ..results import DeviceMeta
@@ -26,7 +30,9 @@ class AppMetadataMixin:
         p = self._path_field.get().strip()
         if not p:
             return []
-        p_path = Path(p).absolute()
+        # The field may hold a composite/regex selection: only its root is a
+        # filesystem path (`\(` would otherwise become a directory separator).
+        p_path = Path(upaths.path_root(p)).expanduser().absolute()
         try:
             from tcm.anchors import _anchors_via_meta_finder
 
@@ -80,10 +86,10 @@ class AppMetadataMixin:
         """
         try:
             from meta_finder import io_info_files
-            from meta_finder.config import DEVICES_FILE_NAME_YAML, DEVICES_FILE_NAME
+            from meta_finder.config import DEVICES_FILE_NAME, DEVICES_FILE_NAME_YAML
 
             if anchors := self._device_anchors():
-                p_path = Path(self._path_field.get().strip()).absolute()
+                p_path = Path(upaths.path_root(self._path_field.get().strip())).absolute()
                 # anchors are _raw dirs; device_dir = parent
                 merged: dict = {}
                 first_ddir: Path | None = None

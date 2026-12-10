@@ -13,15 +13,43 @@ sequence these options branch is in
 | Value | Stops after | Output produced |
 |-------|-------------|-----------------|
 | `'<end>'` (default) | Full processing | All NC + TSV |
-| `'<gen_names_and_log>'` | Config generation | YAML files written |
+| `'<gen_names_and_log>'` | Reserved — no phase matches it; the pipeline runs to the end | — (use `'<cfg_from_args>'` for config generation) |
 | `'<saved_coefs>'` | Coef persistence only | Zeroing/azimuth → save coefs, stop before processing |
 | `'<saved_raw>'` | Coef persistence + raw NC save | `*.raw.nc` with coefs + log |
 | `'<saved_noavg>'` | noAvg NC write | `*.proc_noAvg.nc` with per-probe groups |
 | `'<saved_all>'` | All binned NC writes | Per-probe groups written; combined output skipped |
+| `'<plot>'` | Load + coefs + `physical.plot_bundle` (no writes) | Raw/computed display channels for the GUI; `program.plot` selects window/budget |
 | `'<cfg_from_args>'` | Config composition | Config dict returned |
 
 **Typical use**: debug partial output without waiting for full processing.
 For example, `program.return_='<saved_raw>'` to verify raw data ingestion.
+
+### Persisted-output plot source
+
+A normal Run never builds plot arrays.  After `Write`, `tcm.persist` publishes
+only `RunPlotMeta` (processing signature, noAvg NC path/group, row count,
+unavailability reason).  The plot legend selects one source at a time:
+
+| Source | Shown channels |
+|--------|----------------|
+| `raw` | Raw channels of the current base page. |
+| `live calc` | Computed channels of the current base page. |
+| output file name | Processed channels from `{not_joined_db_path}` (`pcid` group), when the file exists. |
+
+`program.plot.run_overlay` gates the output entry:
+
+| `program.plot.run_overlay` | Behavior |
+|----------------------------|----------|
+| `off` | Never offer the persisted output. |
+| `auto` (default) | Offer it only when available RAM ≥ estimated window + `run_overlay_min_free_mb`; otherwise show the reason. |
+| `on` | Offer it and bypass the RAM guard (explicit user choice, logged). |
+
+The output source reads only the visible time window, decimates it in a worker,
+and keeps one bounded page in a cache separate from the base pager.  Switching
+sources preserves pan/zoom and limits where the channel set allows.  When the
+processing signature is equal, the post-Run refresh does not force a source
+switch or redraw.  With `program.use_h5=off` (or a build without HDF5) no output
+is offered or read; the base CSV plot keeps working.
 
 > **When h5py is unavailable**: `<saved_raw>` persists coefs to NC when h5py is
 > available, or to the run YAML otherwise. Raw data cannot be saved to NC without
@@ -108,23 +136,22 @@ absolute paths to concrete data files.
 |-----------|--------|-----------------|----------|-------------------|
 | `input.path` (directory, e.g. `_raw/subdir`) | CLI/GUI search path | YAML's resolved `input.path` **location under the dir** (archive → archive file) | Only YAMLs whose data lives under the entered dir are kept (sibling `h5-old` orphans stay out) | **Runs normally** — generates configs for source files under the dir |
 | `input.path` (not directory) | CLI pattern (glob/regex/concrete) | YAML's resolved `input.path` **filename + parent-dir containment** | After generation, only YAMLs whose filename matches **and** whose data lives under the pattern parent are kept | **Runs normally** — generates configs for source files matching the pattern |
-| `input.yaml_path` | CLI pattern (glob/regex) | YAML **filename stem** or **full name** (matches both `stem` and `stem.yaml`) | Only existing YAMLs whose stem matches are processed | **Skipped entirely** — no new configs are created |
+| `input.path` ending in `.yaml` | CLI/GUI path: concrete YAML or glob/regex before `.yaml` | YAML **filename stem** (a full-name match also works) | Only existing YAMLs whose stem matches are processed; retired `-calib` configs become selectable | **Skipped entirely** — no new configs are created |
 
-When both are set, both filters apply (AND logic): a config must match both
-`input.path` and `yaml_path` to be included.
+When `input.path` selects YAMLs, the stem filter applies on top of data-path scoping.
 
 **Dry-run**: combine with `program.return_=<cfg_from_args>` to list matching
 configs without processing any data:
 
 ```bash
 # List all configs (no generation, no processing)
-python scripts/tcm_proc.py "_raw" input.yaml_path="*" program.return_=<cfg_from_args>
+python scripts/tcm_proc.py "_raw" program.return_=<cfg_from_args>
 
 # List configs matching a data file pattern (generation runs, then filter)
 python scripts/tcm_proc.py "_raw/@i_p5*.TXT" program.return_=<cfg_from_args>
 
-# List configs matching a YAML stem pattern (no generation)
-python scripts/tcm_proc.py "_raw" input.yaml_path="*@i_p5*" program.return_=<cfg_from_args>
+# List configs whose YAML stem matches a pattern (no generation)
+python scripts/tcm_proc.py "_raw/cfg_proc/run/(*@i_p5*).yaml" program.return_=<cfg_from_args>
 ```
 
 ## Pattern interpretation
@@ -155,7 +182,7 @@ independently — `@?i.*\.txt` and `i.*\.txt` produce identical results because 
 `@` prefix is stripped before pattern matching.
 
 See [§Discovery](../project_developer_guide/CLI.md#discovery) for the implementation in
-`paths.split_path_pattern()` and `csv_load._pattern_to_regex()`.
+`utils.paths.split_user_path_pattern()` and `csv_load._pattern_to_regex()`.
 
 ## Column order
 
@@ -207,7 +234,7 @@ per-probe TSV; in combined TSV only `v` and `u` appear (Vabs/Vdir skipped).
 
 For combined multi-probe TSV, each probe's columns are interleaved per-probe:
 `v_i01, u_i01, v_i02, u_i02, ...` (axis=1 concatenation; no inclination).
-When `b_all_to_one_col=True`, probes are stacked row-wise instead.
+`b_all_to_one_col` is a legacy flag not read by the xr-native pipeline.
 
 ## Text type → column layout
 
@@ -216,13 +243,13 @@ When `b_all_to_one_col=True`, probes are stacked row-wise instead.
 | `text_type` | Columns read |
 |-------------|-------------|
 | `i`, `b`, `""` | `[Ax, Ay, Az, Mx, My, Mz, Battery, Temp]` |
-| `p`, `d` | `[Ax, Ay, Az, Mx, My, Mz, P_counts, Battery, Temp]` |
-| `w` | `[Battery, Temp]` (no inertial sensors) |
+| `p`, `d` | `[Ax, Ay, Az, Mx, My, Mz, P_counts, Temp, TempP, Battery]` |
+| `w` | `[P_counts, Temp, TempP, Battery]` (no inertial sensors) |
 
 Auto-detected from the file header via `csv_load.format_parts_select_raw(file_path)`;
 falls back to `format_parts_select(text_type)` when auto-detection fails.
-`text_type` is derived from the filename model (first character of pcid),
-and can be overridden via `input.text_type` in YAML or CLI.
+`text_type` is the probe type letter (first character of pcid);
+`input.text_type` only affects scan/column discovery, not loading.
 
 ## Re-run behavior
 
@@ -294,7 +321,7 @@ On re-run with data already covered, only the **latest** interval entry is
 compared to the current value (ignoring `input.time_ranges` lines) — a
 mismatch raises `ValueError` with a unified diff.
 
-The params text is built by `_build_filter_params_text()` (`processing.py`)
+The params text is built by `_build_filter_params_text()` (`_proc_common.py`)
 and contains **all** resolved parameters that affect processed output, sorted
 by key:
 

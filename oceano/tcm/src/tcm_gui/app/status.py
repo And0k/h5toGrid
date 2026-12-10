@@ -68,9 +68,13 @@ class AppStatusMixin:
         verbatim so i18n messages still work.
         """
         w = self._overall_lbl
-        # Hierarchy lines (live stages / chunk) read best flushed left; plain
-        # scan/idle captions stay centered.  Explicit callers can still override.
-        justify = justify or ("left" if HIER in text else "center")
+        # Live stage/chunk lines read best flushed left; plain scan/idle
+        # captions stay centered.  A single live item has no HIER separator, so
+        # match its indexed/chunk form too.  Explicit callers can still override.
+        live = HIER in text or any(
+            _ITEM_RE.fullmatch(part) or _CHUNK_RE.fullmatch(part) for part in text.split(HIER)
+        )
+        justify = justify or ("left" if live else "center")
         current = getattr(self, "_overall_justify", "center")
         if justify != current:
             self._overall_justify = justify
@@ -110,24 +114,39 @@ class AppStatusMixin:
         """Switch idle centering ↔ run left alignment of the state line."""
         self._set_overall_text(getattr(self, "_overall_last", "") or "", justify=justify)
 
+    def _path_fill_fg(self, *, done: bool = False) -> str:
+        """Caption colour = the vertical rail's progress fill (green for terminal)."""
+        if (rail := getattr(self, "_rail", None)) is None:
+            return _th.NODE_DEFAULT_VALS_FG  # partial test host: rail not built
+        return _th.strip_palette(rail)["done" if done else "run"]
+
+    def _path_lbl_tooltip(self) -> str:
+        """Caption tooltip: overall progress while it shows progress, else the field hint."""
+        if getattr(self, "_path_progress_active", False):
+            return _S.get("path_lbl.progress_tooltip") or _S.get("path_field.tooltip", "")
+        return _S.get("path_field.tooltip", "")
+
     def _set_path_lbl_progress(
         self, pct: int, state: str, *, width: int | None = None, fit: bool = False
     ) -> None:
-        """Put ``{pct}% {state}`` in the search-path caption (bold).
+        """Put ``{pct}% {state}`` in the search-path caption (bold, rail fill colour).
 
         *state* is already localized and carries **no** index; the final
         statistics may request a wider label.  Text after ``%`` is never
-        capitalized by this helper.
+        capitalized by this helper.  While the caption shows progress its
+        tooltip becomes ``path_lbl.progress_tooltip`` and its colour the
+        vertical rail fill (``done`` fill for the terminal statistics).
         """
         if (lbl := getattr(self, "_path_lbl", None)) is None:
             return
+        self._path_progress_active = True
         text = f"{pct}% {state}".strip()
         busy_w = getattr(self, "_path_lbl_busy_width", getattr(self, "_path_lbl_idle_width", 1))
         if fit:
             width = 0  # natural width: exactly the final statistics
         elif width is None:
             width = busy_w
-        kw = {"text": text, "width": width}
+        kw = {"text": text, "width": width, "foreground": self._path_fill_fg(done=fit)}
         if (font := getattr(self, "_path_lbl_bold", None)) is not None:
             kw["font"] = font
         lbl.config(**kw)
@@ -150,9 +169,10 @@ class AppStatusMixin:
         )
 
     def _restore_path_lbl(self) -> None:
-        """Return the caption to its idle ``Search path`` text (normal weight)."""
+        """Return the caption to its idle ``Search path`` text (normal weight, default fg)."""
+        self._path_progress_active = False
         if (lbl := getattr(self, "_path_lbl", None)) is not None:
-            kw = {"text": getattr(self, "_path_lbl_default", "")}
+            kw = {"text": getattr(self, "_path_lbl_default", ""), "foreground": _th.FG_DEFAULT}
             if (font := getattr(self, "_path_lbl_font", None)) is not None:
                 kw["font"] = font
             kw["width"] = 0  # natural width: exactly the idle text
@@ -233,7 +253,9 @@ class AppStatusMixin:
                 continue
             role = attr.lstrip("_")
             src = _CHROME_ALIAS.get(role, role)
-            tooltip = _S.get(f"{src}.tooltip")
+            # path_lbl: dynamic tooltip (progress caption → overall-progress hint),
+            # resolved at hover time like dynamic statuses; all others are static.
+            tooltip = self._path_lbl_tooltip if role == "path_lbl" else _S.get(f"{src}.tooltip")
             status: object
             if role == "run_btn":
                 # Dynamic: reflected busy / paused at hover time, not registration.

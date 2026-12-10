@@ -555,6 +555,7 @@ class TestNewlyGeneratedMetadataOverlay:
 class TestPasteRefreshesTimeRangesTint:
     """A multi-cell paste repaints the ``time_ranges`` warning like single edits."""
 
+    @pytest.mark.clipboard
     def test_paste_narrower_window_clears_warning(self, loaded_sheet):
         """Pasting a narrowed window clears the broader-window warning fg."""
         from tcm_gui import theme as _theme

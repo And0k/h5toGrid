@@ -4,6 +4,8 @@ Specific file processing functions for TCM Metadata Processor.
 
 import logging
 import re
+import statistics
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -22,6 +24,34 @@ logger = logging.getLogger(__name__)
 # so windows are constants and skip_nan_rows stays the only knob).
 EDGE_TOP_WINDOW = 50
 EDGE_BOTTOM_WINDOW = 10
+
+
+@dataclass(frozen=True)
+class TextFileProbe:
+    """One file sample shared by scan metadata, GUI columns and chunk planning.
+
+    :param time_info: ``(start, end, burst_dt, bursts_t)`` like
+        :func:`extract_time_info_from_text_file`; ``None`` when unreadable.
+    :param header_line: detected column header, when any.
+    :param first_data_line: first numeric data row of the sampled head.
+    :param sep: detected field separator.
+    :param columns: canonical data columns after the instrument row loader
+        (the keys ``input.min`` / ``input.max`` expect).
+    :param skiprows: header rows Run will skip for this file.
+    :param file_size: loose file size; ``None`` for archive composites.
+    :param sample_bytes: bytes sampled from the head for density.
+    :param sample_newlines: newlines in that head sample.
+    """
+
+    time_info: tuple[str, str, int | str, int | str] | None = None
+    header_line: str | None = None
+    first_data_line: str | None = None
+    sep: str | None = None
+    columns: tuple[str, ...] = ()
+    skiprows: int | None = None
+    file_size: int | None = None
+    sample_bytes: int | None = None
+    sample_newlines: int | None = None
 
 
 def serial_to_datetime(serial: float) -> str:
@@ -155,11 +185,14 @@ def _find_dated_files_with_same_pattern_generic(
         elif ts > ts_max:
             ts_max, path_max = ts, path
 
-    # Fallback: if pattern matched nothing, try exact name match
+    # Fallback: if pattern matched nothing, try exact name match.  Compare case-insensitively:
+    # the filesystem returns the stored spelling (``@i_79.TXT`` for a requested ``@i_79.txt``)
+    # and the mask pattern itself is IGNORECASE, so a case mismatch must not drop the file.
     if path_min is None:
+        base_fold = base_name.casefold()
         for path in paths:
             name = path.name if hasattr(path, "name") else str(path)
-            if name == base_name:
+            if name.casefold() == base_fold:
                 return [path]
         return []
 
@@ -746,14 +779,16 @@ def _row_has_only_nan_data(line: str, sep: str) -> bool:
 
 
 def _extract_burst_info_from_lines(
-    lines: list[str], averaging_interval: int, is_raw: bool = False
+    lines: list[str], averaging_interval: int | None, is_raw: bool = False
 ) -> tuple[int | str, int | str]:
     """
     Extracts burst information (bursts_t and burst_dt) from lines by analyzing gaps in the time data.
 
     Args:
         lines: List of lines from the data file (including header)
-        averaging_interval: The averaging interval in seconds from the filename
+        averaging_interval: The averaging interval in seconds from the filename, or
+            ``None`` to derive the row interval from the timestamps themselves
+            (raw inputs must not borrow a binning value as a row interval).
         is_raw: Whether the file is in raw inclinometer format (Year,Month,Day,Hour,Minute,Second)
 
     Returns:
@@ -792,37 +827,32 @@ def _extract_burst_info_from_lines(
         return bursts_t, burst_dt
     elif n_bad:
         logger.info(f"Skipped {n_bad}/{len(lines)} bad lines, ...")
-    # Find gaps in the data
-    gaps = []
-    # gap_threshold is in seconds - use max of 10s and 2x averaging interval
-    gap_threshold = max(10, averaging_interval * 2)  # Sensible and longer than averaging interval
+    # Find gaps in the data.  The row interval is the known averaging interval
+    # when it describes the file rows, else the median measured delta (robust to
+    # burst gaps themselves); a 10 s floor keeps sparse data from splitting.
+    row_deltas = [(curr[1] - prev[1]).total_seconds() for prev, curr in zip(timestamps, timestamps[1:])]
+    row_dt = (
+        averaging_interval
+        if averaging_interval is not None
+        else (statistics.median(d for d in row_deltas if d > 0) if any(d > 0 for d in row_deltas) else None)
+    )
+    gap_threshold = max(10, 2 * row_dt) if row_dt else 10
+    gaps = [
+        {
+            "index": i,
+            "prev_timestamp": timestamps[i - 1][0],
+            "curr_timestamp": timestamps[i][0],
+            "gap_duration": delta,
+        }
+        for i, delta in enumerate(row_deltas, start=1)
+        if delta > gap_threshold
+    ]
 
-    # Track minimum time difference for validation
-    min_time_diff = float("inf")
-
-    for i in range(1, len(timestamps)):
-        prev_time = timestamps[i - 1]
-        curr_time = timestamps[i]
-        # timestamps contains tuples of (timestamp_str, datetime), use datetime part (index 1)
-        time_diff = (curr_time[1] - prev_time[1]).total_seconds()
-
-        # Track minimum time difference
-        min_time_diff = min(min_time_diff, time_diff)
-
-        if time_diff > gap_threshold:
-            gaps.append(
-                {
-                    "index": i,
-                    "prev_timestamp": prev_time[0],
-                    "curr_timestamp": curr_time[0],
-                    "gap_duration": time_diff,
-                }
-            )
-
-    # Validate that minimum delta time is not significantly larger than averaging interval
-    if min_time_diff > averaging_interval:
+    # Validate only against a known averaging interval; a measured row delta is
+    # self-consistent by construction.
+    if averaging_interval is not None and row_deltas and (min_delta := min(row_deltas)) > averaging_interval:
         logger.warning(
-            f"Minimum delta time ({min_time_diff}s) is larger than averaging interval "
+            f"Minimum delta time ({min_delta}s) is larger than averaging interval "
             f"({averaging_interval}s). This may indicate incorrect burst detection or "
             f"filename parsing. Gap threshold used: {gap_threshold}s, found {len(gaps)} gaps."
         )
@@ -1099,6 +1129,52 @@ def _full_span_time_minmax(
     return (lo, hi, lo_n, hi_n) if lo is not None else None
 
 
+def _read_shared_tcm(
+    path: Path, *, encoding: str | None = None, sep: str | None = None
+) -> tuple[pd.DataFrame, Any, pd.Series] | None:
+    """Read loose TCM edges + scan stats through the shared ``csv_io`` reader.
+
+    Returns ``(frame, stats, times)`` or ``None`` for archive members, non-TCM
+    layouts (generic TSV/UTF-16), missing files and malformed dates.  Keeping the
+    frame/stats together lets the scan reuse one header/density sample for
+    ``input.min``/``input.max`` and for chunk planning.
+    """
+    try:
+        from csv_io import clean as csv_clean
+        from csv_io import read as csv_read
+
+        from meta_finder.instruments import tcm as tcm_instrument
+
+        if not (identity := tcm_instrument.probe_from_name(path.stem.lower())):
+            return None
+        # An existing ``@`` is authoritative and read-only; otherwise a small raw
+        # is cleaned during this scan (the scan already samples its bytes).
+        at = csv_clean.lower_ext(tcm_instrument.mod_name(path.name, add_prefix="@")[1].name)
+        read_path = at if at.is_file() else path
+        result = csv_read.read_csv_io(
+            read_path,
+            cfg_in={"text_type": identity[0]},
+            instrument=tcm_instrument,
+            encoding=encoding,
+            sep=sep,
+            return_scan_stats=True,
+            scan_max_bytes=csv_read.SCAN_SAMPLE_BYTES,
+            clean_dest=(lambda _p: at) if read_path == path else None,
+        )
+        if not isinstance(result, tuple):
+            return None
+        frame, stats = result
+        if frame is None or "Time" not in frame.columns:
+            return None
+        times = pd.to_datetime(frame["Time"], errors="coerce").dropna()
+        if times.empty:
+            return None
+        return frame, stats, times
+    except Exception:
+        logger.debug(f"Shared edge read failed for {path}", exc_info=True)
+        return None
+
+
 def _read_edges_shared(path: Path) -> tuple[datetime, datetime] | None:
     """Read loose TCM edges through the shared ``csv_io`` reader.
 
@@ -1106,29 +1182,172 @@ def _read_edges_shared(path: Path) -> tuple[datetime, datetime] | None:
     instrument (archive members, generic TSV/UTF-16, malformed dates), so the
     caller keeps the line-parser path as the compatibility fallback.
     """
+    shared = _read_shared_tcm(path)
+    if shared is None:
+        return None
+    times = shared[2]
+    return (
+        to_utc_naive(times.min().to_pydatetime()),
+        to_utc_naive(times.max().to_pydatetime()),
+    )
+
+
+def _generic_header_probe(
+    path: Path, *, encoding: str | None = None, sep: str | None = None
+) -> tuple[str | None, str | None, str | None, tuple[str, ...], int | None]:
+    """Header/column detection for non-TCM loose files (archive-safe fallback)."""
     try:
-        from csv_io.read import read_csv_io
+        from csv_io import formats as csv_formats
 
         from meta_finder.instruments import tcm as tcm_instrument
 
-        if not (identity := tcm_instrument.probe_from_name(path.stem.lower())):
-            return None
-        df = read_csv_io(
+        header_line, first_data_line, detected_sep = csv_formats.select_header_and_data_lines(
             path,
-            cfg_in={"text_type": identity[0]},
-            instrument=tcm_instrument,
+            tcm_instrument.column_formats,
+            sep=sep,
         )
-        if df is None or "Time" not in df.columns:
+        if not header_line:
+            return header_line, first_data_line, detected_sep, (), None
+        parts = csv_formats.format_parts_select_from_header(
+            header_line, tcm_instrument.column_formats, detected_sep or ","
+        )
+        if not parts:
+            return header_line, first_data_line, detected_sep, (), None
+        target = (first_data_line or "").strip()
+        skiprows = None
+        with _open_text(path, encoding) as f:
+            for idx, line in enumerate(f):
+                if line.strip() == target:
+                    skiprows = idx
+                    break
+        if skiprows is None:
+            return header_line, first_data_line, detected_sep, (), None
+        params = csv_formats.config_text_params_from_parts(
+            parts, tcm_instrument.column_formats, skiprows=skiprows
+        )
+        cfg = csv_formats.init_input_cols({**params, "max_text_width": 1000})
+        return header_line, first_data_line, detected_sep, tuple(cfg["dtype_out"].names), skiprows
+    except Exception:
+        logger.debug(f"Generic header probe failed for {path}", exc_info=True)
+        return None, None, sep, (), None
+
+
+def probe_text_file(
+    path: str | Path,
+    *,
+    averaging_interval: int | None = None,
+    encoding: str | None = None,
+    sep: str | None = None,
+    skip_header: int | None = None,
+    edges: bool = True,
+) -> TextFileProbe | None:
+    """Probe one loose/archive path once for scan metadata, columns and density.
+
+    Loose TCM files use the shared ``csv_io`` reader for edges and canonical
+    columns; archive members and generic layouts use the line parser plus a head
+    header sample.  Returns ``None`` only when the path is missing or unreadable.
+    """
+    p = Path(path)
+    try:
+        from data_layout import archive_paths as layout_ap
+
+        if layout_ap.is_archive_composite(p):
+            time_info = extract_time_info_from_path(
+                p,
+                averaging_interval=averaging_interval,
+                encoding=encoding,
+                sep=sep,
+                skip_header=skip_header,
+                edges=edges,
+            )
+            return TextFileProbe(time_info=time_info, sep=sep)
+        if not p.is_file():
             return None
-        times = pd.to_datetime(df["Time"], errors="coerce").dropna()
-        if times.empty:
-            return None
-        return (
-            to_utc_naive(times.min().to_pydatetime()),
-            to_utc_naive(times.max().to_pydatetime()),
+        shared = _read_shared_tcm(p, encoding=encoding, sep=sep)
+        time_info = None
+        columns: tuple[str, ...] = ()
+        skiprows = None
+        stats = None
+        if shared is not None:
+            _, stats, times = shared
+            start, end = (
+                to_utc_naive(times.min().to_pydatetime()),
+                to_utc_naive(times.max().to_pydatetime()),
+            )
+            time_info = (start.strftime("%Y-%m-%d %H:%M:%S"), end.strftime("%Y-%m-%d %H:%M:%S"), "-", "-")
+            columns = tuple(stats.columns)
+            skiprows = stats.skiprows
+            # Burst detection reads the same source the edges came from (the
+            # corrected ``@`` when the scan cleaned it); known edges only
+            # suppress another shared edge read.
+            read_path = stats.path or p
+            with_burst = extract_time_info_from_text_file(
+                read_path.parent,
+                PurePosixPath(read_path.name),
+                averaging_interval=averaging_interval,
+                encoding=encoding,
+                sep=sep,
+                skip_header=skip_header,
+                known_edges=[time_info[0], time_info[1]],
+                edges=edges,
+            )
+            time_info = with_burst or time_info
+        else:
+            time_info = extract_time_info_from_path(
+                p,
+                averaging_interval=averaging_interval,
+                encoding=encoding,
+                sep=sep,
+                skip_header=skip_header,
+                edges=edges,
+            )
+        if stats is not None:
+            # The shared reader already mapped the header/columns; a separate
+            # generic head probe would reopen the same bytes for no new data.
+            header_line = first_data_line = detected_sep = None
+        else:
+            header_line, first_data_line, detected_sep, generic_columns, generic_skiprows = (
+                _generic_header_probe(p, encoding=encoding, sep=sep)
+            )
+            if not columns:
+                columns, skiprows = generic_columns, generic_skiprows
+        sep = detected_sep or sep
+        if stats is not None:
+            return TextFileProbe(
+                time_info=time_info,
+                header_line=header_line,
+                first_data_line=first_data_line,
+                sep=sep,
+                columns=columns,
+                skiprows=skiprows,
+                file_size=stats.file_size,
+                sample_bytes=stats.sample_bytes,
+                sample_newlines=stats.sample_newlines,
+            )
+        # Generic loose file: share the same 1 MB density sample as ``estimate_n_chunks``.
+        try:
+            file_size = p.stat().st_size
+            sample_bytes = min(file_size, 1_000_000)
+            if sample_bytes:
+                with p.open("rb") as f:
+                    sample_newlines = f.read(sample_bytes).count(b"\n")
+            else:
+                sample_newlines = 0
+        except OSError:
+            file_size = sample_bytes = sample_newlines = None
+        return TextFileProbe(
+            time_info=time_info,
+            header_line=header_line,
+            first_data_line=first_data_line,
+            sep=sep,
+            columns=columns,
+            skiprows=skiprows,
+            file_size=file_size,
+            sample_bytes=sample_bytes,
+            sample_newlines=sample_newlines,
         )
     except Exception:
-        logger.debug(f"Shared edge read failed for {path}", exc_info=True)
+        logger.debug(f"probe_text_file failed for {p}", exc_info=True)
         return None
 
 
@@ -1171,9 +1390,6 @@ def extract_time_info_from_text_file(
     start_time, end_time = None, None
     bursts_t, burst_dt = "-", "-"
 
-    # Known edges take precedence; without burst work there is nothing to read.
-    if known_edges and len(known_edges) >= 2 and averaging_interval is None:
-        return (str(known_edges[0]), str(known_edges[1]), burst_dt, bursts_t)
     try:
         # For burst detection, use time-based calculation via max_burst_time_detection
         # The read_file_lines_universal function will read lines 1 and 20 to calculate
@@ -1194,6 +1410,10 @@ def extract_time_info_from_text_file(
                 f"{dir_archive.name}/{rel_path} - no lines read"
                 + (f". Error: {read_error}" if read_error else "")
             )
+            # Known edges stay authoritative when the file cannot be read; only
+            # burst values are unavailable.
+            if known_edges and len(known_edges) >= 2:
+                return (str(known_edges[0]), str(known_edges[1]), burst_dt, bursts_t)
             return None
 
         # Determine if this is a raw inclinometer format file based on path
@@ -1230,6 +1450,9 @@ def extract_time_info_from_text_file(
                 dir_archive, rel_path, sep=sep, encoding=encoding, skip_header=skip_header
             ):
                 start_time, end_time, lo_n, hi_n = repaired
+                # The caller's known edges were the inverted ones ⇒ the repaired
+                # span must win in the output below.
+                known_edges = None
                 logger.warning(
                     f"Inverted time edges [{bad_s}, {bad_e}] in {dir_archive.name}/{rel_path} — "
                     f"repaired to parsed-rows span [{start_time}, {end_time}] via full scan "
@@ -1242,7 +1465,9 @@ def extract_time_info_from_text_file(
                 )
                 return None
 
-        if (edges is False or start_time) and averaging_interval is not None and len(lines) > 1:
+        # Burst detection runs whenever data lines were read; with no known
+        # averaging interval the row delta is measured inside the extractor.
+        if (edges is False or start_time) and len(lines) > 1:
             bursts_t, burst_dt = _extract_burst_info_from_lines(lines, averaging_interval, is_raw=is_raw)
 
         if known_edges and len(known_edges) >= 2:
@@ -1956,10 +2181,10 @@ def extract_time_info_from_path(
     **kw,
 ):
     """Resolve a loose or archive-composite path and extract its time info."""
-    from data_layout import archive_paths as dlap
+    from data_layout import archive_paths as layout_ap
 
     p = Path(path)
-    if dlap.is_archive_composite(p) and (split := dlap.split_archive_path(p)):
+    if layout_ap.is_archive_composite(p) and (split := layout_ap.split_archive_path(p)):
         dir_archive, rel = split
         return extract_time_info_from_text_file(
             dir_archive,

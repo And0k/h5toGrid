@@ -13,7 +13,7 @@ Companion pages: [GUI `app/` package](app.md) · [GUI `sheet/` package](sheet.md
 [GUI Dark / Light Theme](theme.md) · [GUI Internationalization (i18n)](i18n.md) ·
 [GUI Data Flow](data_flow.md) · [GUI Runtime Modes (Simple / Full)](modes.md) ·
 [GUI Progress Plumbing](progress.md) · [GUI Status Bar and Layout](layout.md) ·
-[GUI Key Decisions with Rationale](decisions.md) — index: [GUI Internals](_index.md).
+index: [GUI Internals](_index.md).
 
 ## Top-level module map
 
@@ -53,6 +53,9 @@ values. **Run** never applies the overrides.  Injection is skipped when
 [CLI integration](#cli-integration)) mentions `dt_bins` — CLI args win — and
 in full mode, which keeps the schema defaults.
 
+`hydra_main` runs in the worker thread rather than the Compose API: logging,
+resolvers and runtime state require `@hydra.main`.
+
 ### `states.py` (tcm)
 
 `ScanStage(StrEnum)` — scan lifecycle labels (`DEFAULT`, `SCAN`, `DONE`), value =
@@ -64,8 +67,8 @@ in [Processing Guide §Pipeline stages](../../user_guide/processing.md#pipeline-
 
 Dirty tracking, the `ConfigSheet` composition root and its mixin contracts
 live in [GUI `sheet/` package](sheet.md); `metadata_node`/`undo`/`popup`/`patch`
-contracts are described alongside the other key GUI decisions in
-[GUI Key Decisions with Rationale](decisions.md) and in their module docstrings.
+contracts are described in [GUI `sheet/` package](sheet.md) and in their module
+docstrings.
 
 ### `_path_field.py`
 
@@ -136,7 +139,10 @@ Mutable runtime state: color globals (`FUNC_COLOR`, `FG_DEFAULT`, `NODE_DEFAULT_
 
 ### `cli_cfg.py`
 
-`CFG_DEFAULTS` (config-tree defaults) + `COEF_SHAPES` (auto-derived) + `COEFS_TYPE` — all derived from `Config` via `get_type_hints`, no per-section imports
+`CFG_DEFAULTS` (config-tree defaults) + `COEF_SHAPES` (auto-derived) + `COEFS_TYPE` — all derived from `Config` via `get_type_hints`, no per-section imports.
+`infer_coef_shapes()` walks `ConfigInCoefs_InclProc` fields: shape comes from the
+default value structure (when not `None`) or `Annotated` metadata; `P_t` is
+annotated `(3, 3)` because its default is `None`.
 
 ### `progress_bridge.py`
 
@@ -144,7 +150,13 @@ Mutable runtime state: color globals (`FUNC_COLOR`, `FG_DEFAULT`, `NODE_DEFAULT_
 
 ### `log_bridge.py`
 
-`install()` once at App startup → root logger captures GUI-thread AND worker logs → `QueueHandler` (consecutive dedup + emit-time text freeze) → `tk.Text` drain.  `emit` degrades gracefully: a record whose message cannot survive stdlib `%`-formatting (a `{}`-style string on a plain logger, or a stray `%` in user content) still reaches the queue with its raw text — a logging bug must never crash the GUI callback that produced it.  `drain` also renders `exc_info` records' full traceback (`traceback.format_exception`) so worker-side `lf.exception(...)`/`exception(...)` errors surface their exact location (file:line of each frame) in the GUI log instead of only in the console.  **`LogText`** (the App log widget) renders message/traceback chunks through `insert_linked(text, tags, root)` — bare paths under the `root` allowed dir (App passes the path field's current value) become links via `tcm_gui._allowed_paths`: files display shrunk to the file name, directories (existence-checked on disk) in full; a match containing `//` links only its part before the first `//` (the tail stays plain).  Link chunks carry the shared `loglink` visual tag plus a per-target data tag `link:<file: URI>` — the "tag IS the URL" convention of `_md_parse` spans, so `link_url_at(index)` is a one-line `tag_names` lookup with no index bookkeeping; `<Button-1>` records the pressed link and `<ButtonRelease-1>` opens it through `open_md_link` only when the pointer is still over the same link.  `drain` duck-types `insert_linked` (plain fallback for dummy widgets).  Right-clicking a file link replaces the log context menu with the Windows Shell context menu for that file.  Log hover: `_on_log_motion` checks `link_at(x, y)` first — the status text is always replaced with the full target as a literal link span (`_set_status(display, raw=True, link_url=url)`; display text equals the target, no Markdown parsing, no auto-link re-split), so a stale `log.status` hint never survives; `_on_log_status_fade` skips clearing while a link is hovered.  `_show_link_hover` (row below the status text, itself a link) serves status-label-internal links and is skipped when that link's displayed text already equals the target (`link_text_for_url`) — the revealed full path gets no duplicate row on the next line.  `QueueHandler.emit` also stamps `rec.cfg` from `progress_bridge.get_cfg()` before freezing — config attribution survives a late drain — and `drain(on_line=…)` reports the pre-insert `tk.Text` index for each record.  `split_stage_prefix` (shared with restored sections) separates a leading `[### …]` boundary span: that span gets the `stage_prefix` hierarchy colour while the body keeps the record's severity tag.  DEBUG rows tag timestamp, function, message, and traceback chunks with `debug`; the App starts that tag with `elide=True`, so debug lines stay in the buffer but are invisible until the top-right **Debug** checkbox or the log context menu flips `elide` via `_set_log_debug`.
+`install()` once at App startup → root logger captures GUI-thread AND worker logs → `QueueHandler` (consecutive dedup + emit-time text freeze) → `tk.Text` drain.  `emit` degrades gracefully: a record whose message cannot survive stdlib `%`-formatting (a `{}`-style string on a plain logger, or a stray `%` in user content) still reaches the queue with its raw text — a logging bug must never crash the GUI callback that produced it.  `drain` also renders `exc_info` records' full traceback (`traceback.format_exception`) so worker-side `lf.exception(...)`/`exception(...)` errors surface their exact location (file:line of each frame) in the GUI log instead of only in the console.  **`LogText`** (the App log widget) renders message/traceback chunks through `insert_linked(text, tags, root)` — bare paths under the `root` allowed dir (App passes the path field's current value) become links via `tcm_gui._allowed_paths`: files display shrunk to the file name, directories (existence-checked on disk) in full; a match containing `//` links only its part before the first `//` (the tail stays plain).  Link chunks carry the shared `loglink` visual tag plus a per-target data tag `link:<file: URI>` — the "tag IS the URL" convention of `_md_parse` spans, so `link_url_at(index)` is a one-line `tag_names` lookup with no index bookkeeping; `<Button-1>` records the pressed link and `<ButtonRelease-1>` opens it through `open_md_link` only when the pointer is still over the same link.  `drain` duck-types `insert_linked` (plain fallback for dummy widgets).  Right-clicking a file link replaces the log context menu with the Windows Shell context menu for that file — except inside the current selection: `App._log_selection_at` (index vs `sel` tag ranges) makes the ordinary log menu win there, so selected text stays copy/cut-able regardless of the link under the pointer.  Log hover: `_on_log_motion` checks `link_at(x, y)` first — the status text is always replaced with the full target as a literal link span (`_set_status(display, raw=True, link_url=url)`; display text equals the target, no Markdown parsing, no auto-link re-split), so a stale `log.status` hint never survives; `_on_log_status_fade` skips clearing while a link is hovered.  `_show_link_hover` (row below the status text, itself a link) serves status-label-internal links and is skipped when that link's displayed text already equals the target (`link_text_for_url`) — the revealed full path gets no duplicate row on the next line.  `QueueHandler.emit` also stamps `rec.cfg` from `progress_bridge.get_cfg()` before freezing — config attribution survives a late drain — and `drain(on_line=…)` reports the pre-insert `tk.Text` index for each record.  `split_stage_prefix` (shared with restored sections) separates a leading `[### …]` boundary span: that span gets the `stage_prefix` hierarchy colour while the body keeps the record's severity tag.  DEBUG rows tag timestamp, function, message, and traceback chunks with `debug`; the App starts that tag with `elide=True`, so debug lines stay in the buffer but are invisible until the top-right **Debug** checkbox or the log context menu flips `elide` via `_set_log_debug`.
+
+### Log bridge invariants
+
+- **`QueueHandler` installed once at App startup; re-attached in `_wrap` after Hydra `dictConfig`.** Hydra's `logging.config.dictConfig` replaces ALL root handlers with `[console, file]` each worker task, removing the `QueueHandler` from root. `_wrap.wrapped` (running after dictConfig) re-adds it so both worker-thread and GUI-main-thread logs (e.g. `_reload_coefs` from treeview interaction) reach the log `tk.Text` widget. `reset_dedup()` per task prevents the first record of a new task from being swallowed as a duplicate of the previous task's tail.
+- **Consecutive dedup** drops equivalent records (same msg at same call site), keyed by `funcName+msg`. It freezes the rendered text onto the `LogRecord` (`rec.msg = text; rec.args = ()`) at emit time so deferred `drain`-time `getMessage()` cannot be corrupted by the mutable `Message` reused across log calls in `LoggingStyleAdapter` (mirrors Hydra's `job_logging/colorlog` formatter, which renders once synchronously). The non-standard-directory notice is emitted by `cli.call_in_raw_dir` (the Scan/Run entry), not by `paths.find_dir_raw_absolute` (which runs per file/anchor and would repeat it); `cli._warn_nonstandard_dir` keeps a process-level set, so the first Scan/Run shows it once per directory.
+- **Only stage-start lines are green; severity owns everything else.** A stage start is the first record after a setter below WARNING (`stage_fresh > 0`) or a clean `Done`; only that line's message body may be stage-coloured. `drain` keeps the timestamp on the record's log-level colour, the function name on the usual `func` colour, and the prefix+body on `stage{level}` (green, bold from `theme.STAGE_COLORS`); the level tag rides along so DEBUG elide and RTF export keep working. A WARNING/ERROR inside a stage is NOT a stage start: its whole body keeps the severity colour, and failed summaries stay red. Restored sections use the same rule with the file's level and `split_stage_prefix` (`[#…]` only). Tests: `test_log_bridge.py::test_stage_start_line_body_green_time_level`, `test_warning_inside_stage_is_not_green`.
 
 ### `stage_tree.py`, `planned_files.py`, `log_index.py`, `journal.py`
 
@@ -156,7 +168,9 @@ Stage-tree hover/click targets, config-derived planned file names (`planned_file
 
 ### `runtime.py`
 
-Shared state: queues, `ProgressState` (with one-shot `clear_and_reset`/`consume_clear`), `ProgressBank`, `PauseGate`, persistent `queue_handler` reference
+Shared state: queues, `ProgressState` (with one-shot `clear_and_reset`/`consume_clear`), `ProgressBank`, `PauseGate`, persistent `queue_handler` reference.
+`_runtime` is module-level, not `threading.local`: `TqdmCallback` creates
+`GuiTqdm` in dask worker threads.
 
 ### `_tab_rail.py`
 

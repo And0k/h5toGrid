@@ -88,6 +88,11 @@ class QueueHandler(logging.Handler):
     message (boundary marks like ``[## …]``) **before** freezing.  Without
     it the dedup key would be the raw message, collapsing same-named
     boundaries.
+
+    The pause checkpoint lives in :meth:`handle`, not :meth:`emit`: ``logging``
+    calls ``emit`` while holding the handler lock, so blocking there would
+    freeze the Tk main thread on its next log record.  Waiting before
+    ``super().handle()`` keeps the lock free while workers are parked.
     """
 
     def __init__(self, q: Queue, gate: PauseGate) -> None:  # noqa: F821
@@ -97,12 +102,18 @@ class QueueHandler(logging.Handler):
         # Own filter — mark prefix must be visible to freeze + dedup.
         self.addFilter(StageContextFilter())
 
+    def handle(self, record: logging.LogRecord) -> bool:
+        """Pause workers before acquiring the logging handler lock."""
+        self.gate.wait()
+        return super().handle(record)
+
     def reset_dedup(self) -> None:
         """Clear consecutive-duplicate state — call at the start of each worker task."""
         self._last_key = None
 
     def emit(self, rec: logging.LogRecord) -> None:
-        self.gate.wait()
+        # Never block here: this runs under logging.Handler's lock.  Pause is
+        # handled by ``handle`` before the lock is taken.
         # Attribute the record to the config active at emit time: the queue may
         # be drained after the worker moved on to the next config.
         rec.cfg = progress_bridge.get_cfg()  # type: ignore[attr-defined]
@@ -150,7 +161,7 @@ def _source_uri(path: str) -> str:
         return ""
     try:
         return _allowed_paths.to_uri(path) if Path(path).is_file() else ""
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return ""
 
 
@@ -293,7 +304,7 @@ class LogText(LinkActivationMixin, tk.Text):
             if not p or not (kind := _allowed_paths.path_kind(p)):
                 continue  # odd extension / nonexistent dir → stays plain
             self.insert("end", text[pos : m.start()], tags)
-            display = Path(p).name if kind == "file" else p
+            display = Path(p).name if kind == "file" else Path(p).as_posix()
             self.insert("end", display, (*tags, "loglink", f"link:{_allowed_paths.to_uri(p)}"))
             pos = m.start() + len(p)
         self.insert("end", text[pos:], tags)

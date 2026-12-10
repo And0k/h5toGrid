@@ -43,7 +43,7 @@ The tool is part of the `meta_finder` package and requires no additional depende
 pixi run check-paths meta_TCM.tsv
 
 # Using Python directly
-python -m meta_finder.path_checker_main meta_TCM.tsv
+python -m meta_finder.post_processing.path_checker_main meta_TCM.tsv
 ```
 
 #### Check All TSV Files in a Directory
@@ -53,37 +53,37 @@ python -m meta_finder.path_checker_main meta_TCM.tsv
 pixi run check-paths --directory ./cruises
 
 # Using Python directly
-python -m meta_finder.path_checker_main --directory ./cruises
+python -m meta_finder.post_processing.path_checker_main --directory ./cruises
 ```
 
 #### Specify Custom Output Path
 
 ```bash
-python -m meta_finder.path_checker_main meta_TCM.tsv --output path_mapping.tsv
+python -m meta_finder.post_processing.path_checker_main meta_TCM.tsv --output path_mapping.tsv
 ```
 
 #### Specify Custom Similarity Cutoff
 
 ```bash
-python -m meta_finder.path_checker_main meta_TCM.tsv --cutoff 0.5
+python -m meta_finder.post_processing.path_checker_main meta_TCM.tsv --cutoff 0.5
 ```
 
 #### Specify Base Search Directory
 
 ```bash
-python -m meta_finder.path_checker_main meta_TCM.tsv --search-dir ./Cruises
+python -m meta_finder.post_processing.path_checker_main meta_TCM.tsv --search-dir ./Cruises
 ```
 
 #### Verbose Mode
 
 ```bash
-python -m meta_finder.path_checker_main meta_TCM.tsv --verbose
+python -m meta_finder.post_processing.path_checker_main meta_TCM.tsv --verbose
 ```
 
 #### Quiet Mode
 
 ```bash
-python -m meta_finder.path_checker_main meta_TCM.tsv --quiet
+python -m meta_finder.post_processing.path_checker_main meta_TCM.tsv --quiet
 ```
 
 ### Command Line Options
@@ -119,7 +119,7 @@ old_path3/device3/data.txt	old_path3/?
 
 ```python
 from pathlib import Path
-from meta_finder.path_checker import check_paths_from_tsv, MATCH_CUTOFF
+from meta_finder.post_processing.path_checker import check_paths_from_tsv, MATCH_CUTOFF
 
 # Check paths from a TSV file
 tsv_file = Path("meta_TCM.tsv")
@@ -133,7 +133,7 @@ check_paths_from_tsv(tsv_file, output_file, base_search_dir, MATCH_CUTOFF)
 
 ```python
 from pathlib import Path
-from meta_finder.path_checker import (
+from meta_finder.post_processing.path_checker import (
     read_tsv_paths,
     generate_path_mapping,
     write_mapping_tsv,
@@ -154,7 +154,7 @@ write_mapping_tsv(mappings, Path("output.tsv"))
 ### Custom Similarity Threshold
 
 ```python
-from meta_finder.path_checker import check_paths_from_tsv
+from meta_finder.post_processing.path_checker import check_paths_from_tsv
 
 # Use a higher threshold for more strict matching
 check_paths_from_tsv(
@@ -218,14 +218,12 @@ If you encounter permission errors:
 
 ## Testing
 
-The tool includes comprehensive tests:
-
 ```bash
 # Run all path checker tests
-pixi run -e test python -m pytest tests/test_path_checker.py -v
+pixi run -e test python -m pytest meta_finder/tests/test_post_processing/test_path_checker.py -v
 
 # Run CLI tests
-pixi run -e test python -m pytest tests/test_path_checker_main.py -v
+pixi run -e test python -m pytest meta_finder/tests/test_post_processing/test_path_checker_main.py -v
 ```
 
 ## Integration with meta_finder
@@ -273,7 +271,7 @@ When creating symlinks, the script:
 
 For example, the resulting symlinks directory structure (for given device dirs the determined common parent is `C:/Cruises`):
 
-```
+```text
 symlinks_dir/
 ├── Cruise1/
 │   ├── DeviceA -> C:/Cruises/Cruise1/DeviceA
@@ -306,26 +304,3 @@ The report is a TSV file with comment header explaining columns:
 | `--output`, `-o` | Save report to file instead of stdout |
 | `--latest-only` | Only process the latest `*_files_TCM.tsv` file |
 | `--verbose`, `-v` | Enable verbose logging |
-
-## Future Enhancements
-
-Potential improvements for future versions:
-
-- Support for additional similarity algorithms (Levenshtein distance, etc.)
-- Interactive mode for manual confirmation of uncertain matches
-- Support for batch renaming based on mappings
-- Integration with version control systems
-- Performance optimizations for large datasets
-
-## Contributing
-
-When contributing to the path checker:
-
-1. Follow PEP 8 style guidelines
-2. Add tests for new features
-3. Update documentation
-4. Ensure backward compatibility
-
-## License
-
-This tool is part of the meta_finder package and follows the same license (MIT).

@@ -11,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+from meta_finder.probe import ProbeSnapshot, ProbeStage, StageOutcome
 
 from tcm_gui.app.pages import AppPagesMixin
 
@@ -226,3 +227,78 @@ class TestApplyLazyFill:
         AppPagesMixin._lazy_fill_for_stem(app, "s")
         assert cs._cfg["input"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
         assert cs._lazy_pending is False
+
+    def test_scan_metadata_hit_skips_probe(self, tmp_path, monkeypatch):
+        """A cached per-scan snapshot supplies edges/columns without a file read."""
+        _sync_thread(monkeypatch)
+        f = tmp_path / "i_p1a.TXT"
+        _csv(f, 840)
+        cs = _cs({"input": {"path": str(f)}})
+        app = _app(pages={"s": cs})
+        stages = {
+            stage: StageOutcome(status="ok")
+            for stage in (ProbeStage.LAYOUT, ProbeStage.COLUMNS, ProbeStage.EDGES, ProbeStage.BURST)
+        }
+        app.rt = SimpleNamespace(
+            scan_metadata={
+                f.as_posix(): ProbeSnapshot(
+                    path=f,
+                    columns=("Ax",),
+                    time_info=("2000-01-01 00:14:00", "2000-01-01 00:15:39", 60, 600),
+                    stages=stages,
+                )
+            }
+        )
+        monkeypatch.setattr(
+            "meta_finder.probe.probe_path",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("cached probe must not reread")),
+        )
+        AppPagesMixin._lazy_fill_for_stem(app, "s")
+        assert cs._data_time_ranges == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"], (
+            "cached snapshot must fill the held data window"
+        )
+
+    def test_partial_snapshot_applies_columns_without_edges(self, tmp_path):
+        app, cs, _yp = self._page(tmp_path)
+        app._apply_probe_snapshot = AppPagesMixin._apply_probe_snapshot.__get__(app)
+        snapshot = ProbeSnapshot(
+            path=tmp_path / "x.TXT",
+            columns=("Ax", "Ay"),
+            stages={
+                ProbeStage.LAYOUT: StageOutcome(status="ok"),
+                ProbeStage.COLUMNS: StageOutcome(status="ok"),
+                ProbeStage.EDGES: StageOutcome(status="failed"),
+                ProbeStage.BURST: StageOutcome(status="skipped"),
+            },
+        )
+        app._apply_probe_snapshot("s", snapshot)
+
+        assert cs._lazy_columns == ("Ax", "Ay"), "partial columns must reach the sheet"
+        assert cs._data_time_ranges == [], "a terminal partial read must not stay pending"
+        assert cs._lazy_pending is False, "terminal stages must clear the pending guard"
+
+    def test_simplified_mode_hides_lazy_min_max_rows(self, tmp_path):
+        """Simplified mode must not reveal input.min/input.max via lazy fill."""
+        app, cs, _yp = self._page(tmp_path)
+        app._full_mode = False
+        cs._lazy_columns = ("Ax", "Ay")
+        cs.ensure_columns_for = MagicMock(return_value=True)
+
+        AppPagesMixin._apply_lazy_fill(app, "s", None, None, None)
+
+        cs.ensure_columns_for.assert_not_called()
+
+    def test_full_mode_new_columns_inherit_styles(self, tmp_path):
+        """Inserted rows must repaint with the same default/node/validation styling."""
+        app, cs, _yp = self._page(tmp_path)
+        app._full_mode = True
+        cs._lazy_columns = ("Ax",)
+        cs.ensure_columns_for = MagicMock(return_value=True)
+        for name in ("_apply_styles", "_apply_default_fg", "_apply_node_label_colors", "_apply_validations"):
+            setattr(cs, name, MagicMock())
+
+        AppPagesMixin._apply_lazy_fill(app, "s", None, None, None)
+
+        cs.ensure_columns_for.assert_called_once_with(("Ax",))
+        for name in ("_apply_styles", "_apply_default_fg", "_apply_node_label_colors", "_apply_validations"):
+            getattr(cs, name).assert_called_once()

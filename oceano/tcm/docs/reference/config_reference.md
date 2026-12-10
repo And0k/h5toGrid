@@ -21,7 +21,7 @@ Output files will be in the directory above (if the `_raw` subdirectory is in th
 Enter the absolute path to the:
 - **directory** to search for data with the glob `*i*.txt`, or
 - raw file(s) via **glob** (`*i*.txt`) / **regex** (`i.*\.txt`) of file-names, or
-- config(s) (must end in **`.yaml`**) — load ready configs directly from the `cfg_proc/run/` subfolderEnter the absolute search path - existing configuration/s (if end in **`.yaml`**) from the raw files subfolder `cfg_proc/run/`
+- config(s) (must end in **`.yaml`**) — load ready configs directly from the `cfg_proc/run/` subfolder
 
 Expected [input data layout](io_formats.md#directory-layout):
 ```text
@@ -42,8 +42,7 @@ All fields are defined in [`tcm/schema.py`](../../src/tcm/schema.py) via the `Co
 | `path` = — | Absolute path to the data file. Determines probe identity (pcid)[↓](#inputpath) |
 | `tables` = `['incl*']` | Table groups in binary (NC/HDF5) input; glob allowed (`incl*` = all inclinometer groups). Auto-derived from the filename for text input. |
 | `ids` = `None` | Process only these probe IDs (e.g. `[i01, i_p02]`). Re-run a single problematic probe without touching others. |
-| `prefix` = `'I*[_0]'` | Filename prefix filter for CSV file discovery. |
-| `text_type` = `None` | Column layout variant (`i`, `p`, `b`, `d`, `w`). Auto-detected from file header; override here if detection fails. |
+| `text_type` = `None` | Column layout variant (`i`, `p`, `b`, `d`, `w`) used by scan/column discovery. Loading derives the probe type from the pcid filename letter. |
 | `text_line_regex` = `None` | Custom regex for raw text line parsing. Only needed when auto-detection fails on unusual file formats. |
 | `coefs` = see [§coefs](#inputcoefs--calibration-coefficients) | Calibration coefficients and its metadata. Loaded from the calibration file on first run for a specific probe. |
 | `date_to_from` = `None` | Two timestamps of one moment — [true, instrument reading]: the difference becomes the clock offset `dt_from_utc`. Fill when the instrument clock is off. |
@@ -51,15 +50,14 @@ All fields are defined in [`tcm/schema.py`](../../src/tcm/schema.py) via the `Co
 | `time_ranges` = `None` | Processing time window `[start, end, …]` in ISO format. Auto-filled from the data on first run — narrow it to process the needed period, give several pairs to skip the gaps between them[↓](#inputtime_ranges) |
 | `min` = `{}` | Hard lower bounds on raw sensor values. Rows outside bounds are **removed entirely** (not just NaN'd). `M` expands to `Mx`/`My`/`Mz`[↓](#input-min-max) |
 | `max` = `{}` | Hard upper bounds on raw sensor values. Same `M` expansion as `min`[↓](#inputmax) |
-| `corr_time_mode` = `True` | Integer-second timestamp handling: `True` = snap to sub-second grid, `None` = mask-only, `"delete_inversions"` = clean but keep timestamps. |
+| `corr_time_mode` = `True` | Integer-second timestamp handling: `True`/`'increase'` = snap to sub-second grid, `None`/`False` = mask-only (no snap), `"delete_inversions"` = full outlier cleanup but keep timestamps. |
 | `corr_time_outlier_threshold_s` = `0.6` | Spike detection sensitivity (seconds). Lower = stricter. Samples deviating more than this from neighbors are flagged. |
 | `dt_interp_between` = `1.5` | Minimum gap (seconds) to distinguish a real data hole from jitter within a burst. |
 | `dt_hole_warning` = `600` | Alert threshold for data gaps (seconds). Gaps larger than this trigger a warning. `None` disables. |
 | `fs` = `null` | Locked sampling frequency (Hz). When set, overrides the estimate. The GUI offers the determined value in the tksheet for the user to apply; outside the GUI only a warning is logged. |
 | `fs_rounding` = `2` | Allowed sampling-frequency precision: the estimate is ceiled **up** to it (higher grid rate ⇒ fewer unplaceable samples). `>1` = decimal places, `0<v≤1` = Hz step, `0`/`None` = exact. Fractional grids are kept. |
-| `tables_log` = `['{}/logFiles']` | NC log group name template (`{}` → table name). |
 
-Only `coefs` is non-optional — all other fields fall back to their defaults.
+Only `coefs` carries the calibration block; all fields have schema defaults.
 Field types: [`ConfigIn_InclProc` dataclass](../../src/tcm/schema.py)
 (load-stage + calib: `ConfigInCalib_InclProc`).
 
@@ -98,7 +96,7 @@ it overlays the first value and the last pair's second value with existing
 default.
 
 #### Detailed
-Pairwise list `[start, end]`: (`[n1, k1, n2, k2, ...]`) of disjoint intervals in ISO format. New configs are filled from the `info_devices` metadata window when it has usable edges; otherwise from the outermost data rows. In the GUI, config/metadata values are shown normally while the data-edge window stays the hidden default. Narrow — to process the desired period, specify multiple — for gaps between them.
+Pairwise list `[start, end]`: (`[n1, k1, n2, k2, ...]`) of disjoint intervals in ISO format. New configs get their window from the outermost data rows; on Scan, missing ends are then filled from `info_devices` metadata (existing ends are never overwritten). In the GUI, config/metadata values are shown normally while the data-edge window stays the hidden default. Narrow — to process the desired period, specify multiple — for gaps between them.
 
 - The interval end is processed inclusively. If the end of the pair is not specified, everything up to the end is taken.
 
@@ -135,6 +133,13 @@ input:
 ### `input.max`
 Upper mirror of `min` — same load-stage **DROP** and `M` expansion.
 
+Scan seeds an empty `input.min` / `input.max` with one empty (unset) leaf per
+canonical data column reported by `meta_finder.data_proc_funcs.probe_text_file`
+(`input.min.Ax`, `input.max.Mx`, …).  Empty leaves are placeholders only: they
+are excluded from the dirty snapshot and from
+`config_yaml.update_run_yaml` patches, so a scan never writes them to YAML.
+User-entered values win over the seeded leaves.
+
 ### `input.dt_min_binning_proc`
 Threshold (seconds, default `2`) that splits the binning path.  Positive bins
 at/below it are binned on raw data and advance the **Binning raw** stage-tree
@@ -165,11 +170,12 @@ When generating the configuration, they are copied to it from the coefficients f
 | `azimuth_shift_deg` = `180` | Azimuth° correction: will be added to the resulting direction, and u and v are recalculated based on it [↓](#inputcoefsazimuth_shift_deg) — see [azimuth_shift_deg](../methodology/velocity.md#azimuth-shift-psi_textshift) |
 | `dates` = `{}` | Per‑component calibration dates |
 | `date` = `None` | Overall calibration date |
-| `path` = `tcm/cfg/coef/calibration.h5` | Coefficient source — a directory of per-probe YAMLs or a single HDF5/NC/YAML file[↓](#inputcoefs_path) |
+| `path` = `tcm/cfg/coef/calibration.h5` (`yaml_export/` when HDF5 is unavailable) | Coefficient source — a directory of per-probe YAMLs or a single HDF5/NC/YAML file[↓](#inputcoefs_path) |
 | `kVabs_switch_to_linear` = `70` | Extreme tilt angle° (Θ_last) where the velocity curve switches to the linear tangent [§Velocity computation](../methodology/velocity.md). |
 | `calc_version` = `'trigonometric(incl)'` | Velocity calculation method. `trigonometric(incl)` (formulas (1)–(3)) is standard; other variants are experimental — see [§Velocity computation](../methodology/velocity.md). |
 
 Field types and shapes: [`ConfigInCoefs_InclProc` dataclass](../../src/tcm/schema.py). Scalar coefs are stored as 1-elem NC datasets and read back as Python scalars; default-valued coefs are filtered on write.
+`P`, `PBattery` and `PTemp` are legacy coefficients kept for file compatibility: the xr-native pipeline computes pressure from `P_t` only.
 Resolution priority (own config > `input.coefs.path` file > bundled `yaml_export/` >
 dataclass defaults): see [§Coefficient source priority](io_formats.md#coefficient-source-priority).
 
@@ -192,7 +198,7 @@ Formula and provenance: [§Pressure computation](../methodology/pressure.md).
 
 An all-zero 3×3 matrix is treated as **unset**, exactly like `None`: it is
 omitted on write and does not suppress the legacy `P`/`PBattery`/`PTemp`
-corrections.
+coefficients.
 
 #### Calibration triggers
 `input.calib` is a one-shot block. Active content (`g0xyz`, `time_ranges_zeroing`,
@@ -256,7 +262,7 @@ input:
 ```
 
 Field types: [`ConfigInCalib_InclProc` dataclass](../../src/tcm/schema.py).
-Applied by :func:`tcm._xr.coefs.prepare_coefs`.
+Applied by [`tcm._xr.coefs.prepare_coefs`](../../src/tcm/_xr/coefs.py).
 
 
 ### `input.calib.g0xyz`
@@ -298,11 +304,10 @@ Magnetic declination° is calculated for the station location at the current dat
 | Field = Default | Purpose |
 |-----------------|---------|
 | `db_path` = `None` | Combined multi-probe output (`.proc.nc`) — all probes merged along a `probe` dimension. |
-| `avg_db_path` = `None` | Per-probe binned output (`.proc_Avg.nc`) — one group per probe per bin size. |
+| `avg_db_path` = `None` | Per-probe binned output (`.proc_Avg.nc`) — one group per bin size, probes stacked along the `probe` dimension. |
 | `not_joined_db_path` = `None` | Per-probe full-resolution output (`.proc_noAvg.nc`) — every sample preserved. |
 | `raw_db_path` = `None` | Raw data archive (`.raw.nc`) — unprocessed readings + calibration coefficients for later reprocessing. |
-| `table` = `''` | Override output table name. When non-empty, replaces the auto-derived pcid for text-file suffixes and HDF5 group names. |
-| `tables_log` = `['{}/logFiles']` | NC log group name template(s) for output storage (`{}` → table name). |
+| `table` = `''` | Override the probe id (pcid) derived from the input filename when generating per-probe configs. Empty = derive from `input.path`. |
 | `dt_bins` = `[0, 2, 600, 3600, 7200]` | Time averaging bins (seconds). `0` = full resolution. Multiple values produce separate outputs (e.g. `[0, 600, 3600]` = full + 10 min + 1 h). |
 | `dt_bins_min_save_text` = `1` | Minimum averaging bin (s) for the text export (`*.TSV`). Full-resolution data is saved only when this is 0 or None. |
 | `split_period` = `''` | Split output into time blocks (e.g. `'1D'` = daily files). Empty = single continuous output. |
@@ -310,14 +315,13 @@ Magnetic declination° is calculated for the station location at the current dat
 | `text_path` = `'text_output'` | Directory for TSV output files. Created automatically if missing. |
 | `text_date_format` = `'%Y-%m-%d %H:%M:%S.%f'` | Date format string for TSV timestamps. |
 | `text_columns` = `[]` | Filter which columns appear in TSV output. Empty = all available. Columns listed but absent from a particular output are silently skipped. |
-| `b_all_to_one_col` = `False` | Multi-probe layout: `False` = interleave columns (`v_i01, u_i01, …`), `True` = stack rows. |
+| `b_all_to_one_col` = `False` | **Not implemented** in the xr-native pipeline (legacy): combined multi-probe TSV always interleaves probes by columns. |
 | `b_overwrite_text` = `True` | Overwrite existing TSV files. Set `False` to keep previous exports. |
-| `b_split_by_time_ranges` = `False` | Split output by `time_ranges` boundaries — each interval gets its own file. |
-| `b_del_temp_db` = `False` | Delete temporary HDF5 files after processing. |
+| `b_split_by_time_ranges` = `False` | **Not implemented** in the xr-native pipeline (legacy). |
+| `b_del_temp_db` = `False` | **Not implemented** in the xr-native pipeline (legacy HDF5 temp-store removal). |
 | `overwrite_db` = `None` | NC overwrite strategy. `None` = append-only (safe). `"splice"` = replace overlapping, keep rest. `"trim"` = delete outside `time_ranges`. `"export"` = TSV only, no NC writes. See [§overwrite_db](#outoverwrite_db)[↓](#outoverwrite_db) |
 
-Non-optional: `dt_bins` and `text_path`. Field types:
-[`ConfigOut_InclProc` dataclass](../../src/tcm/schema.py).
+Field types: [`ConfigOut_InclProc` dataclass](../../src/tcm/schema.py).
 
 ### `out.overwrite_db`
 
@@ -353,7 +357,7 @@ different semantics; where each threshold runs in the process sequence:
 |-----------------|---------|
 | `min` = `{}` | Lower thresholds: readings below the threshold become NaN (rows kept). |
 | `max` = `{'g_minus_1': 1, 'h_minus_1': 8}` | Upper thresholds: readings above the threshold become NaN (rows kept)[↓](#filtermax) |
-| `bad_p_at_bursts_starts_period` = `''` | Pressure burst cleanup period in pandas format (e.g. `'1h'`). Nulls the first 2 samples per burst to remove startup artifacts. Empty disables. |
+| `bad_p_at_bursts_starts_period` = `''` | Pressure burst cleanup period in pandas format (e.g. `'1h'`). Nulls the first 2 samples of each period group to remove startup artifacts. Empty disables. |
 
 Field types: [`ConfigFilter_InclProc` dataclass](../../src/tcm/schema.py).
 
@@ -377,7 +381,7 @@ typed despike overrides:
 | `std_smooth_sigma` | `float` | Apex despike smoothing sigma |
 | `A` | `ConfigFilterChannel` | Per-axis overrides for accelerometer |
 | `M` | `ConfigFilterChannel` | Per-axis overrides for magnetometer |
-| `no_works_noise` | `Dict[str, float]` | Noise threshold per channel |
+| `no_works_noise` | `Dict[str, float]` | **Reserved** — not read by the pipeline |
 
 ## `proc` — Per-entry-point processing parameters (optional)
 
@@ -392,13 +396,31 @@ typed despike overrides:
 
 | Field = Default | Purpose |
 |-----------------|---------|
-| `b_interact` = `False` | Confirmation prompt before creating directories; when disabled, proceeds without prompting. |
-| `log` = `''` | Log file path base (without extension); empty = auto-named under `cfg_proc/log/`. |
-| `verbose` = `'INFO'` | Console log verbosity: `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. |
-| `use_h5` = `'auto'` | Binary I/O policy. `auto` = use if available, skip silently. `off` = disable NC/HDF5. `require` = error if unavailable. `prefer` = warn and fall back. |
+| `b_interact` = `False` | Legacy CSV/post-processing flag — not read by the xr-native pipeline. |
+| `log` = `''` | Log file base for the legacy post-processing entry points only; in the xr-native pipeline the log path derives from `program.return_`. |
+| `verbose` = `'INFO'` | Hydra framework verbosity: only `DEBUG` has an effect (enables Hydra's verbose output); it does not set the pipeline logger level. |
+| `use_h5` = `'auto'` | Binary I/O policy. `auto` = use if available, skip silently. `off` = disable NC/HDF5. `require` = error if unavailable. `prefer` = warn and fall back. Resolved by [`tcm.policy.IOPolicy`](../../src/tcm/policy.py). |
 | `return_` = `'<end>'` | How far to run the processing (e.g. `'<saved_raw>'` — to verify the raw data ingestion). See [Phase-stopping](config_tuning.md#phase-stopping). |
+| `plot` = `None` | Plot-window request for `return_='<plot>'`: `time_start`/`time_end`, `max_points` (display budget), `page_rows` (CSV page / NC chunk), `anchor` (`start`/`center`/`end`). Loads + computes, writes nothing. |
+| `plot.run_overlay` = `'auto'` | Persisted-output source policy for the plot selector: `off` never offers the output file; `auto` offers it when the RAM guard passes; `on` bypasses the guard. The output entry reads only the visible window from the persisted noAvg NC and is the default when available. |
+| `plot.run_overlay_min_free_mb` = `512` | Free-RAM reserve required by `auto` in addition to the estimated output window. |
 
 Field types: [`ConfigProgram` dataclass](../../src/tcm/schema.py).
+
+### `program.return_`
+
+#### Detailed
+| `return_` value | Stops after | Typical use |
+|:---|:---|:---|
+| `<cfg_from_args>` | Config composition (no I/O) | Scan input, generate missing configs |
+| `<saved_coefs>` | Coef persistence only | Zeroing/azimuth → save coefs, stop |
+| `<saved_raw>` | Raw NC save | Verify raw ingestion |
+| `<saved_noavg>` | No-avg output | Diagnostic without full binning |
+| `<saved_all>` | All binned NC writes | Skip combined output |
+| `<plot>` | Load + coefs + `plot_bundle` | Interactive GUI plotting without writes |
+| `<end>` (default) | Full pipeline | Normal processing |
+
+`<gen_names_and_log>` exists in the enum but is reserved: no pipeline phase matches it.
 
 ## `metadata` — Device deployment metadata (per-probe `info_devices.yaml`)
 
@@ -448,17 +470,6 @@ The path for saving the metadata on *`Run`*
 
 #### Detailed
 By default, changes will be saved on *`Run`* the processing to the same location they were downloaded from. Don't change the path if you want to save metadata changes in the file that is automatically loaded during scan: `info_devices.yaml` in same directory as the raw data directory (`_raw`).
-### `program.return_`
-
-#### Detailed
-| `return_` value | Stops after | Typical use |
-|:---|:---|:---|
-| `<cfg_from_args>` | Config composition (no I/O) | Scan input, generate missing configs |
-| `<saved_coefs>` | Coef persistence only | Zeroing/azimuth → save coefs, stop |
-| `<saved_raw>` | Raw NC save | Verify raw ingestion |
-| `<saved_noavg>` | No-avg output | Diagnostic without full binning |
-| `<saved_all>` | All binned NC writes | Skip combined output |
-| `<end>` (default) | Full pipeline | Normal processing |
 
 ## See also
 > **Behavior tuning** (phase-stopping, time correction modes, column order,

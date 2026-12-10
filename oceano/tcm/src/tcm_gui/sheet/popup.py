@@ -29,18 +29,21 @@ child under the selected node, never a top-level node.  A read-only sheet
 
 from __future__ import annotations
 
-from utils import log_init
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from typing import Any
 
-from .._i18n import STRINGS as _S, fmt_status
-from .undo import GroupUndoBridge, MetadataTree, suspend_native_pushes
+from utils import log_init
+
+from .._i18n import STRINGS as _S
+from .._i18n import fmt_status
+from .undo import GroupUndoBridge, MetadataTree
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 __all__ = [
     "OFF_BINDINGS",
+    "ROW_RESIZE_BINDINGS",
     "SORT_BINDINGS",
     "RowPolicy",
     "SheetGuard",
@@ -59,7 +62,10 @@ SORT_BINDINGS = ("sort_cells", "sort_row", "sort_column", "sort_columns", "sort_
 COL_INSERT_BINDINGS = ("rc_insert_column",)
 """Native column insert goes off globally — columns are append-only via the ``Add column`` extra."""
 
-OFF_BINDINGS = SORT_BINDINGS + COL_INSERT_BINDINGS
+ROW_RESIZE_BINDINGS = ("row_height_resize", "double_click_row_resize")
+"""Row height is owned by the tree layout: no RI drag resize, no double-click fit."""
+
+OFF_BINDINGS = SORT_BINDINGS + COL_INSERT_BINDINGS + ROW_RESIZE_BINDINGS
 """One-time-off bindings (re-applied after each ``enable_bindings(["all"])`` in ``load()``)."""
 
 _FALLBACK_ABOVE = "Insert setup {target} above"

@@ -190,6 +190,10 @@ class TestAppTabContextMenu:
         ns._update_run_btn_state = App._update_run_btn_state.__get__(ns)
         ns._remove_tab = App._remove_tab.__get__(ns)
         ns._set_tab_muted = App._set_tab_muted.__get__(ns)
+        ns._set_plot_link = App._set_plot_link.__get__(ns)
+        ns._on_plot_view_changed = App._on_plot_view_changed.__get__(ns)
+        ns._plot_snapshots = App._plot_snapshots.__get__(ns)
+        ns._snap_xfull = App._snap_xfull
         ns._on_rail_context = App._on_rail_context.__get__(ns)
         return ns, rail_calls
 
@@ -202,6 +206,9 @@ class TestAppTabContextMenu:
 
             def add_command(self, label="", command=None):
                 captured.append((label, command))
+
+            def add_separator(self):
+                pass
 
             def tk_popup(self, *a):
                 pass
@@ -242,6 +249,58 @@ class TestAppTabContextMenu:
         monkeypatch.setattr(app_mod.tk, "Menu", lambda *a, **k: called.append(1))
         ns._on_rail_context("a", 0, 0)
         assert not called
+
+    def test_plot_link_combines_and_splits_plots(self):
+        """The plot-menu switch links X across plots, mirrors changes and splits back."""
+        ns, _ = self._app_ns()
+        calls: list = []
+        snap_a = {
+            "xlim": (1.0, 2.0),
+            "ylim": (0.0, 1.0),
+            "xfull": (0.0, 3.0),
+            "yfull": (-1.0, 2.0),
+            "home": False,
+        }
+        snap_b = {
+            "xlim": (3.0, 4.0),
+            "ylim": (1.0, 2.0),
+            "xfull": (2.0, 5.0),
+            "yfull": (0.5, 3.0),
+            "home": False,
+        }
+
+        class _TP:
+            """Live plot double: records view changes and tracks its X window."""
+
+            xlim = (1.0, 2.0)
+
+            def set_linked_x(self, x):
+                calls.append(("link", x))
+
+            def set_limits(self, xlim=None, ylim=None):
+                calls.append(("limits", xlim))
+                if xlim is not None:
+                    self.xlim = xlim
+
+            def reset_view(self):
+                calls.append(("reset",))
+
+        tp = _TP()
+        ns._pages["a"]._time_plot, ns._pages["a"]._plot_view_snapshot = tp, lambda: snap_a
+        ns._pages["a"]._on_view_changed = lambda xlim: calls.append(("view", xlim))
+        ns._pages["b"]._plot_saved_view = snap_b
+        ns._set_plot_link(True)
+        common = (0.0, 5.0)  # union of both tabs' full X
+        assert calls[:3] == [("link", common), ("limits", common), ("view", common)], f"{calls=}"
+        assert ns._plot_link_x is True, "the switch must stay on"
+        assert ns._pages["b"]._plot_saved_view["xlim"] == common, "hidden tabs take the shared X"
+        ns._on_plot_view_changed("a", (1.5, 2.5))  # a zoom on the active plot
+        assert ns._pages["b"]._plot_saved_view["xlim"] == (1.5, 2.5), "later X changes must propagate"
+        ns._set_plot_link(False)
+        assert ("link", None) in calls and ("reset",) in calls, f"split must unlink and reset: {calls=}"
+        assert ns._plot_link_x is False
+        assert ns._pages["b"]._plot_saved_view["xlim"] == (2.0, 5.0), "each tab returns to its own X"
+        assert ns._pages["b"]._plot_saved_view["home"] is True, "an unlinked tab is home again"
 
     def test_mute_skips_run_stems(self):
         ns, rail_calls = self._app_ns()

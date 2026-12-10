@@ -145,9 +145,9 @@ def run_existing(
 ) -> None:
     """Process only existing ``cfg_proc/run/*.yaml`` matching *yaml_filter*.
 
-    When ``input.yaml_path`` is set (any non-None value), ``processing.run``
-    **skips config generation** — no new YAMLs are created.  Only existing
-    YAMLs whose stem (or full name) matches *yaml_filter* are processed.
+    When ``input.path`` ends in ``.yaml``, ``processing.run`` **skips config
+    generation** — no new YAMLs are created.  The stem (or glob/regex before
+    ``.yaml``) filters existing YAMLs.
 
     Parameters
     ----------
@@ -156,11 +156,11 @@ def run_existing(
     yaml_filter
         Glob/regex matched against YAML stems in ``cfg_proc/run/``.
         ``"*"`` (default) matches all.  Examples: ``"@i_01"``,
-        ``"@i_(01|02)"``, ``"*_01.yaml"``.
+        ``"@i_(01|02)"``, ``"*_01"``.
     """
     cli.call_in_raw_dir(
         processing.run,
-        input={"path": data_pattern, "yaml_path": yaml_filter},
+        input={"path": f"{data_pattern}/cfg_proc/run/({yaml_filter}).yaml"},
     )
 
 

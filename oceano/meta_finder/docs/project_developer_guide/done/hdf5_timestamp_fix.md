@@ -24,7 +24,7 @@ Tested with HDF5 files from: `D:/WorkData/BalticSea/250415_ABP60@i,t-chain/incli
 
 ### File Structure Analysis
 #### proc_noAvg.h5
-```
+```text
 /
 ├── i63/
 │   ├── table (columns: ['index', 'v', 'u', 'inclination', 'Battery', 'Temp'])
@@ -33,7 +33,7 @@ Tested with HDF5 files from: `D:/WorkData/BalticSea/250415_ABP60@i,t-chain/incli
 ```
 
 #### raw.h5
-```
+```text
 /
 ├── incl63/
 │   ├── table (columns: ['index', 'Ax', 'Ay', 'Az', 'Mx', 'My', 'Mz', 'Battery', 'Temp'])

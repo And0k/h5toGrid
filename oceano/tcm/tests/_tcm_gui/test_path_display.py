@@ -1,0 +1,36 @@
+"""POSIX display of full paths: separators are converted, regex text is not."""
+
+from __future__ import annotations
+
+import pytest
+
+from tcm_gui._path_display import display_path
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, ""),
+        ("", ""),
+        (r"B:\Temp\tmp\I_058.TXT", "B:/Temp/tmp/I_058.TXT"),
+        (r"B:\Temp\tmp\I_058\.TXT", r"B:/Temp/tmp/I_058\.TXT"),
+        ("B:/Temp/tmp/@i_58.txt", "B:/Temp/tmp/@i_58.txt"),
+    ],
+    ids=["none", "empty", "windows", "escaped-dot", "posix"],
+)
+def test_display_path(value, expected):
+    assert display_path(value) == expected, f"display_path({value!r})"
+
+
+def test_display_path_existing_dir(tmp_path):
+    assert display_path(tmp_path) == tmp_path.as_posix(), "existing paths render verbatim"
+
+
+def test_display_path_composite_under_existing_dir(tmp_path):
+    actual = display_path(str(tmp_path / r"(I_058|I_060).TXT"))
+    assert actual == f"{tmp_path.as_posix()}/(I_058|I_060).TXT", f"composite pattern kept: {actual!r}"
+
+
+def test_display_path_relative_pattern_keeps_root_relative():
+    actual = display_path(r"sub\I_058\.TXT")
+    assert actual == r"sub/I_058\.TXT", f"relative root stays relative: {actual!r}"

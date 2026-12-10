@@ -152,5 +152,5 @@ Output Generation (TSV files)
 
 - [CLI Internals](CLI.md)
 - [Processing Guide](../user_guide/processing.md)
-- [Codebase Analysis](codebase_analysis.md)
+- [Testing the meta_finder Suites](testing.md)
 - [Multiple Intervals Handling](multiple_intervals.md)

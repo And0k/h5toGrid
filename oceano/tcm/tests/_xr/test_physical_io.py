@@ -282,6 +282,12 @@ class TestOpenNc:
         """open_nc returns None coefs when no /{tbl}/coef/ group."""
         assert open_nc(nc_data_file, tbl="incl_01")[1] is None
 
+    def test_skips_coefs_on_request(self, nc_with_data_and_coefs, mocker):
+        """Callers holding prepared coefs can avoid reopening /{tbl}/coef/."""
+        load = mocker.patch("tcm._xr.coefs.load_coefs_from_nc")
+        _, coefs = open_nc(nc_with_data_and_coefs, tbl="incl_01", with_coefs=False)
+        assert coefs is None and not load.called, "with_coefs=False must skip the coef group"
+
     def test_time_is_coordinate(self, nc_data_file):
         """Loaded Dataset has 'time' as a coordinate."""
         assert "time" in open_nc(nc_data_file, tbl="incl_01")[0].coords

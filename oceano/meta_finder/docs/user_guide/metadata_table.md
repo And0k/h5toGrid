@@ -180,7 +180,7 @@ Rows in the table are sorted by dataset date (from the device directory or cruis
 
 The program expects the following standard directory structure:
 
-```
+```text
 B:/WorkData/BalticSea/
 └── YYMMDD_{cruise_name}/
     ├── *inclinometer* or *wavegauge*/

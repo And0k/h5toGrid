@@ -1,0 +1,160 @@
+# csv_io.clean — crash-safe sanitiser for instrument CSV/TSV logs
+
+`clean_chunks(source)` / `clean_csv(source)` validate a raw instrument log and leave behind `@name`
+(clean file) + `<original stem>(@name).diff` (standard undo patch, only if something was changed).
+Correction is a property of **reading**: an existing `@name` is parsed as-is and never rewritten.
+Replaces the old flow *regex per line → write clean copy → pandas read*.
+
+```python
+from csv_io import clean as cc
+
+# Run: correct the raw and load it in the same read (chunk-sized frames)
+for chunk in cc.clean_chunks(
+    "I_001.TXT",
+    fmt=cc.Fmt(n_head=3, keep_head=3, ncols=16, row=tcm_line_regex),
+    dtype={"a": "int64", "b": "float64"},  # explicit dtype ⇒ pandas rejects bad rows
+    chunksize=500_000,
+):
+    ...
+
+# Plot paging: one caller-shaped read; only damage triggers a full clean
+page = next(cc.clean_chunks("@i_1.TXT", mode=cc.Mode.GUARDED, nrows=200, skiprows=3, dtype=...))
+
+cc.restore_csv("@tcm_001.csv")  # ⇒ sanitised original, bytes
+# shell:  patch -R --binary -o tcm_001.csv @tcm_001.csv -i "tcm_001(@tcm_001.csv).diff"
+```
+
+## Read-time contract
+
+`clean_chunks(source, *, fmt, dest=None, chunksize=None, mode=Mode.FULL, validate=None, **read_kwargs)`
+
+- `Mode.FULL` (Run): scan, parse, trim, validate and commit. A raw is corrected into `dest`
+  (`@` + name by default) and removed; a perfectly clean raw is only renamed.
+- `Mode.GUARDED` (plot paging, edge reads): exactly one caller-shaped pandas read; a clean slice
+  writes nothing (even with extra legacy head rows). On a parse failure the whole file is cleaned
+  once into `dest`, then the same read is repeated on `dest`.
+- An existing `@` is **read-only**: parsed as-is; dtype-rejected rows are dropped in memory with a
+  warning and the file is never rewritten. Delete it to force re-cleaning.
+- `source` may be a binary block stream (an archive member): it is consumed once into the flat
+  staging file and the normal pipeline runs on that file.
+
+## What you get
+
+| Situation | Disk effect | Result |
+|---|---|---|
+| File is fine | `name → @name` rename, **0 bytes written** | stale undo patch removed |
+| Only the **tail** is damaged | `truncate` in place + rename, **0 bytes of data written** | the diff holds removed lines |
+| Head / middle damaged, or any line trimmed | one streaming write of survivors | `@name` + diff |
+| Head lines older than `keep_head` | one streaming write (the old head is cut) | `@name` + diff |
+| `@name` already exists | nothing | parsed as-is, read-only |
+
+The original is deleted only after the **round trip is verified** (restore(`@name`, diff) must equal
+the sanitised original byte-for-byte).  Mismatch ⇒ the original stays in place (it is not proven bad) and
+only the temp outputs go to `quarantine/`, `RuntimeError`.
+
+## Advantages over regex-per-line + copy + read
+
+- **Speed.** Validation is vectorised numpy over the raw bytes (no Python loop over lines); pandas
+  then reads the *original path* with `skiprows` = flagged lines ⇒ no copy, no join.
+- **Writes ∝ damage, not file size.** Healthy or tail-damaged files write no data at all.
+- **Undo for free, with standard tools.** Unified `-U0` diff ⇒ `patch -R --binary`,
+  `git apply -R -p0 --unidiff-zero` and `restore_csv` all give the same bytes. Each hunk header
+  carries the reason (`empty`, `fields`, `bytes`, `tail`, `parse`, `valid`, `trim`, `head`);
+  `#` header lines carry provenance and are ignored by `patch`.
+- **Rows are rescued, not just dropped** (`Fmt.row`): `…,12.5,40<junk>` loads as `…,12.5,40`.
+- **Errors are localised, not fatal.** A dtype/encoding rejection by pandas is bisected block-wise
+  (`_BLOCK` = 16384 rows) ⇒ only the guilty rows are flagged and the parse is repeated.
+- **Verified before destructive.** Nothing is truncated/unlinked until the diff round-trips.
+- **Windows-safe.** The file is read by `np.fromfile` ⇒ no handle stays open ⇒ rename/truncate/unlink
+  work.
+
+## How a line is judged
+
+`scan` flags each line with `Why` bits (combinable):
+
+| Flag | Meaning |
+|---|---|
+| `EMPTY` | blank line |
+| `FIELDS` | number of separators ≠ `ncols − 1` |
+| `BYTES` | byte outside `Fmt.allowed` (default TAB + printable ASCII) — includes NUL, non-UTF-8, **lone CR** |
+| `TAIL` | last line has no LF ⇒ may be cut mid-number |
+| `PARSE` | pandas rejected the row (dtype, encoding) |
+| `VALID` | your `validate` hook rejected it |
+| `TRIM` | not dropped ⇒ replaced by its valid prefix |
+| `HEAD` | head line older than the last `Fmt.keep_head` ones |
+
+The first `n_head` lines (preamble + column header) are never data-flagged. `ncols` comes from the
+last header line unless `Fmt.ncols` is given (required if `n_head=0`).
+
+## Keeping a standard header (`Fmt.keep_head`)
+
+`keep_head=k` keeps only the last `k` of the `n_head` head lines in the clean file; older ones are
+flagged `HEAD` and removed. The pandas parse still skips all of them, so the data rows are
+unaffected. Use it when the raw file may start with remnants of another device record with a
+different format: `keep_head=3` leaves a 3-row header that other readers expect. The diff restores
+the removed head lines.
+
+## Trimming (`Fmt.row`)
+
+For a flagged line the valid prefix recovered by
+[`correct.recover_line`](../src/csv_io/correct.py) (last named group of the match, else the whole
+match) is kept; the junk after it is cut. Applied only if **all** hold: line is LF-terminated and
+flagged `FIELDS`/`BYTES`; junk really follows the match (`0 < len(prefix) < len(content)`); the
+prefix has exactly `ncols` fields and only allowed bytes. Trimmed lines get a second, small pandas
+parse (same header and kwargs) and are merged back by line number (file order, `index_col` and
+`RangeIndex` preserved). In the diff they appear as `-original` / `+trimmed`.
+
+## Edge cases and decisions
+
+**Trimming**
+- *Digits overwritten by junk* (`125` → `12\x00`) leave a shorter, still valid number that no check
+  can detect. End the pattern with a lookahead such as `(?![\d.])` to forbid continuation.
+- *Unterminated last line* is never trimmed, always dropped (`drop_unterminated=True`).
+- *Blank lines* are never trimmed.
+- A trimmed row that pandas rejects or that `validate` rejects falls back to a plain drop.
+- Any trimmed line disables the in-place `truncate` path ⇒ the file is rewritten once.
+
+**Bytes and line endings**
+- NUL / non-UTF-8 bytes in dropped lines become `?` in the diff (lossy by design). All-ASCII damage
+  restores exactly; `meta bytes_replaced` counts the others.
+- CRLF terminators are preserved verbatim in the clean file and diff. GNU `patch` needs `--binary`.
+- A **lone CR** (not before LF) flags the line `BYTES`, and pandas would count it as a line break ⇒
+  the main parse falls back to a buffered join (slower, still correct).
+- Non-ASCII `Fmt.allowed` (e.g. `µ`) ⇒ survivors may hold high bytes ⇒ buffered path with strict
+  UTF-8 decoding, so pandas can still reject undecodable rows. ASCII-only `allowed` ⇒ direct path
+  with `encoding_errors="replace"` (pandas decodes skipped lines too).
+
+**pandas interplay**
+- `parse_dates` failures silently leave `object` columns ⇒ check dates in `validate`.
+- Without `dtype`, pandas infers and rarely rejects ⇒ byte/field rules decide.
+- An error not attributable to rows (bad `usecols`, header, kwargs) is re-raised and the **original
+  is kept**.
+- `nrows`, `comment`, `skip_blank_lines` kwargs break the row ↔ line bijection ⇒ `AssertionError`.
+
+**Commit and crash safety**
+- Diff is published before the original is touched ⇒ a crash in between leaves the original ⇒
+  re-run is idempotent. Tail path: a crash between `truncate` and rename can lose only the audit
+  diff of already-junk lines.
+- An existing `dest` is overwritten (`os.replace`); a clean run deletes a stale undo patch.
+- `.diff` is not a discoverable data extension, so corrected-file discovery ignores it.
+- Created files use lower-case extensions (`@NAME.TXT` → `@name.txt`, flat archive members too).
+
+**Limits**
+- Scan memory is block-bounded (`_BLOCK_BYTES`, 32 MB ⇒ ≈ 3.6× that transient) + bytes of flagged
+  lines + the DataFrame.
+- No quoted fields (`QUOTE_NONE`): a separator inside quotes counts as a separator.
+- Head damage still costs one streaming write (no portable way to cut the start of a file).
+- `git apply -R` rewrites its target in place — run it on a copy of `@name`.
+- Single-process only; no locking against concurrent writers.
+
+## API summary
+
+| Name | Purpose |
+|---|---|
+| `clean_chunks(source, *, fmt, dest, chunksize, mode, validate, **read_kwargs)` | read-time entry point ⇒ DataFrame chunks; corrects a raw or reads `@` as-is |
+| `clean_csv(source, *, fmt, validate, dest, **read_kwargs)` | `clean_chunks(Mode.FULL)` concatenated ⇒ one `DataFrame` |
+| `Mode` | `FULL` (correct and commit) / `GUARDED` (one read, repair only on damage) |
+| `Fmt(sep, n_head, ncols, allowed, drop_unterminated, row, keep_head)` | table layout and validity rules |
+| `restore_csv(clean, *, diff=None, out=None)` | pure-Python undo ⇒ sanitised original bytes |
+| `scan(raw, *, fmt)` ⇒ `Lines` | low-level per-line flags (numpy), for diagnostics |
+| `Why` | `IntFlag` of drop/replace reasons |

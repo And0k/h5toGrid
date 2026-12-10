@@ -6,6 +6,7 @@ Page stack + rail sync: tab lifecycle (select/context/remove/mute), scan and run
 from __future__ import annotations
 
 import copy
+import os
 import re
 import threading
 import tkinter as tk
@@ -40,6 +41,24 @@ from . import reload
 from .close import dirty_flags
 
 _lf = log_init.LoggingStyleAdapter(__name__)
+
+
+class ProbeTask:
+    """Cooperative cancellation handle for one tab's staged metadata probe."""
+
+    __slots__ = ("cancel_event", "last_snapshot", "stem")
+
+    def __init__(self, stem: str) -> None:
+        self.stem = stem
+        self.cancel_event = threading.Event()
+        self.last_snapshot = None
+
+    def cancel(self) -> None:
+        self.cancel_event.set()
+
+    @property
+    def cancelled(self) -> bool:
+        return self.cancel_event.is_set()
 
 
 def higher_fs(calculated: float | None, processed: float | None) -> float | None:
@@ -91,11 +110,9 @@ def _fill_generated_out_paths(cfg: dict, explicitly_disabled: set[str] = frozens
     if not isinstance(out, dict):
         return
     for entity in paths.NC_DEFAULT_ENTITIES:
-        key = f"{entity}_path"
-        if key in explicitly_disabled:
+        if (key := f"{entity}_path") in explicitly_disabled:
             continue
-        cur = out.get(key)
-        if cur is None or (isinstance(cur, str) and not cur.strip()):
+        if (cur := out.get(key)) is None or (isinstance(cur, str) and not cur.strip()):
             if dv := paths.resolve_out_default(cfg, entity):
                 out[key] = dv
 
@@ -120,6 +137,63 @@ def _deliver_lazy_fill(
         queue.put((stem, time_ranges, bdt, bst))
     else:
         _lf.debug("Lazy fill result dropped for {} — no main-thread queue", stem)
+
+
+def _path_key_variants(path: Any) -> set[str]:
+    """Return exact/absolute/normalized spellings for a cache-path lookup."""
+    raw = str(path)
+    variants = {raw}
+    try:
+        p = Path(raw).expanduser()
+        variants.add(str(p.absolute()))
+        variants.add(str(p.resolve()))
+    except OSError, ValueError:
+        pass
+    return {value for value in variants if value}
+
+
+def _scan_snapshot_for(app: object, path: Any) -> Any | None:
+    """Look up a scan snapshot with path-spelling tolerance.
+
+    Scan writes exact config paths; a lazy fill may receive the same file with
+    different separators/case or as an absolute path.  Compare normalized
+    spellings instead of triggering a second physical probe on a false miss.
+    """
+    rt = getattr(app, "rt", None)
+    cache = getattr(rt, "scan_metadata", None) if rt is not None else None
+    if not isinstance(cache, dict) or not path:
+        return None
+    targets = {os.path.normcase(value) for value in _path_key_variants(path)}
+    for key, snapshot in cache.items():
+        if os.path.normcase(str(key)) in targets:
+            return snapshot
+        try:
+            resolved = os.path.normcase(str(Path(str(key)).expanduser().resolve()))
+        except OSError, ValueError:
+            continue
+        if resolved in targets:
+            return snapshot
+    return None
+
+
+def _deliver_probe_snapshot(app: object, stem: str, snapshot: Any) -> None:
+    """Deliver one partial ProbeSnapshot without touching Tk from a worker."""
+    if threading.current_thread() is threading.main_thread():
+        if (apply := getattr(app, "_apply_probe_snapshot", None)) is not None:
+            apply(stem, snapshot)
+            return
+        # Minimal test host: flatten the final snapshot onto the legacy patcher.
+        info = getattr(snapshot, "time_info", None)
+        tr = (
+            [str(info[0]).replace(" ", "T"), str(info[1]).replace(" ", "T")]
+            if info and info[0] and info[1]
+            else None
+        )
+        app._apply_lazy_fill(stem, tr, info[2] if info else None, info[3] if info else None)
+    elif (queue := getattr(app, "_probe_queue", None)) is not None:
+        queue.put((stem, snapshot))
+    else:
+        _lf.debug("Probe snapshot dropped for {} — no main-thread queue", stem)
 
 
 def _set_window_title(app: Any) -> None:
@@ -172,7 +246,30 @@ class AppPagesMixin:
                 except Exception:
                     _lf.debug("View-state capture failed for {}", old_stem, exc_info=True)
         frame.tkraise()
+        pages = getattr(self, "_pages", {})
+        leaving_plot = None
+        if old_stem is not None and (old_cs := pages.get(old_stem)) is not None:
+            with suppress(Exception):
+                leaving_plot = old_cs._plot_view_snapshot()  # kept for X sync + this tab's own restore
+                old_cs._plot_saved_view = leaving_plot
+            old_cs._plot_active = False
+            with suppress(Exception):
+                old_cs._cancel_plot_worker()
+            with suppress(Exception):
+                old_cs._cancel_output_worker()
+            if not getattr(old_cs, "_plot_run_active", False):
+                old_cs._plot_data = None
+                old_cs._plot_page = None
+            with suppress(Exception):
+                old_cs._destroy_time_plot()
         self._current = stem
+        if (new_cs := pages.get(stem)) is not None:
+            new_cs._plot_active = True
+            with suppress(Exception):
+                new_cs._plot_adopt(leaving_plot)
+            with suppress(Exception):
+                new_cs._refresh_time_plot()
+            self._update_plot_legend(new_cs)
         self._rail.set_selected(stem)
         _set_window_title(self)
         pcid = self._pcid_of(stem)
@@ -191,6 +288,7 @@ class AppPagesMixin:
                 totals = self._stage_totals_for(stem)
                 proc_fn = getattr(self, "_proc_plan_for", None)
                 proc_subs, dt_min_proc = proc_fn(stem) if callable(proc_fn) else (None, None)
+                load_work = getattr(self, "_planned_load_work", lambda _stem: 0)(stem)
                 st = getattr(self, "_stage_tree", None)
                 keep = (
                     st is not None
@@ -201,12 +299,19 @@ class AppPagesMixin:
                         totals,
                         proc_subs=proc_subs,
                         dt_min_proc=dt_min_proc,
+                        load_work=load_work,
                     )
                     and getattr(self, "_stage_tree_source", None) in ("live", "restore")
                 )
                 if not keep:
                     self._point_stage_tree(
-                        stem, pcid, plan=plan, write_subs=subs, sub_totals=totals, restore=True
+                        stem,
+                        pcid,
+                        plan=plan,
+                        write_subs=subs,
+                        sub_totals=totals,
+                        restore=True,
+                        load_work=load_work,
                     )
             finally:
                 self._plan_memo = None
@@ -298,7 +403,7 @@ class AppPagesMixin:
             self._switch_config_tab(steps=steps)
 
     def _on_rail_context(self, stem: str, x_root: int, y_root: int) -> None:
-        """Right-click menu on rail tab: Remove / Disable↔Enable / switch mode."""
+        """Right-click menu on rail tab: Remove / Disable↔Enable / mode / combine plots."""
         if stem not in self._tab_of or self.wk.busy:
             return
         menu = tk.Menu(self.root, tearoff=0)
@@ -324,6 +429,90 @@ class AppPagesMixin:
             menu.tk_popup(x_root, y_root)
         finally:
             menu.grab_release()
+
+    def _plot_snapshots(self) -> dict:
+        """Known view/extent per tab: live plot, saved view, else scan metadata X."""
+        snaps = {}
+        for stem, cs in getattr(self, "_pages", {}).items():
+            snap = None
+            with suppress(Exception):
+                tp = getattr(cs, "_time_plot", None)
+                snap = cs._plot_view_snapshot() if tp is not None and tp.xlim is not None else None
+            snap = snap or getattr(cs, "_plot_saved_view", None)
+            if snap is None:
+                with suppress(Exception):
+                    if (full := cs._full_plot_xlim()) is not None:
+                        snap = {"xlim": full, "xfull": full}  # X is known from scan edges; Y is not
+            if snap is not None:
+                snaps[stem] = snap
+        return snaps
+
+    @staticmethod
+    def _snap_xfull(snap: dict) -> tuple[float, float]:
+        """A snapshot's own full X extent (older snapshots only carry the view)."""
+        return tuple(snap.get("xfull") or snap["xlim"])
+
+    def _set_plot_link(self, linked: bool) -> None:
+        """Combine/split all plots by time (the plot menu checkbutton).
+
+        Combining fits every known full X extent into one window and marks each
+        tab linked, so any later X change (zoom, pan, reset) is copied to the
+        others.  Splitting drops the link and returns every tab to its own
+        maximum bounds; combining again returns to the shared window.
+        """
+        linked = bool(linked)
+        if linked == getattr(self, "_plot_link_x", False):
+            return
+        snaps, pages = self._plot_snapshots(), getattr(self, "_pages", {})
+        x = (
+            (
+                min(self._snap_xfull(s)[0] for s in snaps.values()),
+                max(self._snap_xfull(s)[1] for s in snaps.values()),
+            )
+            if linked and snaps
+            else None
+        )
+        self._plot_link_x = linked
+        for stem, cs in pages.items():
+            cs._plot_linked = linked
+            tp = getattr(cs, "_time_plot", None)
+            if tp is not None:
+                tp.set_linked_x(x)
+                if linked and x is not None:
+                    tp.set_limits(xlim=x)
+                    with suppress(Exception):
+                        # The view jumped without a gesture: load the page for the shared
+                        # window so its data (and the empty margins) actually render.
+                        cs._on_view_changed(tuple(tp.xlim))
+                elif not linked:
+                    tp.reset_view()  # own maximum bounds again
+            if (snap := snaps.get(stem)) is None:
+                continue
+            if linked and x is not None:
+                cs._plot_saved_view = {**snap, "xlim": x, "home": False}
+            elif not linked:
+                y = snap.get("yfull") or snap.get("ylim")
+                cs._plot_saved_view = {
+                    **snap,
+                    "xlim": self._snap_xfull(snap),
+                    "ylim": None if y is None else tuple(y),
+                    "home": True,
+                }
+        _lf.info("{}", "plots combined by time" if linked else "plots split")
+
+    def _on_plot_view_changed(self, stem: str, xlim) -> None:
+        """Linked plots: mirror the active plot's X window to every other tab."""
+        if not getattr(self, "_plot_link_x", False):
+            return
+        for other, cs in getattr(self, "_pages", {}).items():
+            if other == stem:
+                continue
+            tp = getattr(cs, "_time_plot", None)
+            if tp is not None:  # normally only the active tab owns a canvas
+                tp.set_linked_x(xlim)
+                tp.set_limits(xlim=xlim)
+            if (snap := getattr(cs, "_plot_saved_view", None)) is not None:
+                cs._plot_saved_view = {**snap, "xlim": tuple(xlim), "home": False}
 
     def _remove_tab(self, stem: str) -> None:
         """Instant session-only drop: page + rail + progress + yaml-path state gone.
@@ -394,27 +583,70 @@ class AppPagesMixin:
             return  # both file edges and burst are already known for this path
         cfg = getattr(cs, "_cfg", None) or getattr(cs, "_data", None) or {}
         cs._lazy_pending = True  # type: ignore[attr-defined]
+        task = ProbeTask(stem)
+        getattr(self, "_probe_tasks", {})[stem] = task  # type: ignore[attr-defined]
 
         def _work() -> None:
             input_cfg = (cfg.get("input") or {}) if isinstance(cfg, dict) else {}
             path_str = input_cfg.get("path", "")
-            time_ranges = list(known_edges) if known_edges else None
-            bdt = bst = None
-            if path_str:
-                try:
-                    from meta_finder.data_proc_funcs import extract_time_info_from_path as _eti_path
+            snapshot = None
+            try:
+                if path_str and not task.cancelled:
+                    cached = _scan_snapshot_for(self, path_str)
+                    if cached is not None:
+                        snapshot = cached
+                        _lf.debug("Lazy fill {}: reused scan metadata for {}", stem, path_str)
+                    else:
+                        from meta_finder.probe import probe_path
 
-                    avg = input_cfg.get("averaging_interval") or 2
-                    info = _eti_path(path_str, averaging_interval=avg, known_edges=known_edges)
-                    if info:
-                        st, en, bdt, bst = info
-                        if st and en:
-                            time_ranges = [str(st).replace(" ", "T"), str(en).replace(" ", "T")]
-                except Exception:
-                    _lf.debug("Lazy edge/burst read failed for {}", stem, exc_info=True)
-            _deliver_lazy_fill(self, stem, time_ranges, bdt, bst)
+                        snapshot = probe_path(
+                            path_str,
+                            averaging_interval=input_cfg.get("averaging_interval"),
+                        )
+            except Exception:
+                _lf.debug("Staged metadata probe failed for {}", stem, exc_info=True)
+            finally:
+                getattr(self, "_probe_tasks", {}).pop(stem, None)  # type: ignore[attr-defined]
+            if snapshot is not None:
+                task.last_snapshot = snapshot
+                _deliver_probe_snapshot(self, stem, snapshot)
+            else:
+                _deliver_lazy_fill(self, stem, None, None, None)
 
         threading.Thread(target=_work, daemon=True).start()
+
+    def _apply_probe_snapshot(self, stem: str, snapshot: Any) -> None:
+        """Apply independently available snapshot fields on the Tk main thread."""
+        from meta_finder.probe import ProbeStage
+
+        cs = self._pages.get(stem)
+        if cs is None:
+            return
+        info = getattr(snapshot, "time_info", None)
+        time_ranges = None
+        bdt = bst = None
+        if info and info[0] and info[1]:
+            time_ranges = [str(info[0]).replace(" ", "T"), str(info[1]).replace(" ", "T")]
+        if info:
+            bdt = None if info[2] in ("-", None) else info[2]
+            bst = None if info[3] in ("-", None) else info[3]
+        cs._lazy_columns = tuple(getattr(snapshot, "columns", ()) or ())  # type: ignore[attr-defined]
+        final = snapshot.done((ProbeStage.LAYOUT, ProbeStage.COLUMNS, ProbeStage.EDGES, ProbeStage.BURST))
+        self._apply_lazy_fill(stem, time_ranges, bdt, bst, final=final)
+
+    def _cancel_probe_tasks(self) -> None:
+        """Cooperatively cancel tab probes before Run; apply already-queued snapshots."""
+        for task in list(getattr(self, "_probe_tasks", {}).values()):
+            with suppress(Exception):
+                task.cancel()
+        if (queue := getattr(self, "_probe_queue", None)) is not None:
+            while True:
+                try:
+                    stem, snapshot = queue.get_nowait()
+                except Empty:
+                    break
+                with suppress(Exception):
+                    self._apply_probe_snapshot(stem, snapshot)
 
     def _poll_lazy_fill(self) -> None:
         """Apply one completed background lazy-fill result per poll tick.
@@ -422,6 +654,17 @@ class AppPagesMixin:
         One sheet reload per 300 ms tick keeps a burst of finished workers from
         stalling the event loop when several tabs were visited quickly.
         """
+        if (probe_queue := getattr(self, "_probe_queue", None)) is not None:
+            try:
+                stem, snapshot = probe_queue.get_nowait()
+            except Empty:
+                pass
+            else:
+                try:
+                    self._apply_probe_snapshot(stem, snapshot)
+                except Exception:
+                    _lf.exception("Probe snapshot apply failed for {}", stem)
+                return
         if (queue := getattr(self, "_lazy_fill_queue", None)) is None:
             return
         try:
@@ -434,18 +677,29 @@ class AppPagesMixin:
             _lf.exception("Lazy fill apply failed for {}", stem)
 
     def _apply_lazy_fill(
-        self, stem: str, time_ranges: list[str] | None, bdt: str | None, bst: str | None
+        self,
+        stem: str,
+        time_ranges: list[str] | None,
+        bdt: str | None,
+        bst: str | None,
+        *,
+        final: bool = True,
     ) -> None:
-        """Patch sheet cfg + YAML + metadata burst on the main thread. Idempotent."""
+        """Patch sheet cfg + YAML + metadata burst on the main thread. Idempotent.
+
+        *final* is false for a partial snapshot: columns/edges are applied, but
+        the pending guard stays armed for the remaining stages.
+        """
         cs = self._pages.get(stem)
         if cs is None:
             return
         try:
             # Hold the file-edge window for input.time_ranges defaults — the
-            # live sheet cells may later be emptied by the user.  Empty result
-            # marks the read as done so the tab switch does not retry it.
-            with suppress(Exception):
-                cs._data_time_ranges = [str(v).strip() for v in (time_ranges or []) if str(v).strip()]
+            # live sheet cells may later be emptied by the user.  A final read
+            # marks even an empty result as done so tab switches do not retry.
+            if time_ranges is not None or final:
+                with suppress(Exception):
+                    cs._data_time_ranges = [str(v).strip() for v in (time_ranges or []) if str(v).strip()]
             config_dirty, metadata_dirty = dirty_flags(cs)
             if time_ranges and len(time_ranges) >= 2 and not (config_dirty or metadata_dirty):
                 # Only a clean tab is a faithful view of _cfg: a late lazy fill
@@ -479,12 +733,38 @@ class AppPagesMixin:
                         metadata=getattr(cs, "_setups", None),
                         sync_status=getattr(cs, "_sync_status", None),
                         metadata_path=getattr(cs, "_metadata_path", None),
+                        preserve_plot=True,  # same-path lazy reload: keep the visible bitmap
                     )
                     if view_state is not None:
                         cs.apply_view_state(view_state)
                     cs.sh.redraw()
                 except Exception:
                     pass
+            # Lazy column materialisation for full-mode legacy/unscanned files.
+            # Simplified mode intentionally hides input.min/max, so inserting
+            # rows there would reveal a section the mode contract omits.  New
+            # rows bypass load()'s styling chain, so repaint them explicitly.
+            columns = getattr(cs, "_lazy_columns", ())
+            if (
+                self._full_mode
+                and columns
+                and not (config_dirty or metadata_dirty)
+                and hasattr(cs, "ensure_columns_for")
+            ):
+                try:
+                    if cs.ensure_columns_for(columns):
+                        for name in (
+                            "_apply_styles",
+                            "_apply_default_fg",
+                            "_apply_node_label_colors",
+                            "_apply_validations",
+                        ):
+                            if callable(style := getattr(cs, name, None)):
+                                with suppress(Exception):
+                                    style()
+                        cs.sh.redraw()
+                except Exception:
+                    _lf.debug("Lazy column materialisation failed for {}", stem, exc_info=True)
             # Burst autofill rebuilds the metadata subtree from _setups; never do
             # that over uncommitted metadata cell edits (they live only in the
             # tksheet until commit, so the rebuild would silently drop them).
@@ -499,8 +779,9 @@ class AppPagesMixin:
                     pass
         finally:
             try:
-                cs._lazy_pending = False  # type: ignore[attr-defined]
-                cs._lazy_burst_checked = True  # type: ignore[attr-defined]
+                cs._lazy_pending = not final  # type: ignore[attr-defined]
+                if final:
+                    cs._lazy_burst_checked = True  # type: ignore[attr-defined]
             except Exception:
                 pass
 
@@ -701,6 +982,16 @@ class AppPagesMixin:
         cs.on_metadata_changed = lambda: self._on_metadata_changed(cs)
         cs.on_instant_apply = lambda kind, stem=stem: self._on_instant_apply(stem, kind)
         cs.on_export_excel = lambda stem=stem: self._export_excel(stem)
+        cs.on_plot_hover = self._on_plot_hover
+        cs.on_plot_log = self._on_plot_log
+        cs.on_plot_loading = self._on_plot_loading
+        cs.on_plot_ready = lambda stem=stem: self._on_plot_ready(stem)
+        cs.on_plot_view = lambda xlim, stem=stem: self._on_plot_view_changed(stem, xlim)
+        cs.on_plot_link = self._set_plot_link
+        cs.plot_link_state = lambda: getattr(self, "_plot_link_x", False)
+        cs._plot_linked = getattr(self, "_plot_link_x", False)  # a tab added mid-link joins it
+        cs.plot_extra_files = lambda stem=stem: self._stage_processed_files(stem)
+        cs.on_hover_dwell = lambda msg: self._arm_dwell(msg, None)
 
     def _metadata_identity(self, cs: ConfigSheet) -> tuple[str, str | None] | None:
         """Key that decides whether two tabs share one ``info_devices.yaml``.
@@ -774,7 +1065,7 @@ class AppPagesMixin:
         cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
         cs._cfg["input"]["coefs"].update(to_omegaconf.to_omegaconf_compatible_types(coefs))
         view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
-        cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config)
+        cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config, preserve_plot=True)
         if view_state is not None:
             cs.apply_view_state(view_state)
 
@@ -906,6 +1197,24 @@ class AppPagesMixin:
                 if callable(motion):
                     motion()
 
+    def _on_scan_cancelled(self, _payload=None) -> None:
+        """User stopped the Scan: leave the phase, then start the queued Run, if any."""
+        try:
+            self.rt.progress_overall.set(0, 0, "")
+            self._cfg_state = ScanStage.DEFAULT
+            self._cfg_detail = ""
+            self._set_overall_text(self._default_stage_text())
+            with suppress(Exception):
+                self._run_btn.config(text=_S["run_btn.text"])
+            with suppress(Exception):
+                self._update_run_btn_state()
+        finally:
+            self._end_scan()
+            self._scan_cancel_requested = False
+            self._run_forced_during_scan = False
+        if getattr(self, "_pending_run", False):
+            self.root.after(100, self._start_pending_run)
+
     def _apply_scan_result(self, scan: ScanResult | None) -> None:
         """Apply a typed scan payload; the worker normalises raw tuples once."""
         if scan is None:
@@ -941,6 +1250,17 @@ class AppPagesMixin:
             prog = cfg.get("program")
             if prog and prog.get("return_") == schema.Return.CFG_FROM_ARGS:
                 prog["return_"] = str(schema.Return.END)
+            # Scan sidecars: add empty `min`/`max` leaves for every canonical
+            # data column, preserving any user-entered threshold values.
+            input_cfg = cfg.get("input")
+            scan_path = (input_cfg or {}).get("path")
+            rt = getattr(self, "rt", None)
+            columns = getattr(rt, "scan_columns", {}).get(str(scan_path), ()) if scan_path and rt else ()
+            if columns and isinstance(input_cfg, dict):
+                for limit in ("min", "max"):
+                    current = input_cfg.get(limit)
+                    if isinstance(current, dict) or current is None:
+                        input_cfg[limit] = {**{column: None for column in columns}, **(current or {})}
             self._yaml_paths[stem] = Path(yp)
             md = reload.meta_for_stem(stem, device_meta)
             # Burst GET autofill for display (scan) — missing metadata only, no file write yet
@@ -1069,6 +1389,7 @@ class AppPagesMixin:
     def _on_run_done(self, run: RunResult) -> None:
         try:
             self._run_active = False
+            self._plot_run_end(getattr(self.rt, "run_plot_meta", None))
             self._error_active = False
             self._hide_tip()
             self._run_btn.config(text=_S["run_btn.text"])

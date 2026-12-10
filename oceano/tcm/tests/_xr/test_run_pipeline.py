@@ -396,6 +396,37 @@ class TestRunPipeline:
             f"{filter_kind}={pattern!r}: expected {expected} calls, got {mock_proc.call_count}"
         )
 
+    def test_pattern_naming_original_file_keeps_corrected_config(self, project_dir, mocker):
+        """A pattern written with the raw spelling ``I_058.TXT`` keeps a config storing ``@i_58.txt``.
+
+        Regression: the stored path is normalised (``@``, zero-stripped number,
+        lower-case extension), so a literal pattern over original names missed it.
+        """
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "@i_58.yaml").write_text(
+            f"input:\n  path: {(raw_dir / '@i_58.txt').as_posix()}\n", encoding="utf-8"
+        )
+        (raw_dir / "I_058.TXT").write_bytes(b"")  # raw counterpart still on disk
+        _mock_config_yaml(mocker, existed={"i58": ["@i_58"]})
+
+        cfg = DictConfig(
+            {
+                "input": {"path": (raw_dir / "I_058.TXT").as_posix(), "ids": None},
+                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
+                "filter": {},
+                "program": {"return_": Return.CFG_FROM_ARGS, "verbose": "INFO"},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        processing.run(cfg)
+
+        assert mock_proc.call_count == 1, (
+            f"raw-spelling pattern must keep the corrected config, got {mock_proc.call_count} calls"
+        )
+
     def test_composite_selection_keeps_raw_counterpart(self, project_dir, mocker):
         """Composite ``(@i_66[.]TXT|@i_70[.]TXT)`` keeps a YAML backed by raw ``I_70.TXT``.
 

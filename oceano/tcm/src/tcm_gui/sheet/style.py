@@ -51,17 +51,20 @@ from .tint import _DATE_PH_COL, _values_equal
 
 
 def _path_exists(path_str: str) -> bool:
-    """True iff *path_str* (after ``~`` expansion) exists or matches files via glob."""
+    """True iff *path_str* resolves to a source or matches files via glob.
+
+    A corrected ``@`` name is valid while only its raw counterpart exists (and
+    vice versa): correction happens on read, so :func:`tcm.config_yaml.input_path_exists`
+    resolves the pair instead of a plain ``Path.exists``.
+    """
     p = Path(path_str).expanduser()
+    if p.exists() or bool(_glob_mod.glob(path_str)):
+        return True
     try:
         from tcm.config_yaml import input_path_exists
-        from data_layout.archive_paths import is_archive_composite
     except ImportError:
-        pass
-    else:
-        if is_archive_composite(p):
-            return input_path_exists(path_str)
-    return p.exists() or bool(_glob_mod.glob(path_str))
+        return False
+    return input_path_exists(path_str)
 
 
 def _input_path_matches_config(path_str: str, page_stem: str) -> bool:
@@ -175,14 +178,14 @@ class SheetStylesMixin:
         for iid, m in list(self._meta.items()):
             try:
                 children = self.sh.get_children(iid)
-            except (AttributeError, TclError, TypeError, ValueError):
+            except AttributeError, TclError, TypeError, ValueError:
                 children = ()
             if not children:
                 continue
             nad = getattr(self, "_node_at_default", None)
             try:
                 at_default = bool(nad(iid)) if callable(nad) else not bool(m.get("open"))
-            except (AttributeError, IndexError, KeyError, TclError, TypeError, ValueError):
+            except AttributeError, IndexError, KeyError, TclError, TypeError, ValueError:
                 at_default = not bool(m.get("open"))
             desired = False if at_default or self._node_depth(iid) == 1 else True
             with suppress(AttributeError, TclError, TypeError):

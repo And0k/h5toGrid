@@ -116,6 +116,9 @@ def test_reload_processed_clean_tab(tmp_path):
     assert kwargs["metadata"] is None and kwargs["metadata_path"] is None, (
         f"{test_description}: reload must omit unavailable metadata, got {kwargs!r}"
     )
+    assert kwargs["preserve_plot"] is True, (
+        f"{test_description}: reload must preserve the plot bitmap/viewport, got {kwargs!r}"
+    )
     assert "sync_status" not in kwargs, (
         f"{test_description}: post-run sync status must not be reused, got {kwargs!r}"
     )

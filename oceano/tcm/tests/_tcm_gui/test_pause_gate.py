@@ -1,39 +1,52 @@
-"""PauseGate: timeout-aware wait and recent-resume tracking."""
+"""Pause must park workers without freezing the Tk main thread."""
 
 from __future__ import annotations
 
+import logging
+import queue
+import threading
+import time
+
+from tcm_gui.log_bridge import QueueHandler
 from tcm_gui.runtime import PauseGate
 
 
-class TestPauseGate:
-    """PauseGate state used by the recovery helper to avoid re-pausing after Continue."""
+def _record(message: str) -> logging.LogRecord:
+    return logging.LogRecord("pause-test", logging.INFO, __file__, 1, message, (), None)
 
-    def test_initially_unpaused_and_not_recently_resumed(self) -> None:
-        gate = PauseGate()
 
-        assert not gate.paused, "a fresh gate must be open"
-        assert not gate.was_recently_resumed(), "a fresh gate has no resume timestamp"
+def test_pause_gate_does_not_block_main_thread():
+    gate = PauseGate()
+    gate.pause()
+    started = time.monotonic()
+    assert gate.wait(0.2) is True, "main thread must not be parked by PauseGate"
+    assert time.monotonic() - started < 0.1, "main-thread gate.wait must return immediately"
 
-    def test_wait_times_out_while_paused(self) -> None:
-        gate = PauseGate()
-        gate.pause()
 
-        assert gate.wait(timeout=0.01) is False, "a paused gate must report the timeout"
-        assert gate.paused, "a timed-out wait must not resume the gate by itself"
+def test_paused_worker_does_not_hold_the_logging_lock():
+    gate = PauseGate()
+    gate.pause()
+    q: queue.Queue = queue.Queue()
+    handler = QueueHandler(q, gate)
+    entered, returned = threading.Event(), threading.Event()
 
-    def test_resume_marks_recent(self) -> None:
-        gate = PauseGate()
-        gate.pause()
-        gate.resume()
+    def _worker() -> None:
+        entered.set()
+        handler.handle(_record("worker"))
+        returned.set()
 
-        assert not gate.paused, "resume must open the gate"
-        assert gate.was_recently_resumed(), "resume must record the timestamp used by recovery"
+    threading.Thread(target=_worker, daemon=True).start()
+    assert entered.wait(1.0), "worker did not enter the handler"
+    time.sleep(0.1)
+    assert not returned.is_set(), "paused worker must stay parked"
 
-    def test_pause_clears_recent_resume(self) -> None:
-        gate = PauseGate()
-        gate.pause()
-        gate.resume()
-        gate.pause()
+    started = time.monotonic()
+    handler.handle(_record("main"))
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, f"main-thread log blocked for {elapsed:.3f}s behind a paused worker"
+    main_rec = q.get_nowait()
+    assert main_rec.getMessage() == "main", f"unexpected main record: {main_rec.getMessage()!r}"
 
-        assert gate.paused, "the second pause must close the gate"
-        assert not gate.was_recently_resumed(), "a new pause invalidates the previous resume timestamp"
+    gate.resume()
+    assert returned.wait(1.0), "worker did not resume after gate.resume()"
+    assert q.get_nowait().getMessage() == "worker"

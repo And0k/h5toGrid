@@ -447,21 +447,23 @@ def advance() -> None:
             rt.progress_bank.inner(cfg_name, done, work_total)
 
 
-def finalize_work() -> None:
-    """Clamp the work denominator to the completed count.
+def finalize_work() -> tuple[int, int]:
+    """Clamp the work denominator to the completed count and return it.
 
     Load chunk counts are estimated from a file sample; the actual count can
     be lower (a short file, a skipped source) or higher (``advance`` grows the
     denominator).  Finalising keeps a finished ``Read`` row complete without a
-    false "index < denominator" error.
+    false "index < denominator" error and always publishes the terminal count
+    so a 300 ms poll cannot miss the last chunk.
     """
-    done, total = _cv_work_done.get(), _cv_work_total.get()
-    if not done or not total or total == done:
-        return
+    done = _cv_work_done.get()
+    if not done:
+        return 0, 0
     _cv_work_total.set(done)
     _cv_chunk_total.set(done)
     leaf = _cv_chunk_leaf.get() or _cv_sub.get() or _cv_stage_name.get()
     _publish_stage(leaf, done, done)
+    return done, done
 
 
 def set_substep(done: int, total: int) -> None:

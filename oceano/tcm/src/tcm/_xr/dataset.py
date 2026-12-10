@@ -170,6 +170,7 @@ def open_csv_chunks(
         if df.index.name == "Time":
             df = df.rename_axis("time")
         ds = dataframe_to_ds(df, chunk_time=chunk_time)
+        ds.attrs["csv_n_rows"] = int(df.attrs.get("n_rows", len(df)))
         yield ds, meta
 
 
@@ -184,17 +185,21 @@ def open_nc(
     tbl: str = "",
     chunk_time: int | None = None,
     engine: str = _constants.nc_engine,
+    with_coefs: bool = True,
 ) -> tuple[xr.Dataset, dict[str, Any] | None]:
     """Load data and coefs from a NetCDF4 file.
 
     Reads data variables from the ``/{tbl}/`` group (or root if *tbl* is
-    empty) and attempts to extract coefs from ``/{tbl}/coef/``.
+    empty) and, unless *with_coefs* is false, extracts coefs from
+    ``/{tbl}/coef/``.
 
     :param path: Path to ``.nc`` file.
     :param tbl: Table group name (e.g. ``"incl_01"``).  If empty, reads root.
     :param chunk_time: If given, chunk the ``time`` dimension.
     :param engine: netCDF backend engine.
-    :return: ``(ds, coefs_dict)`` — coefs_dict is ``None`` when no coef group.
+    :param with_coefs: Read the embedded coef group; callers that already hold
+        prepared coefs pass ``False`` to avoid reopening it on every page.
+    :return: ``(ds, coefs_dict)`` — coefs_dict is ``None`` when skipped or absent.
     """
     from tcm._xr.coefs import load_coefs_from_nc
 
@@ -211,8 +216,8 @@ def open_nc(
     if "time" in ds and "time" not in ds.coords:
         ds = ds.set_coords("time")
 
-    # Extract coefs from /{tbl}/coef/ if present
-    coefs = load_coefs_from_nc(path, tbl) if tbl else None
+    # Extract coefs from /{tbl}/coef/ if present (skipped when the caller has them)
+    coefs = load_coefs_from_nc(path, tbl) if tbl and with_coefs else None
 
     lf.debug(
         "Loaded NC: {} group={}, {:d} vars, {:d} time steps, coefs={}",

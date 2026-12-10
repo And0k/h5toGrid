@@ -10,6 +10,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from enum import IntEnum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -209,7 +210,7 @@ def delete_h5py_group(nc_path: str | Path, tbl: str) -> bool:
                 f.flush()
                 return True
         return False
-    except (OSError, KeyError):
+    except OSError, KeyError:
         lf.debug("Failed to delete group {} from {}", tbl, nc_path, exc_info=True)
         return False
 
@@ -416,7 +417,7 @@ def store_processed_incremental(
                                     (new_ns.max() - ex_ns.max()),
                                 )
                                 return path, "NC group covered at CF float64 precision"
-        except (AttributeError, KeyError, OSError):
+        except AttributeError, KeyError, OSError:
             pass  # group doesn't exist yet or is corrupted — fall through to write
 
     ds_out = ds
@@ -492,7 +493,7 @@ def splice_group(nc_path: str | Path, tbl: str, ds_new: xr.Dataset) -> bool:
                 _write_dataset_to_nc_group(ds_new, nc_path, tbl)
                 return True
             existing = _read_nc_group_as_dataset(f, tbl)
-    except (OSError, KeyError, AttributeError):
+    except OSError, KeyError, AttributeError:
         _write_dataset_to_nc_group(ds_new, nc_path, tbl)
         return True
 
@@ -546,7 +547,7 @@ def trim_group_to_range(
             if tbl not in f or "time" not in f[tbl]:
                 return False
             ds = _read_nc_group_as_dataset(f, tbl)
-    except (OSError, KeyError, AttributeError):
+    except OSError, KeyError, AttributeError:
         return False
 
     n_before = ds.sizes.get("time", 0)
@@ -591,6 +592,51 @@ def open_processed(
     return xr.open_dataset(path, engine=engine, chunks=chunk_spec)
 
 
+@lru_cache(maxsize=64)
+def _nc_group_info(path: str, _mtime_ns: int, _size: int) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Cached root groups and those holding a ``time`` dimension (``None`` = unreadable)."""
+    if _h5py is None:
+        return None
+    try:
+        with _h5py.File(path, "r") as f:
+            names = tuple(f.keys())
+            timed = tuple(name for name in names if isinstance(f[name], _h5py.Group) and "time" in f[name])
+            return names, timed
+    except OSError, ValueError:
+        return None
+
+
+def _nc_info(path: str | Path) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
+    """Cached group info for the current file identity (``None`` = unreadable)."""
+    p = Path(path)
+    try:
+        stat = p.stat()
+    except OSError:
+        return None
+    return _nc_group_info(str(p.absolute()), stat.st_mtime_ns, stat.st_size)
+
+
+def nc_groups(path: str | Path) -> tuple[str, ...] | None:
+    """Root group names of an NC/HDF5 file, cached by file identity.
+
+    ``None`` means the backend is unavailable or the file cannot be read, so
+    callers can keep file-existence semantics instead of hiding a real path.
+    """
+    info = _nc_info(path)
+    return info[0] if info is not None else None
+
+
+def nc_time_groups(path: str | Path) -> tuple[str, ...]:
+    """Root groups that actually hold a ``time`` dimension (empty when unreadable)."""
+    info = _nc_info(path)
+    return info[1] if info is not None else ()
+
+
+def has_time_group(path: str | Path, tbl: str) -> bool:
+    """True when *path* contains ``/{tbl}`` with a ``time`` dimension."""
+    return str(tbl) in nc_time_groups(path)
+
+
 def open_processed_grouped(
     path: str | Path,
     *,
@@ -607,13 +653,10 @@ def open_processed_grouped(
 
     path = Path(path)
     chunk_spec = {"time": chunks} if chunks else None
-    result: dict[str, xr.Dataset] = {}
-
-    with _h5py.File(path, "r") as f:
-        groups = [k for k in f.keys() if isinstance(f[k], _h5py.Group) and "time" in f[k]]
-
-    for grp in groups:
-        result[grp] = xr.open_dataset(path, group=grp, engine=engine, chunks=chunk_spec)
+    result = {
+        grp: xr.open_dataset(path, group=grp, engine=engine, chunks=chunk_spec)
+        for grp in nc_time_groups(path)
+    }
 
     lf.debug("Opened {} groups from {}", len(result), path)
     return result
@@ -1090,7 +1133,7 @@ def ensure_dim_scales(nc_path: Path) -> None:
                         break
                 if needs_fix:
                     break
-    except (RuntimeError, OSError):
+    except RuntimeError, OSError:
         needs_fix = True
 
     if not needs_fix:
@@ -1408,7 +1451,7 @@ def _resume_append(
             # precision-faithful comparison — avoids float64→int64→float64
             # round-trip that can shift the last ~100 ns.
             ex_max_cf = float(time_dset[-1])
-    except (AttributeError, KeyError, OSError):
+    except AttributeError, KeyError, OSError:
         return append_to_nc(ds_new, nc_path, tbl)
 
     new_ns = ds_new["time"].values.astype("datetime64[ns]").astype(np.int64)

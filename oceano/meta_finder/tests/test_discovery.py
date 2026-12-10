@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from data_layout import archive_paths as dlap
+from data_layout import archive_paths as layout_ap
 
 from meta_finder.discovery import search_csv_files
 
@@ -29,7 +29,7 @@ def test_shallow_scan_groups_and_suppresses_raw(tmp_path: Path):
     result = search_csv_files(raw)
     assert set(result) == {("i", 5)}, f"expected one probe i05: {sorted(result)}"
     names = [
-        dlap.split_archive_path(p)[1].name if dlap.is_archive_composite(p) else p.name
+        layout_ap.split_archive_path(p)[1].name if layout_ap.is_archive_composite(p) else p.name
         for p in result[("i", 5)]
     ]
     assert names == ["@i_05.txt"], f"corrected counterpart must suppress raw: {names!r}"
@@ -47,7 +47,7 @@ def test_recursive_scan_finds_deep_archive_member(tmp_path: Path):
         )
     result = search_csv_files(raw)
     assert result[("i", 2)] == [raw / "subdir" / "i_02.txt"], f"deep loose file missing: {sorted(result)}"
-    members = [p for paths in result.values() for p in paths if dlap.is_archive_composite(p)]
+    members = [p for paths in result.values() for p in paths if layout_ap.is_archive_composite(p)]
     assert len(members) == 1, f"archive member missing: {members!r}"
     assert members[0].as_posix().endswith("arch.zip/i_04.txt"), f"composite path mismatch: {members[0]}"
 

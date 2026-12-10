@@ -81,7 +81,6 @@
 - [GUI Status Bar and Layout](docs/project_developer_guide/GUI/layout.md)
 - [GUI Widgets](docs/project_developer_guide/GUI/widgets.md)
 - [GUI Help System](docs/project_developer_guide/GUI/help_system.md)
-- [GUI Key Decisions with Rationale and Regression Notes](docs/project_developer_guide/GUI/decisions.md)
 
 - [Правила создания документации](docs/project_developer_guide/doc_authoring_Ru.md)
 - [Сборка минимального дистрибутива `tcm_proc`](docs/project_developer_guide/build_tcm_clc_txt_Ru.md)

@@ -23,7 +23,6 @@ pages:
 - [GUI Status Bar and Layout](layout.md) — status row geometry, one-shot clear, scan phase, hover-hide
 - [GUI Widgets](widgets.md) — browse button, PathField, floated PathField, SheetHoverBinder, rich clipboard, TabRail
 - [GUI Help System](help_system.md) — chrome auto-registration, doc-driven config-cell hover, `config_reference.md` parser internals, error / dwell tooltips, F1 doc browser
-- [GUI Key Decisions with Rationale](decisions.md)
 - [Testing the tcm Suites](../testing.md) — suite map, GUI test patterns, workflow→test map
 
 ## Development log

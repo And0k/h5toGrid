@@ -51,3 +51,8 @@ Remove, Disable/Enable, and the simplified ↔ full mode switch
 (`rail_ctx.full_mode` / `rail_ctx.simple_mode` labels; see
 [GUI Runtime Modes](modes.md)).  `App._select_tab` copies the leaving sheet's
 expanded node paths + scroll fraction onto the entering sheet.
+
+`_on_rail_hover` publishes the full YAML path in the status bar (auto-linked to
+its file name) under the `_nb_hovering` guard; `on_hover=None` is the default
+for headless/test usage.  The rail owns selection, progress and dirty state;
+pages are a plain stack switched with `tkraise()` (no `ttk.Notebook`).

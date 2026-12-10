@@ -15,6 +15,8 @@ default_page.stem: "Configuration not initialized"
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Search path"
+# Caption tooltip while it shows progress (replaces path_field.tooltip).
+path_lbl.progress_tooltip: "Overall progress"
 path_state.scan: "scan"
 path_state.probe: "Probe {id}"
 path_state.done: "done: {summary}"
@@ -84,6 +86,22 @@ empty_area.unsaved_full: |-
   Values: {#sheet_default}default{/}/{#sheet_placeholder}placeholder{/}/{#sheet_changed}changed{/}/
   {#sheet_invalid}invalid{/}/{#sheet_warning}warning{/}
 rail.status: "Configuration rail — click a tab to switch; vertical fill = processing progress (top→down)"
+# ── Plot legend help (checkboxes and their frame) ─────────────────────────
+plot.legend.tooltip: |-
+  **Plot** — click the canvas to focus its keys:
+  **Mouse:** click <4px marks X; drag a window line moves it; drag/MMB pans (X|Y band: one axis; Ctrl X only); wheel zooms X+Y with Y re-fitted to the visible data (Ctrl X, Shift Y); Shift at any time turns a drag into a zoom box (stays until release, Esc cancels), Ctrl confines it to X; double-click Y/X band fits Y / full X; right click opens the menu.
+  **Keys:** `+`/`-` zoom; `←→↑↓` pan (Shift ×5); `Home` full view; `Ctrl+Home`/`End` X start/end; `Shift+Home`/`End` Y bottom/top; `PgUp`/`PgDn` screen (Ctrl ×10, Shift ×100, both ×1000); `F` fit Y; `Backspace`/`Shift+Backspace` back/forward; `Esc` cancels the drag in progress.
+plot.legend.channel.status: "Legend: click toggles a channel and fits Y; Shift+click keeps the Y scale"
+plot.legend.source.status: "Data source selector (raw / from source / result file)"
+plot.source.raw: "raw"
+plot.source.live_calc: "from source"
+plot.source.result: "result"
+plot.source.custom: "other processed file…"
+plot.source.custom_title: "Open processed source"
+plot.source.custom_filter: "Processed NC/TSV"
+plot.drawing: "Drawing…"
+plot.loading_hint: "Plot is still loading - you can keep working without it"
+plot.menu.link_plots: "Combine all plots by time"
 help_btn.tooltip: "Help / About"
 help_btn.status: "Open About dialog with version info and documentation"
 
@@ -116,6 +134,13 @@ dialog.close_dirty.tabs_join: ", "
 dialog.close_dirty.configs: "configs"
 dialog.close_dirty.metadata: "metadata"
 dialog.close_dirty.both: "configs and metadata"
+
+# ── Paused Scan choice ────────────────────────────────────────────────────
+dialog.scan_action.title: "Scan paused"
+dialog.scan_action.text: "Scan is paused. Continue it, stop it, or run on the configs already found?"
+dialog.scan_action.continue: "Continue Scan"
+dialog.scan_action.stop: "Stop Scan"
+dialog.scan_action.run: "Run on found"
 
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Browse data path"
@@ -159,6 +184,7 @@ sheet.combine.no_bins: "no positive out.dt_bins (noAvg is per-probe only)"
 run_btn.text: "Run"
 run_btn.pause: "Pause"
 run_btn.resume: "Resume"
+run_btn.stopping: "Stopping…"
 run_btn.disabled_no_pages: "No configurations - please specify the data path first."
 run_btn.disabled_invalid_path: "Run processing (inactive: configurations must not contain {#error}errors{/})"
 
@@ -207,12 +233,12 @@ stage_tree.heading.status: "Status"
 stage_tree.status: "Stage journal: {pcid}"
 stage_tree.tooltip: "Click a stage or sublevel to scroll to its start; click again to cycle its warnings, errors, and done messages."
 stage_tree.warning_hover_suffix: "{#warning}click scrolls to next warning/error{/}"
-stage_tree.file_missing_hover_suffix: "{#warning}file not exists{/}"
+stage_tree.file_missing_hover_suffix: "{#warning}data not found{/}"
 stage_tree.file_status.kind_text: "text"
 stage_tree.file_status.kind_binary: "NetCDF/binary"
 stage_tree.file_status.kind_vsz: "Veusz stub"
-stage_tree.file_status.exists: "existing file"
-stage_tree.file_status.missing: "missing file"
+stage_tree.file_status.exists: "existing data"
+stage_tree.file_status.missing: "missing data"
 stage_tree.file_status.planned: "planned by the current configuration"
 stage_tree.file_status.unplanned: "not planned by the current configuration"
 stage_tree.file_status.journal: "named in the journal"

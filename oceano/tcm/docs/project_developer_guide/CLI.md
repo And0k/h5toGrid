@@ -22,14 +22,14 @@ tcm/
                               _time_ranges_in_nc, _trim_all_nc, _export_tsv_from_nc,
                               _load_raw_nc_if_covered
     schema.py               ← Hydra structured config dataclasses + ConfigStore registration
-    policy.py               ← h5 availability policy (IOPolicy), based on user preferences and H5_AVAILABLE
+    policy.py               ← h5 availability policy (IOPolicy), based on preferences (UseH5) and H5_AVAILABLE
     config_yaml.py          ← gen_metadata(), save_config_to_yaml(), stale detection,
                               sync_yamls_devmeta_and_hydra, get_existed_cfgs, find_stale_cfgs,
                               update_coefs_in_run_yaml, has_run_yamls, _discover_tables,
                               prep_cfg_for_probe
     metadata.py             ← device metadata I/O (get_path_in_parents, load_file_meta, extract_devices_info)
                               extracted from veusz_helpers.common.metadata (no Veusz dependency)
-    csv_load.py             ← CSV file discovery (search_csv_files), correction (correct_raw_files),
+    csv_load.py             ← CSV file discovery (search_csv_files), source resolution (resolve_csv_source),
                               pattern interpretation (_pattern_to_regex, _glob_to_regex),
                               chunked loading (load_from_csv_gen, open_csv_chunks)
     format.py               ← probe identity mapping (pcid, pcid_from_parts, parse_name, stem_to_pcid,
@@ -155,7 +155,7 @@ Stale configs are never deleted — regeneration writes the canonical
 dedup and the `process_loading_yaml` pre-filter match canonical identities
 via `format.pcid_key` (pcid + comment, `i_p05-маг` ≡ `INKL_P05_маг`), so raw
 device file names are first-class — see
-[Config ↔ file matching contract](/docs/reference/io_formats.md#config-file-matching).
+[Config ↔ file matching contract](../reference/io_formats.md#config-file-matching).
 
 ## Entry point
 
@@ -336,7 +336,10 @@ Chunk numbers are 1-based pass numbers: `NC` runs `1..n_bins`, `TSV`
 counts positive bins at/below `input.dt_min_binning_proc`, and
 `Velocity`/`Pressure` count every output dataset including noAvg.  Load chunk
 counts are an estimate: `advance()` grows the denominator when the actual count
-is higher, and `finalize_work()` clamps it to the completed count after loading.
+is higher, and `finalize_work()` clamps it to the completed count and republishes
+the terminal pair after loading.  The Load `[# … done]` marker also carries that
+count, so a 300 ms progress poll cannot leave the last chunk as `13/14` when the
+next stage starts.
 A finished exact pass that does not reach its denominator logs `ERROR` in the
 probe context (`NC`/`TSV`/`Binning raw`/`Velocity`/`Pressure incomplete ...`),
 so its tree node cannot stay green.
@@ -402,7 +405,7 @@ open at the terminal boundary is painted as an unclosed error.
 | # | Name | Substages | Description |
 |---|------|-----------|-------------|
 | 1 | `load` | `read`, `time_correction`, `merge` | CSV chunked load + time correction |
-| 2 | `coefs` | `prepare`, `save` | prepare_coefs + save |
+| 2 | `coefs` | `prepare`, `save` | prepare_coefs + save (coefficients and the raw archive) |
 | 3 | `proc` | `filter_nan_out`, `binning_raw`, `velocity`, `pressure` | physical.process; `binning_raw` only when raw-binned bins exist |
 | 4 | `write` | `NC`, `TSV`, `combine` | per-bin persistence + post-loop combine |
 
@@ -520,7 +523,7 @@ against `input.path` — ignored-stem configs (missing `@`, or a whole-stem
 parenthesized trigger; see `config_yaml.is_ignored_config_stem()`) and explicit-only
 stems (see `config_yaml.is_explicit_only_stem()`) are excluded at discovery, then
 canonical identities (`format.pcid_key()`) must agree. See
-[Config-file matching](/docs/reference/io_formats.md#config-file-matching).
+[Config-file matching](../reference/io_formats.md#config-file-matching).
 
 ### `call_in_raw_dir()` — entry point for non-processing pipelines
 
@@ -609,11 +612,18 @@ and [Config Tuning §Pattern interpretation](../reference/config_tuning.md#patte
 
 Implementation:
 
-1. `paths.split_path_pattern()` separates the input into `(root, rel_pattern)`:
-   - existing file → `(parent, re.escape(name))`;
-   - existing directory → `(dir, "")` → default `_DIR_DEFAULT_REGEX`;
-   - otherwise the longest existing directory prefix is `root` and the
-     remainder is the relative pattern (may contain `/` and `|`).
+1. `utils.paths.split_user_path_pattern()` separates original user input into
+   `(root, rel_pattern)` (`PathPattern = tuple[PurePosixPath, str]`):
+   - a concrete file/directory resolves as such;
+   - otherwise the **longest existing directory prefix** decides where the path
+     part ends, so a `\` is a Windows separator only up to a real directory and a
+     later `\` stays a regex escape (`...\I_058\.TXT` → root `...`, pattern
+     `I_058\.TXT`); backslashes after the root are left untouched;
+   - the pattern is never passed through `Path`.
+
+   `utils.paths.split_path_pattern()` is the POSIX-only core used internally:
+   only `/` separates, `\` is always regex text. `tcm.paths` does not re-export
+   this API — import it from `utils.paths`.
 2. `_pattern_to_regex()` classifies only the **relative pattern** text:
    `re.compile` failure → glob; `|` or whole `(...)` wrapper → regex; escaped
    extension dot → regex; otherwise glob.
@@ -622,7 +632,9 @@ Implementation:
 
 The pattern string is never passed to `Path` — `re.escape` backslashes must
 survive on Windows. `search_csv_files` accepts either a path/glob/regex or the
-explicit `paths.PathPattern` tuple `(root, rel_pattern)`.
+explicit `PathPattern` tuple `(root, rel_pattern)`; convert the root with
+`Path(root)` at filesystem boundaries. New GUI code displays full paths with
+`.as_posix()` (POSIX separators); `\` belongs to regex text only.
 
 ### `search_csv_files(path_in)` → `{(model, number): [paths]}`
 
@@ -652,9 +664,9 @@ corrected version is returned.  Matching uses canonical stem via
 `meta_finder.instruments.tcm.mod_name()` — strips `@` prefix and normalises the name
 (e.g. `INKL_P05_0_v_trube` → `i_p5-0_v_trube`).
 
-`correct_raw_files()` is called downstream on the already-filtered list:
-`@`-prefixed files pass through unchanged; raw files get corrected and
-saved as `@`-prefixed copies.
+Correction now happens on the first read (`resolve_csv_source` + `csv_read_gen`), so the
+already-filtered list is passed through unchanged: `@` files are read as-is, raw files are
+corrected into their canonical `@` sibling by that read.
 
 ### Multi-table discovery for HDF5/NC
 
@@ -748,8 +760,10 @@ Each run YAML is linked to a corrected raw input file through **two mechanisms**
    `input.time_ranges[0]` is not used in processing, it is for user only.
 
 2. **`input.path` inside the YAML**: `gen_metadata()` resolves the source
-   path through `corrected_source_path()` and writes the absolute corrected-file
-   path into `cfg1["input"]["path"]`; `find_stale_cfgs()` validates it exists.
+   path through `corrected_source_path()` and writes the canonical `@` name
+   into `cfg1["input"]["path"]` (the file itself is created by the first read);
+   `find_stale_cfgs()` validates it through `input_path_exists()`, which resolves
+   `@`/raw pairs.
 
 | Run YAML stem | Corrected input file | Raw input file | pcid |
 |---|---|---|---|
@@ -767,7 +781,11 @@ ignored-stem configs (missing `@`, or a whole-stem parenthesized trigger) and ex
 stems are excluded first, then
 YAML stem and `input.path` canonical identities must agree via
 `format.pcid_key()` — skipped with one WARNING, never deleted. Full rules:
-[Config-file matching](/docs/reference/io_formats.md#config-file-matching).
+[Config-file matching](../reference/io_formats.md#config-file-matching).
+The pre-filter runs before the stem comparison because raw device file names
+(`INKL_P05_маг.TXT`) must match generated stems (`…@i_p05-маг.yaml`); a strict
+`-`-comment comparison would skip freshly generated configs, yielding an empty
+`collected` and no GUI tabs.
 
 ### Device-metadata `time_ranges` sync
 
@@ -985,6 +1003,16 @@ YAML with backup + NC), before Phase 4 (raw NC save) and data processing.
 `<saved_raw>` stops `run_processing` after Phase 4 (coef persistence + raw
 NC save). `<saved_noavg>` and `<saved_all>` stop after the corresponding
 NC write in `_process_and_persist`.
+
+`<plot>` stops after load + coef preparation, before Phase 3 — no coefs, raw
+NC, processed NC/TSV or metadata are written. It builds
+:func:`tcm._xr.physical.plot_bundle` and publishes the raw/computed channels
+through the runtime plot sink/queue. :func:`tcm.processing.plot_processing` is
+the headless parity wrapper; non-Run GUI paging calls
+:func:`tcm._xr.plot.load_plot_page` directly (row-addressed for CSV, windowed
+for NC/HDF5, decimated; no writes).  `program.plot` carries
+`time_start`/`time_end`/`max_points`/`page_rows`/`anchor`; GUI row mode adds
+`row_offset`/`row_count`/`preroll_rows` internally.
 
 ### Time correction
 
@@ -1561,6 +1589,18 @@ preserve Battery unchanged.
 Uses `find_dir_raw` and `_fallback_anchor` (Layer 1) for anchor detection.
 Resolves output paths from structural anchors (`proc_dir`, `raw_dir`).
 
+One device-dir rule for all writers (`PathLayout`, `bursts.fill_missing_bursts`,
+GUI `_write_metadata`, `sync_yamls_devmeta_and_hydra`): raw files + `cfg_proc` +
+`raw_db` live INSIDE the anchor; `info_devices.yaml`, `text_output/` and proc DBs
+live in `anchor.parent` (proc DBs are shared per deployment dir — one file,
+per-probe groups, time-scoped append). Regression: the digit/inclinometer
+fallback in `PathLayout` set `proc_dir = anchor` (text output inside the data
+dir while the GUI wrote `info_devices.yaml` to `anchor.parent`); the fix is the
+shared `_fallback_anchor` in `paths.py` plus unconditional
+`device_dir = dir_raw.parent` in `bursts.py`. Tests:
+`test_path_resolution.py::TestPathLayoutFallback`,
+`test_bursts.py::test_fallback_anchor_writes_sibling`.
+
 ### NC SCHEMA
 
 ```python
@@ -1592,31 +1632,45 @@ transparent migration from HDF5 to NC without config changes.
 ## CSV correction {#csv-correction}
 
 For the user-facing description of input file handling, see
-[Input / Output Guide](../user_guide/input_output.md).
+[Input / Output Guide](../user_guide/input_output.md).  The cleaner itself is documented in
+[csv_io.clean](../../../../shared/csv_io/docs/clean.md).
 
-`csv_load.correct_raw_files()` → `(corrected_paths, params)`:
+Correction is a property of reading: `csv_load.resolve_csv_source(path) → (source, dest, read_as_is)`
 
-- Skips files already starting with `@`
-- Raw files → `csv_specific_proc.correct_txt()`:
-  - Determines column regex from `text_type` or file header
-  - Preserves last 3 header rows
-  - Filters bad lines
-  - Output: `@i_p5-0_v_trube.txt` format (`@{pcid}-{comment}.{ext}`)
-- Returns `(paths, params)` where *params* contains `header`, `dtype`,
-  `skiprows`, `text_line_regex` from the **first** successful detection.
-  Empty dict when all files were `@`-prefixed (no correction needed).
+- an existing `@` wins: `(@, @, True)` ⇒ parsed as-is, never rewritten;
+- otherwise the raw is the source and `dest` is the canonical `@` name
+  (`mod_name(name, add_prefix="@")`): `(raw, @, False)`; a config may reference
+  `@` before it exists — the raw sibling is found and used;
+- an archive composite resolves to its flat corrected member
+  (`_raw/<archive.name>-<inner with "-" >`, lower-case extension) when present; a zero-size
+  `diff_path(composite, flat)` marks the packed member as processed (read it as-is); otherwise the
+  composite is the source and the first read materialises the flat copy.
 
-Detection flow in `load_from_csv_gen`:
-1. `correct_raw_files(paths_csv, text_type, user_regex)` → `(paths, params)`
-2. If `params` is empty (all `@`-files): `config_text_params(text_type, paths_csv[0])` reads
-   the header from the first corrected file as fallback.
-3. **Per-file detection**: each file is loaded with its own `config_text_params` +
-   `init_input_cols` call.  Different files in the same probe group may have
-   different column counts (e.g. older 15-col vs newer 16-col pressure probes).
+The scan (`probe_text_file` → `read_csv_io`) cleans a loose raw during the same
+pass when it is no larger than the 1 MB density sample already read:
+`clean_csv` commits `@` once and the scan returns
+`CsvScanStats(path=@, corrected=True)`, so burst detection and Run then read
+the corrected source instead of repeating the work.  An existing `@` is read
+as-is and never cleaned again.
 
-This ensures detection happens **exactly once per file**: either during correction
-(raw files exist) or from the corrected file (all `@`-prefixed).  No per-text_type
-caching — each file's column layout is resolved independently.
+`csv_read_gen` then:
+
+- `Mode.FULL` (Run): `csv_io.clean.clean_chunks(source, fmt=…, dest=dest, mode=FULL, **read_args)`.
+  The same parse produces the loaded chunks and the committed `@`; the raw is
+  removed.  `Fmt(n_head=skiprows, keep_head=min(3, n_head) or None, ncols=…,
+  allowed=numeric bytes, row=text_line_regex)` ⇒ a header/units line repeated in
+  the data area is dropped by the byte rule and the `@` file keeps the standard
+  3-row header.
+- `Mode.GUARDED` (`b_correct_raw=False`, plot paging): one caller-shaped read; a
+  clean slice writes nothing, damage triggers one full clean and the read is
+  repeated on `@`.
+- `@` inputs are read-only: dtype-rejected rows are dropped in memory with a
+  warning.
+
+Detection: `load_from_csv_gen` resolves each path, then calls
+`config_text_params(text_type, source)` + `init_input_cols` per file.  Different
+files in the same probe group may have different column counts (older 15-col vs
+newer 16-col pressure probes); each file's layout is resolved independently.
 
 ### Header-vs-data column count guard
 

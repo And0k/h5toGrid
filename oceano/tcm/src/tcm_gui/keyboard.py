@@ -45,6 +45,17 @@ from __future__ import annotations
 import tkinter as tk
 
 
+def latin_key(event: tk.Event, windowing_system: str) -> str | None:
+    """Lowercase Latin letter of *event*'s physical key, whatever the layout.
+
+    Same table as :class:`LayoutIndependentShortcuts`; lets other surfaces
+    (the plot's single-key gestures) match a key that a non-Latin layout
+    renames (physical F → ``Cyrillic_a`` on Russian).
+    """
+    hit = LayoutIndependentShortcuts._KEYCODES.get(windowing_system, {}).get(event.keycode)
+    return hit[1] if hit else None
+
+
 class LayoutIndependentShortcuts:
     """See module docstring — install once per Tk root, ``destroy()`` to remove."""
 

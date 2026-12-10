@@ -6,7 +6,7 @@ import zipfile
 from pathlib import Path
 
 import pytest
-from data_layout import archive_paths as dlap
+from data_layout import archive_paths as layout_ap
 from meta_finder import utils_sys
 
 from tcm import csv_load
@@ -41,7 +41,7 @@ def test_libarchive_reads_zip_member_without_fallback(zip_member: Path, monkeypa
         "ZipFile",
         lambda *_args, **_kwargs: pytest.fail("ZIP fallback must not be used when libarchive works"),
     )
-    sp = dlap.split_archive_path(zip_member)
+    sp = layout_ap.split_archive_path(zip_member)
     assert sp is not None, "test fixture must produce an archive composite path"
     data = utils_sys.read_archive_member_bytes(*sp)
     assert _HEADER.encode() in data, "libarchive returned unexpected member bytes"
@@ -105,18 +105,32 @@ def test_estimate_n_chunks_composite_returns_one(zip_member: Path) -> None:
     assert csv_load.estimate_n_chunks(zip_member, 2, 1) == 1
 
 
-def test_correct_raw_files_passes_composite(zip_member: Path) -> None:
-    """Archive members are processed as-is; no corrected sibling is written."""
-    paths, params = csv_load.correct_raw_files([zip_member], "i")
-    assert paths == [zip_member], f"unexpected corrected paths: {paths}"
-    assert params == {}, f"unexpected detected params: {params}"
+def test_resolve_csv_source_materialises_composite(zip_member: Path) -> None:
+    """An unprocessed member resolves to the composite with its flat destination; a flat file wins."""
+    archive, inner = layout_ap.split_archive_path(zip_member)
+    flat = archive.parent / layout_ap.flat_member_name(archive, inner)
+
+    source, dest, read_as_is = csv_load.resolve_csv_source(zip_member)
+    assert (source, dest, read_as_is) == (zip_member, flat, False), (
+        "first read must materialise the flat member"
+    )
+
+    flat.write_bytes(b"data")
+    assert csv_load.resolve_csv_source(zip_member) == (flat, flat, True), "existing flat copy wins"
+
+    flat.unlink()
+    diff = csv_load.csv_clean.diff_path(zip_member, flat)
+    diff.write_bytes(b"")
+    assert csv_load.resolve_csv_source(zip_member) == (zip_member, zip_member, True), (
+        "a zero diff marks the packed member as already processed"
+    )
 
 
 def test_source_fs_path_maps_member_to_archive(zip_member: Path) -> None:
     """Source metadata (``stat``/``is_file``) must resolve to the archive file."""
     from tcm.processing import _source_fs_path
 
-    archive = dlap.split_archive_path(zip_member)[0]
+    archive = layout_ap.split_archive_path(zip_member)[0]
     assert _source_fs_path(zip_member) == archive, "composite path must map to its archive"
     assert _source_fs_path(archive) == archive, "plain paths must stay unchanged"
     assert _source_fs_path(zip_member).is_file(), "archive backing file must exist"

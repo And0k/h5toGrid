@@ -25,11 +25,6 @@ from data_layout import constants as dlc
 from data_layout import dates as dld
 from omegaconf import DictConfig, OmegaConf
 
-#: ``(root, relative-pattern)`` contract shared by discovery and processing.
-#: The second element is regex/glob text matched against ``rel.as_posix()``;
-#: it is never passed through :class:`Path`.
-from utils.paths import PathPattern, split_path_pattern  # noqa: F401  (shared path-pattern contract)
-
 from tcm import _constants, schema
 
 
@@ -358,17 +353,21 @@ def common_root(paths: Sequence[str | Path]) -> Path | None:
         return None
     try:
         common = os.path.commonpath([str(Path(p)) for p in paths])
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return None
     return Path(common) if common else Path(".")
 
+
+#: Raw data archive entity (``*.raw.nc``) — written under Coefficients›Save,
+#: not under Write›NC, so the stage tree owns it on a different row.
+RAW_NC_ENTITY: Final = "raw_db"
 
 #: ``out`` entities whose defaults are generated (not schema literals) and
 #: resolved only when the run actually needs them — mirrors the
 #: :func:`tcm.processing._combine_probes` skip guards and per-bin writes:
 #: ``avg_db``/``db`` need a positive ``dt_bins`` entry, ``not_joined_db``
 #: needs bin 0, every entity needs binary output enabled.
-NC_DEFAULT_ENTITIES: Final = ("db", "avg_db", "not_joined_db", "raw_db")
+NC_DEFAULT_ENTITIES: Final = ("db", "avg_db", "not_joined_db", RAW_NC_ENTITY)
 
 
 def _bin_seconds(value: Any) -> float | None:

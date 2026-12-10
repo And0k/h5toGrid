@@ -150,6 +150,7 @@ a = Analysis(
         "http.server",  # tcm_gui/browser/server.py
         "webbrowser",  # tcm_gui/browser/browser.py (also NOT in excludes)
         "tksheet",
+        "openpyxl",
     ]
     + collect_submodules("hydra")
     + collect_submodules("hydra_plugins"),
@@ -270,7 +271,6 @@ a = Analysis(
         "qtpy",
         "qtconsole",
         "lxml",
-        "openpyxl",
         "cryptography",
         "sphinx",
         "docutils",

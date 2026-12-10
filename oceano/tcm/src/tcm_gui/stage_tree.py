@@ -122,6 +122,10 @@ class FileRoots:
         suffix = suffix.lower()
         if stage == Stage.LOAD:
             preferred = (*self.raw, *self.input)
+        elif stage == Stage.COEFS and suffix in {".nc", ".h5"}:
+            # Coefficients writes the raw archive and saves coefs back into the
+            # source NC; both live with raw/input data, never in proc DBs.
+            preferred = (*self.raw, *self.input)
         elif suffix in {".tsv", ".csv"}:
             preferred = (*self.text, *self.db)
         elif suffix in {".nc", ".h5"}:
@@ -166,6 +170,8 @@ class StageTree(ttk.Treeview):
         self._files = self.files
         self._file_sources: dict[str, list[set[str]]] = {}
         self.planned_files: set[str] = set()
+        self.planned_raw_nc: tuple[str, ...] = ()  # raw archive, owned by Coefficients›Save
+        self.planned_groups: dict[str, tuple[str, ...]] = {}  # role → planned paths (no journal needed)
         self._warned_files: set[tuple[str, str]] = set()
         self._text_left_cache: dict[str, int] = {}
         self.file_roots: list[str] = []
@@ -241,6 +247,7 @@ class StageTree(ttk.Treeview):
         self._plan: list[str] = []
         self._current_subs: dict[str, tuple[str, ...]] = {}
         self._sub_totals: dict[str, int] = {}  # canonical sub name → planned denominator
+        self._load_work: int = 0  # pre-Run Load chunk plan (0 disables the counter)
         self.dt_min_proc: timedelta | None = None  # raw-binning threshold for the label
         self._mouse_pressed = False  # a mouse button went down on this tree
         self._suppress_select = False  # selection event produced by our own mouse pick
@@ -264,7 +271,9 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        load_work: int | None = None,
         preserve_counts: bool = False,
+        preserve_planned: bool = False,
     ) -> None:
         """Clear and pre-create the current stage/substage hierarchy.
 
@@ -276,9 +285,15 @@ class StageTree(ttk.Treeview):
         rows render ``0/T`` before the first progress record.
 
         *preserve_counts* keeps the probe's cached counters across a rebuild
-        (tab switch / journal restore).  A fresh Run clears both the live
-        counters and the cache.
+        (tab switch / journal restore); *preserve_planned* reattaches the
+        config-derived file groups after the rows are rebuilt.  A fresh Run
+        clears both the live counters and the cache.
         """
+        planned = (
+            (set(self.planned_files), self.planned_raw_nc, dict(self.planned_groups))
+            if preserve_planned
+            else None
+        )
         if preserve_counts:
             if self._counts:
                 self._remember_counts()
@@ -298,6 +313,8 @@ class StageTree(ttk.Treeview):
         self.files.clear()
         self._file_sources.clear()
         self.planned_files.clear()
+        self.planned_raw_nc = ()
+        self.planned_groups.clear()
         self._text_left_cache.clear()
         if not preserve_counts:
             self._warned_files.clear()
@@ -305,6 +322,7 @@ class StageTree(ttk.Treeview):
         self._cur = self._live = None
         self._cur_num = 0
         self._sub_totals = dict(sub_totals or {})
+        self._load_work = max(0, int(load_work or 0))
         self.dt_min_proc = dt_min_proc
         self._plan = list(plan) if plan else list(_DEFAULT_PLAN)
         self._current_subs = {
@@ -326,6 +344,9 @@ class StageTree(ttk.Treeview):
                     self._counts[iid] = count
         for iid in self._items:
             self._render(iid)
+        if planned is not None:
+            self.planned_files, self.planned_raw_nc, self.planned_groups = planned
+            self._attach_planned_files()
         self._notify_layout()
 
     def plan_matches(
@@ -336,6 +357,7 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        load_work: int | None = None,
     ) -> bool:
         """True when plan, subplans, denominators, and raw-bin threshold match."""
         return plan is None or (
@@ -344,6 +366,7 @@ class StageTree(ttk.Treeview):
             and (proc_subs is None or tuple(proc_subs) == self._current_subs.get(Stage.PROC, ()))
             and (dt_min_proc is None or dt_min_proc == self.dt_min_proc)
             and (sub_totals is None or dict(sub_totals) == self._sub_totals)
+            and (load_work is None or load_work == self._load_work)
         )
 
     def set_plan(
@@ -354,16 +377,25 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        load_work: int | None = None,
         preserve_counts: bool = False,
     ) -> None:
         """Adopt a new current plan (and subplans) when it differs."""
-        if not self.plan_matches(plan, write_subs, sub_totals, proc_subs=proc_subs, dt_min_proc=dt_min_proc):
+        if not self.plan_matches(
+            plan,
+            write_subs,
+            sub_totals,
+            proc_subs=proc_subs,
+            dt_min_proc=dt_min_proc,
+            load_work=load_work,
+        ):
             self.reset(
                 plan,
                 write_subs,
                 sub_totals,
                 proc_subs=proc_subs,
                 dt_min_proc=dt_min_proc,
+                load_work=load_work,
                 preserve_counts=preserve_counts,
             )
 
@@ -556,19 +588,56 @@ class StageTree(ttk.Treeview):
             token = token.split(sep, 1)[0]
         return token.strip(" .,;:()[]")
 
-    @staticmethod
-    def _path_exists(path) -> bool:
-        """True for an existing file, including a member of an existing archive."""
+    def _path_exists(self, path) -> bool:
+        """True for an existing file holding this probe's data.
+
+        Binary NC/HDF5 files must also contain the probe's ``/{tbl}`` group: a
+        shared raw or processed DB can exist for other probes while this one
+        was never written, and must not paint the existing-file glyph.  Archive
+        members keep the file-only check (no group access inside an archive).
+        """
         try:
             p = Path(str(path))
-            if p.exists():
-                return True
-            from data_layout.archive_paths import is_archive_composite, split_archive_path
+            if not p.exists():
+                from data_layout.archive_paths import is_archive_composite, split_archive_path
 
-            split = split_archive_path(p) if is_archive_composite(p) else None
-            return bool(split and split[0].is_file())
+                split = split_archive_path(p) if is_archive_composite(p) else None
+                return bool(split and split[0].is_file())
+            return p.suffix.lower() not in _constants.EXT_BINARY or self._table_in_file(p)
         except Exception:
             return False
+
+    def _group_prefixes(self) -> tuple[str, ...]:
+        """Root group prefixes the probe's data may use across NC file roles.
+
+        Raw archives name the table ``incl76``; per-probe processed DBs use
+        ``i76`` / ``i76bin600s``; combined DBs use the probe type ``i`` /
+        ``i_bin600s``.
+        """
+        try:
+            from tcm import format as tcm_format
+
+            raw = tcm_format.pcid_to_raw_name(self.pcid)
+        except Exception:
+            raw = ""
+        return tuple(dict.fromkeys(p for p in (raw, self.pcid, self.pcid[:1]) if p))
+
+    def _table_in_file(self, path: Path) -> bool:
+        """Whether *path* contains a root group holding the current probe's data."""
+        if _constants._h5py is None:
+            return True  # no HDF5 backend: file existence is all we can know
+        if not (prefixes := self._group_prefixes()):
+            return True  # cannot derive the probe name: keep file-existence semantics
+        from tcm._xr.storage import nc_groups
+
+        names = nc_groups(path)
+        if names is None:
+            return True  # locked/unreadable file: don't hide a real path
+        return any(
+            name == prefix or name.startswith((f"{prefix}bin", f"{prefix}_bin"))
+            for name in names
+            for prefix in prefixes
+        )
 
     @staticmethod
     def _norm_path(path) -> str:
@@ -578,16 +647,74 @@ class StageTree(ttk.Treeview):
         except Exception:
             return os.path.normcase(str(path))
 
-    def set_planned_files(self, paths, *, refresh: bool = False) -> None:
+    def set_planned_files(
+        self,
+        paths,
+        *,
+        refresh: bool = False,
+        raw_nc=(),
+        groups: Mapping[str, Sequence[str]] | None = None,
+    ) -> None:
         """Replace the current probe's config-derived output paths.
 
-        *refresh* repaints every row when a kept tree receives an edited config
-        whose stage plan did not change but whose planned file names did.
+        *raw_nc* is the raw archive (``*.raw.nc``): Phase 4 writes it while
+        ``Coefficients›Save`` is the active sublevel, so it is attached there
+        instead of ``Write›NC``.  *groups* maps ``input``/``nc``/``tsv``/``vsz``
+        to the paths of their stage rows, so existing files show without a
+        journal.  *refresh* repaints every row when a kept tree receives an
+        edited config whose stage plan did not change but whose file names did.
         """
+        self._detach_config_files()
         self.planned_files = {self._norm_path(path) for path in paths or () if path}
+        self.planned_raw_nc = tuple(dict.fromkeys(str(path) for path in raw_nc or () if path))
+        self.planned_groups = {
+            str(role): tuple(dict.fromkeys(str(path) for path in files or () if path))
+            for role, files in (groups or {}).items()
+        }
+        self._attach_planned_files()
         if refresh:
             for iid in self._tag:
                 self._render(iid)
+
+    def _detach_config_files(self) -> None:
+        """Drop config-only attachments before a new planned set replaces them."""
+        for iid in tuple(self.files):
+            paths = self.files.get(iid, [])
+            sources = self._file_sources.get(iid, [])
+            keep = [
+                (path, source)
+                for idx, path in enumerate(paths)
+                if (source := sources[idx] if idx < len(sources) else {"config"}) - {"config", "planned"}
+            ]
+            if len(keep) == len(paths):
+                continue
+            if keep:
+                self.files[iid] = [path for path, _ in keep]
+                self._file_sources[iid] = [source for _, source in keep]
+            else:
+                self.files.pop(iid, None)
+                self._file_sources.pop(iid, None)
+            if iid in self._tag:
+                self._render(iid)
+
+    def _attach_planned_files(self) -> None:
+        """Attach every planned path to its stage row, journal or not.
+
+        Raw archives belong to ``Coefficients›Save`` (its save lines are DEBUG
+        and may omit the path); input drives ``Load›Read``; NC/TSV/VSZ drive
+        their Write rows.  Merging keeps journal-only files already on a row.
+        """
+        rows = {
+            "input": self.iid_for(Stage.LOAD, "read"),
+            "nc": self.iid_for(Stage.WRITE, "nc"),
+            "tsv": self.iid_for(Stage.WRITE, "tsv"),
+            "vsz": self.iid_for(Stage.WRITE),
+        }
+        for role, iid in rows.items():
+            if iid and (files := self.planned_groups.get(role)):
+                self.set_files(iid, files, source="config", merge=True)
+        if (iid := self.iid_for(Stage.COEFS, "save")) and self.planned_raw_nc:
+            self.set_files(iid, list(self.planned_raw_nc), source="config", merge=True)
 
     def add_planned_file(self, path) -> None:
         """Mark one live-produced path as planned for the current probe."""
@@ -603,13 +730,16 @@ class StageTree(ttk.Treeview):
         *,
         check_exists: bool = False,
         source: str | Sequence[str | set[str] | None] | set[str] = "config",
+        merge: bool = False,
     ) -> None:
         """Attach *paths* to *iid* as icons; missing planned files warn.
 
         *source* records provenance: ``"config"``/``"planned"`` also adds the
         paths to :attr:`planned_files`, while ``"journal"`` keeps them
         historical.  A string or set applies to every path; a same-length
-        sequence is per-path (``None`` keeps existing provenance).
+        sequence is per-path (``None`` keeps existing provenance).  *merge*
+        unions by normalized path instead of replacing the row, so a journal
+        replay never duplicates or drops config-planned files.
         """
         items = (
             []
@@ -620,14 +750,30 @@ class StageTree(ttk.Treeview):
         )
         iid = str(iid)
         if items:
-            old_sources = {
-                path: set(value)
-                for path, value in zip(self.files.get(iid, []), self._file_sources.get(iid, []), strict=False)
-            }
-            merged = [
-                old_sources.get(path, set()) | (new_source or set())
-                for path, new_source in zip(items, _source_sets(source, len(items)), strict=False)
-            ]
+            incoming = items
+            new_sources = _source_sets(source, len(incoming))
+            if merge:
+                items = list(self.files.get(iid, []))
+                merged = [set(value) for value in self._file_sources.get(iid, [])]
+                by_key = {self._norm_path(path): idx for idx, path in enumerate(items)}
+                for path, new_source in zip(incoming, new_sources, strict=False):
+                    if (idx := by_key.get(self._norm_path(path))) is not None:
+                        merged[idx] |= new_source or set()
+                    else:
+                        by_key[self._norm_path(path)] = len(items)
+                        items.append(path)
+                        merged.append(new_source or set())
+            else:
+                old_sources = {
+                    path: set(value)
+                    for path, value in zip(
+                        self.files.get(iid, []), self._file_sources.get(iid, []), strict=False
+                    )
+                }
+                merged = [
+                    old_sources.get(path, set()) | (new_source or set())
+                    for path, new_source in zip(items, new_sources, strict=False)
+                ]
             self.files[iid] = items
             self._file_sources[iid] = [value or {"config"} for value in merged]
             self.planned_files.update(
@@ -654,17 +800,12 @@ class StageTree(ttk.Treeview):
             with suppress(Exception):
                 self.on_files_changed(iid, list(self.files.get(iid, [])))
 
-    def set_expected_files(self, iid: str, paths, *, source: str = "config") -> None:
+    def set_expected_files(self, iid: str, paths, *, source: str = "config", merge: bool = False) -> None:
         """Attach expected files and flag the row when any is missing."""
-        self.set_files(iid, paths, check_exists=True, source=source)
+        self.set_files(iid, paths, check_exists=True, source=source, merge=merge)
 
     def add_file(self, iid: str, path, *, source: str = "config") -> None:
-        existing = self.files.get(str(iid), [])
-        self.set_files(
-            iid,
-            [*existing, str(path)],
-            source=[None] * len(existing) + [source],
-        )
+        self.set_files(iid, [str(path)], source=source, merge=True)
 
     def files_at(self, iid: str | None = None):
         """Paths attached to *iid*; all rows when *iid* is omitted."""
@@ -801,8 +942,8 @@ class StageTree(ttk.Treeview):
         Only logged file names are considered (the journal is the source of
         truth after a scan).  A missing logged file paints its row warning and
         is reported once.  *roots* resolves relative names; categorized
-        :class:`FileRoots` keep Load and Write paths in their documented
-        directories.
+        :class:`FileRoots` keep Load, Coefficients, and Write paths in their
+        documented directories.
         """
         probe = getattr(reader, "probes", {}).get(str(pcid))
         if probe is None:
@@ -822,11 +963,11 @@ class StageTree(ttk.Treeview):
                 and Path(token).suffix.lower() in self._DATA_EXTS
             ]
 
-        def lines(num: int, subs: Sequence[str] = ()) -> list[str]:
+        def lines(num: int, subs: Sequence[str] = (), *, stage: bool = True) -> list[str]:
             try:
                 actual = [s.name for s in probe.subs.get(num, []) if s.name.lower() in subs]
                 return [
-                    *reader.segment(str(pcid), num),
+                    *(reader.segment(str(pcid), num) if stage else ()),
                     *(line for sub in actual for line in reader.segment(str(pcid), num, sub)),
                 ]
             except OSError:
@@ -837,6 +978,17 @@ class StageTree(ttk.Treeview):
             found["read"] = list(
                 dict.fromkeys(
                     self._resolve_log_path(token, roots, Stage.LOAD) for token in tokens(lines(load))
+                )
+            )
+        if (coefs := num_of(Stage.COEFS)) is not None:
+            # Coefficients›Save writes the raw archive and saves coefs back into
+            # the source NC.  Skip stage-level lines: coef *sources* named before
+            # Prepare (calibration.h5, read_nc_log) are not files this stage writes.
+            found["raw_nc"] = list(
+                dict.fromkeys(
+                    self._resolve_log_path(token, roots, Stage.COEFS)
+                    for token in tokens(lines(coefs, ("save",), stage=False))
+                    if Path(token).suffix.lower() in _constants.EXT_BINARY
                 )
             )
         if (write := num_of(Stage.WRITE)) is not None:
@@ -850,11 +1002,14 @@ class StageTree(ttk.Treeview):
                     found.setdefault(key, []).append(path)
             found = {key: list(dict.fromkeys(paths)) for key, paths in found.items()}
             if (vsz_paths := found.pop("vsz", None)) and (iid := self.iid_for(Stage.WRITE)):
-                self.set_expected_files(iid, vsz_paths, source="journal")
+                self.set_expected_files(iid, vsz_paths, source="journal", merge=True)
         for want, paths in found.items():
-            stage = Stage.LOAD if want.lower() == "read" else Stage.WRITE
-            if paths and (iid := self.iid_for(stage, want)):
-                self.set_expected_files(iid, paths, source="journal")
+            stage, sub = {
+                "read": (Stage.LOAD, "read"),
+                "raw_nc": (Stage.COEFS, "save"),
+            }.get(want, (Stage.WRITE, want))
+            if paths and (iid := self.iid_for(stage, sub)):
+                self.set_expected_files(iid, paths, source="journal", merge=True)
         return found
 
     # ── external row accessors ─────────────────────────────────────
@@ -933,11 +1088,20 @@ class StageTree(ttk.Treeview):
                 self._counts[child] = (total, total)
                 self._render(child)
 
+    def _load_read_iid(self) -> str | None:
+        """The Load stage's initial ``Read`` child that owns CSV chunk counts."""
+        return self.iid_for(Stage.LOAD, "read")
+
+    def _planned_total(self, iid: str) -> int:
+        """Planned denominator for *iid* (sub-total, or Scan's Load chunk plan)."""
+        total = self._sub_totals.get(self._bare.get(iid, ""), 0)
+        return total or (self._load_work if iid == self._load_read_iid() else 0)
+
     def count_hint(self, iid: str) -> tuple[str, int, int]:
         """``(bare_name, current, planned_total)`` for hover help on a row."""
         bare = self._bare.get(iid, "")
         current = self._counts.get(iid, (0, 0))[0]
-        total = max(current, self._sub_totals.get(bare, 0))
+        total = max(current, self._planned_total(iid))
         return bare, current, total
 
     def _count_text(self, iid: str) -> str:
@@ -949,9 +1113,11 @@ class StageTree(ttk.Treeview):
         index is clamped so the row can never read ``5/4``.
         """
         n, total = self._counts.get(iid, (0, 0))
-        total = max(total, n) or self._sub_totals.get(self._bare.get(iid, ""), 0)
+        total = max(total, n) or self._planned_total(iid)
         if n <= 0:
-            if total > 0 and self._state.get(iid) != "done":
+            if total > 0 and (self._state.get(iid) != "done" or iid == self._load_read_iid()):
+                # Journal replay may know the Load stage is done while carrying
+                # no chunk count; keep the Scan-seeded Load›Read 0/N visible.
                 return f"0/{total}"
             return ""
         if total <= 0:
@@ -1040,13 +1206,16 @@ class StageTree(ttk.Treeview):
         iid = f"s{num}:{sub}" if sub else f"s{num}"
         if iid not in self._tag:
             return
+        count_iid = (
+            self._load_read_iid() or iid if not sub and self._bare.get(iid, "").lower() == Stage.LOAD else iid
+        )
         if total is not None:
             n = count or 0
-            self._counts[iid] = (n, total)
-            self._render(iid)
+            self._counts[count_iid] = (n, total)
+            self._render(count_iid)
             if n < total:
-                if iid == self._live:
-                    self._info[iid] = self._count_text(iid)
+                if count_iid == self._live:
+                    self._info[count_iid] = self._count_text(count_iid)
                 self._notify_layout()
                 return
         self._done.add(iid)
@@ -1097,11 +1266,19 @@ class StageTree(ttk.Treeview):
         the live row.
         """
         key = str(desc).strip().lower()
-        iid = (
-            self._live
-            if self._live and (not key or key == self._bare.get(self._live, "").lower())
-            else self._row_for(desc)
-        )
+        current_iid = f"s{self._cur_num}" if self._cur_num else None
+        current_bare = self._bare.get(current_iid or "", "").lower()
+        if key == "load" or (not key and current_bare == Stage.LOAD):
+            # ``set_work`` names the owning stage (``load``), but the CSV chunk
+            # sequence belongs to its initial ``Read`` sublevel.  Keeping it
+            # there also avoids a duplicate counter on the Load row.
+            iid = self._load_read_iid() or current_iid
+        else:
+            iid = (
+                self._live
+                if self._live and (not key or key == self._bare.get(self._live, "").lower())
+                else self._row_for(desc)
+            )
         if iid is None:
             return
         if total > 0 or n > 0:
@@ -1213,6 +1390,7 @@ class StageTree(ttk.Treeview):
         *,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        load_work: int | None = None,
         preserve_counts: bool = True,
         run_combine_done: bool = False,
     ) -> None:
@@ -1228,15 +1406,21 @@ class StageTree(ttk.Treeview):
         """
         restore_plan = list(plan) if plan else [seg.name for _, seg in sorted(ps.stages.items())]
         planned_files = set(self.planned_files)
+        planned_raw_nc = self.planned_raw_nc
+        planned_groups = dict(self.planned_groups)
         self.reset(
             restore_plan or None,
             write_subs,
             sub_totals,
             proc_subs=proc_subs,
             dt_min_proc=dt_min_proc,
+            load_work=load_work,
             preserve_counts=preserve_counts,
         )
         self.planned_files = planned_files
+        self.planned_raw_nc = planned_raw_nc
+        self.planned_groups = planned_groups
+        self._attach_planned_files()
         current_by_num = dict(enumerate(self._plan, start=1))
         historical = {num: seg.name for num, seg in ps.stages.items()}
         for num in sorted(set(current_by_num) | set(historical)):
@@ -1444,7 +1628,7 @@ class StageTree(ttk.Treeview):
         """Plan position encoded in a stage iid (``s3`` → 3); 0 when malformed."""
         try:
             return int(stage_iid[1:])
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             return 0
 
     def fail(self) -> None:

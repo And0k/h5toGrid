@@ -7,6 +7,9 @@ lives in :mod:`utils.logging_config`.
 
 import logging
 import sys
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 # Setup API implementation lives in logging_config; re-exported for legacy call sites
@@ -33,6 +36,44 @@ class Message:
         except (TypeError, IndexError):
             print("Logging error due to wrong format string:", self.fmt, "for arguments:", self.args)
             raise
+
+
+# ── Task/file logging scope ──────────────────────────────────────────────
+# Thread-local (ContextVar) identity of the work whose records these are:
+# set at a pipeline boundary, read by context_tag() for message text and by
+# LoggingFilter_DuplicatesOption for per-scope "once" suppression.
+_ctx: ContextVar[Mapping[str, str]] = ContextVar("log_ctx", default={})
+_ONCE_MAX = 1024  # bounded memory of the "once" dedup mode
+
+
+def current_context() -> Mapping[str, str]:
+    """Fields of the current task/file logging scope (empty outside one)."""
+    return _ctx.get()
+
+
+def context_tag(*keys: str) -> str:
+    """Render `` [k=v …]`` for *keys* present in the current scope ('' if none).
+
+    Use it in DEBUG/INFO texts that can interleave with other threads' records,
+    so a line stays attributable to its probe/file.
+    """
+    ctx = _ctx.get()
+    parts = [f"{k}={ctx[k]}" for k in keys if ctx.get(k)]
+    return f" [{' '.join(parts)}]" if parts else ""
+
+
+@contextmanager
+def log_context(**fields: str) -> Iterator[Mapping[str, str]]:
+    """Scope records to a task/file: nested calls merge, exit restores.
+
+    ContextVars are thread-local: a worker thread must enter its own scope.
+    ``{"filter_same": "once"}`` messages are suppressed per this scope.
+    """
+    token = _ctx.set({**_ctx.get(), **fields})
+    try:
+        yield _ctx.get()
+    finally:
+        _ctx.reset(token)
 
 
 class LoggingContextFilter(logging.Filter):
@@ -86,12 +127,31 @@ class LoggingFilter_DuplicatesOption(logging.Filter):
 
     Usage:
         - To suppress duplicates: logger.info("message", {"filter_same": interval})
+        - To show once per logging scope: logger.info("message", {"filter_same": "once"})
         - To add counter: logger.info("message", {"add_same_counter": interval})
+
+    ``"once"`` keeps the first record of a message per :func:`log_context` scope
+    (file/probe), so a per-chunk operation logs once per file instead of per chunk.
     """
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self._lookup_lockup = {}
+        self._once: dict[tuple, None] = {}  # seen (message, scope) keys, bounded
+
+    def _once_only(self, msg: Message, msg_args0: Mapping) -> bool:
+        """True only for the first record of this message in the current scope."""
+        key = (
+            msg.fmt,
+            tuple(sorted((k, repr(v)) for k, v in msg_args0.items())),
+            tuple(sorted(_ctx.get().items())),
+        )
+        if key in self._once:
+            return False
+        self._once[key] = None
+        while len(self._once) > _ONCE_MAX:  # bounded: drop the oldest scope
+            self._once.pop(next(iter(self._once)))
+        return True
 
     def filter(self, record):
         """
@@ -118,12 +178,13 @@ class LoggingFilter_DuplicatesOption(logging.Filter):
                     # No duplicate handling options found - allow the message
                     b_change_msg = False
                     return True
-
-                # If interval is None or 1 (and not changing message), allow the message
-                if log_interval is None or (log_interval == 1 and not b_change_msg):
-                    return True
-            except TypeError:  # argument is not a dict => no filter options inside
-                return True  # continue with general logging argument
+            if log_interval == "once":
+                return self._once_only(msg, msg_args0)
+            # If interval is None or 1 (and not changing message), allow the message
+            if log_interval is None or (log_interval == 1 and not b_change_msg):
+                return True
+        except TypeError:  # argument is not a dict => no filter options inside
+            return True  # continue with general logging argument
         except (AttributeError, IndexError):
             return True  # Invalid message format - allow the message
 

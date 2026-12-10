@@ -4,7 +4,7 @@ import re
 from collections.abc import Iterable, Iterator, Mapping
 from functools import cache
 from glob import escape as glob_escape
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PurePosixPath
 from string import Formatter
 from typing import BinaryIO, Final, TextIO
 
@@ -169,54 +169,117 @@ def format_to_glob(pattern: str) -> str:
     )
 
 
+PathPattern = tuple[PurePosixPath, str]
 
-PathPattern = tuple[Path, str]
+#: Characters a backslash escapes inside a regex/glob text pattern.  ``*``/``?``
+#: are excluded: they cannot occur in a Windows file name, so ``dir\*i*.txt`` is
+#: a separator followed by a wildcard, not an escaped literal.
+_REGEX_SPECIAL: Final = r"\.^$|+()[]{}"
+
+
+def normalize_user_path(raw: str | PurePath) -> str:
+    """Windows separators ⇒ ``/``, keeping ``\\`` that escapes a regex metacharacter.
+
+    Path patterns mix a filesystem path with regex/glob text, so a backslash is
+    ambiguous.  An odd run of backslashes followed by a regex special
+    (``\\.``, ``\\(`` ...) is an escape and stays; every other run is a Windows
+    separator and becomes ``/``.  A leading ``\\\\`` is a UNC prefix, not an
+    escape.
+
+    :param raw: original user input (path, glob, regex or GUI composite).
+    :return: input with POSIX separators, ready for :func:`split_path_pattern`.
+    """
+    s = str(raw).strip()
+    if s.startswith("\\\\"):
+        s = "//" + s[2:]
+
+    def _sep(m: re.Match[str]) -> str:
+        run = m.group(0)
+        escaped = len(run) % 2 and m.string[m.end() : m.end() + 1] in _REGEX_SPECIAL
+        return run if escaped else "/"
+
+    return re.sub(r"\\+", _sep, s)
 
 
 def _split_composite(raw: str) -> PathPattern | None:
-    """Return ``(root, "(...)|...")`` for a GUI multi-file composite."""
-    for i in range(len(raw) - 1, -1, -1):
-        posix = raw.startswith("/(", i)
-        windows = raw.startswith("\\(", i) and "|" in raw[i + 1 :]
-        if (posix or windows) and (root_s := raw[:i]) and (root := Path(root_s).expanduser()).is_dir():
-            return root, raw[i + 1 :]
+    """Return ``(root, "(...)|...")`` for a GUI multi-file composite after an existing directory."""
+    i = raw.rfind("/(")
+    while i != -1:
+        if (root_s := raw[:i]) and "|" in raw[i + 1 :] and (root := Path(root_s).expanduser()).is_dir():
+            return PurePosixPath(root.as_posix()), raw[i + 1 :]
+        i = raw.rfind("/(", 0, i)
     return None
 
 
-def split_path_pattern(raw: str | Path) -> PathPattern:
-    """Split user input into ``(root, relative-pattern)``.
+def split_path_pattern(raw: str | PurePath) -> PathPattern:
+    """Split a POSIX-spelled path/pattern into ``(root, relative-pattern)``.
+
+    Only ``/`` separates: a ``\\`` in the pattern is a regex escape and is never
+    treated as a path separator.  Original user input (which may use Windows
+    separators) goes through :func:`normalize_user_path` /
+    :func:`split_user_path_pattern` first.
 
     - existing file → ``(file.parent, re.escape(file.name))``;
     - existing directory → ``(dir, "")``;
-    - otherwise the longest existing directory prefix is the root and the
-      entire remainder is the pattern (it is never passed through ``Path``).
+    - composite ``(a|b)`` after an existing directory → that directory and the group;
+    - otherwise the longest existing directory prefix is the root and the entire
+      remainder is the pattern (it is never passed through ``Path``);
+    - when no prefix exists, the last ``/`` splits and the last segment is the pattern.
 
-    :param raw: concrete path, glob/regex, or GUI multi-file composite.
-    :return: ``(root, relative pattern)``.
+    :param raw: POSIX path, glob/regex or GUI multi-file composite.
+    :return: ``(PurePosixPath root, relative pattern str)``.
     """
-    raw_s = str(raw).strip()
-    p = Path(raw_s).expanduser()
+    s = str(raw).strip()
+    p = Path(s).expanduser()
     if p.is_file():
-        return p.parent, re.escape(p.name)
+        return PurePosixPath(p.parent.as_posix()), re.escape(p.name)
     if p.is_dir():
-        return p, ""
-    if composite := _split_composite(raw_s):
+        return PurePosixPath(p.as_posix()), ""
+    if (composite := _split_composite(s)) is not None:
         return composite
 
-    s = raw_s.rstrip("/\\")
-    for i in range(len(s) - 1, -1, -1):
-        if s[i] in "/\\" and (prefix := s[:i]):
-            try:
-                root = Path(prefix).expanduser()
-                if root.is_dir():
-                    return root, s[i + 1 :]
-                if not any(ch in root.name for ch in "*?[({|\\"):
-                    return root, s[i + 1 :]
-            except OSError:
-                continue
-    if p.is_absolute():
-        return p.parent, p.name
-    return Path.cwd(), s
+    s = s.rstrip("/")
+    end = len(s)
+    while (i := s.rfind("/", 0, end)) != -1:
+        if i and (root := Path(s[:i]).expanduser()).is_dir():
+            return PurePosixPath(root.as_posix()), s[i + 1 :]
+        end = i
+    if (sep := s.rfind("/")) >= 0:  # nothing on disk: split at the last separator
+        return PurePosixPath(s[:sep] or "/"), s[sep + 1 :]
+    return PurePosixPath(Path.cwd().as_posix()), s
+
+
+def split_user_path_pattern(raw: str | PurePath) -> PathPattern:
+    """Split original user input ⇒ :func:`split_path_pattern` with Windows separators resolved.
+
+    Backslashes are ambiguous (separator vs regex escape), so the **longest
+    existing directory prefix** decides: every candidate separator (``/`` or
+    ``\\``) is tried from the right, and the first whose prefix is a directory
+    ends the path part.  The pattern keeps its backslashes untouched.  Only when
+    nothing exists on disk does :func:`normalize_user_path` apply its
+    escape-aware heuristic.
+    """
+    s = str(raw).strip()
+    # A concrete path has no ambiguity: its separators are all path separators.
+    if (p := Path(s).expanduser()).is_file() or p.is_dir():
+        return split_path_pattern(s)
+    if "\\" not in s:  # already POSIX: no ambiguity
+        return split_path_pattern(s)
+    end = len(s)
+    while (i := max(s.rfind("/", 0, end), s.rfind("\\", 0, end))) != -1:
+        if i and (root := Path(s[:i]).expanduser()).is_dir():
+            return PurePosixPath(root.as_posix()), s[i + 1 :]
+        end = i
+    return split_path_pattern(normalize_user_path(s))
+
+
+def path_root(raw: str | PurePath) -> PurePosixPath:
+    """Filesystem root of a path or pattern ⇒ the part before regex/glob text.
+
+    Single entry point for callers that must not hand a composite pattern to
+    :class:`Path` (``\\(`` would become a directory separator).
+    """
+    return split_user_path_pattern(raw)[0]
 
 
 def open_csv_or_archive_of_them(

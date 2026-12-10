@@ -16,7 +16,7 @@ Log files (`meta/{yymmdd_HHMM}_{meta_finder or mf_{abbreviated config}}.log`) co
 
 When new devices are discovered during the first run, the program emits:
 
-```
+```text
 WARNING: NEW DEVICES FOUND - REQUIRES SECOND RUN
 ```
 

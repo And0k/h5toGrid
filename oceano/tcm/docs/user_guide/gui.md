@@ -191,12 +191,85 @@ Click **Run**. The tool:
 2. Processes the enabled configs with edited YAMLs (removed and [disabled](#1-scan--discover-configs) configs are skipped)
 3. Shows progress live: the **left rail** attaches a vertical progress fill to
    each tab (config-level stage weights → overall fraction), and the **status
-   row** shows the current stage bar + description
+   row** shows the current stage bar + description; the bar's unfilled part is
+   the planned-but-not-done work, drawn in the warning colour
 
 After a successful calibration run the normal config receives the coefficients,
 the trigger config is retired as `…-calib.yaml`, and the tab follows the normal
 YAML. Processed clean tabs are reloaded from the whole on-disk YAML, so keys you
 deleted by hand disappear; dirty or unprocessed tabs keep their state.
+
+The plot legend's source dropdown lists every available source as
+**`kind: file name`**: the original input (**raw**), live calculation from the
+best raw source (**from source**, usually `*.raw.nc`), every discovered NC/TSV
+result (**result**, ranked by resolution with NC winning a tie), and
+**other processed file…** for opening an arbitrary processed NC/TSV.  The
+output source reads only the **visible time window**, keeps the base selection,
+pan/zoom and limits, and is selected by default when a result exists.  TSV
+split-period files are combined for the visible span; values are the already
+processed, rounded output.  An NC opened through the picker is searched only for
+the current probe group.  The selector is followed by `:` and the channel
+checkboxes; its field is exactly as wide as the picked entry, grows to the
+longest entry while the list is open, and narrows again after a pick or when the
+list closes.  Each
+source starts with its first two channels checked and remembers its own set;
+switching sources fits Y to the selected data.  `program.plot.run_overlay`
+controls output entries: `off` never offers them, `auto` offers them when RAM
+allows, and `on` forces them.  If the RAM guard blocks `auto`, the reason appears
+next to the dropdown.  With `program.use_h5=off` (or no HDF5 support) NC results
+are not offered and existing processed TSV becomes the automatic fallback; an
+arbitrary processed file is still available through the picker, and the base
+plot keeps working.
+
+While a probe is loaded, a full-width time-series plot fills the free area under
+the sheet rows.  Click it to focus, then use the mouse wheel to zoom at the
+pointer, drag to pan (or use the X/Y axis bands for one axis), Shift+drag for a
+zoom box, and the arrow/Home/PgUp/PgDn keys for keyboard navigation.  A wheel or
+`+`/`-` zoom of both axes re-fits Y to the samples visible in the new X window, so
+the curves fill the plot vertically instead of keeping the old page-wide Y span;
+Ctrl zooms X only and Shift zooms Y only.  Dragging follows the modifiers live:
+Shift pressed mid-drag turns the drag into a zoom box and it stays one until
+the button is released (`Esc` cancels it), while Ctrl confines it to X; the
+cursor shows the axis the box will apply.
+`Esc` cancels a drag in progress even while the mouse button stays held, and
+restores the view it started from.
+A zoom box keeps exactly the frame you
+drew even if a page of data arrives mid-drag, and a loaded page never moves the
+view while you are dragging.  Move the pointer to the log's top band or the lower
+half of the plot to reveal the
+channel checkbox frame; while the frame is not hovered it lists only checked
+channels, and hovering it restores the unchecked ones.  A plain channel checkbox
+click fits Y to the visible data; Shift-click keeps the current Y scale.
+Hovering the checkbox frame or any of its controls (after the dwell delay) shows a
+compact card with every plot gesture: mouse actions and keyboard shortcuts for
+zoom, pan, fit, history and marks. A channel checkbox or the source selector
+also publishes its own short hint in the status bar immediately.
+Clicking the plot without selecting `input.time_ranges` writes a colored
+coordinate line to the log and leaves a dashed mark; the canvas right-click menu
+removes all marks and also offers zoom, fit-Y, reset and the **Combine all
+plots by time** switch: while it is checked, every tab shows the same time
+window and any zoom/pan/reset of the shown plot is copied to the others;
+unchecking it returns each tab to its own full bounds.  A reset shows the
+whole source and keeps following the loaded pages until the full Y extent is
+known.  Pan/zoom never moves
+beyond the data, X never zooms below one minute, and Y follows the nearest sample
+if the visible interval would be empty (an off-data box keeps its span and reaches
+toward the data).  A small pan keeps the samples already drawn: an approximate
+page holding only a few points of the view is merged with the previous one
+instead of replacing it.  Switching tabs keeps each tab's own view; a tab at its initial
+or reset view does not affect the tab you switch to.  Axis labels are thinned when
+they would touch: Y labels keep at least one line of vertical space, X labels
+keep half the shorter neighbour's width between them.  Wide
+views page in adjacent chunks.  Plot previews are read-only: timestamps are not
+snapped and no diagnostics or corrected `@`-files are written.  When the raw NC
+already contains the current probe's data, it is read instead of the text source.
+
+While a page is read by chunks, the loaded part is drawn immediately and the
+not-yet-loaded remainder stays semi-transparently shaded (only when the current
+window is wider than the loaded data; otherwise the X limits simply grow with
+it).  The stage indicator shows **Рисую…** meanwhile, and hovering the plot
+hints that you can keep working without waiting for it.
+Developer contract: [GUI sheet plot](../project_developer_guide/GUI/sheet.md#sheetplotpy--interactive-raw-data-plot-lifecycle).
 
 The Run button is disabled while no enabled tab is left (all removed or
 disabled) and during an unsuccessful scan; it also stays action-gated on
@@ -208,9 +281,13 @@ processed set.
 - **Left rail (progress column)**: per-config fill, aligned with each tab —
   stages load → coefs → process → write (NC/TSV passes + combine)
 - **Search-path caption**: overall percentage and current probe while busy —
-  `{pct}% Probe {id}` / `{pct}% scan`; after a run, and when a completed run is
-  restored from the journal, it becomes `100% done: {summary}` (the same text
-  as the terminal `[# Done] …` boundary)
+  `{pct}% Probe {id}` / `{pct}% scan`, tinted with the left-rail fill colour
+  and tooltipped `Overall progress` (the rail's done fill and the terminal
+  caption after completion).  During Run the percentage is the mean
+  of the left-rail fills, so it reaches 100% only after the last config is
+  marked done, not when its write starts; after a run, and when a completed
+  run is restored from the journal, it becomes `100% done: {summary}` (the same
+  text as the terminal `[# Done] …` boundary)
 - **Status row**: one formatted hierarchy line —
   `1/4. Load›1/3. Read›Chunk 2/10` (blue index/denominator,
   red `›`, subscript totals); the short bar tracks the current chunk.  Live
@@ -222,8 +299,9 @@ processed set.
 - **Log panel**: all pipeline log messages with color-coded severity. Stage
   boundary prefixes (`[### …]`) use the hierarchy/function colour; the rest of
   the line keeps its severity colour (warnings stay orange, errors red). Debug
-  messages are hidden by default; move the pointer to the log's top-right
-  corner to reveal the **Debug** checkbox, then tick it to show or hide them
+messages are hidden by default; move the pointer to the log's top-right
+corner, just below the plot, to reveal the **Debug** checkbox, then tick it to
+show or hide them
   instantly. Right-click the log for the same **Show/Hide debug messages**
   command plus the working Ctrl+letter actions (Select All, Copy, Cut, Paste,
   Undo, Redo). Drag the thin divider above the log to resize (never below one
@@ -231,8 +309,11 @@ processed set.
   restore. File paths in log lines render as links — files show their file
   name, directories the full path; hovering a link shows the full path in the
   status bar, and clicking one opens it with its OS-associated application
-  (Ctrl+C copies a selection with clickable hyperlinks). Hovering a link in the
-  status bar itself shows the full path in a row below the status text
+  (Ctrl+C copies a selection with clickable hyperlinks). Right-clicking a link
+  opens the Windows file menu for its target; right-clicking inside a
+  selection always shows the log menu instead, so selected text can be copied
+  or cut. Hovering a link in the status bar itself shows the full path in a row
+  below the status text
 - **Stage tree**: hover a tab's own segment of the narrow progress column to
   open **that config's** load → coefs → process → write tree; moving along the
   bar switches the visible tree to each segment's config. Hovering the
@@ -249,7 +330,10 @@ processed set.
   denominator immediately (`Binning raw 0/5`, `NC 0/4`), then the live counter
   (`Binning raw 3/5`, `NC 2/4`); a completed pass keeps the index without the
   denominator (`Binning raw 5`, `NC 4`), and an incomplete pass is red with an
-  error in the log. Hovering a counted row explains what its `n/total` means;
+  error in the log. The `Load›Read` row owns the CSV chunk counter: Scan seeds
+  the pre-Run plan as `0/13`, then Run advances it to the actual `N/13`
+  sequence as chunks are read (the parent `Load` row stays count-free).
+  Hovering a counted row explains what its `n/total` means;
   `Binning raw` also shows the configured `dt_min_binning_proc` threshold, and
   `Read` clarifies that its index counts merged CSV chunks while NC/HDF5 sources
   load in one pass and therefore show no chunk counter. On a successful
@@ -260,9 +344,11 @@ processed set.
   Run (it never runs); multi-probe Runs show it when it completes. Hiding and
   re-showing the tree keeps its finished state. Click a stage or sublevel to
   scroll to its start; click the same row again to cycle its warnings/errors and done messages.
-  After a scan restores a probe from its journal, `Load.Read`, `Write.NC`, and `Write.TSV` rows
-  show one icon per file. The icon encodes two facts — whether the path is planned by the current
-  configuration and whether it exists: `📄`/`🧊`/`📈` for an existing planned text/NetCDF/Veusz
+  `Load.Read`, `Coefficients.Save`, `Write.NC`, `Write.TSV`, and the `Write` row show one icon per file.
+  Config-planned input, NC, TSV, VSZ, and the raw archive (`*.raw.nc`, on `Coefficients.Save`) are attached
+  even when no journal exists; a journal replay merges by path, so the same file is never repeated or dropped.
+  The icon encodes two facts — whether the path is planned by the current
+  configuration and whether it exists (for NC/HDF5 the file must also contain a group with this probe's data): `📄`/`🧊`/`📈` for an existing planned text/NetCDF/Veusz
   file, `💠` for a planned file named by the journal but not yet on disk, `◇` for a planned file
   that is missing and absent from the journal, and `▪` for an existing historical file that the
   current configuration does not plan. Hovering an icon shows its full path plus a localized
@@ -281,6 +367,11 @@ processed set.
 
 Click **Run** again while processing to **Pause**. Click again to **Resume**.
 Pause freezes both logging and progress updates at the next checkpoint.
+
+While a **Scan** is paused, the next click asks what to do: continue the scan,
+stop it, or run on the configurations already found. Stopping unwinds the scan
+at its next checkpoint; choosing Run starts it as soon as the scan worker has
+stopped.
 
 ## Browse modes
 
@@ -322,7 +413,9 @@ embed mode, and the row-range option.
 
 - **Hover** a row: the status bar shows the field's short help; staying on the
   row opens a detailed tooltip (auto-closes after 3 s; status switches settle
-  in 0.3 s so quick pointer passes don't flicker).
+  in 0.3 s so quick pointer passes don't flicker). Hovering the empty area below
+  the rows shows the sheet-editing hint immediately in the status bar (no dwell
+  delay).
 - **F1**: opens the documentation browser — at the selected row's section in
   the config reference (child rows open their parent's section), at the
   `path_field` section when the path entry has focus, or the readme when

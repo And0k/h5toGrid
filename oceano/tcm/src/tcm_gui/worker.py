@@ -6,13 +6,13 @@ import logging
 import sys
 import threading
 from functools import wraps
-
-from utils import errors, log_init
+from pathlib import Path
 
 from data_layout.archive_paths import is_archive_composite, split_archive_path
-from utils.paths import split_path_pattern
+from utils import errors, log_init
+from utils import paths as upaths
 
-from tcm.paths import anchor_for_fs_path
+from tcm import paths
 
 from ._i18n import STRINGS as _S
 from .cli_cfg import SIMPLE_OUT_DEFAULTS
@@ -121,18 +121,17 @@ class Worker:
         return wrapped
 
     def _scan(self, original_argv: list[str], data_path: str) -> None:
-        from pathlib import Path
-
         from tcm import cli, processing
 
+        self.rt.scan_cancel.clear()  # a stale cancel must not kill this scan
         self._setup(original_argv)
         # New scan invalidates the last Run's bank — else a re-scan after success
         # repaints every rail fill to 100% from still-done cells before Run.
         self.rt.progress_bank.clear()
         # Ensure pre-Hydra probe INFO reaches the queue even if App startup level was reset
         try:
-            if logging.getLogger().getEffectiveLevel() > logging.INFO:
-                logging.getLogger().setLevel(logging.INFO)
+            if (_lg := logging.getLogger()).getEffectiveLevel() > logging.INFO:
+                _lg.setLevel(logging.INFO)
         except Exception:
             pass
         # Trace input path and split the pattern from its filesystem root before
@@ -145,7 +144,8 @@ class Worker:
                 root, rel_pattern = p.parent, p.name
                 concrete = p
             else:
-                root, rel_pattern = split_path_pattern(raw_input)
+                root, rel_pattern = upaths.split_user_path_pattern(raw_input)
+                root = Path(root)
                 concrete = p if (p.is_file() or p.is_dir()) else None
             p_resolved_probe = (concrete or root).expanduser().absolute()
             _is_abs = (concrete or root).is_absolute()
@@ -196,12 +196,12 @@ class Worker:
                             if sp is not None:
                                 dir_archive, _rel = sp
                                 base = dir_archive.parent if not dir_archive.is_dir() else dir_archive
-                                anchors_set.add(anchor_for_fs_path(base))
+                                anchors_set.add(paths.anchor_for_fs_path(base))
                             else:
-                                anchors_set.add(anchor_for_fs_path(Path(f).parent))
+                                anchors_set.add(paths.anchor_for_fs_path(Path(f).parent))
                         else:
                             # Loose file — anchor is _raw
-                            anchors_set.add(anchor_for_fs_path(Path(f).parent))
+                            anchors_set.add(paths.anchor_for_fs_path(Path(f).parent))
                     except Exception:
                         continue
             anchors = sorted(anchors_set)
@@ -225,7 +225,7 @@ class Worker:
                             inp = p_resolved_probe.resolve()
                             if anc != inp and anc.is_relative_to(inp):
                                 is_parent_list = True
-                        except (ValueError, OSError):
+                        except ValueError, OSError:
                             is_parent_list = True
             except Exception:
                 pass
@@ -263,16 +263,35 @@ class Worker:
                 exit_on_error=False,
                 enable_file_logging=False,
             )
-            self.rt.result_queue.put((WorkerEventKind.SCAN_OK, ScanResult.from_raw(res)))
         except SystemExit as exc:
-            _lf.error("scan exited: code {}", exc.code)
-            self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
+            if self.rt.scan_cancel.is_set():
+                self._scan_cancelled()
+            else:
+                _lf.error("scan exited: code {}", exc.code)
+                self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
         except Exception as exc:
-            _lf.exception(_S.get("error.log.scan", "scan failed"))
-            self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
+            # Cancellation unwinds as an arbitrary exception through Hydra; the
+            # flag, not the exception type, decides how it is reported.
+            if self.rt.scan_cancel.is_set():
+                self._scan_cancelled()
+            else:
+                _lf.exception(_S.get("error.log.scan", "scan failed"))
+                self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
+        else:
+            if self.rt.scan_cancel.is_set():
+                self._scan_cancelled()
+            else:
+                self.rt.result_queue.put((WorkerEventKind.SCAN_OK, ScanResult.from_raw(res)))
+
+    def _scan_cancelled(self) -> None:
+        """Report a user-stopped scan: no error dialog, GUI decides what runs next."""
+        _lf.info("Scan cancelled by user")
+        self.rt.result_queue.put((WorkerEventKind.SCAN_CANCELLED, None))
 
     def _run(self, data_path: str, stems: list[str], overwrite_db=None) -> None:
         from tcm import _constants, cli, paths, processing
+
+        self.rt.scan_cancel.clear()  # a cancel aimed at the Scan must not stop Run
 
         # Minimal argv: no original CLI overrides.  YAML files (edited by user)
         # are the sole config source — averaging parameters follow the YAML (or
@@ -289,8 +308,8 @@ class Worker:
         # separators on Windows); the matching side in processing.run compares
         # the composite alternatives literally, so file-name specials
         # ("(tube)") are safe.
-        root, _ = paths.split_path_pattern(data_path)
-        dir_raw = paths.find_dir_raw_absolute(root.expanduser().absolute())
+        root, _ = upaths.split_user_path_pattern(data_path)
+        dir_raw = paths.find_dir_raw_absolute(Path(root).expanduser().absolute())
         stem_path = str(dir_raw / _constants.CFG_PROC_DIR_NAME / "run" / f"({'|'.join(stems)}).yaml")
         call_kw: dict = {
             "config_name": "config",

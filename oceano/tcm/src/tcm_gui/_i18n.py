@@ -6,7 +6,6 @@ Chrome i18n strings (:data:`STR`) are loaded from :file:`str{_lang}.yaml`
 from __future__ import annotations
 
 import locale
-from utils import log_init
 import re
 from collections.abc import Mapping
 from functools import cache
@@ -14,6 +13,7 @@ from pathlib import Path
 from types import MappingProxyType
 
 import yaml
+from utils import log_init
 
 from tcm_gui.const import LANG
 
@@ -46,8 +46,8 @@ def load_str() -> Mapping[str, str]:
     """Cached i18n mapping loader."""
 
     lang = resolve_lang()
-    root = Path(__file__).parent
 
+    root = Path(__file__).parent
     if not (path := root / f"str_{lang}.yaml").is_file():
         path = root / "str.yaml"
 

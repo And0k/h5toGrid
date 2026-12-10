@@ -10,12 +10,13 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from csv_io import clean as csv_clean
 from csv_io import time_corr
 from csv_io.formats import ColumnFormats
 from data_layout import device_ids as dli
 from utils import errors, init, log_init
 
-lf = log_init.LoggingStyleAdapter(__name__)
+lf = log_init.my_logging(__name__)
 
 century = b"20"
 
@@ -401,7 +402,7 @@ def loaded_tcm(
         except KeyError:
             lf.warning("bad edge time")
             msg_time_rng = ""
-        lf.info("Time {}({} values) converted", msg_time_rng, tim_index.size)
+        lf.debug("Time {}({} values) converted{}", msg_time_rng, tim_index.size, log_init.context_tag("file"))
 
         # invert_magnetometer
         key = "invert_magnetometer"
@@ -411,7 +412,11 @@ def loaded_tcm(
             invert_flag = False
         if invert_flag and "Mx" in a.columns:
             magnetometer_channels = ["Mx", "My", "Mz"]
-            lf.debug("'{}' applied", key)
+            # Once per file: "once" keys on the message and the log_context scope.
+            lf.debug(
+                "'{key}' applied{file}",
+                {"key": key, "file": log_init.context_tag("file"), "filter_same": "once"},
+            )
             a.loc[:, magnetometer_channels] = -a.loc[:, magnetometer_channels].values
             # no .copy() here: assign(Time=…) on return rebuilds the frame;
             # deep-copying a 5M-row float64 frame triggers _consolidate_inplace
@@ -419,7 +424,7 @@ def loaded_tcm(
             # transient for a single 2-col float64 block), causing
             # _ArrayMemoryError when heap is already strained.
         elif invert_flag:
-            lf.debug("'{}' skipped — no magnetometer columns", key)
+            lf.debug("'{}' skipped — no magnetometer columns{}", key, log_init.context_tag("file"))
 
     return a.assign(Time=tim_index)
 
@@ -472,6 +477,31 @@ aliases = {
 }
 
 column_formats = ColumnFormats(format_parts_all, aliases, default_skiprows=3)
+
+# Bytes of a valid data row besides the separator: signed numbers, exponent and
+# padding.  Text lines inside the data area (repeated header, units, noise) are
+# flagged by ``csv_io.clean``.
+DATA_BYTES = b"0123456789+-.eE \t"
+# Keep at most this many head lines in a corrected file (the newest ones).
+KEEP_HEADER_ROWS = 3
+
+
+def clean_fmt(file_params: Mapping[str, Any], sep: str = ",", ncols: int | None = None) -> csv_clean.Fmt:
+    """Cleaner layout for TCM text files ⇒ the header line is the last head row.
+
+    ``ncols`` is the raw field count; ``None`` lets the cleaner infer it from the
+    last head line.  ``keep_head`` trims older head lines, and ``row`` enables
+    trimming junk after a valid data row.
+    """
+    skiprows = int(file_params.get("skiprows") or 0)
+    return csv_clean.Fmt(
+        sep=sep,
+        n_head=skiprows,
+        keep_head=min(KEEP_HEADER_ROWS, skiprows) or None,
+        ncols=ncols,
+        allowed=DATA_BYTES,
+        row=file_params.get("text_line_regex"),
+    )
 
 
 def format_parts_select(text_type: str) -> list[str]:

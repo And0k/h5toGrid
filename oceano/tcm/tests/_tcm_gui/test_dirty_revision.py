@@ -4,7 +4,7 @@ Style: real ``ConfigSheet`` on the session Tk root (``conftest._session_tk_root`
 no mocked sheet — the guard lives in the tksheet write path itself.
 
 Reference: ``tcm_gui/sheet/__init__.py`` (``_install_write_tracking``, ``is_dirty``),
-``docs/project_developer_guide/GUI/decisions.md`` (why a write-path guard).
+``docs/project_developer_guide/GUI/sheet.md#dirty-tracking-and-undo`` (why a write-path guard).
 """
 
 from __future__ import annotations

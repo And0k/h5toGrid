@@ -96,4 +96,4 @@ PyTables используется только тогда, когда h5py не 
 
 - [Двоичные расширения и суффиксы БД TCM](../../../../shared/data_layout/docs/layout.md#binary-extensions-and-tcm-db-suffixes)
 - [Спецификация форматов ввода/вывода](../reference/io_formats_Ru.md#binary-formats)
-- [Анализ кодовой базы](codebase_analysis_Ru.md)
+- [Testing the meta_finder Suites](testing.md)

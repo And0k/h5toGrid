@@ -141,6 +141,7 @@ class TestLayoutIndependentShortcutsIntegration:
         finally:
             kbd.destroy()
 
+    @pytest.mark.clipboard  # Entry's <<Copy>> handler writes the OS clipboard
     def test_non_latin_ctrl_c_reaches_copy_handler(self, _tk_root):
         """Synthetic non-Latin Ctrl+C on a focused Entry fires ``<<Copy>>``.
 

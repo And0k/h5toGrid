@@ -1,4 +1,5 @@
 import io
+import itertools
 import re
 import sys
 from collections import namedtuple
@@ -10,31 +11,26 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from csv_io import correct as csv_io_correct
+
+# Generic primitives to supply TCM's instrument spec.:
+# csv_read.NoTimeSelectedError
+# csv_read.range_message
+# meta_finder.instruments.tcm.loaded_tcm
+# meta_finder.instruments.tcm.loaded_corr
+# meta_finder.instruments.tcm.mod_name
+# meta_finder.instruments.tcm.format_parts_all
+# ...
+from csv_io import clean as csv_clean
 from csv_io import formats as csv_formats
 from csv_io import read as csv_read
-
-# My
-from data_layout import archive_paths as dlap
+from data_layout import archive_paths as layout_ap
 from meta_finder.discovery import search_csv_files as _search_csv_files
 from meta_finder.instruments import tcm as tcm_instrument
-from utils import init, log_init
+from utils import errors, init, log_init
 
 from . import _constants, format, paths, policy, stage_ctx
 
 lf = log_init.LoggingStyleAdapter(__name__)
-
-# Number of header rows preserved in a corrected TCM file.
-_N_KEEP_HEADER_ROWS: int = 3
-
-# Re-exported generic primitives; local wrappers supply TCM's instrument spec.
-NoTimeSelectedError = csv_read.NoTimeSelectedError
-range_message = csv_read.range_message
-loaded_tcm = tcm_instrument.loaded_tcm
-loaded_corr = tcm_instrument.loaded_corr
-mod_name = tcm_instrument.mod_name
-correct_txt = csv_io_correct.correct_txt
-format_parts_all = tcm_instrument.format_parts_all
 
 
 def init_input_cols(cfg_in=None):
@@ -84,13 +80,19 @@ def extract_csv_edges(path, mult=5, skiprows=0, chunksize=None, **read_csv_args)
 
 def csv_process(df, cfg_in, t_prev=None, *, first_last_row=False):
     """Apply TCM row loading, time correction and range filtering."""
+    # Plot/read-only callers set corr_time_mode=False: no snap and no diagnostic
+    # files (find_save_path would otherwise create cfg_proc/diagnostics even for
+    # a pure read).
+    save_path = None if cfg_in.get("corr_time_mode") is False else find_save_path(cfg_in)
     return csv_read.csv_process(
         df,
         cfg_in,
         t_prev,
         first_last_row=first_last_row,
-        path_save_diagnostics=find_save_path(cfg_in),
-        stage_cb=lambda: stage_ctx.set_sublevel("time_correction", "correcting timestamps"),
+        path_save_diagnostics=save_path,
+        stage_cb=lambda: stage_ctx.set_sublevel(
+            "time_correction", "correcting timestamps%s", log_init.context_tag("file")
+        ),
     )
 
 
@@ -99,6 +101,66 @@ def search_csv_files(path_in, *, trigger=None):
     return _search_csv_files(
         path_in, trigger=trigger, allowed_exts=policy.effective_data_exts(), instrument=tcm_instrument
     )
+
+
+def _raw_sibling(at_path: Path) -> Path | None:
+    """Raw counterpart of a missing ``@`` file ⇒ same parent, name that ``@``-prefixes to it."""
+    if not at_path.parent.is_dir():
+        return None
+    wanted = at_path.name.lower()
+    candidates = [
+        f
+        for ext in policy.effective_data_exts()
+        for f in at_path.parent.glob(f"*{ext}")
+        if f.is_file()
+        and not f.name.startswith("@")
+        and tcm_instrument.mod_name(f.name, add_prefix="@")[1].name.lower() == wanted
+    ]
+    if len(candidates) > 1:
+        lf.warning(
+            "{}: {:d} raw candidates ({}) ⇒ using the shortest name",
+            wanted,
+            len(candidates),
+            ", ".join(sorted(p.name for p in candidates)),
+        )
+    return min(candidates, key=lambda p: (len(p.name), p.name)) if candidates else None
+
+
+def resolve_csv_source(path: str | Path) -> tuple[Path, Path, bool]:
+    """Resolve a source spelling ⇒ ``(bytes to parse, canonical dest, read_as_is)``.
+
+    ``read_as_is`` ⇒ the source is already corrected: parse it plainly, never clean or rewrite it.
+
+    Preference order:
+      1. existing ``@`` ⇒ ``(@, @, True)`` (the normal path after the first correction);
+      2. raw exists (or the requested ``@`` is missing but a raw sibling exists) ⇒ ``(raw, @, False)``;
+      3. archive composite ⇒ the flat corrected member ``(flat, flat, True)``; a zero-size
+          ``diff_path(composite, flat)`` without the flat file ⇒ ``(composite, composite, True)``
+          (processed, unchanged); otherwise ``(composite, flat, False)`` (the read materialises the flat
+          member).
+    """
+    path = Path(path)
+    if layout_ap.is_archive_composite(path):
+        split = layout_ap.split_archive_path(path)
+        if split is None:  # malformed composite ⇒ leave it to the reader
+            return path, path, True
+        archive, inner = split
+        flat = archive.parent / layout_ap.flat_member_name(archive, inner)
+        if flat.is_file():
+            return flat, flat, True
+        diff = csv_clean.diff_path(path, flat)
+        if diff.is_file() and diff.stat().st_size == 0:
+            return path, path, True
+        return path, flat, False
+    if path.name.startswith("@"):
+        at = csv_clean.lower_ext(path)
+        if at.is_file():
+            return at, at, True
+        if (raw := _raw_sibling(at)) is not None:
+            return raw, at, False
+        return at, at, True
+    dest = csv_clean.lower_ext(path.with_name(tcm_instrument.mod_name(path.name, add_prefix="@")[1].name))
+    return (dest, dest, True) if dest.is_file() else (path, dest, False)
 
 
 def estimate_n_chunks(
@@ -120,7 +182,7 @@ def estimate_n_chunks(
     if not blocksize:
         return 1
     try:
-        if dlap.is_archive_composite(Path(path)):
+        if layout_ap.is_archive_composite(Path(path)):
             lf.debug("estimate_n_chunks: archive composite {} → 1 chunk", path)
             return 1
         file_size = path.stat().st_size
@@ -137,6 +199,100 @@ def estimate_n_chunks(
         return max(1, -(-data_lines // blocksize))
     except OSError:
         return 1
+
+
+def probe_text_file(*args, **kwargs):
+    """Thin re-export of :func:`meta_finder.data_proc_funcs.probe_text_file`."""
+    from meta_finder.data_proc_funcs import probe_text_file as _probe
+
+    return _probe(*args, **kwargs)
+
+
+def columns_from_text_probe(probe, cfg_in=None, text_type=None) -> tuple[str, ...]:
+    """Canonical data columns from a scan probe (``input.min``/``max`` keys).
+
+    Probes built by :func:`meta_finder.data_proc_funcs.probe_text_file` carry the
+    already-mapped columns.  The header fallback keeps pure callers (tests,
+    legacy probes) working without re-reading the file.
+    """
+    if probe is None:
+        return ()
+    if probe.columns:
+        return tuple(probe.columns)
+    if not probe.header_line:
+        return ()
+    sep = probe.sep or ","
+    parts = csv_formats.format_parts_select_from_header(probe.header_line, tcm_instrument.column_formats, sep)
+    if not parts:
+        return ()
+    params = csv_formats.config_text_params_from_parts(
+        parts, tcm_instrument.column_formats, skiprows=probe.skiprows
+    )
+    cfg = csv_formats.init_input_cols({**(cfg_in or {}), **params, "max_text_width": 1000})
+    return tuple(cfg["dtype_out"].names)
+
+
+def planned_chunks_from_probe(probe, blocksize: int) -> int:
+    """Pre-Run chunk count from the same 1 MB sample as :func:`estimate_n_chunks`.
+
+    Empty files yield ``0`` and a falsy *blocksize* yields ``1``, mirroring the
+    Run-side estimator.  ``None`` inputs (archive members, unreadable heads)
+    yield ``0`` — Run will publish the authoritative count.
+    """
+    if not blocksize:
+        return 1
+    if probe is None or probe.file_size is None:
+        return 0
+    if probe.file_size == 0:
+        return 0
+    if not probe.sample_bytes or not probe.sample_newlines:
+        return 0
+    estimated_lines = round(probe.file_size * probe.sample_newlines / probe.sample_bytes)
+    data_lines = max(0, estimated_lines - (probe.skiprows or 0))
+    return max(1, -(-data_lines // blocksize))
+
+
+def _exact_text_path(path) -> Path | None:
+    """Path when it is an existing loose non-binary file, else ``None``."""
+    if not path:
+        return None
+    p = Path(path)
+    if layout_ap.is_archive_composite(p):
+        return None
+    if not p.is_file():
+        return None
+    if p.suffix.lower() in _constants.EXT_BINARY:
+        return None
+    return p
+
+
+def scan_columns_for_path(path, cfg_in=None, text_type=None) -> tuple[str, ...]:
+    """Read canonical columns for one exact loose text file (never archives/globs)."""
+    p = _exact_text_path(path)
+    if p is None:
+        return ()
+    try:
+        from meta_finder.data_proc_funcs import probe_text_file as _probe
+
+        probe = _probe(p)
+    except Exception:
+        lf.debug("scan_columns_for_path probe failed for {}", p, exc_info=True)
+        return ()
+    return columns_from_text_probe(probe, cfg_in, text_type)
+
+
+def planned_chunks_for_path(path, cfg_in=None, text_type=None, blocksize=None) -> int:
+    """Legacy config fallback for a pre-Run chunk count (one cheap sample)."""
+    if not path:
+        return 0
+    p = Path(path)
+    if not layout_ap.is_archive_composite(p) and not p.is_file():
+        return 0
+    if p.suffix.lower() in _constants.EXT_BINARY:
+        return 0
+    cfg_in = cfg_in or {}
+    bs = cfg_in.get("blocksize", cfg_default["in"]["blocksize"]) if blocksize is None else blocksize
+    return estimate_n_chunks(p, bs, cfg_in.get("skiprows", 0))
 
 
 def _glob_to_regex(s: str) -> str:
@@ -199,10 +355,10 @@ def _pattern_to_regex(name: str) -> str:
 def _open_binary_stream(path: Path):
     """Open *path* as a binary stream, including archive composites."""
     path = Path(path)
-    if dlap.is_archive_composite(path):
+    if layout_ap.is_archive_composite(path):
         from meta_finder.utils_sys import open_archive_member
 
-        split = dlap.split_archive_path(path)
+        split = layout_ap.split_archive_path(path)
         if split is None:
             raise ValueError(f"Not an archive composite path: {path}")
         with open_archive_member(*split) as f:
@@ -216,10 +372,10 @@ def _open_binary_stream(path: Path):
 def _open_seekable_binary(path: Path):
     """Open *path* as a seekable binary stream (archive members are buffered)."""
     path = Path(path)
-    if dlap.is_archive_composite(path):
+    if layout_ap.is_archive_composite(path):
         from meta_finder.utils_sys import read_archive_member_bytes
 
-        split = dlap.split_archive_path(path)
+        split = layout_ap.split_archive_path(path)
         if split is None:
             raise ValueError(f"Not an archive composite path: {path}")
         with io.BytesIO(read_archive_member_bytes(*split)) as f:
@@ -236,7 +392,10 @@ def _open_text_stream(path: Path):
         yield f
 
 
-def find_save_path(cfg_in, path_save: str = "corr_time_mode"):
+def find_save_path(cfg_in, path_save: str = "diagnostics"):
+    """
+    :param path_save: will be dir into the cfg_proc dir, if not absolute.
+    """
     if not (p := Path(path_save)).is_absolute():
         base, stem = Path("."), None
         for field in ("file_cur", "text_path", "path"):
@@ -311,6 +470,14 @@ def csv_read_gen(
     }
     read_csv_args = {arg: cfg_in[key] for arg, key in read_csv_args_to_cfg_in.items() if key in cfg_in}
     read_csv_args.update({"skipinitialspace": True, "usecols": cfg_in["dtype"].names, "header": None})
+    # Row-addressed display paging: skip header + the requested data rows without
+    # touching time_ranges (the slice itself is the selection).
+    row_offset = int(cfg_in.get("row_offset") or 0)
+    data_read_args = (
+        {**read_csv_args, "skiprows": int(read_csv_args.get("skiprows") or 0) + row_offset}
+        if row_offset
+        else read_csv_args
+    )
     # Removing "ParserWarning: Both a converter and dtype were specified for column k..."
     if read_csv_args["converters"]:
         read_csv_args["dtype"] = {
@@ -320,15 +487,21 @@ def csv_read_gen(
         }
 
     def _pause_point() -> None:
+        """Cooperative checkpoint: honour a GUI cancel first, then wait while paused."""
         try:
             from tcm_gui.progress_bridge import get_runtime
-
-            if (rt := get_runtime()) and (gate := getattr(rt, "pause_gate", None)):
-                gate.wait()
-        except Exception:
-            pass
+        except Exception:  # GUI not installed
+            return
+        if (rt := get_runtime()) is None:
+            return
+        if (cancel := getattr(rt, "scan_cancel", None)) is not None and cancel.is_set():
+            raise errors.ProcessingCancelled("Cancelled by user")
+        if (gate := getattr(rt, "pause_gate", None)) is not None:
+            gate.wait()
 
     t_prev = None  #  not corrected part of previous time chunk for time_corr() filtering in csv_process()
+    b_correct = bool(cfg_in.get("b_correct_raw", True))
+    read_as_is = bool(cfg_in.get("_read_as_is", False))
     if not first_last_row:
         # Cross-chunk alignment: first estimated frequency is locked for the probe; every
         # chunk/segment snaps to GRID_ORIGIN_NS.  The probe loop owns/reset this state per probe.
@@ -340,6 +513,48 @@ def csv_read_gen(
         cfg_in["file_stem"] = cfg_in["file_cur"].stem
         cfg_in["n_rows"] = 0  # number of file rows loaded
         cfg_in["time_raw_st"] = None  # can be set after time is calculated (in csv_specific_proc)
+
+        def _raw_frames(path: Path = path) -> Iterator[pd.DataFrame]:
+            """Chunks of this file: plain read when already corrected, cleaning read otherwise.
+
+            ``read_as_is`` covers an existing ``@``/flat corrected member; a paged read of a raw file
+            (``row_offset`` with correction enabled) keeps the plain path.
+            """
+            if read_as_is or (row_offset and b_correct):
+                with _open_binary_stream(path) as _src:
+                    yield from pd.read_csv(_src, **data_read_args, index_col=False)
+                return
+            mode = csv_clean.Mode.FULL if b_correct else csv_clean.Mode.GUARDED
+            clean_args = {k: v for k, v in data_read_args.items() if k not in ("chunksize", "on_bad_lines")}
+            if mode is csv_clean.Mode.FULL:  # the cleaner derives skiprows from the head area
+                clean_args.pop("skiprows", None)
+            clean_args.setdefault("index_col", False)
+            fmt_cur = cfg_in.get("_fmt") or _clean_fmt(
+                Path(path),
+                config_text_params(cfg_in.get("text_type"), path),
+                sep=cfg_default["in"]["delimiter"],
+            )
+            dest_cur = csv_clean.lower_ext(
+                cfg_in.get("_dest")
+                or Path(path).with_name(tcm_instrument.mod_name(path.name, add_prefix="@")[1].name)
+            )
+            chunks = read_csv_args.get("chunksize")
+            if layout_ap.is_archive_composite(Path(path)):
+                with _open_binary_stream(path) as _src:
+                    blocks = iter(lambda: _src.read(csv_clean._BLOCK_BYTES), b"")
+                    yield from csv_clean.clean_chunks(
+                        blocks,
+                        fmt=fmt_cur,
+                        dest=dest_cur,
+                        chunksize=chunks,
+                        mode=mode,
+                        origin=path,
+                        **clean_args,
+                    )
+            else:
+                yield from csv_clean.clean_chunks(
+                    path, fmt=fmt_cur, dest=dest_cur, chunksize=chunks, mode=mode, **clean_args
+                )
 
         for i_retry in [False, True]:  # try again on ParserError with tuned loading parameters
             try:
@@ -353,27 +568,30 @@ def csv_read_gen(
 
                 else:
                     # Normal loading
-                    with _open_binary_stream(path) as _src:
-                        for i1_chunk, df in enumerate(
-                            pd.read_csv(_src, **read_csv_args, index_col=False), start=1
-                        ):
-                            _pause_point()
-                            try:
-                                df_filt, t_prev = csv_process(df, cfg_in, t_prev)
-                            except ValueError as exc:
-                                if not isinstance(exc, NoTimeSelectedError) and "No time selected" not in str(
-                                    exc
-                                ):
-                                    raise
-                                lf.info("Skipping empty chunk (all outside time range): {}", exc)
-                                cfg_in.setdefault("_state", {})["no_time_exc"] = exc
-                                cfg_in["n_rows"] += len(df)
-                                continue
+                    for i1_chunk, df in enumerate(_raw_frames(), start=1):
+                        _pause_point()
+                        try:
+                            df_filt, t_prev = csv_process(df, cfg_in, t_prev)
+                        except ValueError as exc:
+                            if not isinstance(
+                                exc, csv_read.NoTimeSelectedError
+                            ) and "No time selected" not in str(exc):
+                                raise
+                            lf.info(
+                                "Skipping empty chunk (all outside time range){}: {}",
+                                log_init.context_tag("file"),
+                                exc,
+                            )
+                            cfg_in.setdefault("_state", {})["no_time_exc"] = exc
                             cfg_in["n_rows"] += len(df)
-                            cfg_in.setdefault("_state", {})["no_time_exc"] = None
-                            if df_filt is None:
-                                continue
-                            yield i1_path, i1_chunk, path, df_filt
+                            cfg_in.setdefault("_state", {})["n_rows"] = cfg_in["n_rows"]
+                            continue
+                        cfg_in["n_rows"] += len(df)
+                        cfg_in.setdefault("_state", {})["no_time_exc"] = None
+                        cfg_in.setdefault("_state", {})["n_rows"] = cfg_in["n_rows"]
+                        if df_filt is None:
+                            continue
+                        yield i1_path, i1_chunk, path, df_filt
                 break
             except pd.errors.ParserError:  # for example NotImplementedError if bad file
                 if (
@@ -401,88 +619,22 @@ def csv_read_gen(
                 lf.debug("Final diagnostics plot not saved", exc_info=True)
 
 
-def correct_raw_files(
-    csv_files: list[Path],
-    text_type: str,
-    text_line_regex: bytes | None = None,
-    skiprows: int | None = None,
-    pid: str = "",
-) -> tuple[list[Path], dict]:
-    """Correct raw (non-``@``-prefixed) files and return loading params.
+def _data_ncols(file_path: Path, skiprows: int, sep: str = ",") -> int | None:
+    """Field count of the first data line ⇒ fallback when no header was detected."""
+    with _open_text_stream(file_path) as f:
+        line = next(itertools.islice(f, skiprows, skiprows + 1), "")
+    return line.rstrip("\r\n").count(sep) + 1 if line.strip() else None
 
-    Already-corrected (``@``-prefixed) files pass through unchanged.
-    ``search_csv_files`` already filters out originals when corrected versions
-    exist, so this function simply corrects each raw file it receives.
 
-    When all files are ``@``-prefixed, no detection happens and *params* is
-    empty — the caller should then detect from the first corrected file
-    via :func:`config_text_params`.
-
-    :param csv_files: file list for a single probe (from ``search_csv_files``).
-    :param text_type: probe model letter (``'i'``, ``'p'``, etc.).
-    :param text_line_regex: regex bytes for ``correct_txt`` sub_str_list.
-        If ``None``, derived per-file from :func:`config_text_params`.
-    :param skiprows: total header rows in raw file.  The corrected file keeps
-        only the last ``_N_KEEP_HEADER_ROWS`` of them.
-    :param pid: probe column ID (e.g. ``"i67"``) for log messages.
-    :return: ``(corrected_paths, params)`` where *params* contains
-        ``header``, ``dtype``, ``skiprows``, ``text_line_regex`` from the first
-        successful detection.  Empty dict when no raw files were corrected.
-    """
-    parent = csv_files[0].parent if csv_files else Path(".")
-    paths_corrected: list[Path] = []
-    params: dict = {}
-    n_raw_corrected = 0
-
-    for f in csv_files:
-        is_archive = dlap.is_archive_composite(Path(f))
-        if f.stem.startswith("@") or is_archive:
-            if is_archive:
-                lf.debug("correct_raw_files: archive composite {} passed through unchanged", f)
-            paths_corrected.append(f)
-            continue
-
-        n_raw_corrected += 1
-
-        # Derive regex per-file (each file may have different column layout)
-        if text_line_regex is None:
-            file_params = config_text_params(text_type, f)
-            file_regex = file_params["text_line_regex"]
-            file_skiprows = file_params.get("skiprows", cfg_default["in"]["skiprows"])
-        else:
-            file_regex = text_line_regex
-            file_skiprows = skiprows if skiprows is not None else cfg_default["in"]["skiprows"]
-            file_params = {"text_line_regex": file_regex, "skiprows": file_skiprows}
-
-        # Capture first detection for caller (avoids re-detection)
-        if not params:
-            params = file_params
-
-        # Keep only last _N_KEEP_HEADER_ROWS header rows in corrected file
-        n_keep = _N_KEEP_HEADER_ROWS
-        header_rows = range(max(0, file_skiprows - n_keep), file_skiprows) if file_skiprows else 0
-
-        _, file_out = mod_name(f.name, parse=True, add_prefix="@")
-        corrected = correct_txt(
-            f,
-            dir_out=parent,
-            mod_file_name=lambda _, path=file_out: path,
-            sub_str_list=[file_regex, b"^.+"],
-            binary_mode=False,
-            header_rows=header_rows,
-        )
-        paths_corrected.append(corrected)
-
-    n_corrected = n_raw_corrected
-    # Safety-net: deduplicate (e.g. when search_csv_files counterpart detection
-    # was bypassed or failed — prevents loading the same data twice)
-    paths_corrected = list(dict.fromkeys(paths_corrected))
-    probe_label = f" for {pid}" if pid else f" for text_type={text_type}"
-    if n_corrected:
-        lf.info("Corrected {:d} file{:s}{:s}", n_corrected, "" if n_corrected == 1 else "s", probe_label)
-    else:
-        lf.info("No raw files to correct{:s} (all already @-prefixed)", probe_label)
-    return paths_corrected, params
+def _clean_fmt(file_path: Path, file_params: Mapping[str, Any], sep: str = ",") -> csv_clean.Fmt:
+    """Cleaner layout for one TCM file: instrument policy + the detected header."""
+    skiprows = int(file_params.get("skiprows") or 0)
+    header = file_params.get("header")
+    return tcm_instrument.clean_fmt(
+        file_params,
+        sep=sep,
+        ncols=len(header.split(sep)) if header else _data_ncols(file_path, skiprows, sep),
+    )
 
 
 #############################################################################################################
@@ -520,7 +672,7 @@ cfg_default = {
         "text_type": None,
         "text_line_regex": None,
         "dt_from_utc": 0,
-        "fun_proc_loaded": loaded_tcm,
+        "fun_proc_loaded": tcm_instrument.loaded_tcm,
     },
     # 'out':     {},
     # 'filter':  {},
@@ -542,9 +694,10 @@ def load_from_csv_gen(
     """
     Generate (DataFrame, metadata) tuples from corrected CSV files.
 
-    Iterates probes in insertion order of ``csv_files_dict``, processing each CSV
-    after optional raw-file correction via ``correct_raw_files()``.  Yields one
-    tuple per CSV chunk (or per file when ``blocksize`` is not set).
+    Iterates probes in insertion order of ``csv_files_dict``, resolving each CSV to
+    its corrected source (``resolve_csv_source``: an existing ``@`` wins, a raw is
+    corrected by its first read).  Yields one tuple per CSV chunk (or per file when
+    ``blocksize`` is not set).
 
     :param csv_files_dict: ``{(text_type, number): [Path, ...]}`` mapping from
         ``search_csv_files()`` or ``discover_probes()``.
@@ -572,7 +725,7 @@ def load_from_csv_gen(
         - ``path_csv``: ``Path`` of the loaded (corrected) CSV file.
 
     Chunks whose every timestamp falls outside ``input.time_ranges`` are skipped
-    (see :func:`csv_read_gen`); the per-chunk ``NoTimeSelectedError`` is
+    (see :func:`csv_read_gen`); the per-chunk ``csv_read.NoTimeSelectedError`` is
     re-raised only when **no** chunk in the whole input yields in-range data
     (and not in ``first_last_row`` mode, which never refuses).
     """
@@ -621,7 +774,7 @@ def load_from_csv_gen(
 
     if cfg_in["csv_specific_param"]:
         # Split 'csv_specific_param' fields into two parts for :
-        # 1. loaded_corr() - oneliner operations ('fun', 'add'), and rest embed into
+        # 1. tcm_instrument.loaded_corr() - oneliner operations ('fun', 'add'), and rest embed into
         # 2. cfg_in['fun_proc_loaded']()
         arg_loaded_corr = {}
         arg_fun_proc_loaded = {}
@@ -635,7 +788,7 @@ def load_from_csv_gen(
 
         def fun_loaded_and_loaded_corr(a, cfg_in):
             result = fun_proc_loaded(a, cfg_in=cfg_in, **arg_fun_proc_loaded)
-            b = loaded_corr(result, cfg_in, **arg_loaded_corr)
+            b = tcm_instrument.loaded_corr(result, cfg_in, **arg_loaded_corr)
             return b
 
         # Preserve the attributes of fun_proc_loaded
@@ -681,15 +834,8 @@ def load_from_csv_gen(
                 -cfg_in_cur["dt_from_utc"],
             )
 
-        # Correct raw files — already-corrected @-files pass through unchanged.
-        paths_csv, _ = correct_raw_files(
-            paths_csv,
-            text_type=text_type,
-            text_line_regex=cfg_in.get("text_line_regex"),
-            pid=pid,
-        )
-        cfg_in_cur["files"] = paths_csv
-
+        # Corrected sources are resolved per file below (an existing @ wins; a raw is corrected
+        # on its first read).  Read-only plot loads never write.
         # Build base loading config (without column layout — that's per-file)
         cfg_in_base = {**cfg_in_cur}
         cfg_in_base.pop("header", None)
@@ -703,7 +849,8 @@ def load_from_csv_gen(
         # Probe-scoped grid state: same locked frequency for every file/chunk of this probe.
         grid_state: dict[str, Any] = {"align_chunks": not first_last_row}
         for i1_path, path_csv in enumerate(paths_csv, start=1):
-            file_params = config_text_params(text_type, path_csv)
+            source, dest, read_as_is = resolve_csv_source(path_csv)
+            file_params = config_text_params(text_type, source)
             cfg_text_specific = init_input_cols(
                 {
                     **cfg_in_base,
@@ -716,26 +863,50 @@ def load_from_csv_gen(
             cfg_in_file = {
                 **cfg_in_base,
                 **cfg_text_specific,
-                "files": [path_csv],
+                "files": [source],
+                "_dest": dest,
+                "_read_as_is": read_as_is,
+                "_fmt": _clean_fmt(source, file_params, sep=cfg_default["in"]["delimiter"]),
                 "_state": file_state,
                 "_grid_state": grid_state,
             }
 
-            for _, i1_chunk, chunk_path, df in csv_read_gen(**cfg_in_file, first_last_row=first_last_row):
-                if not first_last_row:
-                    lf.debug(
-                        "{: >2}.{:d} {:s} {:s}loading...",
-                        i1_pid,
-                        i1_chunk if cfg_in_file.get("blocksize") else "",
-                        path_csv.name,
-                        f" {i1_path}/{n_paths} " if n_paths > 1 else "",
+            n_chunks = n_loaded = 0
+            t_first = t_last = None
+            with log_init.log_context(probe=pid, file=dest.name):
+                for _, i1_chunk, chunk_path, df in csv_read_gen(**cfg_in_file, first_last_row=first_last_row):
+                    if not first_last_row:
+                        lf.debug(
+                            "{: >2}.{:d} {:s} {:s}loading...",
+                            i1_pid,
+                            i1_chunk if cfg_in_file.get("blocksize") else "",
+                            dest.name,
+                            f" {i1_path}/{n_paths} " if n_paths > 1 else "",
+                        )
+                    if df is None:
+                        if i1_chunk == 1:
+                            lf.warning("Not processed (empty) {}", dest.name)
+                        continue
+                    _any_yielded = _any_yielded or bool(len(df))
+                    if len(df):
+                        n_chunks += 1
+                        n_loaded += len(df)
+                        t_min, t_max = df.index.min(), df.index.max()
+                        t_first = t_min if t_first is None else min(t_first, t_min)
+                        t_last = t_max if t_last is None else max(t_last, t_max)
+                    # Raw data rows consumed so far (header excluded) — used by the
+                    # row-addressed plot loader to detect EOF without a second pass.
+                    df.attrs["n_rows"] = int(file_state.get("n_rows") or len(df))
+                    yield df, (i1_pid, pid, dest)
+                if n_loaded and not first_last_row:  # one summary per file instead of per chunk
+                    lf.info(
+                        "{}: {} rows in {} chunk(s), {} – {}",
+                        dest.name,
+                        n_loaded,
+                        n_chunks,
+                        f"{t_first:%Y-%m-%d %H:%M:%S}",
+                        f"{t_last:%Y-%m-%d %H:%M:%S}",
                     )
-                if df is None:
-                    if i1_chunk == 1:
-                        lf.warning("Not processed (empty) {}", path_csv.name)
-                    continue
-                _any_yielded = _any_yielded or bool(len(df))
-                yield df, (i1_pid, pid, path_csv)
             # Remember a per-file all-outside verdict; a later successful chunk
             # clears it (csv_read_gen resets the marker after every processed chunk).
             if (exc := file_state.get("no_time_exc")) is not None:

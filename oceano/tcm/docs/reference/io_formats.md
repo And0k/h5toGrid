@@ -130,6 +130,11 @@ The corrected stem is **not** the canonical pcid (`i_90`, `i_p5` vs `i90`,
 `i_p05`: `_` always present, number unpadded) — normalize via
 `to_pcid_from_name(stem_to_pcid(stem))` before comparing.
 
+Correction ([`csv_io.clean`](../../../../shared/csv_io/docs/clean.md)) replaces the raw text file
+with its `@` sibling: only the last 3 header rows are kept, and changed lines leave
+`<original stem>(@name).diff` beside it (a unified undo patch; `.diff` is not a discoverable data
+extension).  The raw file is removed, not kept as a backup.
+
 ### pcid ↔ raw table name
 
 [`to_pcid_from_name()`](../../src/tcm/format.py) normalizes any name form
@@ -407,7 +412,7 @@ writes **all available** columns for the given output type.
 
 For combined multi-probe TSV, each probe's columns are interleaved per-probe:
 `v_i01, u_i01, v_i02, u_i02, ...` (axis=1 concatenation; no inclination).
-When `b_all_to_one_col=True`, probes are stacked row-wise instead.
+`b_all_to_one_col` is a legacy flag not read by the xr-native pipeline.
 
 ### On-disk encoding
 

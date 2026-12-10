@@ -230,7 +230,7 @@ def get_coefs(coefs_paths: Sequence, tbl: str, coefs_ovr: Mapping[str, Any] | No
             k
             for k, v_def in defaults.items()
             if (
-                (v_ovr := coefs_ovr.get(k)) == v_def
+                _xr_coefs.coefs_value_equal(v_ovr := coefs_ovr.get(k), v_def)
                 or (isinstance(v_ovr, list) and ((not v_ovr) or not any(lst != [] for lst in v_ovr)))
             )
         ]

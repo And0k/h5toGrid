@@ -125,6 +125,13 @@ def _pp(name: str) -> PurePosixPath:
             ["nonexistent.txt"],
             "fallback_exact_match",
         ),
+        (
+            # Filesystem keeps the stored extension spelling; request is lower-case.
+            "@i_79.txt",
+            [_pp("@i_79.TXT")],
+            ["@i_79.TXT"],
+            "fallback_exact_match_case_insensitive",
+        ),
     ],
     ids=lambda p: p if isinstance(p, str) else "",
 )

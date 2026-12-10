@@ -267,6 +267,19 @@ def find_raw_files_recursive(
     """
     raw_dir = Path(raw_dir)
     out: list[tuple[Path, PurePosixPath]] = []
+    # Flat corrected archive members live next to their archive as ``archive.name-*``
+    # (see data_layout.archive_paths.flat_member_name) ⇒ they are not new sources.
+    archive_names: dict[Path, list[str]] = {}
+    try:
+        for entry in raw_dir.rglob("*"):
+            if entry.is_file() and entry.suffix.lower() in config.extensions_archive:
+                archive_names.setdefault(entry.parent, []).append(entry.name)
+    except Exception:
+        logger.exception("Error pre-scanning archives in %s", raw_dir)
+
+    def _is_flat_member(entry: Path) -> bool:
+        """True when *entry* is a materialised member of an archive in the same dir."""
+        return any(entry.name.startswith(f"{name}-") for name in archive_names.get(entry.parent, ()))
 
     def _matches(name: str, ext: str = "") -> bool:
         if ptn is None:
@@ -305,6 +318,9 @@ def find_raw_files_recursive(
                 except Exception:
                     logger.exception("Error listing contents of archive %s", entry)
             elif ext in (config.extensions_text | config.extensions_binary):
+                if _is_flat_member(entry):
+                    logger.debug("Skipping flat corrected archive member %s", entry.name)
+                    continue
                 if not _matches(entry.name, ext):
                     continue
                 # Loose file — dir_archive is parent dir, rel is filename

@@ -6,7 +6,20 @@ from pathlib import Path
 
 import pytest
 
-from csv_io.correct import correct_txt, f_repl_by_dict
+from csv_io.correct import correct_txt, f_repl_by_dict, recover_line
+
+
+@pytest.mark.parametrize(
+    "line,pattern,expected,test_description",
+    [
+        (b"12,34 junk", rb"(?P<keep>\d+,\d+)", b"12,34", "last named group kept"),
+        (b"12,34 junk", rb"\d+,\d+", b"12,34", "whole match without a named group"),
+        (b"junk", rb"\d+", b"", "no match ⇒ empty"),
+    ],
+    ids=["named-group", "whole-match", "no-match"],
+)
+def test_recover_line(line, pattern, expected, test_description):
+    assert recover_line(line, pattern) == expected, f"{test_description}: {expected=!r}"
 
 
 @pytest.mark.parametrize(

@@ -1,8 +1,10 @@
 """RTF/HTML clipboard copy for the GUI log widget.
 
-Split from test_gui_actions.py. Every test below WRITES the real OS
-clipboard — deselected by default (``-m "not clipboard"`` in pytest.ini);
-run explicitly with ``pytest -m clipboard``.
+Split from test_gui_actions.py.  Pure RTF/HTML builder tests stay in the
+normal suite; every test that reads or WRITES the real OS clipboard carries
+``@pytest.mark.clipboard``.  Those are deselected by default
+(``-m "not clipboard"`` in ``pyproject.toml``) and run explicitly with
+``pytest -m clipboard``.
 """
 
 from __future__ import annotations
@@ -471,6 +473,92 @@ class TestRtfClipboard:
         finally:
             ent.destroy()
             log.destroy()
+
+    # ── copy priority: the focused widget's own selection wins over the log ──
+
+    def _copy_stub(self, monkeypatch, log, status):
+        """App copy handler with ``copy_rich`` swapped for a recorder (no OS clipboard)."""
+        import tcm_gui.app.engine as engine
+        from tcm_gui.app import App
+
+        copied: list = []
+        monkeypatch.setattr(engine, "copy_rich", copied.append)
+        stub = type(
+            "_AppStub",
+            (),
+            {"_log": log, "_status_lbl": status, "_on_copy_rich": App._on_copy_rich},
+        )()
+        return stub, copied
+
+    @pytest.mark.parametrize("kind", ["entry", "text", "tksheet"])
+    def test_copy_prefers_focused_widget_selection(self, _tk_root, monkeypatch, kind):
+        """A focused editor with its own selection must beat the log fallback.
+
+        Regression: while a cell was being edited (Entry overlay or tksheet's
+        Text editor) and the log kept an old selection, Ctrl+C re-copied the
+        log instead of the editor text.
+        """
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        import tkinter as tk
+        from tkinter import ttk
+
+        log = tk.Text(_tk_root, state="disabled")
+        status = tk.Text(_tk_root)
+        editor = owner = None
+        try:
+            log.config(state="normal")
+            log.insert("end", "stale log line")
+            log.tag_add("sel", "1.0", "end-1c")
+            log.config(state="disabled")
+            stub, copied = self._copy_stub(monkeypatch, log, status)
+            match kind:
+                case "entry":
+                    editor = ttk.Entry(_tk_root)
+                    editor.insert(0, "editor text")
+                    editor.selection_range(0, "end")
+                case "text":
+                    editor = tk.Text(_tk_root)
+                    editor.insert("1.0", "editor text")
+                    editor.tag_add("sel", "1.0", "end-1c")
+                case "tksheet":
+                    from tksheet import Sheet
+
+                    owner = Sheet(_tk_root, total_rows=2, total_columns=2)
+                    owner.select_cell(0, 0)
+                    editor = owner.MT
+            ev = tk.Event()
+            ev.widget = editor
+            assert stub._on_copy_rich(ev) is None, f"{kind} selection must not fall back to the log"
+            assert copied == [], f"log rich-copy ran although {kind} owns a selection"
+        finally:
+            for w in (owner, editor, log, status):
+                if w is not None:
+                    w.destroy()
+
+    def test_copy_falls_back_to_log_when_focused_widget_has_no_selection(self, _tk_root, monkeypatch):
+        """Focused editor without a selection → the log's selection is still served."""
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        import tkinter as tk
+        from tkinter import ttk
+
+        log = tk.Text(_tk_root, state="disabled")
+        status = tk.Text(_tk_root)
+        ent = ttk.Entry(_tk_root)
+        try:
+            log.config(state="normal")
+            log.insert("end", "log line")
+            log.tag_add("sel", "1.0", "end-1c")
+            log.config(state="disabled")
+            stub, copied = self._copy_stub(monkeypatch, log, status)
+            ev = tk.Event()
+            ev.widget = ent
+            assert stub._on_copy_rich(ev) == "break"
+            assert copied == [log], "log selection must be served when the focused widget has none"
+        finally:
+            for w in (ent, log, status):
+                w.destroy()
 
     @pytest.mark.clipboard  # status-label branch calls copy_rich → OS clipboard
     def test_copy_rich_falls_through_when_log_no_selection(self, _tk_root):

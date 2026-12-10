@@ -11,6 +11,7 @@ import ctypes
 import logging
 import os
 import sys
+import tempfile
 import tkinter as tk
 import tkinter.font as tkfont
 from collections.abc import Sequence
@@ -29,6 +30,7 @@ from tcm.states import ScanStage, Stage
 from tcm_gui.cli_cfg import default_cfg, ensure_full_cfg, full_default_cfg
 
 from .. import _browse_button as _bb
+from .. import _threads
 from .._about import AboutDialog, local_readme
 from .._browse_button import SEARCH_FILETYPES
 from .._help import doc_path, help_for_path
@@ -40,6 +42,7 @@ from .._i18n import (
 )
 from .._numbered_dropdown import NumberedPathDropdown
 from .._path_field import PathField
+from .._stage_progress import StageProgress
 from .._tab_rail import TabRail
 from ..browser import get_documentation_browser, open_md_link
 from ..const import (
@@ -48,15 +51,18 @@ from ..const import (
     fit_to_workarea,
     nudge_window,
 )
+from ..hangwatch import HangWatch
 from ..keyboard import LayoutIndependentShortcuts
 from ..log_bridge import LogText, install, split_stage_prefix, stage_level
 from ..log_index import StageLogIndex
 from ..md_label import MarkdownLabel, bind_link_hover
+from ..planned_files import PlannedFiles, planned_files
 from ..runtime import Runtime
 from ..sheet import ConfigSheet
 from ..stage_tree import FileRoots, StageTree
 from ..theme import apply_theme_defaults
 from ..worker import Worker
+from ._pending import _cancel_pending, _schedule_pending
 from .close import AppCloseMixin
 from .engine import AppEngineMixin
 from .metadata import AppMetadataMixin
@@ -65,6 +71,7 @@ from .pages import (
     _explicit_out_path_disables,
     _fill_generated_out_paths,
 )
+from .plot import AppPlotMixin
 from .run import AppRunMixin
 from .status import AppStatusMixin
 
@@ -85,22 +92,6 @@ def _stage_plan_text(
         f"proc={', '.join(map(str, proc_subs or ()))} "
         f"dt_min={dt_min_proc} totals={totals if totals is not None else {}}"
     )
-
-
-def _cancel_pending(root: tk.Misc, holder: object, attr: str) -> None:
-    """Cancel one pending ``after`` job stored as *attr* on *holder*."""
-    if (job := getattr(holder, attr, None)) is not None:
-        try:
-            root.after_cancel(job)
-        except Exception:
-            pass
-        setattr(holder, attr, None)
-
-
-def _schedule_pending(root: tk.Misc, holder: object, attr: str, delay: int, callback) -> None:
-    """Replace the pending *attr* job with *callback* after *delay* milliseconds."""
-    _cancel_pending(root, holder, attr)
-    setattr(holder, attr, root.after(delay, callback))
 
 
 def _rail_progress_tab_at_screen(app: object, x_root: int, y_root: int) -> str | None:
@@ -181,7 +172,15 @@ def main(argv: list[str] | None = None) -> None:
     App(argv).run()
 
 
-class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngineMixin, AppCloseMixin):
+class App(
+    AppStatusMixin,
+    AppPagesMixin,
+    AppMetadataMixin,
+    AppRunMixin,
+    AppEngineMixin,
+    AppPlotMixin,
+    AppCloseMixin,
+):
     """Tk root composition base — construction, chrome, F1 dispatch, lifecycle."""
 
     APP_ID = "Vendor.Product"  # todo: Fix, not hardcode here
@@ -231,7 +230,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._current: str | None = None  # currently selected page stem
         self._pending_tab_switch: int = 0  # coalesced Ctrl+Tab steps
         self._tab_switch_job: str | None = None
-        self._lazy_fill_queue: Queue = Queue()  # worker → main-thread lazy-fill results
+        self._lazy_fill_queue: Queue = Queue()  # worker → main-thread legacy lazy-fill results
+        self._probe_queue: Queue = Queue()  # worker → main-thread ProbeSnapshot results
+        self._probe_tasks: dict[str, object] = {}  # stem → active ProbeTask (cancelled on Run)
         self._plan_memo: dict[str, object] | None = None  # one tab-switch plan cache
         # Install the QueueHandler on the root logger once, for the lifetime
         # of the app, so log calls from the GUI main thread (e.g.
@@ -240,6 +241,13 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # re-attaches it after Hydra's ``dictConfig`` replaces root handlers,
         # so worker-thread logs also reach the queue.
         self.rt.queue_handler = install(self.rt.log_queue, self.rt.pause_gate)
+        # Threads are started by a pre-started dispatcher, never by a Tk callback
+        # (Thread.start can freeze the GUI while another thread holds the GIL).
+        _threads.ensure_dispatcher()
+        # Hang diagnostics: when the 300 ms poll stops beating, dump all thread
+        # stacks (faulthandler) so a deadlock is provable from the log file.
+        self._hangwatch = HangWatch(Path(tempfile.gettempdir()) / "tcm_gui_hang.log")
+        self._hangwatch.start()
         # Root defaults to WARNING — pre-Hydra worker probe INFO (e.g. parent
         # B:\Cruises\BalticSea trigger) would be filtered before reaching the
         # queue. Allow INFO+ from startup so parent scan_list traces survive.
@@ -287,6 +295,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._browse_status_text: str = ""  # last browse hint (mode-switch repaint)
         self._stage_tree: StageTree | None = None
         self._stage_tree_pcid: str | None = None
+        # Last installed planned-files state per (stem, pcid); diagnostics are
+        # emitted only when the derived plan actually changes (not on hovers).
+        self._planned_state: dict[tuple[str, str], PlannedFiles] = {}
         self._stage_tree_source: str | None = None  # "live" | "restore"
         self._stage_tree_hover_stem: str | None = None  # progress-column hover target
         self._stage_tree_error_pcid: str | None = None
@@ -295,6 +306,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._stage_tree_h: int = 0  # max fitted height — stable across tabs
         # Run follow / stage-log navigation state.
         self._run_active = False  # a processing Run owns the tree follow
+        self._pending_run = False  # start Run once a cancelled Scan has stopped
+        self._scan_cancel_requested = False  # Scan is being stopped from the pause dialog
         self._run_followed_cfg: str | None = None  # last config the tree followed
         self._user_editing = False  # an open cell editor suppresses tab follow
         self._last_tree_pick: tuple[str, int, str | None] | None = None  # repeated-click cycle
@@ -529,7 +542,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         self._set_overall_text(self._default_stage_text())
         # §2b Stage progress — never gridded at build; only active stages grid
         # them (see _show_stage_progress), so the row starts collapsed.
-        self._prog_stage = ttk.Progressbar(f1, mode="determinate", length=73)
+        self._prog_stage = StageProgress(f1, length=73)
         self._prog_stage_text = ttk.Label(f1, text="", anchor="w", justify="left")
         # Last-seen stage snapshot — a change = progress advanced (see _poll_progress).
         self._stage_last: tuple[int, int, str] = (0, 0, "")
@@ -565,8 +578,12 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
 
         # §4 Run button — floats at main area bottom-right, parented on root for z-order
         self._run_btn = ttk.Button(r, text=_S["run_btn.text"], command=self._on_run, state="disabled")
-        self._run_btn.place(in_=self._main, relx=1.0, rely=1.0, anchor="se", x=-24, y=-24)
-        r.bind("<Configure>", lambda _e: (self._place_stage_tree(), self._raise_overlays()), add="+")
+        self.root.after_idle(self._place_run_button)
+        r.bind(
+            "<Configure>",
+            lambda _e: (self._place_stage_tree(), self._place_run_button(), self._raise_overlays()),
+            add="+",
+        )
 
         # §5 Log — tk.Text + ttk.Scrollbar in a ttk.Frame (ScrolledText uses a
         # classic tk.Scrollbar that can't be styled via ttk.Style; a manual
@@ -747,6 +764,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         # from the registry get no help ("не ко всему").  Help is opt-in via STR.
         self._register_chrome_help()
         self._bind_chrome_hover()
+        self._init_plot_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     @staticmethod
@@ -945,23 +963,47 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             db=tuple(dict.fromkeys((*db_roots, str(layout.proc_dir)))),
         )
 
-    def _planned_files_for(self, stem: str | None, pcid: str) -> tuple[str, ...]:
+    def _planned_files_for(self, stem: str | None, pcid: str) -> PlannedFiles:
         """Config-derived paths the current tab intends to produce."""
         try:
             cs = self._pages.get(stem)
             if cs is None:
-                return ()
+                return PlannedFiles()
             cfg = copy.deepcopy(cs._cfg)
             ensure_full_cfg(cfg)
             _fill_generated_out_paths(
                 cfg, _explicit_out_path_disables(getattr(self, "_yaml_paths", {}).get(stem))
             )
-            from ..planned_files import planned_files
-
             return planned_files(cfg, str(pcid))
         except Exception:
             _lf.debug("Planned files unavailable for {} / {}", stem, pcid, exc_info=True)
-            return ()
+            return PlannedFiles()
+
+    def _install_planned_files(
+        self, st: StageTree, stem: str | None, pcid: str, *, refresh: bool = False
+    ) -> None:
+        """Install one tab's planned paths; log only when the plan changes.
+
+        Tree hover/show calls this repeatedly, so the previous value is the
+        change detector — an unchanged plan must stay silent.
+        """
+        planned = self._planned_files_for(stem, pcid)
+        st.set_planned_files(planned.all, raw_nc=planned.raw_nc, groups=planned.by_stage, refresh=refresh)
+        key = (str(stem), str(pcid))
+        state = getattr(self, "_planned_state", None)
+        if state is None:
+            state = self._planned_state = {}
+        if state.get(key) != planned:
+            state[key] = planned
+            _lf.debug(
+                "Stage tree {}: planned input={}, NC={}, raw NC={}, TSV={}, VSZ={}",
+                pcid,
+                len(planned.input),
+                len(planned.nc),
+                len(planned.raw_nc),
+                len(planned.tsv),
+                len(planned.vsz),
+            )
 
     def _ensure_stage_tree(self, pcid: str) -> StageTree | None:
         """Create the single hidden tree widget on first use."""
@@ -983,6 +1025,34 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             self._stage_tree = None
             return None
 
+    def _planned_load_work(self, stem: str | None) -> int:
+        """Pre-Run Load chunk plan for *stem* (scan sidecar → cheap file sample)."""
+        if stem is None:
+            return 0
+        try:
+            cs = self._pages.get(stem)
+            cfg = getattr(cs, "_cfg", None) or {}
+            inp = cfg.get("input") or {}
+            path = inp.get("path")
+            if not path:
+                return 0
+            key = str(path)
+            rt = getattr(self, "rt", None)
+            chunks = getattr(rt, "scan_chunks", None) if rt is not None else None
+            if chunks and key in chunks:
+                return int(chunks[key])
+            from tcm import csv_load
+
+            return csv_load.planned_chunks_for_path(
+                path,
+                inp,
+                inp.get("text_type"),
+                inp.get("blocksize", csv_load.cfg_default["in"]["blocksize"]),
+            )
+        except Exception:
+            _lf.debug("Pre-Run Load chunk plan unavailable for {}", stem, exc_info=True)
+            return 0
+
     def _point_stage_tree(
         self,
         stem: str | None,
@@ -995,12 +1065,14 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         restore: bool = True,
         proc_subs: Sequence[str] | None = None,
         dt_min_proc: timedelta | None = None,
+        load_work: int | None = None,
     ) -> None:
         """Point the single tree widget at *pcid*; optionally replay history.
 
         *fresh* replaces the tree with the current plan only (live Run follow);
         otherwise each stage retains its restored state colors.  Planned
-        denominators make pending numbered rows render ``0/T``.
+        denominators make pending numbered rows render ``0/T``; *load_work*
+        seeds Load›Read before Run publishes its authoritative chunk count.
         """
         self._stage_tree_pcid = str(pcid)
         totals = self._stage_totals_for(stem) if sub_totals is None else sub_totals
@@ -1008,6 +1080,8 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         derived_proc, derived_dt_min = proc_fn(stem) if callable(proc_fn) else (None, None)
         proc_subs = proc_subs if proc_subs is not None else derived_proc
         dt_min_proc = dt_min_proc if dt_min_proc is not None else derived_dt_min
+        if load_work is None:
+            load_work = getattr(self, "_planned_load_work", lambda _stem: 0)(stem)
         if (st := self._ensure_stage_tree(pcid)) is None:
             return
         if getattr(st, "pcid", None) != str(pcid):
@@ -1022,6 +1096,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 totals,
                 proc_subs=proc_subs,
                 dt_min_proc=dt_min_proc,
+                load_work=load_work,
             )
             self._stage_tree_source = "live"
             _lf.debug(
@@ -1036,11 +1111,18 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 totals,
                 proc_subs=proc_subs,
                 dt_min_proc=dt_min_proc,
+                load_work=load_work,
                 preserve_counts=True,
             )
-        planned = self._planned_files_for(stem, pcid)
-        st.set_planned_files(planned)
-        _lf.debug("Stage tree {}: {} planned file(s)", pcid, len(planned))
+        if (install := getattr(self, "_install_planned_files", None)) is not None:
+            install(st, stem, pcid)
+        else:  # minimal test hosts may inject only ``_planned_files_for``
+            planned = self._planned_files_for(stem, pcid)
+            st.set_planned_files(
+                getattr(planned, "all", planned),
+                raw_nc=getattr(planned, "raw_nc", ()),
+                groups=getattr(planned, "by_stage", None),
+            )
         if restore and not fresh:
             self._restore_stage_tree(
                 plan,
@@ -1082,6 +1164,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
         totals = self._stage_totals_for(stem)
         proc_fn = getattr(self, "_proc_plan_for", None)
         proc_subs, dt_min_proc = proc_fn(stem) if callable(proc_fn) else (None, None)
+        load_work = getattr(self, "_planned_load_work", lambda _stem: 0)(stem)
         # A tree already showing this probe's plan keeps its live/restored
         # state: hide/show must not replay the journal and wipe counters.
         keep = (
@@ -1092,12 +1175,22 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 totals,
                 proc_subs=proc_subs,
                 dt_min_proc=dt_min_proc,
+                load_work=load_work,
             )
             and getattr(self, "_stage_tree_source", None) in ("live", "restore")
         )
         if keep:
             st.heading("#0", text=str(stem or pcid))
-            st.set_planned_files(self._planned_files_for(stem, pcid), refresh=True)
+            if (install := getattr(self, "_install_planned_files", None)) is not None:
+                install(st, stem, pcid, refresh=True)
+            else:  # minimal test hosts may inject only ``_planned_files_for``
+                planned = self._planned_files_for(stem, pcid)
+                st.set_planned_files(
+                    getattr(planned, "all", planned),
+                    raw_nc=getattr(planned, "raw_nc", ()),
+                    groups=getattr(planned, "by_stage", None),
+                    refresh=True,
+                )
         elif run_active:
             # A Run owns the tree: never replay the journal into a config
             # that is about to be (or is being) reprocessed.
@@ -1156,6 +1249,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             st.file_roots = self._journal_file_roots(getattr(self, "_current", None))
         try:
             stem = getattr(self, "_current", None)
+            load_work = getattr(self, "_planned_load_work", lambda _stem: 0)(stem)
             if plan is None:
                 plan, write_subs = self._stage_plan_for(stem)
             proc_fn = getattr(self, "_proc_plan_for", None)
@@ -1181,7 +1275,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     totals,
                     proc_subs=proc_subs,
                     dt_min_proc=dt_min_proc,
+                    load_work=load_work,
                     preserve_counts=True,
+                    preserve_planned=True,
                 )
             elif pcid not in getattr(rd, "probes", {}):
                 known = ", ".join(rd.probes) or "none"
@@ -1199,7 +1295,9 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     totals,
                     proc_subs=proc_subs,
                     dt_min_proc=dt_min_proc,
+                    load_work=load_work,
                     preserve_counts=True,
+                    preserve_planned=True,
                 )
             else:
                 ps = rd.probes[pcid]
@@ -1221,6 +1319,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                     active=busy,
                     proc_subs=proc_subs,
                     dt_min_proc=dt_min_proc,
+                    load_work=load_work,
                     preserve_counts=True,
                     run_combine_done=run_combine_done,
                 )
@@ -1398,6 +1497,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             return None
         try:
             x1, y0 = log.winfo_rootx() + log.winfo_width(), log.winfo_rooty()
+            y0 += self._run_overlay_drop()  # the checkbox moved with Run
             return (
                 x1 - tcm_gui.theme.scaled(self._LOG_DEBUG_HOT_W),
                 y0,
@@ -1457,14 +1557,14 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
             )
 
     def _show_log_debug_cb(self) -> None:
-        """Place the checkbox at the log's top-right after the hover delay."""
+        """Place the checkbox at the log's top-right, shifted with Run."""
         self._log_debug_show_job = None
         cb = getattr(self, "_log_debug_cb", None)
         if cb is None:
             return
         try:
             pad = tcm_gui.theme.scaled(self._LOG_DEBUG_PAD)
-            cb.place(relx=1.0, rely=0.0, x=-pad, y=pad, anchor="ne")
+            cb.place(relx=1.0, rely=0.0, x=-pad, y=pad + self._run_overlay_drop(), anchor="ne")
             cb.lift()
         except Exception:
             pass
@@ -1522,23 +1622,40 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 command=lambda virtual=event: self._log.event_generate(virtual),
             )
 
+    def _log_selection_at(self, index: str) -> bool:
+        """True when *index* lies inside the log's current selection."""
+        log = getattr(self, "_log", None)
+        if log is None or not (ranges := log.tag_ranges("sel")):
+            return False
+        idx = log.index(index)
+        return any(
+            log.compare(a, "<=", idx) and log.compare(idx, "<", b) for a, b in zip(ranges[::2], ranges[1::2])
+        )
+
     def _show_log_menu(self, event: tk.Event) -> None:
         """Right-click menu for the log: debug toggle + working Ctrl shortcuts.
 
         A right-click on a file link replaces the log menu with the Windows
-        Shell context menu for that file.
+        Shell context menu for that file - unless the click lands inside the
+        current selection: selected text is the target then (copy, cut, ...),
+        so the ordinary log menu wins over the link menu.
         """
         url = None
         log = getattr(self, "_log", None)
+        x, y = getattr(event, "x", 0), getattr(event, "y", 0)
+        try:
+            inside_selection = self._log_selection_at(f"@{x},{y}")
+        except Exception:  # dead widget / odd coords - fall back to link logic
+            inside_selection = False
         link_at_event = getattr(log, "_link_at_event", None)
-        if callable(link_at_event):
+        if not inside_selection and callable(link_at_event):
             try:
                 url = link_at_event(event)
             except Exception:
                 url = None
-        if not url and log is not None and hasattr(log, "link_at"):
+        if not inside_selection and not url and log is not None and hasattr(log, "link_at"):
             try:
-                url = log.link_at(getattr(event, "x", 0), getattr(event, "y", 0))
+                url = log.link_at(x, y)
             except Exception:
                 url = None
         if url and str(url).lower().startswith("file:"):
@@ -1987,7 +2104,7 @@ class App(AppStatusMixin, AppPagesMixin, AppMetadataMixin, AppRunMixin, AppEngin
                 br.open(doc_path(resolve_lang()), anchor=anchor)
             else:
                 br.open(local_readme())
-        except (OSError, ValueError):
+        except OSError, ValueError:
             _lf.exception("F1: failed to open documentation")
 
     def run(self) -> None:

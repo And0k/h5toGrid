@@ -20,6 +20,7 @@ class WorkerEventKind(StrEnum):
 
     SCAN_OK = "scan_ok"
     SCAN_ERROR = "scan_error"
+    SCAN_CANCELLED = "scan_cancelled"
     SCAN_LIST = "scan_list"
     RUN_OK = "run_ok"
     RUN_ERROR = "run_error"

@@ -34,7 +34,7 @@ def filter_drop_rows(
 
     Reads ``cfg_in['min']`` / ``cfg_in['max']`` **nested dicts**.
     Keys are column names — either bare (``Mx``) or shorthand ``M`` (expanded
-    to ``Mx``/``My``/``Mz`` by :func:`expand_m_shorthand` before calling).
+    to ``Mx``/``My``/``Mz`` by :func:`tcm.cli.sugar_expand_m` before calling).
 
     Parameters
     ----------

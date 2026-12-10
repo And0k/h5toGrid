@@ -42,7 +42,7 @@ dependencies = ["pytest"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = '-m "not clipboard"'
+addopts = '-m "not clipboard" --strict-markers'
 markers = [
     "xr: tests for the xarray pipeline (tests/_xr/)",
     "gui: tests for tcm_gui (tests/_tcm_gui/)",
@@ -54,7 +54,7 @@ markers = [
     "gui_window: GUI window/close/full-mode tests",
     "gui_other: GUI tests not yet assigned to a subgroup",
     "comparison: cross-pipeline validation",
-    "clipboard: writes the REAL OS clipboard (pollutes clipboard-manager history); deselected by default, run explicitly with -m clipboard",
+    "clipboard: reads/writes the REAL OS clipboard (pollutes clipboard-manager history); required for Tk clipboard_* / win32clipboard / copy_rich tests, deselected by default, run explicitly with -m clipboard",
 ]
 
 [tool.ruff]

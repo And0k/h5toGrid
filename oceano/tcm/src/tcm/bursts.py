@@ -34,7 +34,7 @@ def _extract_burst(path_str: str | Path, avg: Any) -> tuple[Any, Any] | None:
     except ImportError:
         return None
     try:
-        if info := _eti(path_str, averaging_interval=avg or 2, edges=False):
+        if info := _eti(path_str, averaging_interval=avg, edges=False):
             _, _, burst_dt, bursts_t = info
             return burst_dt, bursts_t
     except Exception:
@@ -60,7 +60,7 @@ def collect_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) -> dict
         path_str = (cfg.get("input", {}) or {}).get("path", "")
         if not path_str:
             continue
-        avg = (cfg.get("input", {}) or {}).get("averaging_interval") or 2
+        avg = (cfg.get("input", {}) or {}).get("averaging_interval")
         burst = _extract_burst(path_str, avg)
         if burst is None:
             continue
@@ -173,7 +173,7 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         path_str = (cfg.get("input", {}) or {}).get("path", "")
         if not path_str:
             continue
-        avg = (cfg.get("input", {}) or {}).get("averaging_interval") or 2
+        avg = (cfg.get("input", {}) or {}).get("averaging_interval")
         burst = _extract_burst(path_str, avg)
         if burst is None:
             continue
@@ -261,7 +261,7 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
 def _as_number(v):
     try:
         f = float(v)
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return v
     return int(f) if f.is_integer() else f
 
@@ -279,7 +279,7 @@ def robust_mean(values):
         try:
             dts.append(float(bdt))
             sts.append(float(bst))
-        except (TypeError, ValueError):
+        except TypeError, ValueError:
             continue
     if not dts:
         return None

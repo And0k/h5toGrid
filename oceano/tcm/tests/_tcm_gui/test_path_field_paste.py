@@ -61,6 +61,7 @@ def test_paste_binding_registered(field):
         )
 
 
+@pytest.mark.clipboard
 def test_single_click_paste_opens_entry_and_inserts(field):
     """A single click followed by Ctrl+V opens the Entry and inserts the clipboard."""
     root = field.master
@@ -84,6 +85,7 @@ def test_single_click_paste_opens_entry_and_inserts(field):
     assert commits == [OLD + PASTED], f"commit must notify the pasted value once - {commits!r}"
 
 
+@pytest.mark.clipboard
 def test_paste_over_placeholder(field):
     """Pasting into an empty (placeholder) field yields an Entry with only the pasted text."""
     root = field.master
@@ -102,6 +104,7 @@ def test_paste_over_placeholder(field):
     )
 
 
+@pytest.mark.clipboard
 def test_paste_escape_cancels_without_notify(field):
     """Esc after a paste must restore the original value and not notify."""
     root = field.master
@@ -122,6 +125,7 @@ def test_paste_escape_cancels_without_notify(field):
     assert field._entry is None, "Entry must be destroyed after cancel"
 
 
+@pytest.mark.clipboard
 def test_paste_does_not_overwrite_cell_before_commit(field):
     """Paste must not mutate the underlying cell before commit."""
     root = field.master

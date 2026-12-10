@@ -18,7 +18,7 @@ for field definitions, [CLI Internals](../project_developer_guide/CLI.md) for im
   - **concrete data file** → match against each YAML's resolved `input.path`
 - **`processing.run_processing`** — one per-probe YAML config; runs the flow below.
   Also the direct entry for programmatic calls, e.g.
-  `cli.call_in_raw_dir(processing.run, input={"path": …, "yaml_path": …})`
+  `cli.call_in_raw_dir(processing.run, input={"path": "<dir>/cfg_proc/run/(<stem>).yaml"})`
   ([usage examples](../python_developer_guide/examples.py)).
 - **`calibration.run.run_calibration`** — lab ellipsoid fit producing
   `Ag`/`Cg`/`Ah`/`Ch`; a **separate pipeline** writing to HDF5 only —
@@ -31,6 +31,8 @@ for field definitions, [CLI Internals](../project_developer_guide/CLI.md) for im
 1. **Resolve probe identity** — `pcid` from the `input.path` stem or `input.tables[0]`
    ([`input.path`](../reference/config_reference.md#inputpath)).
 2. **Phase 1 — Load** — chunked CSV parse + time correction, or direct NC/HDF5.
+   Raw text files are first sanitised into `@`-files
+   ([CSV correction](../project_developer_guide/CLI.md#csv-correction)).
    *Branches*: [time-correction mode](#time-correction-mode), raw-NC fast-path.
 3. **Phase 2 — Compute coefs** — `prepare_coefs()` turns `input.calib` + raw data
    into `Rz` / `azimuth_shift_deg` ([Calibration & coefficients](#calibration--coefficients)).

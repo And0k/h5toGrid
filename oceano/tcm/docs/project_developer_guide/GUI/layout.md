@@ -15,14 +15,15 @@ root
 │   └── f1 (ttk.Frame)
 │       ├── column=0 (weight=1): _overall_lbl (tk.Text, read-only)
 │       │   Spans the whole row when collapsed.  Base justify follows the
-│       │   text: live stage hierarchy left, plain scan/idle caption center.
+│       │   text: live stage hierarchy, a single indexed stage (`3/4. Processing`)
+│       │   and a chunk counter stay left; plain scan/idle captions center.
 │       │   Rich single hierarchy line: blue indexes/denominators,
 │       │   subscript totals, red `›`.
 │       │   ScanStage.DEFAULT → scan_stage.default
 │       │   ScanStage.DONE → scan_stage.done / run completion caption
 │       │   During run: `1/4. Load›1/3. Read›Chunk 2/10` (no probe here)
-│       ├── column=1: _prog_stage (ttk.Progressbar, length=73)      ┐ gridded
-│       └── column=2: _prog_stage_text (ttk.Label, anchor="w")       ┘ together
+│       ├── column=1: _prog_stage (StageProgress, length=73)        ┐ gridded
+│       └── column=2: _prog_stage_text (ttk.Label, anchor="w")      ┘ together
 │           Errors only (normal stage names live in _overall_lbl).  Both are
 │           grid_remove'd when tot == 0 (and at build); column 0 then
 │           re-expands, but a live hierarchy stays left-aligned.
@@ -30,7 +31,10 @@ root
 │   row=0 §1 path caption: _path_lbl carries `{pct}% Probe {id}` during a
 │   run and `{pct}% scan` during scan (bold; no `0.` index); the final
 │   caption is `100% done: {statistics}` widened to fit the summary.
-│   Idle text returns to `Search path`.
+│   While it shows progress its fg is the rail progress fill (TabRail
+│   `run`; `done` for the final caption) and its hover tooltip reads
+│   `path_lbl.progress_tooltip` ("Overall progress") instead of the
+│   path-field edit hint.  Idle text returns to `Search path` (default fg).
 │
 ├── row=2: main area (§3)
 │   └── _main (ttk.Frame)
@@ -115,6 +119,11 @@ and **never** changes the cursor — the UI stays inspectable and metadata
 editable.  `_on_path_changed` ignores late commits while a pipeline is
 busy and restores `_last_scan_path`.
 
+`_end_scan` shows the initial top browse button before releasing the cursor, so
+slow machines keep the clock until the button is actually visible.  The 120 ms
+hover-intent watch was removed: `watch` now has one meaning.  A late FocusOut
+commit is ignored and the field restored to `_last_scan_path`.
+
 Decision matrix for `_status_lbl` clearing (``_any_hovering`` = ``_path_hovering``
 or ``_nb_hovering`` or ``_chrome_hovering is not None`` or ``_browse_hovering``).
 Stage `desc` is rendered in `_overall_lbl`; `_prog_stage_text` receives only
@@ -191,3 +200,12 @@ Used by the initial scan, ``_show_prog_stage``, ``_on_path_changed`` and
 withdrawn test roots); ``grid_info()`` (via the ``_stage_shown`` property) is
 used instead.
 
+### Log autoscroll
+
+`_log_autoscroll` is a persistent flag, initially `True`. Every user scroll
+event (`<MouseWheel>`, `<Button-4/5>`, scroll keys, scrollbar click/drag) pauses
+follow, sets `_log_scroll_pending`, and schedules a coalesced `after_idle`
+check. Widget bindings run before the Text class binding, so `yview()` is
+sampled only after the viewport moved; `_poll_logs` skips `see("end")` while
+pending, and the check restores follow only when `yview()[1]` is at the very end
+(any upward scroll, even one line, clears it).

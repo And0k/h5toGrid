@@ -1,0 +1,655 @@
+"""Tests for `csv_io.clean` ⇒ oracle = naive per-line Python rules; restore = own twin, GNU patch, git apply."""
+
+import concurrent.futures
+import csv
+import io
+import pathlib
+import random
+import re
+import shutil
+import subprocess
+import time
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from csv_io import clean as cc
+
+DTYPE = {"a": "int64", "b": "float64", "c": "int64"}
+HEAD = b"time,a,b,c"
+needs_patch = pytest.mark.skipif(shutil.which("patch") is None, reason="GNU patch not installed")
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git not installed")
+
+
+@pytest.fixture(autouse=True, params=[None, 40, 150, 1000], ids=["1blk", "blk40", "blk150", "blk1000"])
+def block_bytes(request, monkeypatch):
+    """Run EVERY test with tiny scan blocks too ⇒ block seams cut through lines, hunks, CRLFs and heads."""
+    if request.param is not None:
+        monkeypatch.setattr(cc, "_BLOCK_BYTES", request.param)
+
+
+def good(i: int) -> bytes:
+    return f"2024-01-01 00:00:{i % 60:02d},{i},{i * 0.5:.2f},{i * 2}".encode()
+
+
+def build(lines: list[bytes], *, eol: bytes = b"\n", tail: bytes = b"") -> bytes:
+    """Header + lines, each terminated by ``eol``; ``tail`` is appended unterminated."""
+    return eol.join([HEAD, *lines]) + eol + tail
+
+
+def oracle(raw: bytes, *, ncols: int = 4, allowed: bytes = cc._ASCII_OK) -> tuple[list[bytes], bytes]:
+    """Naive rules ⇒ (surviving lines incl. header, sanitised original) without numpy."""
+    parts = raw.split(b"\n")
+    last_open = parts[-1] != b""  # unterminated last line
+    lines = [p + b"\n" for p in parts[:-1]] + ([parts[-1]] if last_open else [])
+    kept, expected = [lines[0]], [lines[0]]
+    for k, line in enumerate(lines[1:], start=1):
+        term = b"\r\n" if line.endswith(b"\r\n") else b"\n" if line.endswith(b"\n") else b""
+        body = line[: len(line) - len(term)]
+        is_open_tail = k == len(lines) - 1 and last_open
+        ok = (
+            body != b""
+            and body.count(b",") + 1 == ncols
+            and all(c in allowed for c in body)
+            and not is_open_tail
+        )
+        if ok:
+            kept.append(line)
+        expected.append(line if ok else body.translate(cc._SAN) + term)
+    return kept, b"".join(expected)
+
+
+def run_restorers(d: pathlib.Path, name: str = "t.csv") -> dict[str, bytes]:
+    """Restore with every available tool ⇒ {tool: bytes}; git apply works on a copy (it rewrites in place)."""
+    diff = undo(d / name)
+    out = {"python": cc.restore_csv(d / f"@{name}", diff=diff)}
+    if shutil.which("patch"):
+        subprocess.run(
+            ["patch", "-R", "--binary", "-o", "r.csv", f"@{name}", "-i", diff.name],
+            cwd=d,
+            check=True,
+            capture_output=True,
+        )
+        out["patch"] = (d / "r.csv").read_bytes()
+    if shutil.which("git"):
+        shutil.copy(d / f"@{name}", d / "g.csv")
+        subprocess.run(
+            # autocrlf would rewrite the restored EOLs on Windows ⇒ compare raw bytes only
+            ["git", "-c", "core.autocrlf=false", "apply", "-R", "-p0", "--unidiff-zero", diff.name],
+            cwd=d,
+            check=True,
+            capture_output=True,
+        )
+        (d / f"@{name}").replace(d / "g_out.csv")
+        shutil.move(d / "g.csv", d / f"@{name}")
+        out["git"] = (d / "g_out.csv").read_bytes()
+    return out
+
+
+def clean(path: pathlib.Path, **kwargs) -> pd.DataFrame:
+    return cc.clean_csv(path, dtype=DTYPE, **kwargs)
+
+
+def undo(src: pathlib.Path, dest: pathlib.Path | None = None) -> pathlib.Path:
+    """Diff path the cleaner writes for *src* → *dest* (default ``@src.name``, lower-case extension)."""
+    return cc.diff_path(src, cc.lower_ext(dest or src.with_name(f"@{src.name}")))
+
+
+def test_created_names_use_lowercase_extension():
+    src = pathlib.Path("INKL_P01.TXT")
+    dest = cc.lower_ext(src.with_name("@i_p1.TXT"))
+    assert dest.name == "@i_p1.txt", "corrected file extension is lower-case"
+    assert cc.diff_path(src, dest).name == "INKL_P01(@i_p1.txt).diff", "diff names source and result"
+
+
+def test_concurrent_clean_of_same_dest_is_serialised(tmp_path, monkeypatch):
+    """Two workers on one file must not clean it at the same time (they raced on the temp diff)."""
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2)]))
+    real, active, overlaps = cc._clean, 0, []
+
+    def slow(*args, **kwargs):
+        nonlocal active
+        active += 1
+        overlaps.append(active)
+        time.sleep(0.05)
+        try:
+            return real(*args, **kwargs)
+        finally:
+            active -= 1
+
+    monkeypatch.setattr(cc, "_clean", slow)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        frames = [f.result() for f in [pool.submit(clean, src) for _ in range(2)]]
+    assert max(overlaps) == 1, f"same destination cleaned concurrently: {overlaps}"
+    pd.testing.assert_frame_equal(frames[0], frames[1])
+    assert (tmp_path / "@t.csv").is_file() and undo(src).is_file(), "one corrected file and one diff"
+
+
+def test_clean_file_is_only_renamed(tmp_path):
+    raw = build([good(i) for i in range(1, 50)])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = clean(src)
+    assert df.shape == (49, 4), "all rows survive"
+    assert not src.exists(), "original renamed"
+    assert (tmp_path / "@t.csv").read_bytes() == raw, "content untouched"
+    assert not undo(tmp_path / "t.csv").exists(), "no diff for clean file"
+
+
+def test_empty_file_is_renamed(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(b"")
+    df = cc.clean_csv(src)
+    assert df.empty, "empty frame"
+    assert (tmp_path / "@t.csv").read_bytes() == b"", "empty stays empty"
+
+
+def test_stale_diff_removed_on_clean_run(tmp_path):
+    undo(tmp_path / "t.csv").write_text("stale")
+    (tmp_path / "t.csv").write_bytes(build([good(1)]))
+    clean(tmp_path / "t.csv")
+    assert not undo(tmp_path / "t.csv").exists(), "stale undo-patch would mislead"
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["LF", "CRLF"])
+def test_defects_roundtrip(tmp_path, eol):
+    lines = [good(i) for i in range(1, 12)]
+    lines[1] = b"2024-01-01 00:00:02,2,1.00"  # too few fields
+    lines[3] = b"2024-01-01 00:00:04,4,2.00,\x00\xff8"  # NUL + non-UTF-8
+    lines[5] = b""  # blank
+    lines[7] = b"2024-01-01 00:00:08,8,4.\r00,16"  # lone CR
+    lines[9] = good(10) + b",extra"  # too many fields
+    raw = build(lines, eol=eol, tail=b"2024-01-01 00:00:99,99,49.5")  # truncated tail, no LF
+    (src := tmp_path / "t.csv").write_bytes(raw)
+
+    df = clean(src)
+    kept, expected = oracle(raw)
+    assert (tmp_path / "@t.csv").read_bytes() == b"".join(kept), "clean file = oracle survivors"
+    assert df.shape[0] == len(kept) - 1, "pandas rows = surviving data lines"
+    assert not src.exists(), "original unlinked after verified round trip"
+
+    diff = undo(tmp_path / "t.csv").read_bytes()
+    assert diff.isascii() and b"\x00" not in diff, "diff stays printable ASCII"
+    assert all(v == expected for v in run_restorers(tmp_path).values()), "every restorer ≡ sanitised original"
+
+
+def test_diff_header_arithmetic(tmp_path):
+    """First line, adjacent run, last line ⇒ hunk offsets K = L-1-removed_before."""
+    raw = build([b"x", good(1), b"y", b"z", good(2), b"w"])
+    (tmp_path / "t.csv").write_bytes(raw)
+    clean(tmp_path / "t.csv")
+    hunks = [ln for ln in undo(tmp_path / "t.csv").read_text().splitlines() if ln.startswith("@@")]
+    assert [h.split(" @@")[0] for h in hunks] == ["@@ -2,1 +1,0", "@@ -4,2 +2,0", "@@ -7,1 +3,0"], hunks
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_fuzz_against_oracle(tmp_path, seed):
+    rng = random.Random(seed)
+    defects = [b"", b"junk", b"1,2", b"a,b,c,d,e", b"\x00,\xff,\x80,\x01", b"2024,1,0.5,2\r3"]
+    lines = [rng.choice(defects) if rng.random() < 0.3 else good(i) for i in range(rng.randint(0, 40))]
+    eol = rng.choice([b"\n", b"\r\n"])
+    tail = rng.choice([b"", b"", good(7), b"7,7"])
+    raw = build(lines, eol=eol, tail=tail)
+    (src := tmp_path / "t.csv").write_bytes(raw)
+
+    kept, expected = oracle(raw)
+    df = cc.clean_csv(src)  # inference only ⇒ no dtype rejections, byte rules decide
+    reference = pd.read_csv(io.BytesIO(b"".join(kept)), quoting=csv.QUOTE_NONE)  # same rules, buffered
+    pd.testing.assert_frame_equal(df, reference, obj=f"seed={seed} frame")
+    if raw == b"".join(kept):
+        assert (tmp_path / "@t.csv").read_bytes() == raw and not undo(tmp_path / "t.csv").exists()
+        return
+    assert (tmp_path / "@t.csv").read_bytes() == b"".join(kept), f"seed={seed} clean content"
+    assert all(v == expected for v in run_restorers(tmp_path).values()), f"seed={seed} restore"
+
+
+def test_pandas_rejection_is_localised(tmp_path, monkeypatch):
+    """Token valid by bytes + field count but not by dtype ⇒ block bisection finds exactly those rows."""
+    monkeypatch.setattr(cc, "_BLOCK", 16)
+    monkeypatch.setattr(cc, "_BLOCK_BYTES", 1 << 25)  # one scan block ⇒ bisection blocks are the only cuts
+    spans, make_probe = [], cc._block_probe
+
+    def spy(*args, **kwargs):
+        probe = make_probe(*args, **kwargs)
+        return lambda lo, hi: (spans.append(hi - lo), probe(lo, hi))[1]
+
+    monkeypatch.setattr(cc, "_block_probe", spy)
+    lines = [good(i) for i in range(1, 201)]
+    bad_at = {0, 17, 18, 100, 199}
+    for k in bad_at:
+        lines[k] = lines[k].replace(f",{k + 1},".encode(), b",1.2.3,", 1)  # unparsable int in column a
+    (src := tmp_path / "t.csv").write_bytes(build(lines))
+
+    df = clean(src)
+    assert df["a"].tolist() == [i for i in range(1, 201) if i - 1 not in bad_at], (
+        "exactly the rejected rows go"
+    )
+    hunks = [h for h in undo(tmp_path / "t.csv").read_text().splitlines() if h.startswith("@@")]
+    assert len(hunks) == 4 and all(h.endswith(" parse") for h in hunks), (
+        "rows 17-18 share a hunk, all 'parse'"
+    )
+    assert cc.restore_csv(tmp_path / "@t.csv") == build(lines), "all-ASCII ⇒ exact original"
+    assert max(spans) == 16 and spans.count(16) == 200 // 16, (
+        "200 rows probed as 12 full blocks, not one span"
+    )
+
+
+def test_nonrow_parse_error_propagates(tmp_path):
+    (tmp_path / "t.csv").write_bytes(build([good(1), good(2)]))
+    with pytest.raises((ValueError, KeyError)):
+        cc.clean_csv(tmp_path / "t.csv", dtype=DTYPE, usecols=["nope"])
+    assert (tmp_path / "t.csv").exists(), "original kept when the failure is not row-attributable"
+
+
+def test_validate_hook_drops_rows(tmp_path):
+    lines = [good(i) for i in range(1, 21)]
+    (src := tmp_path / "t.csv").write_bytes(build(lines))
+    df = clean(src, validate=lambda d: (d["a"] % 5 != 0).to_numpy())
+    assert df["a"].tolist() == [i for i in range(1, 21) if i % 5], "hook mask applied to DataFrame"
+    assert (tmp_path / "@t.csv").read_bytes() == build([x for i, x in enumerate(lines, 1) if i % 5]), (
+        "file too"
+    )
+    assert cc.restore_csv(tmp_path / "@t.csv") == build(lines), "validate-dropped lines restorable"
+    assert "valid" in undo(tmp_path / "t.csv").read_text(), "reason recorded"
+
+
+def test_idempotent_rerun_reads_at_copy(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2)]))
+    first = clean(src)
+    again = clean(src)  # original is gone ⇒ @-copy
+    pd.testing.assert_frame_equal(first, again)
+
+
+def test_tsv_and_preamble(tmp_path):
+    raw = b"# firmware 1.2\nt\tx\n1\t2\n3\n4\t5\n"
+    (src := tmp_path / "t.tsv").write_bytes(raw)
+    df = cc.clean_csv(src, fmt=cc.Fmt(sep="\t", n_head=2))
+    assert df.to_dict("list") == {"t": [1, 4], "x": [2, 5]}, "preamble kept verbatim, header = last head line"
+    assert (tmp_path / "@t.tsv").read_bytes() == b"# firmware 1.2\nt\tx\n1\t2\n4\t5\n"
+
+
+def test_roundtrip_mismatch_keeps_original(tmp_path, monkeypatch):
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2)]))
+    monkeypatch.setattr(cc, "_restore_stream", lambda *a, **k: [b"wrong"])
+    with pytest.raises(RuntimeError, match="round-trip mismatch"):
+        clean(src)
+    assert src.exists(), "verification failed, not the source ⇒ the original must stay readable"
+    qdir = tmp_path / "quarantine"
+    assert (qdir / "@t.csv.tmp").exists() and (qdir / f"{undo(tmp_path / 't.csv').name}.tmp").exists(), (
+        "temp outputs kept"
+    )
+    assert not (tmp_path / "@t.csv").exists() and not undo(tmp_path / "t.csv").exists(), "nothing published"
+
+
+def test_scan_vectorised_matches_flags():
+    raw = np.frombuffer(b"h,h\n1,2\n\n3\n4,5", dtype=np.uint8)
+    st = cc.scan(raw, fmt=cc.Fmt())
+    assert st.line.tolist() == [2, 3, 4], "flagged lines only"
+    assert st.why.tolist() == [cc.Why.EMPTY, cc.Why.FIELDS, cc.Why.TAIL], "flags per flagged line"
+    assert st.ncols == 2, "ncols from header"
+
+
+def test_same_bytes_compares_streams_not_chunking():
+    raw = np.frombuffer(b"abcdefghij", dtype=np.uint8)
+    assert cc._same_bytes([raw[:3], b"defg", raw[7:]], [raw[:5], raw[5:]]), "different chunking, same bytes"
+    assert cc._same_bytes([raw[:4], raw[4:]], [raw]), "views of one buffer ⇒ equal by identity"
+    assert not cc._same_bytes([b"abcdefghiX"], [raw]), "one differing byte"
+    assert not cc._same_bytes([raw[:9]], [raw]), "length mismatch"
+    assert cc._same_bytes([], [b""]), "empty streams"
+
+
+@pytest.mark.parametrize("where", ["tail", "head"])
+def test_verification_catches_wrong_hunk_offset(tmp_path, monkeypatch, where):
+    """Mutation: shift every hunk's K by one ⇒ shared-memory shortcut must not hide it (in-place and rewrite)."""
+    real = cc._unidiff
+
+    def shifted(*args, **kwargs):
+        text = real(*args, **kwargs).decode()
+        return re.sub(r"\+(\d+),0 @@", lambda m: f"+{int(m[1]) + 1},0 @@", text).encode()
+
+    monkeypatch.setattr(cc, "_unidiff", shifted)
+    raw = damaged(**{where: [JUNK, b"x"]})
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    with pytest.raises(RuntimeError, match="round-trip mismatch"):
+        clean(src)
+    assert src.read_bytes() == raw, "original preserved byte for byte in place"
+    assert not (tmp_path / "@t.csv").exists(), "nothing published"
+
+
+def test_scan_balanced_field_errors_are_not_masked():
+    """One line 2 seps short + one line 2 seps long ⇒ total separators match ⇒ fast path must still fail."""
+    raw = np.frombuffer(b"a,b,c,d\n1,2,3,4\n1,2\n1,2,3,4\n1,2,3,4,5,6\n1,2,3,4\n", dtype=np.uint8)
+    st = cc.scan(raw, fmt=cc.Fmt())
+    assert (st.line.tolist(), st.why.tolist()) == ([2, 4], [cc.Why.FIELDS] * 2), "both lines flagged"
+
+
+def damaged(*, head: list[bytes] = (), tail: list[bytes] = (), tail_open: bytes = b"") -> bytes:
+    """30 good rows between ``head`` junk lines and ``tail`` junk lines (+ unterminated ``tail_open``)."""
+    return build([*head, *(good(i) for i in range(1, 31)), *tail], tail=tail_open)
+
+
+JUNK = b"\xff\xfe\x00\x01 power-on noise"
+
+
+def test_tail_damage_truncates_in_place(tmp_path):
+    raw = damaged(tail=[JUNK], tail_open=good(31)[:-3])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    inode = src.stat().st_ino
+
+    df = clean(src)
+    assert df.shape[0] == 30, "good rows only"
+    assert (tmp_path / "@t.csv").stat().st_ino == inode, "same inode ⇒ truncated in place, nothing copied"
+    assert (tmp_path / "@t.csv").read_bytes() == b"".join(oracle(raw)[0]), "clean = prefix of the original"
+    assert not list(tmp_path.glob("*.tmp")), "no temp files left"
+    assert all(v == oracle(raw)[1] for v in run_restorers(tmp_path).values()), "restorable"
+
+
+def test_head_damage_is_rewritten_and_restorable(tmp_path):
+    raw = damaged(head=[b"2024-01-01 00:00:0", JUNK])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+
+    df = clean(src)
+    assert df["a"].tolist() == list(range(1, 31)), "junk head dropped, all good rows kept"
+    assert (tmp_path / "@t.csv").read_bytes() == b"".join(oracle(raw)[0])
+    assert all(v == oracle(raw)[1] for v in run_restorers(tmp_path).values()), "restorable"
+
+
+def test_head_and_tail_damage_reads_file_directly(tmp_path, monkeypatch):
+    """Junk bytes in skipped lines must not force the buffered path ⇒ pandas gets the path, not a copy."""
+    sources, read_csv = [], pd.read_csv
+
+    def spy(src, *args, **kwargs):
+        sources.append(type(src))
+        return read_csv(src, *args, **kwargs)
+
+    monkeypatch.setattr(pd, "read_csv", spy)
+    raw = damaged(head=[JUNK, b"2024-01-01 00:00:0"], tail=[JUNK, b""], tail_open=b"\x80\x81")
+    (src := tmp_path / "t.csv").write_bytes(raw)
+
+    df = clean(src)
+    assert df["a"].tolist() == list(range(1, 31)), "only good rows survive"
+    assert sources == [type(src)], f"one parse, from the file itself (not io.BytesIO): {sources}"
+    assert all(v == oracle(raw)[1] for v in run_restorers(tmp_path).values()), "restorable"
+
+
+def test_lone_cr_uses_buffered_fallback(tmp_path):
+    """pandas would count a lone CR as a line break ⇒ skiprows misaligned ⇒ must fall back, no phantom row."""
+    raw = build([b"2024-01-01 00:00:01,1\r2.00,3", *(good(i) for i in range(2, 12))])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = clean(src)
+    assert df["a"].tolist() == list(range(2, 12)), "no phantom row from the CR-split fragment"
+
+
+def test_non_ascii_allowed_keeps_strict_decoding(tmp_path):
+    """Widened ``allowed`` ⇒ survivors may hold high bytes ⇒ pandas' own UTF-8 check must still reject rows."""
+    fmt = cc.Fmt(allowed=cc._ASCII_OK + b"\xb5")  # lone 0xB5 is allowed by bytes, invalid as UTF-8
+    lines = [good(i) for i in range(1, 11)]
+    lines[4] = lines[4].replace(b",5,", b",\xb5,")
+    (src := tmp_path / "t.csv").write_bytes(build(lines))
+    df = cc.clean_csv(src, fmt=fmt, dtype=DTYPE | {"a": "str"})
+    assert df["a"].tolist() == [str(i) for i in (*range(1, 5), *range(6, 11))], "decode-failing row dropped"
+    assert "parse" in undo(tmp_path / "t.csv").read_text(), "reason is pandas"
+
+
+# ---- trim (`Fmt.row`) ------------------------------------------------------------------------------------
+ROW = rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+,\d+\.\d+,\d+(?![\d.])"
+TRIM_FMT = cc.Fmt(row=ROW)
+GLUED = [
+    b"\x00\xff",
+    b",xx,yy",
+    b"\rjunk",
+    b",@@ -1 +1 @@",
+    b",+x",
+    b"\x00",
+]  # junk after a valid row; ASCII-only junk needs a `,` to be flagged
+
+
+def oracle_trim(raw: bytes, *, row: bytes = ROW, ncols: int = 4) -> bytes:
+    """Naive reference of the clean file with trimming ⇒ valid lines kept, junk-suffixed rows cut, rest dropped."""
+    parts = raw.split(b"\n")
+    last_open = parts[-1] != b""
+    lines = [p + b"\n" for p in parts[:-1]] + ([parts[-1]] if last_open else [])
+    out = [lines[0]]
+    for k, line in enumerate(lines[1:], start=1):
+        term = b"\r\n" if line.endswith(b"\r\n") else b"\n" if line.endswith(b"\n") else b""
+        body = line[: len(line) - len(term)]
+        is_open_tail = k == len(lines) - 1 and last_open
+        ok = body != b"" and body.count(b",") + 1 == ncols and all(c in cc._ASCII_OK + b"," for c in body)
+        if ok and not is_open_tail:
+            out.append(line)
+        elif term and not is_open_tail and body and (m := re.match(row, body)) and 0 < m.end() < len(body):
+            head = body[: m.end()]
+            if head.count(b",") + 1 == ncols and all(c in cc._ASCII_OK + b"," for c in head):
+                out.append(head + term)
+    return b"".join(out)
+
+
+def read_ref(clean_bytes: bytes, **kwargs) -> pd.DataFrame:
+    return pd.read_csv(io.BytesIO(clean_bytes), quoting=csv.QUOTE_NONE, **{"dtype": DTYPE} | kwargs)
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r\n"], ids=["LF", "CRLF"])
+def test_trim_roundtrip_and_header(tmp_path, eol):
+    lines = [good(i) for i in range(1, 13)]
+    lines[1] += b"\x00\xff"  # NUL + non-UTF-8 glued after the row
+    lines[2] += b",xx,yy"  # extra fields (adjacent ⇒ same hunk as the previous)
+    lines[5] = b"junk"  # dropped
+    lines[8] += b"\rjunk"  # lone CR glued ⇒ buffered main parse
+    raw = build(lines, eol=eol)
+    (src := tmp_path / "t.csv").write_bytes(raw)
+
+    df = cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE)
+    clean_bytes = (tmp_path / "@t.csv").read_bytes()
+    assert clean_bytes == oracle_trim(raw), "clean file = oracle (3 trimmed, 1 dropped)"
+    pd.testing.assert_frame_equal(df, read_ref(clean_bytes), obj="frame")
+    assert df["a"].tolist() == [*range(1, 6), *range(7, 13)], "trimmed rows are loaded, junk row is not"
+
+    hunks = [h.split(" @@")[0] for h in undo(tmp_path / "t.csv").read_text().splitlines() if h[:2] == "@@"]
+    assert hunks == ["@@ -3,2 +3,2", "@@ -7,1 +6,0", "@@ -10,1 +9,1"], hunks
+    assert not src.exists(), "original gone after verified round trip"
+    assert all(v == oracle(raw)[1] for v in run_restorers(tmp_path).values()), "every restorer ≡ sanitised"
+
+
+@pytest.mark.parametrize("where", ["head", "middle", "tail"])
+@pytest.mark.parametrize("index_col", [None, "time", 0])
+def test_trim_merge_order_and_index(tmp_path, where, index_col):
+    lines = [good(i) for i in range(1, 31)]
+    k = {"head": 0, "middle": 14, "tail": 29}[where]
+    lines[k] += b"\x00,zz"
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    kwargs = {} if index_col is None else {"index_col": index_col}
+
+    df = cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE, **kwargs)
+    pd.testing.assert_frame_equal(df, read_ref(oracle_trim(raw), **kwargs), obj="frame vs reference")
+    assert df.shape[0] == 30 and df["a"].is_monotonic_increasing, "file order preserved"
+
+
+def test_trim_not_applied_to_unterminated_tail_or_nonmatching(tmp_path):
+    lines = [good(i) for i in range(1, 8)]
+    lines[2] = b"2024-01-01 00:00:03,3,1.\x00,6"  # valid by field count, regex cannot match ⇒ dropped
+    raw = build(lines, tail=good(8) + b",xx")  # unterminated tail ⇒ never trimmed
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE)
+    assert df["a"].tolist() == [1, 2, 4, 5, 6, 7], "no salvage ⇒ plain drops"
+    assert not any(
+        ln.startswith("+") and ln[:3] != "+++" for ln in undo(tmp_path / "t.csv").read_text().splitlines()
+    )
+
+
+def test_trim_rejected_by_pandas_becomes_drop(tmp_path):
+    """Loose regex lets a dtype-invalid prefix through ⇒ second parse rejects it ⇒ plain drop, no ``+`` line."""
+    loose = cc.Fmt(row=rb"[^,]+,[^,]+,[^,]+,\w+")
+    lines = [good(i) for i in range(1, 11)]
+    lines[3] = b"2024-01-01 00:00:04,4,2.00,1x,tail"  # prefix ends with 1x ⇒ int64 conversion fails
+    lines[6] += b",xx"  # fine
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    df = cc.clean_csv(src, fmt=loose, dtype=DTYPE)
+    assert df["a"].tolist() == [1, 2, 3, 5, 6, 7, 8, 9, 10], "bad trimmed row dropped, good one kept"
+    diff = undo(tmp_path / "t.csv").read_text().splitlines()
+    assert sum(ln.startswith("+") and ln[:3] != "+++" for ln in diff) == 1, (
+        "only the good trim has a `+` line"
+    )
+    assert all(v == raw for v in run_restorers(tmp_path).values()), "ASCII ⇒ exact original"
+
+
+def test_trim_failing_validate_is_dropped(tmp_path):
+    lines = [good(i) for i in range(1, 11)]
+    lines[4] += b"\x00"
+    lines[6] += b",xx"
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    df = cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE, validate=lambda d: (d["a"] != 5).to_numpy())
+    assert df["a"].tolist() == [1, 2, 3, 4, 6, 7, 8, 9, 10], "trimmed row 5 rejected by the hook"
+    assert (tmp_path / "@t.csv").read_bytes() == oracle_trim(
+        build([x for i, x in enumerate(lines, 1) if i != 5])
+    ), "gone from the file; row 7 still trimmed"
+    assert cc.restore_csv(tmp_path / "@t.csv") == oracle(raw)[1], "restorable"
+
+
+def test_trim_skips_inplace_truncate(tmp_path):
+    """Tail damage normally truncates in place ⇒ with a trimmed line the file is rewritten instead."""
+    lines = [good(i) for i in range(1, 21)]
+    lines[10] += b"\x00"
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines, tail=b"junk"))
+    cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE)
+    assert (tmp_path / "@t.csv").read_bytes() == oracle_trim(raw)
+    assert "trimmed=1" in undo(tmp_path / "t.csv").read_text(), "meta counts trimmed lines"
+
+
+def test_row_without_damage_is_still_renamed(tmp_path):
+    raw = build([good(i) for i in range(1, 20)])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE)
+    assert (tmp_path / "@t.csv").read_bytes() == raw and not undo(tmp_path / "t.csv").exists()
+
+
+@pytest.mark.parametrize("seed", range(40))
+def test_fuzz_trim_against_oracle(tmp_path, seed):
+    rng = random.Random(seed)
+    defects = [b"", b"junk", b"1,2", b"\x00,\xff,\x80,\x01"]
+    lines = []
+    for i in range(rng.randint(0, 40)):
+        r = rng.random()
+        lines.append(
+            rng.choice(defects)
+            if r < 0.15
+            else good(i) + rng.choice(GLUED)
+            if r < 0.4
+            else good(i)[: rng.randint(0, 40)]  # cut mid-field: may still match the regex as a shorter row
+            if r < 0.5
+            else good(i)
+        )
+    eol = rng.choice([b"\n", b"\r\n"])
+    raw = build(lines, eol=eol, tail=rng.choice([b"", b"", good(7), b"7,7", good(9) + b",xx"]))
+    (src := tmp_path / "t.csv").write_bytes(raw)
+
+    df = cc.clean_csv(src, fmt=TRIM_FMT)  # inference only ⇒ no dtype rejections, byte rules + trim decide
+    clean_bytes = oracle_trim(raw)
+    pd.testing.assert_frame_equal(df, read_ref(clean_bytes, dtype=None), obj=f"seed={seed} frame")
+    if clean_bytes == raw:
+        assert (tmp_path / "@t.csv").read_bytes() == raw and not undo(tmp_path / "t.csv").exists()
+        return
+    assert (tmp_path / "@t.csv").read_bytes() == clean_bytes, f"seed={seed} clean content"
+    assert all(v == oracle(raw)[1] for v in run_restorers(tmp_path).values()), f"seed={seed} restore"
+
+
+def test_memory_is_bounded_by_block_not_file(tmp_path, monkeypatch):
+    """Scan of an 8 MB file in 1 MB blocks ⇒ traced peak stays near one block (whole-file scan ≈ 3.6 × 8 MB)."""
+    import tracemalloc
+
+    monkeypatch.setattr(cc, "_BLOCK_BYTES", 1 << 20)
+    body = b"\n".join(good(i) for i in range(200_000)) + b"\n"
+    (src := tmp_path / "t.csv").write_bytes(HEAD + b"\n" + body)
+    size = src.stat().st_size
+
+    tracemalloc.start()
+    st = cc._collect(cc._source(src, size=size, need_lf=1), fmt=cc.Fmt(), size=size)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    assert st.n_lines == 200_001 and st.line.size == 0, "all lines scanned, none flagged"
+    assert st.bounds.size - 1 >= size // (1 << 20), "file was read in blocks"
+    assert peak < 6 * (1 << 20), (
+        f"peak {peak / 1e6:.1f} MB ≥ 6 blocks ⇒ not block-bounded ({size / 1e6:.1f} MB)"
+    )
+
+
+def test_line_longer_than_block_grows_the_block(tmp_path, monkeypatch):
+    monkeypatch.setattr(cc, "_BLOCK_BYTES", 16)
+    lines = [good(i) for i in range(1, 6)]
+    lines[2] += b"," + b"x" * 300  # 300+ bytes line ⇒ 16-byte block must grow ⇒ flagged FIELDS
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    df = clean(src)
+    assert df["a"].tolist() == [1, 2, 4, 5]
+    assert cc.restore_csv(tmp_path / "@t.csv") == raw, "ASCII ⇒ exact original"
+
+
+def test_restore_csv_out_streams_to_file(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(raw := build([good(1), b"junk", good(2)]))
+    clean(src)
+    assert cc.restore_csv(tmp_path / "@t.csv", out=tmp_path / "r.csv") is None
+    assert (tmp_path / "r.csv").read_bytes() == raw
+
+
+# ---- read-time API --------------------------------------------------------------------------------------
+def test_clean_chunks_matches_clean_csv(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2), b"", good(3)]))
+    chunks = list(cc.clean_chunks(src, chunksize=2, dtype=DTYPE))
+    assert [len(c) for c in chunks] == [2, 1], "chunk-sized slices"
+    pd.testing.assert_frame_equal(pd.concat(chunks, ignore_index=True), clean(tmp_path / "@t.csv"))
+
+
+def test_keep_head_drops_old_head_rows(tmp_path):
+    raw = b"old vendor\ndevice x\n" + build([good(1), good(2)])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = cc.clean_csv(src, fmt=cc.Fmt(n_head=3, keep_head=1), dtype=DTYPE)
+    assert df["a"].tolist() == [1, 2]
+    assert (tmp_path / "@t.csv").read_bytes() == HEAD + b"\n" + good(1) + b"\n" + good(2) + b"\n"
+    assert "head" in undo(tmp_path / "t.csv").read_text(), "old head rows recorded in the undo patch"
+    assert cc.restore_csv(tmp_path / "@t.csv") == raw, "head rows restorable"
+
+
+def test_guarded_clean_slice_writes_nothing(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(build([good(i) for i in range(1, 21)]))
+    out = list(cc.clean_chunks(src, mode=cc.Mode.GUARDED, nrows=5, dtype=DTYPE))
+    assert sum(map(len, out)) == 5, "only the requested slice"
+    assert not (tmp_path / "@t.csv").exists(), "a clean slice never writes"
+
+
+def test_guarded_damage_cleans_then_serves(tmp_path):
+    lines = [good(i) for i in range(1, 21)]
+    lines[2] = b"2024-01-01 00:00:03,3,1.50"  # too few fields inside the requested slice
+    (src := tmp_path / "t.csv").write_bytes(build(lines))
+    out = list(cc.clean_chunks(src, mode=cc.Mode.GUARDED, nrows=5, dtype=DTYPE))
+    assert (tmp_path / "@t.csv").exists(), "damage triggers the one full clean"
+    assert sum(map(len, out)) >= 1, "corrected rows are served"
+
+
+def test_at_file_is_read_only(tmp_path):
+    lines = [good(i) for i in range(1, 6)]
+    lines[2] = b"2024-01-01 00:00:03,3,1.50"  # dtype/field-invalid row already in the @ file
+    at = tmp_path / "@t.csv"
+    at.write_bytes(build(lines))
+    before = at.read_bytes()
+    df = cc.clean_csv(at, dtype=DTYPE)
+    assert at.read_bytes() == before, "an existing @ is never rewritten on read"
+    assert df["a"].tolist() == [1, 2, 4, 5], "invalid rows dropped in memory"
+    assert not undo(tmp_path / "t.csv").exists(), "no diff is produced for a read-only source"
+
+
+def test_dest_naming(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2)]))
+    dest = tmp_path / "custom.txt"
+    cc.clean_csv(src, dest=dest, dtype=DTYPE)
+    assert dest.exists() and undo(src, dest).exists(), "dest and its undo patch"
+    assert cc.restore_csv(dest, diff=undo(src, dest)) == build([good(1), b"junk", good(2)]), (
+        "undo patch beside dest"
+    )
+
+
+def test_stream_source_is_consumed_once(tmp_path):
+    raw = build([good(1), b"junk", good(2)])
+    dest = tmp_path / "flat.txt"
+    blocks = (raw[i : i + 7] for i in range(0, len(raw), 7))  # non-seekable-looking chunked source
+    out = list(cc.clean_chunks(blocks, dest=dest, dtype=DTYPE))
+    assert sum(map(len, out)) == 2
+    assert dest.read_bytes() == build([good(1), good(2)]), "survivors materialised"
+    assert cc.diff_path(None, dest).read_bytes().count(b"\n@@ ") == 1, "undo patch written too"
+    assert not list(tmp_path.glob("*.stream.tmp")), "staging file removed"

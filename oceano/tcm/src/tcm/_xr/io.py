@@ -258,7 +258,18 @@ def _write_large_csv(df: pd.DataFrame, path: Path, csv_kwargs: dict, chunk_size:
     n_rows = len(df)
     lf.info("Writing {} rows to {}", n_rows, path.name)
     _bar_cls = get_tqdm_class() or tqdm
+    n_chunks = max(1, -(-n_rows // chunk_size))
+    try:
+        from tcm import stage_ctx as _stage_ctx
+
+        _stage = _stage_ctx
+    except ImportError:  # pragma: no cover - minimal installs
+        _stage = None
     for i in _bar_cls(range(0, n_rows, chunk_size), desc=f"Writing {path.name}", unit="chunk"):
+        if _stage is not None and _stage.snapshot()[6:8] == ("write", "TSV"):
+            # Keep the StageTree TSV row's counter alive; GuiTqdm only owns
+            # progress_stage, while the tree reads progress_chunk.
+            _stage.set_substep(i // chunk_size + 1, n_chunks)
         df.iloc[i : i + chunk_size].to_csv(
             path,
             mode="w" if i == 0 else "a",

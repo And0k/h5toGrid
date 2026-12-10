@@ -11,7 +11,7 @@ Reproduces three bugs with a 16-column pressure probe file (Inkl P05 format):
 
 3. ``config_text_params`` doesn't guard against duplicate parts — when
    ``"Temp"`` appears twice in the parts list, ``",".join(parts)`` yields
-   16 header names but ``format_parts_all.items()`` yields only 15 dtype
+   16 header names but ``tcm_instrument.format_parts_all.items()`` yields only 15 dtype
    entries → ``ValueError`` in ``init_input_cols``.
 """
 
@@ -21,11 +21,11 @@ import re
 from pathlib import Path
 
 import pytest
+from meta_finder.instruments import tcm as tcm_instrument
 
 from tcm.csv_load import (
     _text_line_regex_from_parts,
     config_text_params,
-    format_parts_all,
     format_parts_select,
     format_parts_select_raw,
     init_input_cols,
@@ -97,7 +97,7 @@ class TestFormatPartsSelectPressure:
         sensor = [
             p
             for p in parts
-            if p in format_parts_all
+            if p in tcm_instrument.format_parts_all
             and p not in ("yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)", "Ax,Ay,Az,Mx,My,Mz")
         ]
         assert sensor == ["P_counts", "Temp", "TempP", "Battery"], (
@@ -124,7 +124,7 @@ class TestFormatPartsSelectRawPressure:
     def test_detects_all_16_columns(self, pressure_16col_file: Path):
         """All 16 columns must be covered: date(6) + Ax-Mz(6) + P_counts(1) + Temp(1) + TempP(1) + Battery(1)."""
         parts, _, _ = format_parts_select_raw(pressure_16col_file)
-        total_cols = sum(len(p.split(",")) for p in parts if p in format_parts_all)
+        total_cols = sum(len(p.split(",")) for p in parts if p in tcm_instrument.format_parts_all)
         assert total_cols == 16, f"Expected 16 columns from format parts, got {total_cols} from {parts}"
 
     def test_standard_file_still_works(self, standard_14col_file: Path):
@@ -265,7 +265,7 @@ class TestHeaderDataColumnGuard:
     def test_botched_file_uses_data_column_count(self, botched_file: Path):
         """Header 16 cols, data 15 cols → detection uses 15 → Battery excluded."""
         parts, _, _ = format_parts_select_raw(botched_file)
-        total_cols = sum(len(p.split(",")) for p in parts if p in format_parts_all)
+        total_cols = sum(len(p.split(",")) for p in parts if p in tcm_instrument.format_parts_all)
         assert total_cols == 15, f"Expected 15 columns (from data), got {total_cols} from parts={parts}"
         assert "Battery" not in parts, (
             f"Battery should be excluded when data has only 15 columns, got parts={parts}"

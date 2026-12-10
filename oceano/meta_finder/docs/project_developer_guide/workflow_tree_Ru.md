@@ -152,5 +152,5 @@ file_writer.write_output_files()
 
 - [CLI Internals](CLI_Ru.md)
 - [Руководство по обработке](../user_guide/processing_Ru.md)
-- [Анализ кодовой базы](codebase_analysis_Ru.md)
+- [Testing the meta_finder Suites](testing.md)
 - [Обработка множественных интервалов](multiple_intervals_Ru.md)

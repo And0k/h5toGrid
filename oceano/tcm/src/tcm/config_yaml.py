@@ -16,12 +16,14 @@ from datetime import datetime
 from pathlib import Path, PurePath
 from typing import Any
 
+from csv_io import clean as csv_clean
 from csv_io import time_corr
-from data_layout import archive_paths as dlap
+from data_layout import archive_paths as layout_ap
 from meta_finder import discovery as meta_discovery
 from meta_finder.instruments import tcm as tcm_instrument
 from omegaconf import OmegaConf
 from utils import log_init
+from utils import paths as upaths
 
 from tcm import (
     _constants,
@@ -41,6 +43,26 @@ lf = log_init.LoggingStyleAdapter(__name__)
 get_coefs_from_cfg = incl_calc.coefs.get_coefs_from_cfg
 
 _RETRY_DELAY_S = 0.1
+
+# Per-scan probe cache: one file sample feeds scan columns and pre-Run chunk
+# planning.  Cleared at the start of each Scan so a failed scan cannot leave
+# stale values behind.
+_SCAN_PROBES: dict[Path, Any] = {}
+
+
+def clear_scan_probes() -> None:
+    """Drop the per-scan probe cache before a new scan."""
+    _SCAN_PROBES.clear()
+
+
+def scan_probes() -> dict[Path, Any]:
+    """Return the current per-scan ``{input.path: TextFileProbe}`` cache."""
+    return dict(_SCAN_PROBES)
+
+
+def probe_for_path(path) -> Any | None:
+    """Look up a probe by an exact input path (raw or corrected spelling)."""
+    return _SCAN_PROBES.get(Path(path)) if path else None
 
 
 def _retry_permission(action: Callable[[], None], *, attempts: int = 3) -> bool:
@@ -409,8 +431,9 @@ def validate_run_cfg(data: Mapping[str, Any], path: Path) -> list[str]:
 def input_path_exists(p_str: str) -> bool:
     """Whether a stored ``input.path`` resolves to an existing source file.
 
-    Archive composites are valid when the archive file itself exists; all other
-    paths use the filesystem directly.
+    Archive composites are valid when the archive file itself exists.  Correction
+    happens on read, so a config may point at ``@`` while only the raw exists (or at
+    the raw while ``@`` already exists): resolve the pair first.
     """
     path = Path(p_str)
     try:
@@ -422,9 +445,13 @@ def input_path_exists(p_str: str) -> bool:
     except Exception:
         pass
     try:
-        return path.expanduser().is_file()
+        source, _, _ = csv_load.resolve_csv_source(path)
+        return source.is_file()
     except Exception:
-        return False
+        try:
+            return path.expanduser().is_file()
+        except Exception:
+            return False
 
 
 def calib_is_active(cfg: Any) -> bool:
@@ -437,7 +464,7 @@ def calib_is_active(cfg: Any) -> bool:
         return True
     try:
         return float(calib.get("azimuth_add") or 0) != 0.0
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return bool(calib.get("azimuth_add"))
 
 
@@ -580,7 +607,7 @@ def _iso_seconds(value: Any) -> str | None:
         return None
     try:
         dt = datetime.fromisoformat(str(value))
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return None
     return dt.replace(tzinfo=None).isoformat(timespec="seconds")
 
@@ -797,40 +824,26 @@ def _discover_tables(path: Path, table_pattern: str) -> list[str]:
 
 
 def corrected_source_path(path: str | PurePath | None, pcid: str | None = None) -> Path | None:
-    """Return *path* or its corrected ``@``-prefixed counterpart when available.
+    """Return *path* or the canonical corrected ``@`` name **without creating it**.
 
-    Raw (non-``@``) text inputs are corrected into an ``@``-prefixed sibling by
-    :func:`tcm.csv_load.correct_raw_files`; generated configs must reference that
-    corrected file.  Binary / archive / already-corrected inputs are returned
-    unchanged.  Correction failures (or unavailable text type) fall back to *path*.
+    Correction now happens on the first read: a config may reference ``@`` before the
+    file exists, and :func:`tcm.csv_load.resolve_csv_source` maps it back to the raw
+    sibling.  Binary / archive / already-corrected inputs are returned unchanged;
+    a path with neither a raw nor an ``@`` counterpart is returned as given.
     """
+    del pcid  # kept for callers; the name no longer depends on the model letter
     if path is None:
         return None
     p = Path(str(path))
-    if p.stem.startswith("@") or dlap.is_archive_composite(p):
+    if (
+        p.stem.startswith("@")
+        or layout_ap.is_archive_composite(p)
+        or p.suffix.lower() in _constants.EXT_BINARY
+    ):
         return p
-    if p.suffix.lower() in _constants.EXT_BINARY:
-        return p
-    # Reuse an already-corrected sibling without rewriting it; the name is
-    # produced by the same ``mod_name`` call that ``correct_raw_files`` uses.
     _, corrected_name = tcm_instrument.mod_name(p.name, parse=True, add_prefix="@")
-    if (existing := p.with_name(corrected_name.name)).is_file():
-        return existing
-    # Correction needs a model letter; the per-probe identity or the source stem
-    # carries it.  An unusable letter still falls back to the raw path below.
-    text_type = ""
-    for candidate in (pcid, format.stem_to_pcid(p.stem)):
-        if isinstance(candidate, str) and (letter := candidate.strip()[:1]):
-            text_type = letter.lower()
-            break
-    if not text_type:
-        return p
-    try:
-        corrected, _ = csv_load.correct_raw_files([p], text_type)
-    except Exception:  # noqa: BLE001 — unreadable raw text must not abort Scan
-        lf.debug("corrected_source_path: correction failed for {} — keeping original", p, exc_info=True)
-        return p
-    return cp if corrected and (cp := Path(str(corrected[0]))).is_file() else p
+    corrected = csv_clean.lower_ext(p.with_name(corrected_name.name))
+    return corrected if corrected.is_file() or p.is_file() else p
 
 
 def _apply_corrected_input_path(cfg1: Any, pcid: str | None = None) -> Any:
@@ -906,7 +919,7 @@ def prep_cfg_for_probe(
 
 def _gen_metadata(
     cfg: MutableMapping[str, Any],
-    input_paths: Sequence[Path | paths.PathPattern],
+    input_paths: Sequence[Path | upaths.PathPattern],
     cfg_in_for_probes: dict = {},
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
@@ -1171,7 +1184,7 @@ def _gen_metadata(
             for _key, _files in merged_archive.items():
                 for path_csv in _files:
                     try:
-                        averaging_interval = cfg_in_common.get("averaging_interval") or 2
+                        averaging_interval = cfg_in_common.get("averaging_interval")
                         info = None
                         if _eti_path is not None:
                             try:
@@ -1271,36 +1284,45 @@ def _gen_metadata(
                     )
         return
 
-    # Time/burst edges per loose file via the shared extractor (actual data
-    # loading still goes through csv_load at run time).
+    # Time/burst edges + canonical columns per loose file via one shared probe
+    # sample (actual data loading still goes through csv_load at run time).
     try:
-        from meta_finder.data_proc_funcs import extract_time_info_from_path as _eti
+        from meta_finder.data_proc_funcs import probe_text_file as _probe
     except ImportError:
-        _eti = None  # type: ignore[assignment]
-    _avg = cfg_in_common.get("averaging_interval") or 2
+        _probe = None  # type: ignore[assignment]
+    _avg = cfg_in_common.get("averaging_interval")
     for _key, _files in merged_loose.items():
         for path_csv in _files:
             pcid = format.pcid_from_parts(model=_key[0], number=_key[1])
             try:
                 # Configuration with coefficients for current input pcid
                 cfg1 = prep_cfg_for_probe(pcid, cfg_in_for_probes, cfg_in_common, cfg, path_csv=path_csv)
-                _info = None
-                if _eti is not None:
+                _probe_result = None
+                if _probe is not None:
                     try:
-                        _info = _eti(path_csv, averaging_interval=_avg)
+                        _probe_result = _probe(path_csv, averaging_interval=_avg)
                     except Exception:
-                        lf.debug("extract_time_info failed for {}", path_csv, exc_info=True)
-                        _info = None
-                if _info is not None:
-                    _t_st, _t_en, _bdt, _bst = _info
-                    if tr := extracted_time_ranges(_t_st, _t_en, pcid, path_csv.name):
-                        cfg1["input"]["time_ranges"] = tr
-                    if _bdt != "-" or _bst != "-":
-                        lf.info(
-                            "Burst for {}: burst_dt={} bursts_t={} (from {})", pcid, _bdt, _bst, path_csv.name
-                        )
+                        lf.debug("probe_text_file failed for {}", path_csv, exc_info=True)
+                        _probe_result = None
+                if _probe_result is not None:
+                    _SCAN_PROBES[Path(path_csv)] = _probe_result
+                    _info = _probe_result.time_info
+                    if _info is not None:
+                        _t_st, _t_en, _bdt, _bst = _info
+                        if tr := extracted_time_ranges(_t_st, _t_en, pcid, path_csv.name):
+                            cfg1["input"]["time_ranges"] = tr
+                        if _bdt != "-" or _bst != "-":
+                            lf.info(
+                                "Burst for {}: burst_dt={} bursts_t={} (from {})",
+                                pcid,
+                                _bdt,
+                                _bst,
+                                path_csv.name,
+                            )
+                        else:
+                            lf.debug("Burst for {}: continuous (-/-) in {}", pcid, path_csv.name)
                     else:
-                        lf.debug("Burst for {}: continuous (-/-) in {}", pcid, path_csv.name)
+                        lf.warning("Time extraction failed for {} from {} (unified reader)", pcid, path_csv)
                 else:
                     lf.warning("Time extraction failed for {} from {} (unified reader)", pcid, path_csv)
 
@@ -1335,7 +1357,7 @@ def _gen_metadata(
 
 def gen_metadata(
     cfg: MutableMapping[str, Any],
-    input_paths: Sequence[Path | paths.PathPattern],
+    input_paths: Sequence[Path | upaths.PathPattern],
     cfg_in_for_probes: Mapping[str, Any] | None = None,
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
@@ -1349,12 +1371,21 @@ def gen_metadata(
     for cfg1, meta in _gen_metadata(
         cfg, input_paths, cfg_in_for_probes or {}, eager=eager, discovered=discovered
     ):
-        yield _apply_corrected_input_path(cfg1, meta[1]), meta
+        original = (cfg1.get("input") or {}).get("path") if isinstance(cfg1, MutableMapping) else None
+        resolved = _apply_corrected_input_path(cfg1, meta[1])
+        if original is not None and resolved is not None:
+            probe = _SCAN_PROBES.get(Path(str(original)))
+            corrected = (
+                (resolved.get("input") or {}).get("path") if isinstance(resolved, MutableMapping) else None
+            )
+            if probe is not None and corrected is not None:
+                _SCAN_PROBES[Path(str(corrected))] = probe
+        yield resolved, meta
 
 
 def save_config_to_yaml(
     cfg: Mapping[str, Any],
-    input_paths: Sequence[Path | paths.PathPattern],
+    input_paths: Sequence[Path | upaths.PathPattern],
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
     out_overrides: Mapping[str, Any] | None = None,
@@ -1409,9 +1440,9 @@ def save_config_to_yaml(
     """
     out_dicts: dict[str, dict[str, Any]] = {}
     # Single-anchor: dir_cfg_proc derived from trigger (processing.run enforces one _raw)
-    in_path, _ = paths.split_path_pattern(cfg["input"]["path"])
+    in_path, _ = upaths.split_user_path_pattern(cfg["input"]["path"])
     lf.debug("save_config_to_yaml trigger={} input_paths={}", in_path, input_paths)
-    dir_cfg_proc = paths.find_dir_raw_absolute(in_path) / _constants.CFG_PROC_DIR_NAME / "run"
+    dir_cfg_proc = paths.find_dir_raw_absolute(Path(in_path)) / _constants.CFG_PROC_DIR_NAME / "run"
 
     # Read-only round-trip loader for existing configs; writes go through
     # _write_run_yaml (header, comments, no-op and backup policy in one place).
@@ -1608,28 +1639,34 @@ def find_stale_cfgs(
     return stale
 
 
-def _raw_nc_has_source(source_path: Path, pcid: str) -> bool:
-    """Check if the raw NC for *pcid* has a log entry matching *source_path*.
+def raw_nc_for_probe(raw_nc: Path, pcid: str) -> Path | None:
+    """*raw_nc* when it holds the current *pcid* probe group, else ``None``.
 
-    Resolves ``raw_db_path`` via :class:`paths.PathLayout` and reads the
-    ``/{tbl}/logFiles`` group.  Returns ``True`` when the log contains a
-    ``fileName`` matching the expected ``{parent_name}/{stem}`` format.
+    This is the one probe-membership call shared by the stage tree and the plot;
+    a raw archive may be shared by several probes, so file existence alone is
+    not enough.
     """
-    try:
-        layout = paths.PathLayout(source_path)
-        raw_nc = layout.raw_db
-        if not raw_nc or not raw_nc.exists():
-            return False
-    except (ValueError, OSError):
-        return False
-    from tcm._xr.storage import read_nc_log
+    raw_nc = Path(raw_nc)
+    if not raw_nc.is_file():
+        return None
+    from tcm._xr import storage
 
     tbl = format.pcid_to_raw_name(pcid)
-    log = read_nc_log(raw_nc, tbl)
-    if log.sizes.get("Date0", 0) == 0:
-        return False
-    expected = f"{source_path.parent.name}/{source_path.stem}"[-255:]
-    return bool((log["fileName"].values == expected).any())
+    return raw_nc if storage.has_time_group(raw_nc, tbl) else None
+
+
+def raw_nc_for_source(source_path: Path, pcid: str) -> Path | None:
+    """Existing raw NC for *source_path* holding the current *pcid* probe."""
+    try:
+        raw_nc = paths.PathLayout(source_path).raw_db
+    except ValueError, OSError:
+        return None
+    return raw_nc_for_probe(raw_nc, pcid) if raw_nc else None
+
+
+def _raw_nc_has_source(source_path: Path, pcid: str) -> bool:
+    """Whether :func:`raw_nc_for_source` finds the probe in an existing raw NC."""
+    return raw_nc_for_source(source_path, pcid) is not None
 
 
 def _deep_merge(target: MutableMapping, patch: Mapping) -> None:

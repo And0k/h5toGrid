@@ -37,7 +37,8 @@ Used at call sites: `lf = LoggingStyleAdapter(__name__)`.
 - `LoggingStyleAdapter` — `{}`-style logging over stdlib `%`-style core
 - `LoggingContextFilter` — caller `funcName`/`lineno`/`pathname` through adapter layers via
   `logging_config.find_caller_frame()` + `apply_caller_frame()`
-- `LoggingFilter_DuplicatesOption` — suppress repeats (`{"filter_same": n}`) or append repeat counters (`{"add_same_counter": n}`)
+- `LoggingFilter_DuplicatesOption` — suppress repeats (`{"filter_same": n}`), show once per scope (`{"filter_same": "once"}`) or append repeat counters (`{"add_same_counter": n}`)
+- `log_context(**fields)` / `current_context()` / `context_tag(*keys)` — thread-local task/file scope for record attribution and `"once"` dedup
 - `my_logging(name, logger=None)` — adapter + duplicate filter in one call; explicit `logger` wins
 
 ### Consumers

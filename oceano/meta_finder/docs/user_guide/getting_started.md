@@ -21,7 +21,7 @@ On first run the program creates `info_devices@meta_finder.yaml` files in each d
 
 ## Workflow overview
 
-```
+```text
 ┌─────────────────────────────────────────────────────────────┐
 │  1. Cruise Directory Discovery                              │
 │     Scan configured directories for YYMMDD_{cruise_name}/   │

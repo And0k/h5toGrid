@@ -90,7 +90,6 @@ Internal architecture and build instructions.
 - [GUI Status Bar and Layout](docs/project_developer_guide/GUI/layout.md)
 - [GUI Widgets](docs/project_developer_guide/GUI/widgets.md)
 - [GUI Help System](docs/project_developer_guide/GUI/help_system.md)
-- [GUI Key Decisions with Rationale and Regression Notes](docs/project_developer_guide/GUI/decisions.md)
 
 - [Documentation Authoring Contract](docs/project_developer_guide/doc_authoring.md)
 - [Сборка дистрибутивов `tcm_proc` и `tcm_gui`](docs/project_developer_guide/build_tcm_clc_txt_Ru.md)

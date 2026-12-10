@@ -373,7 +373,7 @@ class TestLogText:
         root = str(tmp_path)
         sub = f"{root}\\sub"
         log.insert_linked(f"in {sub} dir", (), root)
-        assert log.get("1.0", "end-1c") == f"in {sub} dir"
+        assert log.get("1.0", "end-1c") == f"in {Path(sub).as_posix()} dir"
         (a, _b) = log.tag_ranges("loglink")
         assert log.link_url_at(f"{a}+1c") == _allowed_paths.to_uri(sub)
 
@@ -398,9 +398,9 @@ class TestLogText:
         (tmp_path / "sub").mkdir()
         root = str(tmp_path)
         log.insert_linked(f"in {root}\\sub//note end", (), root)
-        assert log.get("1.0", "end-1c") == f"in {root}\\sub//note end"
+        assert log.get("1.0", "end-1c") == f"in {Path(root, 'sub').as_posix()}//note end"
         (a, b) = log.tag_ranges("loglink")
-        assert log.get(a, b) == f"{root}\\sub", "dir display stays full, tail stays plain"
+        assert log.get(a, b) == Path(root, "sub").as_posix(), "dir display stays full, tail stays plain"
         assert log.link_url_at(f"{a}+1c") == _allowed_paths.to_uri(f"{root}\\sub")
 
     def test_link_text_at_returns_display(self, log, tmp_path):
@@ -409,7 +409,7 @@ class TestLogText:
         log.insert_linked(f"see {root}\\f.nc in {root}\\sub end", (), root)
         (a1, _b1, _a2, b2) = log.tag_ranges("loglink")
         assert log.link_text_at(f"{a1}+1c") == "f.nc", "file display is shrunk to the name"
-        assert log.link_text_at(f"{b2}-1c") == f"{root}\\sub", "dir display is the full path"
+        assert log.link_text_at(f"{b2}-1c") == Path(root, "sub").as_posix(), "dir display is the full path"
         assert log.link_text_at("1.0") is None, "outside links — no text"
 
     def test_open_link_routes_to_open_md_link(self, log, monkeypatch):
@@ -596,7 +596,7 @@ class TestHoverLine:
         """No row when the hovered link already displays the target; shrunk links get one."""
         from tcm_gui.app.status import AppStatusMixin
 
-        full = r"C:\data\f.nc"
+        full = "C:/data/f.nc"  # displayed POSIX form of r"C:\data\f.nc"
         url = _allowed_paths.to_uri(full)
         app = SimpleNamespace(_status_lbl=label)
         # Status text revealed by a log hover: a literal link whose text == target
@@ -762,7 +762,7 @@ class TestOnLogMotionReveal:
         url = _allowed_paths.to_uri(sub)
         ns = self._ns(label, url)
         AppEngineMixin._on_log_motion(ns, SimpleNamespace(x=1, y=1))
-        assert ns.status_calls == [(sub, (), {"raw": True, "link_url": url})]
+        assert ns.status_calls == [(Path(sub).as_posix(), (), {"raw": True, "link_url": url})]
 
     def test_file_link_replaces_status_with_link(self, label, tmp_path):
         """Shrunk file hover reveals the full path in the status text — as a link."""
@@ -772,5 +772,5 @@ class TestOnLogMotionReveal:
         url = _allowed_paths.to_uri(f"{root}\\f.nc")
         ns = self._ns(label, url)
         AppEngineMixin._on_log_motion(ns, SimpleNamespace(x=1, y=1))
-        assert ns.status_calls == [(f"{root}\\f.nc", (), {"raw": True, "link_url": url})]
+        assert ns.status_calls == [(Path(root, "f.nc").as_posix(), (), {"raw": True, "link_url": url})]
         assert label.get("1.0", "end-1c") == "", "no duplicate hover row — the status text is the reveal"

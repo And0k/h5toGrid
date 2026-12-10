@@ -12,6 +12,8 @@
 
 При запуске `processing.run()` обнаружены устаревшие конфиги — YAML-файлы в `cfg_proc/run/`, чьё поле `input.path` указывает на несуществующий файл. Генерация запущена для их обновления. См. `config_yaml.find_stale_cfgs()`.
 
+Если скан остановлен из GUI (Run на приостановленном скане → «Прервать Scan» или «Запустить Run»), в журнал пишется `Scan cancelled by user`: конвейер снимается на ближайшей контрольной точке (`csv_load._pause_point` → `ProcessingCancelled`), без диалога ошибки; выбранный Run стартует после остановки рабочего потока.
+
 ```
 14:49:48|search_csv_files|Files for 3 probes found (1 raw suppressed by corrected counterparts):
 i64: @i_064.TXT
@@ -27,18 +29,14 @@ i90: INKL_090.TXT
 
 `config_yaml.gen_metadata()` сгруппировал найденные файлы по нормализованному имени `(model, number)`
 
-```
-14:49:48|correct_raw_files|No raw files to correct for i64 (all already @-prefixed)
-```
-
-При генерации конфигураций (edge-row режим) проверяется была ли проверка табличного синтаксиса и его коррекция по всем исходным файлам, после которого записываются "корректные" файлы c префиксом `@`. Здесь они уже все есть — этап пропущен. См. [§CSV correction](../project_developer_guide/CLI.md#csv-correction).
+При генерации конфигураций (edge-row режим) каждый путь разрешается через `resolve_csv_source()`: если `@`-файл уже есть, читается он (сырой игнорируется); иначе сырой файл корректируется при первом чтении. Здесь все файлы уже `@`-префиксированы, поэтому запись не выполняется. См. [§CSV correction](../project_developer_guide/CLI.md#csv-correction).
 
 ---
 
 ## Этап 1.1: Загрузка коэффициентов (генерация конфигураций)
 
 ```
-14:49:48|loaded_tcm|Time 25-12-04 18:17 – 05-02 16:51 (2 values) converted
+14:49:48|loaded_tcm|Time 25-12-04 18:17 – 05-02 16:51 (2 values) converted [file=@i_64.txt]
 14:49:48|prep_cfg_for_probe|Coefs for i64: paths=[calibration.h5, yaml_export], date=2025-06-23 12:50:24
 ```
 
@@ -51,19 +49,17 @@ i90: INKL_090.TXT
 ## Этап 1.2: Коррекция CSV-файлов
 
 ```
-14:49:48|rep_in_file|preliminary correcting csv file I_067.TXT by removing irregular rows, writing to @i_67.TXT
-14:50:04|correct_txt|2 bad lines deleted
-14:50:04|correct_raw_files|Corrected 1 file for i67
+14:49:48|_commit|I_067.TXT: rewritten lines=50002 dropped=2 trimmed=0
+14:49:48|_clean|I_067.TXT: committed rows=50000 dropped=2 trimmed=0 why={'bytes': 2} t[scan, parse, commit]=…
 ```
 
-Файл `I_067.TXT` — «сырой» (без `@`). Запущена коррекция: чтение построчно, фильтрация строк, не проходящих по regex столбцов (см. `text_line_regex` в [§Text type → column layout](../reference/config_tuning.md#text-type--column-layout)). Удалено 2 бракованные строки, результат записан как `@i_67.TXT`.
+Файл `I_067.TXT` — «сырой» (без `@`). `csv_io.clean.clean_chunks()` (вызывается из `csv_read_gen` при чтении) просканировал байты, отбросил 2 некорректные строки и записал результат как `@i_67.txt`; изменённые строки сохранены в `I_067(@i_67.txt).diff` (обратный патч: `patch -R --binary` или `csv_io.clean.restore_csv`). Исходный файл удалён после успешной проверки round-trip. Если файл целый, он только переименовывается (0 байт записи); если повреждён только хвост, файл обрезается на месте. Существующий `@`-файл всегда читается как есть и никогда не перезаписывается при чтении. Подробности: [csv_io.clean](../../../../shared/csv_io/docs/clean.md).
 
 ```
-14:50:04|rep_in_file|preliminary correcting csv file INKL_090.TXT by removing irregular rows, writing to @i_90.TXT
-14:50:19|correct_raw_files|Corrected 1 file for i90
+14:49:48|_commit|I_090.TXT: renamed lines=50002 dropped=0 trimmed=0
 ```
 
-Аналогично для `INKL_090.TXT` → `@i_90.TXT`. Оба файла `i64` уже были `@`-префиксированы на предыдущих запусках.
+Аналогично для `INKL_090.TXT` → `@i_90.TXT` (здесь файл целый, поэтому только переименование). Оба файла `i64` уже были `@`-префиксированы на предыдущих запусках.
 
 ---
 
@@ -110,11 +106,20 @@ TCM processing started.
 ### i90: Коррекция и загрузка
 
 ```
-14:50:18|correct_raw_files|No raw files to correct for i90 (all already @-prefixed)
-14:50:51|loaded_tcm|Time 25-12-04 18:00 – 03-12 22:11 (4100020 values) converted
+14:50:18|_clean|@i_90.TXT: read-only rows=… (existing @ parsed as-is)
+14:50:51|loaded_tcm|Time 25-12-04 18:00 – 03-12 22:11 (4100020 values) converted [file=@i_90.txt]
+14:50:51|load_from_csv_gen|@i_90.txt: 4100020 rows in N chunk(s), 2025-12-04 18:00:19 – 2026-03-12 22:11:03
 ```
 
 Файл `@i_90.TXT` уже обработан (префикс `@`). Загружено 4 100 020 строк данных.
+
+`loaded_tcm` печатает min–max **каждого чанка** на уровне DEBUG и теперь содержит `[file=…]`: при параллельной загрузке нескольких проб строки разных файлов перемешаны, и диапазон без имени файла нельзя было атрибутировать. По завершении файла `load_from_csv_gen` печатает одну INFO-сводку (строки, число чанков, полный диапазон) — она и является итогом загрузки; сумма по чанкам равна ей.
+
+```
+14:50:51|invert_magnetometer applied [file=@i_90.txt]
+```
+
+Однократная на файл пометка операции из `csv_specific_param` (повторные чанки того же файла подавляются фильтром `LoggingFilter_DuplicatesOption` с `{"filter_same": "once"}`, область дедупликации — `log_context(file=…)`).
 
 ```
 14:50:51|_estimate_freq_np|freq=5.01914Hz found from 835533 floored 1s-runs: 5smp/s at 91.3% + 6smp/s at 1.8%
@@ -211,7 +216,7 @@ TCM processing started.
 ```
 14:51:18|process_loading_yaml|[2/3] probe i67 (from "251204_1823@i_067.yaml")
 TCM processing started.
-14:51:18|correct_raw_files|No raw files to correct for i64 (all already @-prefixed)
+14:51:18|_clean|@i_64.TXT: read-only rows=… dropped=0
 14:51:18|process_loading_yaml|[2/3] i67: source file missing — likely stale config ({path}\@i_067.TXT). Delete old YAML or run with correct input.ids
 ```
 
@@ -224,7 +229,7 @@ YAML `251204_1823@i_067.yaml` ссылается на `@i_067.TXT`, но фай�
 ```
 14:51:18|process_loading_yaml|[3/3] probe i67 (from "251204_1823@i_67.yaml")
 TCM processing started.
-14:51:57|loaded_tcm|Time 25-12-04 18:23 – 04-03 11:50 (5000000 values) converted
+14:51:57|loaded_tcm|Time 25-12-04 18:23 – 04-03 11:50 (5000000 values) converted [file=@i_67.txt]
 14:51:58|_estimate_freq_np|freq=5.01788Hz found from 1019496 floored 1s-runs: 5smp/s at 91.3% + 6smp/s at 1.7%
 ```
 
@@ -246,7 +251,7 @@ TCM processing started.
 ### i67: Второй сегмент (данные после перерыва)
 
 ```
-14:52:22|loaded_tcm|Time 26-04-03 11:50 – 04-20 23:41 (730690 values) converted
+14:52:22|loaded_tcm|Time 26-04-03 11:50 – 04-20 23:41 (730690 values) converted [file=@i_67.txt]
 14:52:22|_estimate_freq_np|freq=5.02354Hz found from 148650 floored 1s-runs: 5smp/s at 91.4% + 6smp/s at 2.2%
 ```
 

@@ -193,7 +193,6 @@ def format_parts_select_raw(
 
     data_line_pattern = re.compile(rf"^\s*\d+({sep}-?\d+(\.\d+)?){{{min_good_cols},}}")
     header_line_pattern = re.compile(rf"^\s*[a-zA-Z]\w*\s*({sep}\s*[a-zA-Z]\w*\s*){{{min_good_cols},}}$")
-    valid_patterns = _valid_patterns(formats)
     header_line = None
     max_cols = data_cols = 0
 
@@ -241,8 +240,14 @@ def format_parts_select_raw(
         )
         header_cols = header_cols[:data_cols]
 
+    return _map_header_to_parts(header_cols, formats), header_line, skiprows
+
+
+def _map_header_to_parts(header_cols: Sequence[str], formats: ColumnFormats) -> list[str]:
+    """Map already-split header cells to format keys using longest-prefix scoring."""
     result_keys = []
     i_col = 0
+    valid_patterns = _valid_patterns(formats)
     while i_col < len(header_cols):
         best_match_key = None
         best_score, best_length = -1, 0
@@ -265,7 +270,104 @@ def format_parts_select_raw(
             i_col += best_length
         else:
             i_col += 1
-    return result_keys, header_line, skiprows
+    return result_keys
+
+
+def format_parts_select_from_header(
+    header_line: str,
+    formats: ColumnFormats,
+    sep: str = ",",
+    *,
+    data_cols: int | None = None,
+) -> list[str]:
+    """Map one header line (already read by a head sampler) to format keys."""
+    header_cols = [col.strip() for col in header_line.split(sep)]
+    if data_cols and len(header_cols) > data_cols:
+        header_cols = header_cols[:data_cols]
+    return _map_header_to_parts(header_cols, formats)
+
+
+def select_header_and_data_lines(
+    file_path: Path,
+    formats: ColumnFormats,
+    *,
+    max_bad_top_rows: int = 100,
+    min_good_cols: int = 12,
+    sep: str | None = None,
+    open_text=None,
+) -> tuple[str | None, str | None, str | None]:
+    """Return ``(header_line, first_data_line, sep)`` from a file's head.
+
+    The separator is autodetected from the first data-like row when not hinted.
+    ``header_line`` is the nearest non-empty line above the first data row whose
+    cells map to at least one known format group; ``first_data_line`` is the
+    first numeric row, so callers can derive the same ``skiprows`` Run uses.
+    """
+    from itertools import islice
+
+    cm = open_text or (lambda path: path.open(encoding="utf-8-sig", errors="ignore"))
+    with cm(file_path) as f:
+        lines = [line.rstrip("\r\n") for line in islice(f, max_bad_top_rows)]
+    if not lines:
+        return None, None, sep
+
+    def _candidate_sep(line: str) -> str | None:
+        for candidate in ("\t", ",", " "):
+            if line.count(candidate) >= min_good_cols:
+                pattern = re.compile(rf"^\s*\d+([{re.escape(candidate)}]-?\d+(\.\d+)?){{{min_good_cols},}}")
+                if pattern.match(line):
+                    return candidate
+        return None
+
+    detected = sep
+    first_data_line = None
+    first_data_idx = None
+    for idx, line in enumerate(lines):
+        if not line.strip():
+            continue
+        candidate = detected or _candidate_sep(line)
+        if candidate is None:
+            continue
+        if _candidate_sep(line) is None:
+            continue
+        detected = candidate
+        first_data_line, first_data_idx = line, idx
+        break
+    if first_data_idx is None:
+        return None, None, detected
+
+    header_line = None
+    for line in reversed(lines[:first_data_idx]):
+        if not line.strip() or detected is None:
+            continue
+        if format_parts_select_from_header(line, formats, detected):
+            header_line = line.strip()
+            break
+    return header_line, first_data_line, detected
+
+
+def config_text_params_from_parts(
+    parts: Sequence[str],
+    formats: ColumnFormats,
+    *,
+    skiprows: int | None = None,
+) -> dict[str, Any]:
+    """Build ``text_line_regex``/``header``/``dtype``/``skiprows`` from parts.
+
+    Mirrors :func:`config_text_params` after detection, for callers that already
+    resolved the header (and therefore must not scan it again).
+    """
+    if not parts:
+        return {}
+    parts = list(dict.fromkeys(parts))
+    return {
+        "text_line_regex": text_line_regex_from_parts(parts, formats),
+        "header": ",".join(parts),
+        "dtype": [
+            token for key, spec in formats.parts.items() if key in parts for token in spec["dtype"].split()
+        ],
+        "skiprows": formats.default_skiprows if skiprows is None else skiprows,
+    }
 
 
 def format_parts_select(
@@ -313,7 +415,9 @@ def config_text_params(
                 text_type,
             )
         else:
-            lf.debug("Found columns in file under header {} after {} rows", header_line, skiprows)
+            lf.debug(
+                "{}: found columns under header {} after {} rows", file_path.name, header_line, skiprows
+            )
 
     if not parts:
         if not text_type:
@@ -327,12 +431,4 @@ def config_text_params(
 
     if skiprows is None:
         skiprows = formats.default_skiprows
-    parts = list(dict.fromkeys(parts))
-    return {
-        "text_line_regex": text_line_regex_from_parts(parts, formats),
-        "header": ",".join(parts),
-        "dtype": [
-            token for key, spec in formats.parts.items() if key in parts for token in spec["dtype"].split()
-        ],
-        "skiprows": skiprows,
-    }
+    return config_text_params_from_parts(parts, formats, skiprows=skiprows)

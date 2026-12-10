@@ -98,4 +98,4 @@ importable and returns empty results, which keeps TSV-only tcm builds working.
 
 - [Binary extensions and TCM DB suffixes](../../../../shared/data_layout/docs/layout.md#binary-extensions-and-tcm-db-suffixes)
 - [Input / Output Format Specification](../reference/io_formats.md#binary-formats)
-- [Codebase Analysis](codebase_analysis.md)
+- [Testing the meta_finder Suites](testing.md)

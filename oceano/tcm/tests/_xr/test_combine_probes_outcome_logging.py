@@ -40,8 +40,8 @@ class _EmitLog(logging.Handler):
 
 @pytest.fixture
 def combine_log() -> list[str]:
-    """Rendered ``tcm.processing`` log texts for the current test."""
-    lg = logging.getLogger("tcm.processing")
+    """Rendered ``tcm`` (processing + combine modules) log texts for the current test."""
+    lg = logging.getLogger("tcm")  # captures tcm.processing and tcm.combine children
     handler = _EmitLog()
     old = lg.level
     lg.addHandler(handler)

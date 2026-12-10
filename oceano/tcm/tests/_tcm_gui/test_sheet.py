@@ -320,7 +320,7 @@ class TestApplyStyles:
     def test_date_cells_right_aligned(self, mock_resolve):
         """Date cells (coefs parent with has_date) are right-aligned (``e``).
 
-        See :func:`_apply_styles` docs/project_developer_guide/GUI/decisions.md and the CellSpec.kind table in
+        See :func:`_apply_styles` docs/project_developer_guide/GUI/sheet.md and the CellSpec.kind table in
         docs/project_developer_guide/GUI/sheet.md ## Type-aware cell rendering — ``"date"`` is
         right-aligned, not left.
         """
@@ -1557,3 +1557,27 @@ class TestOnEditCoordinateless:
         cs = self._sheet()
         assert cs._on_edit(self._ev(row=0, column=0, value="1.5")) == "1.5"
         assert cs._on_edit(self._ev(row=0, column=0, value="abc")) is None
+
+
+def test_empty_area_hint_goes_to_status_not_dwell():
+    """The short empty-area hint must show immediately, not after the dwell delay."""
+    from types import SimpleNamespace
+
+    from tcm_gui.sheet.hover import SheetHoverMixin
+
+    calls: list[tuple] = []
+    host = SimpleNamespace(
+        _hover_resolve=lambda _event: None,
+        _schedule_field_hide=lambda: None,
+        _status_iid=None,
+        _clear_status=lambda: None,
+        _empty_area_hint="EDIT HINT",
+        on_hover_status=lambda msg, md: calls.append(("status", msg, md)),
+        on_hover_dwell=lambda msg: calls.append(("dwell", msg)),
+    )
+
+    SheetHoverMixin._on_sheet_motion(host, SimpleNamespace(x=1, y=1))
+
+    assert calls == [("status", "EDIT HINT", True)], (
+        f"empty-area hint must be an immediate status message - {calls=}"
+    )

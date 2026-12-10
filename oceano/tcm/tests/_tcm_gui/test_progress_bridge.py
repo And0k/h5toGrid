@@ -6,9 +6,13 @@ Verifies the lower (stage) progress bar data path:
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import pytest
 
-from tcm_gui.progress_bank import ProgressBank, canon_stage, WEIGHTS
+from tcm_gui.app import App
+from tcm_gui.app import engine as app_engine
+from tcm_gui.progress_bank import WEIGHTS, ProgressBank, canon_stage
 from tcm_gui.progress_bridge import (
     GuiTqdm,
     get_cfg,
@@ -445,6 +449,59 @@ class TestPollProgressLogic:
 # --------------------------------------------------------------------------- #
 
 
+class TestPollPathCaption:
+    """Run caption follows the rail fractions, not the coarse overall ticks."""
+
+    @staticmethod
+    def _poll(monkeypatch, snaps, *, overall, run_active):
+        captured: list[tuple[int, str]] = []
+        monkeypatch.setattr(app_engine, "_put_path", lambda _app, pct, state: captured.append((pct, state)))
+        rt = Runtime()
+        rt.progress_overall.set(*overall)
+        rt.progress_bank = SimpleNamespace(snapshot_all=lambda: snaps)
+        rt.probe_id = "i76"
+        app = type("NS", (), {"_stage_shown": App._stage_shown})()
+        app.rt = rt
+        app._stage_last = (0, 0, "", 0, 0, "")
+        app._stage_hovering = app._status_hovering = False
+        app._error_active = False
+        app._initial_scan = True
+        app._prog_show_job = None
+        app._any_hovering = False
+        app._run_active = run_active
+        app._scan_active = False
+        app._rail = SimpleNamespace(set_state=lambda *_: None)
+        app._translate_desc = lambda desc="": desc
+        app._set_overall_text = lambda text: None
+        app._poll_progress = App._poll_progress.__get__(app)
+        app._poll_progress()
+        return captured
+
+    def test_run_caption_uses_current_rail_fraction(self, monkeypatch):
+        """A 90% Save-stage rail fill must render 90%, not the 100% overall tick."""
+        snaps = {"s1": ("running", 0.9, "Save", 20)}
+        captured = self._poll(monkeypatch, snaps, overall=(100, 100, "4/4 Write"), run_active=True)
+        assert captured[-1][0] == 90, (
+            f"run caption must mirror the rail fill, got {captured[-1][0]} from {snaps!r}"
+        )
+
+    def test_run_caption_denominator_excludes_filtered_pending_config(self, monkeypatch):
+        """A pending cell for a config filtered out by process_loading_yaml must not lower the mean."""
+        snaps = {
+            "done": ("done", 1.0, "Finished", 20),
+            "skipped": ("pending", 0.0, "", 20),
+        }
+        captured = self._poll(monkeypatch, snaps, overall=(100, 100, "4/4 Write"), run_active=True)
+        assert captured[-1][0] == 100, (
+            f"filtered n_cfgs=1 must divide only the done cell, got {captured[-1][0]} from {snaps!r}"
+        )
+
+    def test_scan_caption_still_uses_overall_progress(self, monkeypatch):
+        """Scan has no bank cells, so the caption keeps the scan percentage."""
+        captured = self._poll(monkeypatch, {}, overall=(42, 100, "scan_stage.scan"), run_active=False)
+        assert captured[-1][0] == 42, f"scan caption must stay overall-driven, got {captured[-1][0]}"
+
+
 class TestCanonStage:
     """canon_stage maps pipeline Stage enum values to bank canonical stages."""
 
@@ -737,4 +794,3 @@ class TestSetCfgBank:
         set_cfg("probe_a")  # the real per-stem attribution the pipeline does
         stage_desc("proc")
         assert rt.progress_bank.snapshot_all()["probe_a"][0] == "running"
-

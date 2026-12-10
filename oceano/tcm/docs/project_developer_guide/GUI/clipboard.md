@@ -53,12 +53,17 @@ root handler.  Python's `event_generate("<<Copy>>")` on a tksheet canvas
 does NOT propagate (a tkinter quirk); Tcl-level `event generate` does.
 Tests use Tcl-level dispatch to match reality.
 
-`App._on_copy_rich` checks `_log.tag_ranges("sel")`: if the user has a
-mouse selection on the disabled log, it serves RTF + HTML + plain via
-`copy_rich` and returns `"break"` (suppresses the default Text/Entry
-`<<Copy>>` so the focused widget doesn't overwrite the clipboard with plain
-text); otherwise it returns `None` and the focused widget (e.g. `_path_field`
-ttk.Entry) keeps its normal copy behaviour.
+`App._on_copy_rich` resolves the copy target in priority order: the event
+widget itself when it is a surface (`_log`, `_status_lbl`) is rich-copied and
+returns `"break"`; a focused widget with a live selection of its own
+(tksheet Text editor, PathField `ttk.Entry`, sheet canvas via `_owns_copy`)
+returns `None` so its class binding's plain copy stands; only otherwise is
+the first surface with a `sel` tag served via `copy_rich` (RTF + HTML + plain
+overwrite the plain copy).  The fallback keeps the disabled log copyable (it
+can never take focus), while an active editor can no longer be overridden by
+a stale log selection.  `_owns_copy` covers `tk.Text` (`tag_ranges("sel")`),
+`tk.Entry`/`ttk.Entry` (`selection_present()`) and tksheet canvases
+(`MT.selected`, delegated from RI/CH/TL).
 
 **Hardening.** `copy_rich` builds RTF + HTML payloads BEFORE touching the OS
 clipboard (a failed build leaves the prior clipboard contents intact rather

@@ -336,7 +336,7 @@ class SheetRowsMixin:
         with suppress(AttributeError, IndexError, TclError, TypeError, ValueError):
             self.sh.set_yview(yview)
 
-    def _clear_sheet_rows(self) -> None:
+    def _clear_sheet_rows(self, *, preserve_plot: bool = False) -> None:
         """Delete every built row before a full tree rebuild, in internal row space.
 
         ``MT._row_index`` is the authoritative internal-row list; ``Sheet.total_rows()``
@@ -349,6 +349,9 @@ class SheetRowsMixin:
         dropped before the rebuild — otherwise a new row holding a real value
         (e.g. ``out.db_path``) could read as an empty ghost.
         """
+        if not (preserve_plot or getattr(self, "_plot_run_active", False)):
+            with suppress(Exception):
+                self._destroy_time_plot()
         if (ph := getattr(self, "_ph", None)) is not None:
             ph.clear_all(self.sh)
         mt = self.sh.MT

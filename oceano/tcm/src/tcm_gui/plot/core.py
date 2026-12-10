@@ -1,0 +1,1270 @@
+"""Tk canvas renderer for an interactive time-series plot below a tksheet.
+
+The plot owns a separate :class:`tk.Canvas` placed over the *whole* free area
+under the rows (row-index column included, above the scrollbars).  Pointer
+events therefore never reach tksheet, so clicking the plot cannot reset a row
+selection.  The canvas is re-placed whenever the sheet is redrawn or resized.
+
+Rendering follows the example prototype: an RGBA raster blitted as one
+``PhotoImage`` plus native-font canvas text for axis ticks.  Layout
+degrades with the free height — full labels, then X labels disappear, then a
+bare strip — and the plot is hidden only below four pixels.
+
+Gestures (canvas focused by a click):
+
+=====================  ==================================================================
+Mouse                  Action
+=====================  ==================================================================
+click (< 4 px)         snap X to the nearest sample and write/process or log it
+drag on a window line  move one processing boundary
+drag elsewhere / MMB   pan X+Y; in the X | Y band: that axis only; Ctrl: X only
+Shift (at any time)   turns the drag into the zoom-in box; a side < 12 px spares that axis
+wheel                  zoom X+Y (Y re-fitted to visible); band: that axis; Ctrl: X; Shift: Y
+right click            context menu (remove marks, zoom, fit Y, reset, combine plots)
+double click           Y band: fit Y; X band: full X; plot: two ordinary clicks
+=====================  ==================================================================
+
+=====================  ==================================================================
+Key (plot focused)     Action
+=====================  ==================================================================
++ −                    zoom about the view centre
+← → ↑ ↓                pan 10 % of the view (Shift: 50 %)
+Home                   full view
+Ctrl+Home | End        X to the start | end of data, zoom kept
+Shift+Home | End       Y to the bottom | top of data, zoom kept
+PgDn | PgUp            X one screen later | earlier; Ctrl ×10, Shift ×100, Ctrl+Shift ×1000
+F                      fit Y to visible data
+Backspace              previous view (Shift: next)
+Esc                    cancel the drag in progress (the mouse button may stay held)
+=====================  ==================================================================
+
+API — ``set_series(traces)``, ``reset_view()``, ``set_limits(x, y)``,
+``set_data_extent(xlim=…)`` (paged sources), ``fit_y()``, ``clear_markers()``,
+``hover_var`` / ``make_hover_label()``.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import time
+import tkinter as tk
+import tkinter.font as tkfont
+from dataclasses import replace
+from functools import partial
+from itertools import zip_longest
+
+import numpy as np
+from utils import log_init
+
+from .._i18n import STRINGS as _S
+from ..keyboard import latin_key
+from . import model, raster
+
+try:  # optional Pillow blit
+    from PIL import Image, ImageTk
+except ImportError:
+    Image = ImageTk = None
+
+lf = log_init.LoggingStyleAdapter(__name__)
+
+_MIN_PX = 4  # free height below which the plot is hidden
+_MIN_X_SPAN_S = 60.0  # time plots never zoom below one minute
+_CLICK_PX, _SLAB_PX = 4, 12  # click-vs-drag threshold | box side below which that axis is spared
+_SHIFT, _CTRL = 0x0001, 0x0004  # Tk ``event.state`` modifier bits
+_AXES = {"plot": "xy", "xband": "x", "yband": "y"}  # axes a gesture in each pointer zone acts on
+_KEYS_IN, _KEYS_OUT = (
+    ("plus", "equal", "KP_Add", "+", "="),
+    ("minus", "KP_Subtract", "-"),
+)  # keysym name | char (Tk 9)
+_KEY_PAGE = {"Prior": -1, "Next": 1}  # PgUp = one screen earlier, PgDn = later
+_MOD_KEYS = {"Shift_L": _SHIFT, "Shift_R": _SHIFT, "Control_L": _CTRL, "Control_R": _CTRL}  # live drag modes
+
+
+class _Drag:
+    """Gesture state: kind ∈ pan | vline | zoom; start px, start view/geometry, axes, slot.
+
+    ``view``/``geom`` are captured at press: a page landing mid-gesture may move
+    the limits or resize the axes, and the zoom box must map onto the view the
+    user actually selected (see :meth:`SheetTimePlot._end_zoom`).  ``base_axes``
+    is the press zone (plot/band); ``axes`` follows the live Shift/Ctrl.
+    """
+
+    __slots__ = ("auto_zoom_x", "axes", "base_axes", "button", "geom", "kind", "moved", "slot", "view", "xy")
+
+    def __init__(self, kind, xy, view, *, axes="xy", slot=None, button=1, geom=None):
+        self.kind, self.xy, self.view = kind, xy, view
+        self.axes = self.base_axes = axes
+        self.auto_zoom_x = False
+        self.slot, self.button, self.moved, self.geom = slot, button, False, geom
+
+
+def _fit(lo, hi, full):
+    """Confine ``[lo, hi]`` to *full*: span ≥ extent ⇒ exactly *full*, else shift inside."""
+    f0, f1 = full
+    if (span := hi - lo) >= f1 - f0:
+        return f0, f1
+    lo = min(max(lo, f0), f1 - span)
+    return lo, lo + span
+
+
+def _merge(a, b):
+    """Union of two intervals."""
+    return min(a[0], b[0]), max(a[1], b[1])
+
+
+class SheetTimePlot:
+    """Interactive time-series plot in the free area below the last tksheet row.
+
+    ``ranges_iid`` names the ``[start₁, end₁, …]`` row; ``cell_to_x`` and
+    ``x_to_cell`` override cell (de)serialisation.  ``on_change(cells)`` runs
+    after every write, ``on_hover(text)`` receives pointer coordinates,
+    ``log_line(text, color)`` receives unselected-row click coordinates, and
+    ``on_view_changed(xlim)`` follows user pan/zoom so the owner can page data.
+    """
+
+    def __init__(
+        self,
+        sheet,
+        traces,
+        *,
+        ranges_iid="input.time_ranges",
+        themes=None,
+        cell_to_x=None,
+        x_to_cell=None,
+        on_change=None,
+        on_hover=None,
+        log_line=None,
+        on_view_changed=None,
+        on_action=None,
+        on_link=None,
+        link_state=None,
+    ):
+        self.sheet, self.mt = sheet, sheet.MT
+        self.ranges_iid = ranges_iid
+        self.themes = themes or {"light": model.LIGHT, "dark": model.DARK}
+        self.cell_to_x, self.x_to_cell, self.on_change = cell_to_x, x_to_cell, on_change
+        self.on_hover, self.log_line = on_hover, log_line
+        self.on_view_changed, self.on_action = on_view_changed, on_action
+        self.on_link, self.link_state = on_link, link_state  # combine-by-time menu switch
+        self.cv = tk.Canvas(sheet, highlightthickness=0, bd=0, takefocus=True)  # overlay, placed by ``_sync``
+        self._ws = self.cv.tk.call("tk", "windowingsystem")  # layout-independent key lookup
+        self.hover_var = tk.StringVar(master=self.cv)
+        self.xlim = self.ylim = None
+        self._xfull = self._yfull = (0.0, 1.0)  # data extents = widest permitted view
+        self.blocked = False
+        self.destroyed = False
+        self._lines, self._is_time, self._dirty, self._sig, self._ver = [], True, True, None, 0
+        self._bounds = self._geom = self._drag = None  # overlay (x,y,w,h) | axes (l,t,w,h) | gesture
+        self._photo = self._image_id = self._rubber_id = self._after_id = None
+        self._fonts, self._labels, self._mode, self._cursor = {}, [], "", ""
+        self._cells, self._override, self._vpx, self._n_marks = [], {}, [], 0
+        self._markers: list[tuple[float, int]] = []  # retained dashed click marks (X, colour index)
+        self._back, self._fwd, self._wheel_t = [], [], 0.0  # view history | last wheel event time
+        self._home_x = None  # reset_view X: source extent (page loads never shrink it)
+        self._initial_x = None  # the untouched first-page X window (a home state too)
+        self._reset_y = False  # a reset is waiting for the full-source page to settle Y
+        self._link_x = None  # shared X window while plots are combined by time
+        self._partial_x = None  # last loaded time of an in-flight page; the rest is shaded
+        self._mods, self._pointer = 0, None  # live Shift/Ctrl bits | last pointer px
+        self._masks, self._stats, self._mask_key = [], [], None  # per-view raster cache
+        self._dark, self._colors = False, model.LIGHT
+        self._menu = tk.Menu(self.cv, tearoff=0)
+        self._menu_at: tuple[float, float, str] | None = None
+        self.set_series(traces)
+
+        self._seqs = {
+            "<ButtonPress-1>": self._press_left,
+            "<Double-Button-1>": self._double,
+            "<B1-Motion>": self._motion,
+            "<ButtonRelease-1>": self._release,
+            "<ButtonPress-2>": self._press_mid,
+            "<B2-Motion>": self._motion,
+            "<ButtonRelease-2>": self._release,
+            "<ButtonRelease-3>": self._right_click,
+            "<MouseWheel>": self._wheel,
+            "<Button-4>": self._wheel,  # X11 wheel
+            "<Button-5>": self._wheel,
+            "<Motion>": self._hover,
+            "<Leave>": self._leave,
+            "<KeyPress>": self._key,
+            "<KeyRelease>": self._key_release,
+        }
+        for seq, func in self._seqs.items():
+            self.cv.bind(seq, func)
+        self._cfg_id = self.mt.bind("<Configure>", self._schedule, add="+")  # resize / RI drag
+        self.sheet.bind("<<SheetRedrawn>>", self._schedule, add="+")
+        self._schedule()
+
+    # ---- public API ------------------------------------------------------------------------------------
+    @property
+    def width(self) -> int:
+        """Overlay width in pixels (0 while hidden)."""
+        return int(self._bounds[2]) if self._bounds is not None else 0
+
+    @property
+    def full_extent(self) -> tuple[tuple[float, float], tuple[float, float]]:
+        """Navigation extent ``(xfull, yfull)``: widest known data bounds."""
+        return tuple(self._xfull), tuple(self._yfull)
+
+    def set_linked_x(self, xlim=None):
+        """Share one X window with other plots, or drop the link.
+
+        While linked, clamping and keyboard navigation use the union of this
+        plot's own extent and *xlim*, so panning inside the shared window is
+        never collapsed back to this plot's data.  ``None`` unlinks: the own
+        extent applies again.  The view itself is not moved here.
+        """
+        self._link_x = None if xlim is None else tuple(float(v) for v in sorted(xlim))
+
+    def _nav_x(self) -> tuple[float, float]:
+        """X extent for clamping/navigation: the linked union while plots share a window."""
+        link = getattr(self, "_link_x", None)
+        return self._xfull if link is None else _merge(self._xfull, link)
+
+    def set_series(self, traces, *, reset_view=True):
+        """Replace all lines; ``reset_view=False`` keeps the current limits and history.
+
+        While the trace set stays the same the navigation extent only grows
+        (union with every loaded page): paging loads one window at a time, and a
+        page-sized extent would make zoom-out/reset a no-op.  A changed trace set
+        re-homes both the extent and the :meth:`reset_view` target.
+        """
+        lines = [model.prepare(t) for t in traces]
+        if len(kinds := {ln.is_time for ln in lines}) > 1:
+            raise ValueError("all traces must share the X kind (datetime-like or numeric)")
+        fresh = [(ln.label, ln.color) for ln in lines] != [
+            (ln.label, ln.color) for ln in getattr(self, "_lines", ())
+        ]
+        self._lines, self._is_time = lines, next(iter(kinds), self._is_time)
+        lo, hi = zip(*[(ln.xf[0], ln.xf[-1]) for ln in lines if ln.xf.size] or [(0.0, 1.0)], strict=True)
+        self._xmin, self._xmax = min(lo), max(hi)  # data X bounds (window shading only)
+        self._ver += 1
+        ext = self._extent()
+        self._xfull, self._yfull = (
+            ext if fresh else (_merge(self._xfull, ext[0]), _merge(self._yfull, ext[1]))
+        )
+        if fresh:
+            self._home_x = self._xfull
+            self._reset_y = False  # a new trace set re-homes the view: no pending reset
+        if reset_view or self.xlim is None:
+            self.xlim, self.ylim = self._xfull, self._yfull
+            self._initial_x = tuple(self.xlim)
+            # Only a real view reset drops the history.  Background page loads
+            # call here with reset_view=False after every pan/zoom; clearing
+            # would leave Backspace with nothing to step back to.
+            self._back.clear()
+            self._fwd.clear()
+        elif getattr(self, "_reset_y", False):
+            self.ylim = self._yfull  # a reset keeps following every page until the full source loads
+        else:
+            self._ensure_y_visible()  # a reloaded page may not cover the old Y window
+        self._request()
+
+    def set_limits(self, xlim=None, ylim=None):
+        """Set view limits (not clamped); ``xlim`` may be datetime-like; ``None`` keeps it."""
+        with self._undoable():
+            self._apply_limits(
+                None if xlim is None else model.x_float(xlim)[1], ylim, clamp=False, notify=False, ensure=False
+            )
+
+    def set_partial(self, x_done=None):
+        """Mark the loaded edge of an in-flight page: the view right of it is shaded.
+
+        ``x_done`` is a data-space X value; ``None`` clears the shading when the
+        page settles.  A cheap state change: the raster is rebuilt on render.
+        """
+        if x_done == self._partial_x:
+            return
+        self._partial_x = x_done
+        self._request()
+
+    def set_data_extent(self, *, xlim=None, ylim=None):
+        """Widen the navigation extent without changing the current view.
+
+        Paged sources load one chunk at a time; the owner can pass the full
+        source bounds so pan/zoom may leave the loaded chunk and request the
+        next page instead of stopping at the chunk edge.
+        """
+        if xlim is not None:
+            self._xfull = model.widen(*xlim, floor=1e-3 if self._is_time else 0.0)
+            if self._home_x is not None:  # reset view follows the known source extent
+                self._home_x = _merge(self._home_x, self._xfull)
+        if ylim is not None:
+            self._yfull = model.widen(*ylim)
+            if getattr(self, "_reset_y", False) and self.ylim is not None:
+                self.ylim = self._yfull
+        self._request()
+
+    def reset_view(self):
+        """Source X extent + the full known Y extent, kept current until the full page loads.
+
+        ``_yfull`` only knows the pages loaded so far, so the reset also asks the
+        owner for the full-source window; every page arriving while ``_reset_y``
+        is set re-applies the (growing) full Y extent until a user gesture takes
+        over.
+        """
+        self._reset_y = True
+        self._goto(self._home_x or self._xfull, self._yfull, note="reset view", ensure=False)
+        if self.on_view_changed is not None:  # X may already be home: still ask for the full window
+            self.on_view_changed(self.xlim)
+
+    def at_home(self) -> bool:
+        """True when X is the initial/reset one (nothing user-specific to synchronize)."""
+        if self.xlim is None:
+            return False
+        x = tuple(self.xlim)
+        return any(x == h for h in (self._home_x, self._initial_x) if h is not None)
+
+    def fit_y(self):
+        """Fit Y to the samples inside the current X window (+4 %), no X change."""
+        self._reset_y = False
+        if (ylim := self._visible_ylim()) is not None:
+            self._goto(ylim=ylim, note="fit Y")
+
+    def _visible_ylim(self):
+        """Y extent (+4 %) of the samples inside the current X window | ``None``."""
+        x0, x1 = self.xlim
+        ys = [
+            ln.y[np.searchsorted(ln.xf, x0) : np.searchsorted(ln.xf, x1, side="right")] for ln in self._lines
+        ]
+        lo = np.fmin.reduce([np.fmin.reduce(y, initial=np.nan) for y in ys], initial=np.nan)
+        hi = np.fmax.reduce([np.fmax.reduce(y, initial=np.nan) for y in ys], initial=np.nan)
+        return model.widen(lo, hi, floor=1.0 if lo == hi else 0.0, frac=0.04) if np.isfinite(lo + hi) else None
+
+    def clear_markers(self):
+        """Remove every retained dashed click marker."""
+        if self._markers:
+            self._markers.clear()
+            self._request()
+            lf.info("removed plot markers")
+
+    def _extent(self):
+        """Data extents ``(xfull, yfull)``: X exact, Y padded by 4 %."""
+        ext = [
+            (ln.xf[0], ln.xf[-1], ln.ylo, ln.yhi) for ln in self._lines if ln.xf.size and np.isfinite(ln.ylo)
+        ]
+        if not ext:
+            return (0.0, 1.0), (0.0, 1.0)
+        xa, xb, ya, yb = (f(c) for f, c in zip((min, max, min, max), zip(*ext, strict=True), strict=True))
+        return (
+            model.widen(xa, xb, floor=1.0 if xa == xb else 0.0),
+            model.widen(ya, yb, floor=1.0 if ya == yb else 0.0, frac=0.04),
+        )
+
+    def _ensure_y_visible(self) -> None:
+        """Shift Y when the viewport contains no sample from any line.
+
+        Keeps the current Y span and anchors the nearest sample at the edge
+        farthest from the empty window, so the window reaches into the data
+        instead of centring on one point (a pan/zoom never leaves a blank plot).
+        """
+        if self.ylim is None or not (lines := getattr(self, "_lines", ())):
+            return
+        ymin, ymax = sorted(float(v) for v in self.ylim)
+        half = (ymax - ymin) / 2
+        if half <= 0:
+            return
+        x0, x1 = self.xlim if self.xlim is not None else (None, None)
+        nearest, best = None, np.inf
+        for ln in lines:
+            y = ln.y
+            if x0 is not None:
+                y = y[np.searchsorted(ln.xf, x0) : np.searchsorted(ln.xf, x1, side="right")]
+            if not y.size:
+                continue
+            y = y[np.isfinite(y)]
+            if not y.size:
+                continue
+            lo, hi = float(np.min(y)), float(np.max(y))
+            if hi >= ymin and lo <= ymax:  # at least one sample already visible
+                return
+            dist = np.minimum(np.abs(y - ymin), np.abs(y - ymax))
+            idx = int(np.argmin(dist))
+            if float(dist[idx]) < best:
+                best, nearest = float(dist[idx]), float(y[idx])
+        if nearest is None and x0 is not None:  # no sample in X
+            all_y = [y for ln in lines if (y := ln.y[np.isfinite(ln.y)]).size]
+            if any(float(np.max(y)) >= ymin and float(np.min(y)) <= ymax for y in all_y):
+                return  # Y is valid for the data; only X is empty
+            for y in all_y:
+                dist = np.minimum(np.abs(y - ymin), np.abs(y - ymax))
+                idx = int(np.argmin(dist))
+                if float(dist[idx]) < best:
+                    best, nearest = float(dist[idx]), float(y[idx])
+        if nearest is not None:
+            # Anchor the nearest sample at the edge farthest from the empty window:
+            # the window then reaches into the data instead of centring on one point.
+            lo = nearest - 2 * half if ymin > nearest else nearest
+            self.ylim = _fit(lo, lo + 2 * half, self._yfull)
+
+    def _fmt_x(self, v):
+        """X for logs: calendar time on a time axis (or epoch-like values), else a number."""
+        if self._is_time or 1e8 <= abs(v) <= 4e9:
+            return np.datetime_as_string(np.datetime64(int(v * 1e9), "ns"), unit="auto").replace("T", " ")
+        return f"{v:.9g}"
+
+    def _apply_limits(self, xlim=None, ylim=None, *, clamp=True, notify=True, note="", ensure=True):
+        """Limits as floats (time: s since epoch); clamped to the data unless ``clamp=False``.
+
+        ``ensure=False`` keeps an explicit view (reset, tab restore, corrective
+        clamp) exactly as given instead of re-anchoring Y onto a sample.
+        """
+        before = (self.xlim, self.ylim)
+        if xlim is not None:
+            self.xlim = model.widen(*xlim, floor=1e-3 if self._is_time else 0.0)
+            if self._is_time:
+                xa, xb = self.xlim
+                if xb - xa < _MIN_X_SPAN_S:  # keep at least one minute visible
+                    centre = (xa + xb) / 2
+                    self.xlim = (centre - _MIN_X_SPAN_S / 2, centre + _MIN_X_SPAN_S / 2)
+            self.xlim = _fit(*self.xlim, self._nav_x()) if clamp else self.xlim
+        if ylim is not None:
+            self.ylim = model.widen(*ylim)
+            self.ylim = _fit(*self.ylim, self._yfull) if clamp else self.ylim
+        if ensure:
+            self._ensure_y_visible()
+        self._request()
+        if note:
+            lf.info(
+                "{} x=[{}, {}] y=[{:.6g}, {:.6g}]",
+                note,
+                self._fmt_x(self.xlim[0]),
+                self._fmt_x(self.xlim[1]),
+                *self.ylim,
+            )
+        if notify and self.on_view_changed is not None and self.xlim != before[0]:
+            self.on_view_changed(self.xlim)
+
+    @contextlib.contextmanager
+    def _undoable(self):
+        """History entry for the view change made inside the block (none if unchanged)."""
+        before = (self.xlim, self.ylim)
+        yield
+        if (self.xlim, self.ylim) != before:
+            self._remember(before)
+
+    def _remember(self, view):
+        """Push ``view`` on the back stack (≤ 100); a new branch clears the forward stack."""
+        if not self._back or self._back[-1] != view:
+            self._back.append(view)
+            del self._back[:-100]
+        self._fwd.clear()
+
+    def _goto(self, xlim=None, ylim=None, *, note="", ensure=True):
+        """Undoable, clamped view change."""
+        with self._undoable():
+            self._apply_limits(xlim, ylim, note=note, ensure=ensure)
+
+    def _history(self, *, forward):
+        """Step through the view history (the current view goes on the opposite stack)."""
+        src, dst = (self._fwd, self._back) if forward else (self._back, self._fwd)
+        if src:
+            dst.append((self.xlim, self.ylim))
+            self._apply_limits(*src.pop(), note="history")
+
+    def set_themes(self, themes):
+        """Replace ``{"light": Colors, "dark": Colors}``."""
+        self.themes = themes
+        self._request()
+
+    def set_blocked(self, blocked: bool) -> None:
+        """Freeze/unfreeze all plot gestures (Run owns the view while active)."""
+        self.blocked = bool(blocked)
+        self._drag = None
+        if not self.destroyed:
+            with contextlib.suppress(tk.TclError):
+                self.cv.configure(cursor="watch" if self.blocked else "")
+
+    def make_hover_label(self, master, **kw):
+        """``tk.Label`` showing :attr:`hover_var` (legacy demo helper)."""
+        self._labels.append(label := tk.Label(master, textvariable=self.hover_var, anchor="w", **kw))
+        self._request()
+        return label
+
+    def destroy(self):
+        """Remove our bindings and the overlay; idempotent."""
+        if self.destroyed:
+            return
+        self.destroyed = True
+        for undo in (
+            lambda: self.cv.after_cancel(self._after_id),
+            lambda: self.sheet.bound_events["<<SheetRedrawn>>"].remove(self._schedule),
+            lambda: self.mt.unbind("<Configure>", self._cfg_id),
+            self._menu.destroy,
+            self.cv.destroy,
+        ):
+            with contextlib.suppress(tk.TclError, ValueError, KeyError, TypeError, AttributeError):
+                undo()
+        self._photo = self._image_id = self._rubber_id = None
+
+    # ---- scheduling & layout ---------------------------------------------------------------------------
+    def _request(self):
+        self._dirty = True
+        self._schedule()
+
+    def _schedule(self, _event=None):
+        if not (self.destroyed or self._after_id is not None):
+            self._after_id = self.cv.after_idle(self._sync)
+
+    def _free_area(self):
+        """Free rectangle under the last row, sheet px ``(x, y, w, h)`` | ``None``."""
+        sh, mt = self.sheet, self.mt
+        right = sh.yscroll.winfo_x() if sh.yscroll.winfo_ismapped() else mt.winfo_x() + mt.winfo_width()
+        bottom = sh.xscroll.winfo_y() if sh.xscroll.winfo_ismapped() else mt.winfo_y() + mt.winfo_height()
+        x = sh.RI.winfo_x()
+        last_row = mt.row_positions[-1] if mt.row_positions else 0
+        y = mt.winfo_y() + max(int(last_row + 1 - mt.canvasy(0)), 0)  # grid line after last row
+        area = (x, y, right - x, bottom - y)
+        return area if area[2] >= 20 and area[3] >= _MIN_PX else None
+
+    def _sync(self):
+        self._after_id = None
+        if self.destroyed or not self.cv.winfo_exists():
+            return
+        self._dark, self._colors = self._theme()
+        self._style_labels()
+        _, self._cells = self._ranges_row()
+        if (bounds := self._free_area()) is None:
+            return self._hide()
+        sig = (
+            self._colors,
+            tuple(self.sheet.ops.table_font),
+            tuple(map(repr, self._cells)),
+        )  # theme/zoom/ranges
+        if self._dirty or bounds != self._bounds or sig != self._sig or self._image_id is None:
+            if bounds != self._bounds:
+                self.cv.place(x=bounds[0], y=bounds[1], width=bounds[2], height=bounds[3])
+            self._bounds, self._sig, self._dirty = bounds, sig, False
+            self._render()
+
+    def _hide(self):
+        self._bounds = self._geom = self._photo = self._image_id = self._rubber_id = self._mask_key = None
+        self._masks, self._vpx, self._mode = [], [], "hidden"  # hidden ⇒ free the raster cache
+        self.cv.place_forget()
+        self.cv.delete("all")
+
+    def _theme(self):
+        """→ ``(dark?, Colors)``: preset by ``table_bg`` luminance, ``None`` fields from ``sheet.ops``."""
+        ops = self.sheet.ops
+        r, g, b = (c >> 8 for c in self.cv.winfo_rgb(ops.table_bg))
+        dark = 0.299 * r + 0.587 * g + 0.114 * b < 128
+        base = self.themes["dark" if dark else "light"]
+        fill = {"bg": ops.table_bg, "fg": ops.table_fg, "grid": ops.table_grid_fg}
+        c = replace(base, **{k: getattr(base, k) or v for k, v in fill.items()})
+        return dark, replace(
+            c, rubber=c.rubber or c.fg, hover_bg=c.hover_bg or c.bg, hover_fg=c.hover_fg or c.fg
+        )
+
+    def _style_labels(self):
+        self._labels = [lb for lb in self._labels if lb.winfo_exists()]
+        for lb in self._labels:
+            lb.configure(bg=self._colors.hover_bg, fg=self._colors.hover_fg)
+
+    def _ranges_row(self):
+        """→ ``(data row | None, its cells padded with None to total_columns)``."""
+        try:
+            d = self.sheet.itemrow(self.ranges_iid)
+            row = self.sheet.get_row_data(d)
+        except KeyError, ValueError, IndexError:  # no such row (yet)
+            return None, []
+        return d, [*row, *[None] * (self.sheet.total_columns() - len(row))]
+
+    def _font(self):
+        spec = tuple(self.sheet.ops.table_font)
+        if (font := self._fonts.get(spec)) is None:
+            font = self._fonts[spec] = tkfont.Font(root=self.cv, font=spec)
+        return font
+
+    def _rgb(self, color):
+        return np.array([c >> 8 for c in self.cv.winfo_rgb(color)], dtype=np.uint8)
+
+    # ---- render ----------------------------------------------------------------------------------------
+    def _render(self):
+        t0 = time.perf_counter()
+        try:
+            stats = self._draw()
+        except Exception:  # noqa: BLE001 - a bad render must never break the Tk callback
+            lf.exception("render failed: bounds={} xlim={} ylim={}", self._bounds, self.xlim, self.ylim)
+            return
+        lf.debug(
+            "render overlay={} mode={} axes={} x=[{}, {}] y=[{:.6g}, {:.6g}] lines={} total={:.1f} ms",
+            self._bounds,
+            self._mode,
+            self._geom,
+            self._fmt_x(self.xlim[0]),
+            self._fmt_x(self.xlim[1]),
+            *self.ylim,
+            " ".join(f"{m}:{n}→{k}({ms:.1f}ms)" for m, n, k, ms in stats),
+            (time.perf_counter() - t0) * 1e3,
+        )
+
+    def _draw(self):
+        _, _, bw, bh = self._bounds
+        col, font = self._colors, self._font()
+        (x0, x1), (y0, y1) = self.xlim, self.ylim
+        ls = font.metrics("linespace")
+        ascent, descent = font.metrics("ascent"), font.metrics("descent")
+        cap = max(1, ascent - descent)  # digit/cap height: no internal leading below the axis
+        gap = max(1, ls // 8)  # axis-label gap to the axes and to the canvas border
+        self.cv.configure(bg=col.bg)
+
+        # layout ladder by free height: full → no X labels → bare strip
+        fit = 2 * ls + 2 * gap  # inner height with two Y labels
+        if (h := bh - cap) >= fit:  # one cap-height strip for X labels
+            mode, top = "full", 0
+        elif (h := bh) >= fit:
+            mode, top = "no-x", 0
+        else:
+            mode, top, h = "strip", 1, bh - 3
+        if bh < _MIN_PX or h < 1:
+            return self._hide() or []
+        ypos, ylab = raster.nice_ticks(y0, y1, max(2, h // (3 * ls)))  # ≥ 2 ticks (labels unless "strip")
+        left = max(map(font.measure, ylab)) + 2 * gap if mode != "strip" else 2
+        if (w := bw - left) < 20:  # no right inset: the axes reach the canvas edge
+            return self._hide() or []
+        self._geom, self._mode = (left, top, w, h), mode
+        sx, sy = (w - 1) / (x1 - x0), (h - 1) / (y1 - y0)
+        label_w = font.measure("00-00 00:00:00" if self._is_time else "-0000.000") + 2 * gap
+        xpos, xlab = (raster.time_ticks if self._is_time else raster.nice_ticks)(x0, x1, max(2, w // label_w))
+
+        # background, windows, grid, axes
+        bg, fg, grid = (self._rgb(c) for c in (col.bg, col.fg, col.grid))
+        img = np.empty((bh, bw, 3), dtype=np.uint8)
+        img[:] = bg
+        inner = img[top : top + h, left : left + w]
+        vals = self._values()
+        if wins := model.windows_from_values(vals, lo=self._xmin, hi=self._xmax):
+            shade = (bg * (1 - col.shade_alpha) + self._rgb(col.shade) * col.shade_alpha).astype(np.uint8)
+            inner[:, ~model.inside_columns(wins, w=w, x0=x0, sx=sx)] = shade
+        rows = np.rint((h - 1) - (ypos - y0) * sy).astype(np.intp)
+        cols = np.rint((xpos - x0) * sx).astype(np.intp)
+        ylabels = raster.thin_pairs(rows, ylab, min_gap=ls)  # never stack two Y labels on one line
+        inner[rows[(rows >= 0) & (rows < h)]] = grid
+        inner[:, cols[(cols >= 0) & (cols < w)]] = grid
+        inner[-1] = inner[:, 0] = (
+            self._rgb(col.axis) if col.axis else ((bg.astype(np.int16) + fg) // 2).astype(np.uint8)
+        )
+
+        # traces: raster cached per view (a window-line drag changes nothing here)
+        colors = [ln.color or col.traces[i % len(col.traces)] for i, ln in enumerate(self._lines)]
+        if (key := (self._ver, w, h, self.xlim, self.ylim)) != self._mask_key:
+            self._masks, self._stats, self._mask_key = [], [], key
+            for line in self._lines:
+                t = time.perf_counter()
+                self._masks.append(mask := np.zeros((h, w), dtype=bool))
+                m, n, k = raster.rasterize(line, mask, xlim=self.xlim, ylim=self.ylim)
+                self._stats.append((m, n, k, (time.perf_counter() - t) * 1e3))
+            stats = self._stats
+        else:
+            stats = [("cached", n, k, 0.0) for _, n, k, _ in self._stats]
+        for mask, color in zip(self._masks, colors, strict=True):
+            inner[mask] = self._rgb(color)
+
+        # in-flight page: shade the part right of the loaded edge (no data there yet)
+        if (px := self._partial_x) is not None and x0 < px < x1:
+            c = int(np.rint((px - x0) * sx))
+            if 0 < c < w:
+                shade_rgb = self._rgb(col.shade)
+                inner[:, c:] = (inner[:, c:] * (1 - col.shade_alpha) + shade_rgb * col.shade_alpha).astype(
+                    np.uint8
+                )
+
+        # processing window lines + retained dashed click markers
+        pxs = [(i, int(np.rint((v - x0) * sx))) for i, v in enumerate(vals) if v is not None]
+        self._vpx = [(i, c) for i, c in pxs if 0 <= c < w]
+        for i, c in self._vpx:
+            inner[:, c : c + 2] = self._rgb(model.window_color(i, dark=self._dark))
+        for xf, idx in self._markers:
+            if 0 <= (c := int(np.rint((xf - x0) * sx))) < w:
+                inner[np.arange(h) % 8 < 5, c : c + 2] = self._rgb(model.window_color(idx, dark=self._dark))
+
+        # blit: Pillow if present, else PPM bytes parsed by Tk itself
+        photo = (
+            ImageTk.PhotoImage(Image.fromarray(img), master=self.cv)
+            if ImageTk is not None
+            else tk.PhotoImage(
+                master=self.cv, data=b"P6 %d %d 255\n" % (bw, bh) + img.tobytes(), format="PPM"
+            )
+        )
+        if self._image_id is None or not self.cv.type(self._image_id):
+            self._image_id = self.cv.create_image(0, 0, anchor="nw", image=photo, tags=("img",))
+        else:
+            self.cv.itemconfigure(self._image_id, image=photo)
+        self._photo = photo
+
+        # labels as native-font canvas text (recreated each render): Y/X ticks
+        self.cv.delete("lbl")
+        text = partial(self.cv.create_text, font=font, fill=col.fg, tags=("lbl",))
+        if mode != "strip":
+            for r, s in ylabels:
+                if 0 <= r < h:
+                    y = top + int(r)
+                    anchor = "ne" if y < ls // 2 else "se" if y > h - 1 - ls // 2 else "e"
+                    text(left - gap, y, text=s, anchor=anchor)
+        if mode == "full":
+            # Baseline sits on the canvas bottom: one cap height is reserved above,
+            # so the digits start 1 px below the axis; the empty descent is clipped.
+            for cx, s in raster.place_labels(
+                cols, xlab, measure=font.measure, lo=gap - left, hi=w - gap, gap=gap, gap_factor=0.5
+            ):
+                text(left + cx, bh + descent, text=s, anchor="s")
+        self.cv.tag_raise("rubber")
+        return stats
+
+    # ---- pointer mapping -------------------------------------------------------------------------------
+    def _axes_xy(self, x, y):
+        """Overlay px → axes px (0, 0 = top-left of the axes; may lie outside)."""
+        return x - self._geom[0], y - self._geom[1]
+
+    def _zone(self, event):
+        """Pointer region → ``"plot"`` | ``"xband"`` (below axes) | ``"yband"`` (left) | ``None``."""
+        if self._geom is None:
+            return None
+        (px, py), (_, _, w, h) = self._axes_xy(event.x, event.y), self._geom
+        if 0 <= px < w and 0 <= py < h:
+            return "plot"
+        if 0 <= px < w and py >= h:
+            return "xband"
+        return "yband" if px < 0 and 0 <= py < h else None
+
+    def _scale(self, view=None):
+        (_, _, w, h), ((x0, x1), (y0, y1)) = self._geom, view or (self.xlim, self.ylim)
+        return (w - 1) / (x1 - x0), (h - 1) / (y1 - y0)
+
+    def _to_data(self, px, py, *, geom=None, view=None):
+        """Axes px → data X/Y for *geom* / *view* (default: the live ones)."""
+        (_, _, w, h), ((x0, x1), (y0, y1)) = geom or self._geom, view or (self.xlim, self.ylim)
+        return x0 + px * (x1 - x0) / (w - 1), y0 + (h - 1 - py) * (y1 - y0) / (h - 1)
+
+    def _set_cursor(self, name):
+        if name != self._cursor:
+            self._cursor = name
+            self.cv.configure(cursor="watch" if self.blocked else name)
+
+    def _act(self):
+        """Notify the owner that a user operation starts (collapse sheet metadata)."""
+        if self.on_action is not None:
+            self.on_action()
+
+    @property
+    def interacting(self) -> bool:
+        """True while a press gesture is in progress; a late page must not move the view."""
+        return self._drag is not None
+
+    def _focus(self) -> None:
+        """Focus the canvas, re-asserting once if a closing editor/dropdown stole it.
+
+        ``MT.close_dropdown_window`` calls ``MT.focus_set()`` from the dropdown's
+        ``<FocusOut>``: clicking the plot while a dropdown is open runs that
+        handler *during* our first ``focus_set`` and hands focus back to tksheet,
+        so PgUp/PgDn/Backspace would scroll the sheet.  By the re-assert the
+        dropdown is closed and the second call sticks.
+        """
+        self.cv.focus_set()
+        with contextlib.suppress(tk.TclError, KeyError):  # menu focus / dead widgets
+            if self.cv.focus_get() is not self.cv:
+                self.cv.focus_set()
+
+    # ---- gestures --------------------------------------------------------------------------------------
+    def _press_left(self, event):
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        self._focus()
+        if (zone := self._zone(event)) is None:
+            return None
+        xy, view = (event.x, event.y), (self.xlim, self.ylim)
+        self._mods, self._pointer = event.state & (_SHIFT | _CTRL), xy
+        self._reset_y = False  # any user gesture ends a pending reset Y follow
+        if event.state & _SHIFT and zone == "plot":  # Shift ⇒ zoom-in box (inside the axes only)
+            self._drag = _Drag("zoom", xy, view, axes="x" if event.state & _CTRL else "xy", geom=self._geom)
+        elif zone == "plot" and (slot := self._vline_at(self._axes_xy(*xy)[0])) is not None:  # grab a line
+            self._drag = _Drag("vline", xy, view, slot=slot, geom=self._geom)
+        else:  # hand: pan; in an axis band only that axis
+            self._drag = _Drag("pan", xy, view, axes=_AXES[zone], geom=self._geom)
+        return "break"
+
+    def _press_mid(self, event):
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        if self._zone(event) is None:
+            return None
+        self._focus()
+        self._mods, self._pointer = event.state & (_SHIFT | _CTRL), (event.x, event.y)
+        self._reset_y = False
+        self._drag = _Drag("pan", (event.x, event.y), (self.xlim, self.ylim), button=2, geom=self._geom)
+        return "break"
+
+    def _motion(self, event):
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        if (d := self._drag) is None or self._geom is None:
+            return None
+        dx, dy = event.x - d.xy[0], event.y - d.xy[1]
+        d.moved = d.moved or max(abs(dx), abs(dy)) >= _CLICK_PX  # below threshold it may still be a click
+        self._mods, self._pointer = event.state & (_SHIFT | _CTRL), (event.x, event.y)
+        if not d.moved:
+            return "break"
+        self._sync_kind(d, event.x, event.y, event.state)
+        dx, dy = event.x - d.xy[0], event.y - d.xy[1]  # a mode switch rebases the origin
+        if d.kind == "pan" and "x" in d.axes and abs(dx) >= _CLICK_PX and self._x_pan_refused(d.view, dx):
+            # Panning into a data edge would be clamped to a no-op: turn the gesture
+            # into an X-only zoom box so the drag still does something useful.
+            d.kind, d.axes, d.auto_zoom_x = "zoom", "x", True
+        match d.kind:
+            case "pan":
+                self._drop_rubber()
+                self._set_cursor("fleur")
+                sx, sy = self._scale(d.view)  # start-view scale ⇒ no drift when clamped at edges
+                (xa, xb), (ya, yb) = d.view
+                self._apply_limits(
+                    (xa - dx / sx, xb - dx / sx) if "x" in d.axes else None,
+                    (ya + dy / sy, yb + dy / sy) if "y" in d.axes else None,  # rows grow downwards
+                )
+            case "vline":
+                self._move_line(d.slot, event)
+            case "zoom":
+                self._show_box(d, event.x, event.y)
+        return "break"
+
+    def _x_pan_refused(self, view, dx):
+        """True when a pan by *dx* px would be clamped at an X data edge."""
+        sx, _ = self._scale(view)
+        xa, xb = view[0]
+        lo, hi = xa - dx / sx, xb - dx / sx
+        f0, f1 = self._nav_x()
+        return lo < f0 or hi > f1 or hi - lo >= f1 - f0
+
+    def _release(self, event):
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        d, self._drag = self._drag, None
+        self._set_cursor("")
+        if d is None:
+            return None
+        if d.kind != "zoom":
+            self._drop_rubber()
+        if d.kind == "zoom":
+            self._end_zoom(d, event)
+        elif d.kind == "vline":
+            if d.moved:
+                self._drop_line(d.slot)
+            else:
+                self._request()
+        elif d.moved:  # pan finished ⇒ one history entry
+            if (self.xlim, self.ylim) != d.view:
+                self._remember(d.view)
+                lf.info(
+                    "pan x=[{}, {}] y=[{:.6g}, {:.6g}]",
+                    self._fmt_x(self.xlim[0]),
+                    self._fmt_x(self.xlim[1]),
+                    *self.ylim,
+                )
+        elif d.button == 1 and d.axes == "xy" and self._geom is not None:  # press+release without moving
+            self._click(self._to_data(*self._axes_xy(*d.xy))[0])
+        # Deferred to release: collapsing the metadata tree at press would move
+        # the canvas and skew the drag coordinates the gesture was started with.
+        self._act()
+        return "break"
+
+    def _sync_kind(self, d, x, y, state):
+        """Primary-button drag follows the live modifiers: Shift = zoom box, Ctrl = X only.
+
+        The press zone still decides the allowed axes (a band drag stays a one-axis
+        pan).  Once Shift starts a box it stays one until the button is released
+        or Esc cancels it: a modifier released mid-drag must not cancel the zoom
+        the user already framed.  Ctrl keeps narrowing the box to X, while Shift
+        on an automatic X-only box (refused pan) widens it back to both axes.  A
+        switch to the box rebases the gesture on the current point so the
+        previous pan movement does not skew it.
+        """
+        if d.kind == "vline" or d.button != 1:
+            return
+        was = d.kind
+        ctrl, shift = bool(state & _CTRL), bool(state & _SHIFT)
+        if (shift or d.auto_zoom_x) and d.base_axes == "xy":
+            d.kind = "zoom"
+        if d.kind == "zoom":
+            d.axes = "x" if ctrl else "xy" if shift else "x" if d.auto_zoom_x else d.base_axes
+        else:
+            d.axes = "x" if ctrl else d.base_axes
+        if d.kind != was:  # pan → box rebases; an axis constraint keeps the frame
+            d.xy, d.view = (x, y), (self.xlim, self.ylim)
+
+    def _show_box(self, d, x, y):
+        """Draw the zoom box to (x, y) and set the cursor to the axis it will apply."""
+        (ax, ay), (px, py) = self._axes_xy(*d.xy), self._axes_xy(x, y)
+        use_x, use_y = self._box_axes(d, abs(px - ax), abs(py - ay))
+        self._set_cursor(
+            "sb_h_double_arrow"
+            if use_x and not use_y
+            else "sb_v_double_arrow"
+            if use_y and not use_x
+            else "crosshair"
+        )
+        if self._rubber_id is None:
+            self._rubber_id = self.cv.create_rectangle(
+                *d.xy, *d.xy, outline=self._colors.rubber, dash=(3, 2), tags=("rubber",)
+            )
+        self.cv.coords(self._rubber_id, *d.xy, x, y)
+
+    def _sync_drag_feedback(self):
+        """Re-decide the active drag after a modifier key (no motion event is generated)."""
+        d, p = getattr(self, "_drag", None), getattr(self, "_pointer", None)
+        if d is None or p is None:
+            return
+        self._sync_kind(d, *p, getattr(self, "_mods", 0))
+        if d.kind == "zoom":
+            self._show_box(d, *p)
+        else:
+            self._drop_rubber()
+            self._set_cursor("fleur")
+
+    def _cancel_drag(self) -> bool:
+        """Escape: drop the active drag and restore its start view, button still held."""
+        d, self._drag = self._drag, None
+        if d is None:
+            return False
+        self._drop_rubber()
+        self._set_cursor("")
+        if (self.xlim, self.ylim) != d.view:  # a pan already moved the view: undo it
+            self._apply_limits(*d.view, clamp=False, notify=False, ensure=False)
+        return True
+
+    def _drop_rubber(self):
+        """Remove the zoom-box outline (mode switch back to pan, or a finished box)."""
+        if getattr(self, "_rubber_id", None) is not None:
+            self.cv.delete(self._rubber_id)
+            self._rubber_id = None
+
+    def _box_axes(self, d, dx, dy):
+        """Axes a zoom box of ``dx``×``dy`` px applies (shared by the live cursor and the release)."""
+        use_x, use_y = dx >= _CLICK_PX, dy >= _CLICK_PX
+        if d.axes == "x":  # auto-zoom from a refused horizontal pan
+            use_y = False
+        elif use_x and use_y:  # slab zoom: thin box ⇒ only its long axis
+            use_x, use_y = not (dx < _SLAB_PX <= dy), not (dy < _SLAB_PX <= dx)
+        return use_x, use_y
+
+    def _end_zoom(self, d, event):
+        """Shift+drag box → zoom in; side < ``_SLAB_PX`` spares that axis, < ``_CLICK_PX`` ignored.
+
+        Both corners map through the press-time ``geom``/``view``: a page landing
+        mid-drag or a metadata collapse may move the limits or resize the axes,
+        and the box must still select the data the user framed.
+        """
+        if self._rubber_id is not None:
+            self._drop_rubber()
+        if (geom := d.geom or self._geom) is None:  # plot hidden mid-gesture
+            return
+        left, top, w, h = geom
+        (ax, ay), p = (d.xy[0] - left, d.xy[1] - top), (event.x - left, event.y - top)
+        px, py = (np.clip(v, min=0, max=m - 1) for v, m in zip(p, (w, h), strict=True))
+        use_x, use_y = self._box_axes(d, abs(px - ax), abs(py - ay))
+        if use_x or use_y:
+            (xa, ya), (xb, yb) = (
+                self._to_data(ax, ay, geom=geom, view=d.view),
+                self._to_data(px, py, geom=geom, view=d.view),
+            )
+            self._apply_limits((xa, xb) if use_x else None, (ya, yb) if use_y else None, note="zoom in")
+            if (self.xlim, self.ylim) != d.view:
+                self._remember(d.view)
+
+    def _double(self, event):
+        """Double click: Y band → fit Y; X band → full X; in the plot two ordinary clicks."""
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        self._reset_y = False
+        self._act()
+        match self._zone(event):
+            case "yband":
+                self.fit_y()
+            case "xband":
+                self._goto(xlim=self._nav_x(), note="full X")
+            case _:
+                return self._press_left(event)
+        return "break"
+
+    def _zoom(self, f, axes, anchor, *, note=""):
+        """Scale the spans of ``axes`` by ``f`` (< 1 = in) keeping the data point ``anchor`` fixed.
+
+        A zoom of both axes re-fits Y to the samples visible in the new X window:
+        the anchored Y scale alone would keep the page-wide Y span.
+        """
+        (xa, xb), (ya, yb) = self.xlim, self.ylim
+        xd, yd = anchor
+        self._apply_limits(
+            (xd + (xa - xd) * f, xd + (xb - xd) * f) if "x" in axes else None,
+            (yd + (ya - yd) * f, yd + (yb - yd) * f) if "y" in axes else None,
+            note=note,
+        )
+        if "x" in axes and "y" in axes and (ylim := self._visible_ylim()) is not None:
+            self._apply_limits(ylim=ylim)
+
+    def _wheel(self, event):
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        if (zone := self._zone(event)) is None:
+            return None
+        self._act()
+        self._reset_y = False
+        f = 0.8 if (event.delta > 0 or event.num == 4) else 1.25  # delta: Win/mac; num 4/5: X11
+        axes = "x" if event.state & _CTRL else "y" if event.state & _SHIFT else _AXES[zone]
+        before = (self.xlim, self.ylim)
+        self._zoom(
+            f,
+            axes,
+            anchor=self._to_data(*self._axes_xy(event.x, event.y)),
+            note="zoom in" if f < 1 else "zoom out",
+        )
+        if (self.xlim, self.ylim) != before:
+            if (now := time.monotonic()) - self._wheel_t > 0.6:  # one history entry per wheel burst
+                self._remember(before)
+            self._wheel_t = now
+        return "break"
+
+    def _right_click(self, event):
+        """Right click opens the plot context menu (markers, view actions, combine switch)."""
+        if self.blocked:
+            return "break" if self._zone(event) is not None else None
+        if (zone := self._zone(event)) is None:
+            return None
+        self._act()
+        self._focus()
+        self._menu_at = (*self._to_data(*self._axes_xy(event.x, event.y)), _AXES[zone])
+        self._menu.delete(0, "end")
+        self._menu.add_command(
+            label="Remove markers",
+            command=self.clear_markers,
+            state="normal" if self._markers else "disabled",
+        )
+        self._menu.add_separator()
+        self._menu.add_command(label="Zoom in ×2", command=partial(self._menu_zoom, 0.5))
+        self._menu.add_command(label="Zoom out ×2", command=partial(self._menu_zoom, 2.0))
+        self._menu.add_command(label="Fit Y to visible data", command=self.fit_y)
+        self._menu.add_command(label="Reset view", command=self.reset_view)
+        if self.on_link is not None and self.link_state is not None:  # app-provided switch
+            self._menu.add_separator()
+            # One label, a check mark for the state (no separate "split" wording).
+            self._link_var = tk.BooleanVar(master=self.cv, value=bool(self.link_state()))
+            self._menu.add_checkbutton(
+                label=_S.get("plot.menu.link_plots", "Combine all plots by time"),
+                variable=self._link_var,
+                command=lambda: self.on_link(self._link_var.get()),
+            )
+        with contextlib.suppress(tk.TclError):
+            self._menu.tk_popup(event.x_root, event.y_root)
+        return "break"
+
+    def _menu_zoom(self, f):
+        """Context-menu zoom at the point and axis band captured by the right click."""
+        if self._menu_at is None:
+            return
+        xd, yd, axes = self._menu_at
+        with self._undoable():
+            self._zoom(f, axes, (xd, yd), note="zoom in" if f < 1 else "zoom out")
+
+    def _key(self, event):
+        """Keyboard navigation (canvas focused by a click), see the module docstring."""
+        if (bit := _MOD_KEYS.get(event.keysym)) is not None:  # a modifier alone re-decides the drag
+            self._mods |= bit
+            self._sync_drag_feedback()
+            return "break"
+        if self.blocked or self._geom is None:
+            return None
+        if event.keysym == "Escape":  # cancels the drag even with the button still held
+            return "break" if self._cancel_drag() else None
+        self._reset_y = False  # a navigation key ends a pending reset Y follow (Home starts a new one)
+        self._act()
+        ctrl, shift = bool(event.state & _CTRL), bool(event.state & _SHIFT)
+        (xa, xb), (ya, yb) = self.xlim, self.ylim
+        sx, sy = xb - xa, yb - ya  # spans
+        (xlo, xhi), (ylo, yhi) = self._nav_x(), self._yfull
+        sign = {"Right": 1, "Up": 1}.get(event.keysym, -1)
+        match event.keysym:
+            case "Home" | "End" if ctrl:  # X to the start | end of data, zoom kept
+                self._goto(
+                    xlim=(xhi - sx, xhi) if event.keysym == "End" else (xlo, xlo + sx), note="keyboard"
+                )
+            case "Home" | "End" if shift:  # Y to the bottom | top of data, zoom kept
+                self._goto(
+                    ylim=(yhi - sy, yhi) if event.keysym == "End" else (ylo, ylo + sy), note="keyboard"
+                )
+            case "Home":
+                self.reset_view()
+            case "Prior" | "Next":  # screens: 1 | Ctrl 10 | Shift 100 | Ctrl+Shift 1000
+                n = 10 ** (ctrl + 2 * shift) * _KEY_PAGE[event.keysym]
+                self._goto(xlim=(xa + n * sx, xb + n * sx), note="keyboard")
+            case "Left" | "Right":
+                d = sign * (0.5 if shift else 0.1) * sx
+                self._goto(xlim=(xa + d, xb + d), note="keyboard")
+            case "Up" | "Down":
+                d = sign * (0.5 if shift else 0.1) * sy
+                self._goto(ylim=(ya + d, yb + d), note="keyboard")
+            case k if k in _KEYS_IN or k in _KEYS_OUT:
+                f = 0.8 if k in _KEYS_IN else 1.25
+                with self._undoable():
+                    self._zoom(
+                        f, "xy", ((xa + xb) / 2, (ya + yb) / 2), note="zoom in" if f < 1 else "zoom out"
+                    )
+            case "f" | "F":
+                self.fit_y()
+            case "BackSpace":
+                self._history(forward=shift)
+            case _ if latin_key(event, getattr(self, "_ws", "")) == "f":
+                self.fit_y()  # non-Latin layout: the physical F key is renamed
+            case _:
+                return None
+        return "break"
+
+    def _key_release(self, event):
+        """A released modifier re-decides an active drag (no motion event is generated)."""
+        if (bit := _MOD_KEYS.get(event.keysym)) is not None:
+            self._mods &= ~bit
+            self._sync_drag_feedback()
+            return "break"
+        return None
+
+    # ---- processing windows ----------------------------------------------------------------------------
+    def _to_x(self, cell):
+        return model.parse_cell(cell, is_time=self._is_time) if self.cell_to_x is None else self.cell_to_x(cell)
+
+    def _to_cell(self, xo, like):
+        return model.encode_cell(xo, like) if self.x_to_cell is None else self.x_to_cell(xo, like)
+
+    def _entries(self, cells):
+        """Cells → ``[(x, cell) | None]`` (``None`` = free | unparsable)."""
+        return [None if (x := self._to_x(c)) is None else (x, c) for c in cells]
+
+    def _values(self):
+        """X of every range cell (``None`` = free) with the live drag override applied."""
+        vals = [None if e is None else e[0] for e in self._entries(self._cells)]
+        return [self._override[i][0] if i in self._override else v for i, v in enumerate(vals)]
+
+    def _selection(self, d):
+        """Ranges row ``d`` → ``("row", None)`` | ``("cells", data cols)`` | ``(None, None)``."""
+        try:
+            r = self.mt.displayed_rows.index(d)  # not displayed (collapsed/no row) ⇒ not selectable
+        except ValueError, AttributeError:
+            return None, None
+        if r in self.sheet.get_selected_rows():
+            return "row", None
+        cols = sorted(self.sheet.data_c(c) for rr, c in self.sheet.get_selected_cells() if rr == r)
+        return ("cells", cols) if cols else (None, None)
+
+    def _snap(self, xd):
+        """Nearest original sample X (by time) over all traces → ``(float, original)`` | ``None``."""
+        try:
+            ln, i = min(
+                ((ln, model.nearest(ln, xd)) for ln in self._lines if ln.xf.size),
+                key=lambda p: abs(p[0].xf[p[1]] - xd),
+            )
+        except ValueError:
+            return None
+        return ln.xf[i].item(), ln.x[i]
+
+    def describe(self, xf, xo):
+        """``"<time>, <label|yN>=<y>, …"`` for sample ``xo`` and each trace's nearest sample."""
+        ys = (
+            f"{ln.label or f'y{k}'}={ln.y[model.nearest(ln, xf)]:.6g}"
+            for k, ln in enumerate(self._lines)
+            if ln.xf.size
+        )
+        return ", ".join([model.format_x(xo), *ys])
+
+    def _click(self, xd):
+        """Click at data X ``xd``: snap, then write into the ranges row | only log + retain a mark."""
+        if (snap := self._snap(xd)) is None:
+            return
+        (xf, xo), (d, cells) = snap, self._ranges_row()
+        mode, slots = self._selection(d)
+        if mode is None:  # row not selected ⇒ no cell is touched
+            color, idx = model.window_color(self._n_marks, dark=self._dark), self._n_marks
+            self._markers.append((xf, idx))
+            self._n_marks += 1
+            text = self.describe(xf, xo)
+            if self.log_line is not None:
+                self.log_line(text, color)
+            else:
+                lf.info("{}: {}", color, text)
+            self._request()
+            return
+        entries = self._entries(cells)
+        like = next((e[1] for e in entries if e is not None), None)  # new cell mimics an existing one
+        if (placed := model.place_value(entries, xf, self._to_cell(xo, like), slots=slots)) is None:
+            lf.warning("click ignored: {} would break the order (mode={} cells={})", xo, mode, slots)
+            return
+        self._store(d, entries, placed[0], note=f"{mode} click t={xo}")
+
+    def _store(self, d, old, new, *, note):
+        """Write the changed cells of data row ``d`` (appending columns first), redraw, notify."""
+        if extra := len(new) - len(old):
+            self.sheet.insert_columns(
+                columns=extra, idx=len(old), undo=False, emit_event=False, create_selections=False
+            )  # create_selections=False ⇒ the row selection survives
+        changed = [(c, e[1]) for c, (o, e) in enumerate(zip_longest(old, new)) if e is not o]
+        for c, cell in changed:
+            self.sheet.set_cell_data(d, c, cell, redraw=False)
+        self.sheet.redraw()
+        if self.on_change:
+            self.on_change([None if e is None else e[1] for e in new])
+        lf.debug(
+            "ranges {}: {} → {} (+{} columns, written {})",
+            note,
+            [e and e[1] for e in old],
+            [e and e[1] for e in new],
+            extra,
+            [c for c, _ in changed],
+        )
+
+    def _vline_at(self, px, *, tol=4):
+        """Cell index of the window line within ``tol`` px of axes column ``px`` | ``None``."""
+        dist, slot = min(((abs(c - px), i) for i, c in self._vpx), default=(tol + 1, None))
+        return slot if dist <= tol else None
+
+    def _move_line(self, slot, event):
+        """Drag: pointer X clamped between neighbouring values, snapped to a sample, live preview."""
+        vals = [None if e is None else e[0] for e in self._entries(self._cells)]
+        lo = next((v for v in reversed(vals[:slot]) if v is not None), -np.inf)
+        hi = next((v for v in vals[slot + 1 :] if v is not None), np.inf)
+        xd = self._to_data(self._axes_xy(event.x, event.y)[0], 0)[0]
+        if (snap := self._snap(min(max(xd, lo), hi))) and lo <= snap[0] <= hi:
+            self._override = {slot: snap}
+            self._request()
+
+    def _drop_line(self, slot):
+        """Release: write the dragged boundary into its cell (type kept), drop the preview."""
+        ov, self._override = self._override.get(slot), {}
+        d, cells = self._ranges_row()
+        entries = self._entries(cells)
+        if ov is None or d is None or entries[slot] is None or ov[0] == entries[slot][0]:
+            return self._request()
+        new = [*entries]
+        new[slot] = (ov[0], self._to_cell(ov[1], cells[slot]))
+        return self._store(d, entries, new, note=f"drag cell {slot} → {ov[1]}")
+
+    def _hover(self, event):
+        """Pointer over the axes ⇒ :meth:`describe`; resize cursors on bands | window lines."""
+        if self.blocked:
+            return None
+        zone = self._zone(event)
+        near = zone == "plot" and self._vline_at(self._axes_xy(event.x, event.y)[0]) is not None
+        self._set_cursor(
+            "sb_h_double_arrow" if near or zone == "xband" else "sb_v_double_arrow" if zone == "yband" else ""
+        )
+        snap = self._snap(self._to_data(*self._axes_xy(event.x, event.y))[0]) if zone == "plot" else None
+        text = "" if snap is None else self.describe(*snap)
+        if self.on_hover is not None:
+            self.on_hover(text)
+        else:
+            self.hover_var.set(text)
+        return "break" if zone is not None else None
+
+    def _leave(self, _event):
+        if self.blocked:
+            return
+        if self.on_hover is not None:
+            self.on_hover("")
+        else:
+            self.hover_var.set("")
+        self._set_cursor("")
+        return

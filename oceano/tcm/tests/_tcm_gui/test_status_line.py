@@ -8,8 +8,9 @@ from tkinter import ttk
 
 import pytest
 
+from tcm_gui._i18n import STRINGS
 from tcm_gui.app import App
-from tcm_gui.theme import NODE_DEFAULT_VALS_FG, TAG_COLORS
+from tcm_gui.theme import FG_DEFAULT, NODE_DEFAULT_VALS_FG, TAG_COLORS, strip_palette
 
 _LINE = "1/4.\u2009Load\u203a1/3.\u2009Read\u203aChunk 2/10"
 
@@ -102,6 +103,38 @@ def test_idle_path_caption_uses_exact_text_width(root):
     )
 
 
+def test_path_caption_progress_swaps_tooltip_and_uses_rail_fill(root):
+    app = App.__new__(App)
+    app._path_lbl = ttk.Label(root)
+    app._rail = ttk.Label(root)  # real widget: strip_palette resolves its frame bg
+    app._path_lbl_default = "Search path"
+    app._path_lbl_idle_width = len(app._path_lbl_default)
+    app._path_lbl_busy_width = len("100% Probe i666") + 1
+    app._path_lbl_font = tkfont.nametofont("TkDefaultFont")
+    app._path_lbl_bold = tkfont.nametofont("TkDefaultFont").copy()
+    for name in ("_set_path_lbl_progress", "_restore_path_lbl", "_path_lbl_tooltip", "_path_fill_fg"):
+        setattr(app, name, getattr(App, name).__get__(app))
+
+    pal = strip_palette(app._rail)
+    assert app._path_lbl_tooltip() == STRINGS["path_field.tooltip"], "idle caption keeps the field hint"
+    app._set_path_lbl_progress(42, "Probe i66")
+    assert app._path_lbl_tooltip() == STRINGS["path_lbl.progress_tooltip"], (
+        "progress caption names the overall progress"
+    )
+    assert str(app._path_lbl.cget("foreground")).lower() == pal["run"].lower(), (
+        "caption colour must be the vertical rail running fill"
+    )
+    app._set_path_lbl_progress(100, "done: ok", fit=True)
+    assert str(app._path_lbl.cget("foreground")).lower() == pal["done"].lower(), (
+        "terminal caption colour must be the rail done fill"
+    )
+    app._restore_path_lbl()
+    assert app._path_lbl_tooltip() == STRINGS["path_field.tooltip"], "idle restore brings the hint back"
+    assert str(app._path_lbl.cget("foreground")).lower() == FG_DEFAULT.lower(), (
+        "idle caption restores the default foreground"
+    )
+
+
 def test_separator_is_red(view):
     view._set_overall_text(_LINE)
     w = view._overall_lbl
@@ -110,12 +143,17 @@ def test_separator_is_red(view):
     )
 
 
-def test_live_hierarchy_left_plain_caption_centered(view):
-    view._set_overall_text(_LINE)
-    assert view._overall_lbl.tag_cget("base", "justify") == "left", (
-        "a live stage hierarchy must stay left-aligned"
-    )
-    view._set_overall_text("Scanning\u2026")
-    assert view._overall_lbl.tag_cget("base", "justify") == "center", (
-        "a plain scan/idle caption must be centered"
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        pytest.param(_LINE, "left", id="multi-level-hierarchy"),
+        pytest.param("3/4.\u2009Processing", "left", id="single-stage-index"),
+        pytest.param("Chunk 1/1", "left", id="chunk-counter"),
+        pytest.param("Scanning\u2026", "center", id="plain-caption"),
+    ],
+)
+def test_live_hierarchy_left_plain_caption_centered(view, text, expected):
+    view._set_overall_text(text)
+    assert view._overall_lbl.tag_cget("base", "justify") == expected, (
+        f"{text!r} must render {expected}-aligned"
     )

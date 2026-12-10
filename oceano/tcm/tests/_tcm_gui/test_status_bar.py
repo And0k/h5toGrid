@@ -35,6 +35,19 @@ def _tk_root():
     _mod._root = None
 
 
+def test_stage_progress_fill_tracks_value():
+    """The two-tone bar keeps a partial green fill between 0 and 100 %."""
+    from tcm_gui._stage_progress import StageProgress
+
+    bar = StageProgress(_mod._root, length=100)
+    bar.config(maximum=10, value=4)
+    assert float(bar._fill.place_info()["relwidth"]) == pytest.approx(0.4)
+    bar.config(value=0)
+    assert float(bar._fill.place_info()["relwidth"]) == 0.0
+    bar.config(value=10)
+    assert float(bar._fill.place_info()["relwidth"]) == 1.0
+
+
 def _wait_settled(root, lbl, timeout_ms=300):
     """Wait for deferred _fit_width / _fit_height steps to complete."""
     deadline = time.monotonic() + timeout_ms / 1000

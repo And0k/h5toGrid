@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
+import pytest
+
+from tcm import format as tcm_format
 from tcm_gui.app import App
 from tcm_gui.app.engine import AppEngineMixin
 from tcm_gui.app.pages import AppPagesMixin
@@ -140,6 +143,7 @@ def test_planned_files_use_time_range_and_bin_suffix(tmp_path):
             "dt_bins": [0, 600],
             "dt_bins_min_save_text": 0,
             "text_path": str(text),
+            "raw_db_path": str(tmp_path / "240730.raw.nc"),
         },
     }
     ns = SimpleNamespace(_pages={"s": SimpleNamespace(_cfg=cfg)}, _yaml_paths={})
@@ -153,6 +157,42 @@ def test_planned_files_use_time_range_and_bin_suffix(tmp_path):
     assert any(path.endswith("230811_1622bin600s@i_p05.tsv") for path in actual), (
         f"the 600 s TSV must append its bin suffix - {actual!r}"
     )
+    assert actual.raw_nc == (str(tmp_path / "240730.raw.nc"),), (
+        f"the raw archive must be its own planned category - {actual!r}"
+    )
+    assert not any(path.endswith(".raw.nc") for path in actual.nc), (
+        f"the raw archive must not be grouped with Write NC outputs - {actual!r}"
+    )
+    assert actual.by_stage == {
+        "input": actual.input,
+        "nc": actual.nc,
+        "tsv": actual.tsv,
+        "vsz": actual.vsz,
+    }, "stage rows must receive the typed planned groups"
+
+
+def test_planned_raw_nc_requires_current_probe(tmp_path):
+    h5py = pytest.importorskip("h5py")
+    probe = tmp_path / "probe.TXT"
+    probe.write_text("x", encoding="utf-8")
+    raw = tmp_path / "240730.raw.nc"
+    with h5py.File(raw, "w") as file:
+        file.create_group("other").create_dataset("time", data=[0])
+    cfg = {
+        "input": {"path": str(probe)},
+        "program": {"use_h5": "on"},
+        "out": {"dt_bins": [0], "raw_db_path": str(raw)},
+    }
+    ns = SimpleNamespace(_pages={"s": SimpleNamespace(_cfg=cfg)}, _yaml_paths={})
+    ns._planned_files_for = App._planned_files_for.__get__(ns)
+
+    actual = ns._planned_files_for("s", "i_p05")
+    assert actual.raw_nc == (), f"an existing raw NC without this probe must stay hidden: {actual!r}"
+
+    with h5py.File(raw, "a") as file:
+        file.create_group(tcm_format.pcid_to_raw_name("i_p05")).create_dataset("time", data=[0])
+    actual = ns._planned_files_for("s", "i_p05")
+    assert actual.raw_nc == (str(raw),), f"the current probe must reveal the shared raw NC: {actual!r}"
 
 
 def _show_app(*, matches: bool = True) -> SimpleNamespace:
@@ -335,3 +375,40 @@ def test_select_tab_with_visible_tree_restarts_hide_timer():
     ns._select_tab("i90", lazy=False)
 
     assert ns.arm_calls == [True], "a visible tree must get a fresh hide timer on tab selection"
+
+
+def test_restore_stage_tree_keeps_scan_load_work():
+    """Scan restore must seed Load.Read 0/N, not reset it to an empty plan."""
+    reset_calls: list[dict] = []
+
+    class _Tree:
+        pcid = "i90"
+        file_roots = None
+
+        def reset(self, *args, **kwargs):
+            reset_calls.append(kwargs)
+
+        def fail(self):
+            pass
+
+    ns = SimpleNamespace(
+        _stage_tree=_Tree(),
+        _stage_tree_pcid="i90",
+        _current="i90",
+        _stage_tree_error_pcid=None,
+        _journal_file_roots=lambda _stem: None,
+        _stage_plan_for=lambda _stem: (["load", "coefs", "proc", "write"], ["NC"]),
+        _proc_plan_for=lambda _stem: (["filter_nan_out"], None),
+        _stage_totals_for=lambda _stem: {"NC": 1},
+        _reader_for_pick=lambda: None,
+        _journal_error="",
+        _planned_load_work=lambda _stem: 13,
+        wk=SimpleNamespace(busy=False),
+    )
+    ns._restore_stage_tree = App._restore_stage_tree.__get__(ns)
+
+    ns._restore_stage_tree()
+
+    assert reset_calls and reset_calls[0]["load_work"] == 13, (
+        f"journal-less scan restore must preserve the scan chunk plan - {reset_calls!r}"
+    )

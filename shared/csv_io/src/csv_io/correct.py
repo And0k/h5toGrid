@@ -14,19 +14,34 @@ from utils import init, log_init
 lf = log_init.LoggingStyleAdapter(__name__)
 
 
-def f_repl_by_dict(replist: Iterable[AnyStr], binary_str: bool = True) -> Callable[[Match[AnyStr]], AnyStr]:
+def _last_named[AnyStr: (bytes, str)](match: Match[AnyStr]) -> AnyStr | None:
+    """Content of the last named group of *match*, else ``None``."""
+    return match.group(match.lastgroup) if match.lastgroup else None
+
+
+def recover_line[AnyStr: (bytes, str)](line: AnyStr, pattern: AnyStr | re.Pattern[AnyStr]) -> AnyStr:
+    """Recover the valid part of *line* ⇒ last named group of the first match, else the whole match.
+
+    The pattern is matched from the start of the line (``re.match``); no match ⇒ empty line.
+    Anchor prefix patterns (``^…``) so the whole match is the valid prefix.
+    """
+    if not (m := re.match(pattern, line)):
+        return type(line)()
+    recovered = _last_named(m)
+    return m.group(0) if recovered is None else recovered
+
+
+def f_repl_by_dict[AnyStr: (bytes, str)](replist: Iterable[AnyStr], binary_str: bool = True) -> Callable[[Match[AnyStr]], AnyStr]:
     """Build a regex-substitution function from a list of alternative patterns.
 
     The returned ``fsub(line)`` keeps the last named capture group and deletes
     everything else. Unmatched lines become empty.
     """
     regex = re.compile((b"|" if binary_str else "|").join(x for x in replist))
-
-    def replfunc(match: Match[AnyStr]) -> AnyStr:
-        return match.group(match.lastgroup) if match.lastgroup else (b"" if binary_str else "")
+    empty = b"" if binary_str else ""
 
     def fsub(line: AnyStr) -> AnyStr:
-        return regex.sub(replfunc, line)
+        return regex.sub(lambda match: _last_named(match) or empty, line)
 
     return fsub
 

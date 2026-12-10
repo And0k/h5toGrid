@@ -117,6 +117,7 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
             config_root=schema.Config,
             metadata=meta_for_stem(stem, device_meta),
             metadata_path=str(metadata_path) if metadata_path else None,
+            preserve_plot=True,
         )
         return True
     except Exception:

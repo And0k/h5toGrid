@@ -212,20 +212,36 @@ class TestGuiScan:
         assert sorted(stem for stem, _yp, _cfg in payload[3]) == ["@i_01", "@i_02"]
         discovery.assert_not_called()
 
-    def test_scan_exit_on_error_false_raises(self, gui_project, monkeypatch):
-        """``exit_on_error=False`` raises instead of sys.exit."""
-        tmp_path, raw_dir, csv_file, run_dir = gui_project
-        monkeypatch.chdir(tmp_path)
-        # Pass a path that will cause an error (non-existent directory)
-        bad_path = str(tmp_path / "nonexistent" / "*i*.txt")
+    @pytest.mark.parametrize(
+        ("exit_on_error", "expected_exc"),
+        [
+            pytest.param(False, RuntimeError, id="propagates"),
+            pytest.param(True, SystemExit, id="exits"),
+        ],
+    )
+    def test_scan_exit_on_error(self, gui_project, monkeypatch, exit_on_error, expected_exc):
+        """Pipeline failure: ``exit_on_error=False`` re-raises, ``True`` exits with code 1.
 
+        A non-existent search directory is not a failure by design: the pattern root
+        falls back to the longest existing prefix and the scan simply finds nothing.
+        The failure is therefore injected in the task function itself.
+        """
+        tmp_path, raw_dir, _csv_file, _run_dir = gui_project
+        monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(sys, "argv", ["prog"])
-        with pytest.raises((FileNotFoundError, OSError, SystemExit)):
+
+        def _boom(_cfg):
+            raise RuntimeError("simulated scan failure")
+
+        monkeypatch.setattr(processing, "run", _boom)
+        with pytest.raises(expected_exc) as ei:
             cli.call_in_raw_dir(
                 processing.run,
-                overrides={"input": {"path": bad_path}},
-                exit_on_error=False,
+                overrides={"input": {"path": str(raw_dir / "*i*.txt")}},
+                exit_on_error=exit_on_error,
             )
+        if exit_on_error:
+            assert ei.value.code == 1, f"exit_on_error=True must sys.exit(1), got {ei.value.code!r}"
 
 
 # --------------------------------------------------------------------------- #

@@ -2,15 +2,17 @@
 
 ## Module Architecture
 
-```
+```text
 src/meta_finder/
 ├── __init__.py
 ├── config.py              ← Configuration settings, CLI arguments, constants
 ├── collect.py             ← Main application entry point, process_all_metadata()
+├── discovery.py           ← Shallow-first + recursive data-file discovery
 ├── file_finder.py         ← File discovery in directory structures
 ├── metadata_extractor.py  ← Metadata extraction from YAML/JSON and GPX files
 ├── data_processor.py      ← High-level data processing orchestration
 ├── data_proc_funcs.py     ← Specific file processing functions (time extraction)
+├── probe.py               ← Staged read-once probe contract for Scan/UI
 ├── file_writer.py         ← Output file generation (TSV)
 ├── binary_processor/      ← HDF5/MAT/NC metadata extraction
 │   ├── discovery.py         ← Extension/category rules and ranking
@@ -21,6 +23,7 @@ src/meta_finder/
 │   ├── time_ranges.py       ← Group/combined time edges
 │   ├── coef.py              ← Coef-date candidates
 │   └── metadata.py          ← Category-ordered orchestration
+├── instruments/           ← Instrument registry (tcm.py = canonical TCM spec)
 ├── io_info_files.py       ← YAML/JSON info file I/O
 ├── parse_data_file_name.py ← Filename parsing and device ID normalization
 ├── parse_cruise_dir_name.py ← Cruise directory name parsing and dataset naming
@@ -31,7 +34,7 @@ src/meta_finder/
 │   ├── path_checker_main.py ← `check-paths` CLI (`python -m meta_finder.post_processing.path_checker_main`)
 │   └── check_device_dirs.py ← device-dir availability report + symlink hierarchy (`check-device-dirs`)
 ├── utils_sys.py           ← System-level utilities for archive processing
-└── README.md              ← Legacy (content redistributed to docs/)
+└── README.md              ← Package pointer to docs/
 ```
 
 ## Entry point
@@ -98,9 +101,12 @@ Implementation details for the processing pipeline described in [Processing Guid
 ### Metadata extraction
 
 - `metadata_extractor.read_metadata_files_to_dict(json_path)` — Extracts metadata from metadata files in priority order: `info_devices@meta_finder.yaml`, `info_devices.yaml`, or `info_devices.json`.
+- `data_proc_funcs.read_file_lines_universal(dir_archive, rel_path, max_lines=None, ...)` — Head/tail line sampling for one file or a split-by-time group (first file's head + last file's tail). Group matching uses the dated-prefix mask (`_build_dated_mask_pattern`, case-insensitive); a name without a dated prefix falls back to a case-insensitive exact match, because the filesystem returns the stored spelling (`@i_79.TXT` for a requested `@i_79.txt`).
 - `data_proc_funcs.extract_time_info_from_text_file(dir_archive, rel_path, averaging_interval)` — Extracts start, end time from text data file. Also extracts burst information when averaging interval is provided.
 - `data_proc_funcs.extract_time_ranges_from_combined_file(file_path, device_ids)` — Extracts time ranges for each device from combined data file.
 - `binary_processor.extract_time_range_from_binary_table()` — Extracts time metadata from binary groups/tables.
+
+**Key contract:** `parse_datetime_from_row` is format self-detecting: raw inclinometer time columns (Year,Month,Day,H[,M,S]) are rescued **before** the Excel/MATLAB serial fallback even without a `_raw` ancestor on the path (arbitrary scan dirs) — plausibility-gated (≥6 fields, integer year 1850–2200, calendar-valid) so ordinary numeric rows stay serial/garbage. Without the rescue the bare first column (year `2000`) converted as an Excel serial → `1905-06-22` and the probe loaded nothing (`test_extract_time_info_unified.py::test_raw_columns_outside_raw_dir`).
 
 ### Data processing
 
@@ -113,6 +119,13 @@ Implementation details for the processing pipeline described in [Processing Guid
 
 - `file_writer.write_files_list(json_metadata, out_path, write_1st_paths)` — Writes list of all collected paths to `{yymmdd_HHMM}_files_TCM.tsv`.
 - `file_writer.write_metadata_table(metadata_list, meta_tcm_path, write_1st_paths)` — Writes metadata table to `{yymmdd_HHMM}_meta_TCM.tsv`.
+
+### Info files and post-processing
+
+- `io_info_files.read_metadata_file(file_path)` / `write_metadata_file(device_dir, info_file, content)` — YAML/JSON metadata I/O; values are stored in the metadata-array layout and device order is preserved on update.
+- `create_info_files.update_devices_meta_file(device_dir, content)` — Merges discovered devices into `info_devices@meta_finder.yaml`, keeping non-placeholder values.
+- `similarity.hierarchical_weighed_similarity(s1, s2)` — Vendored hierarchical folder-name similarity used by `post_processing`; no external dependencies.
+- `post_processing/` ships the `check-paths` and `check-device-dirs` CLIs — see [Path Availability Checker](../../src/meta_finder/post_processing/README.md).
 
 ### Helper functions
 
@@ -145,5 +158,6 @@ where:
 
 - [Getting Started](../user_guide/getting_started.md)
 - [Processing Guide](../user_guide/processing.md)
-- [Codebase Analysis](codebase_analysis.md)
+- [Discovery and instrument registry](discovery_and_instruments.md)
+- [Testing the meta_finder Suites](testing.md)
 - [Workflow Tree](workflow_tree.md)

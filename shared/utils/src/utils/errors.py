@@ -10,6 +10,16 @@ class Ex_nothing_done(Exception):
         self.message = f'{msg} => nothing done. For help use "-h" option'
 
 
+class ProcessingCancelled(Exception):
+    """User cancelled the running pipeline from the GUI.
+
+    Raised at cooperative checkpoints (``csv_load._pause_point``) and re-raised
+    past the per-config error handlers in ``cli.process_loading_yaml`` so the
+    whole scan stops.  The GUI worker maps it to a cancelled result instead of
+    an error dialog.
+    """
+
+
 class UserInputError(ValueError):
     """
     Known user-fixable error: show the message, suppress the traceback.

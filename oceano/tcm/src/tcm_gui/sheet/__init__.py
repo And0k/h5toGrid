@@ -36,7 +36,7 @@ from utils import log_init
 
 import tcm_gui.theme
 from tcm.config_yaml import RESET, is_default_coef
-from tcm.schema import ConfigInCalib_InclProc
+from tcm.schema import ConfigFilter_InclProc, ConfigInCalib_InclProc
 from tcm_gui import _path_field
 from tcm_gui._cell_spec import (
     any2str,
@@ -47,6 +47,7 @@ from tcm_gui._cell_spec import (
     parse_float,
     schema_type,
 )
+from tcm_gui._path_display import display_path
 from tcm_gui.cli_cfg import COEF_SHAPES, COEFS_TYPE, infer_coef_shapes
 from tcm_gui.sheet.patch import build_patch  # generic patch core (single impl)
 
@@ -56,6 +57,7 @@ from .apply import SheetApplyMixin
 from .edit import SheetEditMixin
 from .hover import SheetHoverMixin
 from .metadata_node import MetadataNodeMixin
+from .plot import SheetPlotMixin
 from .popup import disable_unsafe_menus, install_menu_patch
 from .resize import CellBoundaryColumnResize
 from .rows import SheetRowsMixin
@@ -81,6 +83,12 @@ _CALIB_SHAPES: dict[str, tuple[int, ...]] = infer_coef_shapes(ConfigInCalib_Incl
 
 _1D_WITH_DATES = {"kVabs"}  # единственное 1D с датами → parent+child
 
+# Default ``filter.max`` keys are the process-variable vocabulary shared by both
+# editable filter limits (``filter.min`` has no schema defaults of its own).
+_FILTER_DEFAULT_KEYS = tuple(
+    (ConfigFilter_InclProc.__dataclass_fields__["max"].default_factory() or {}).keys()
+)
+
 
 def _raw_or_str(v: Any) -> Any:
     """Keep numerics raw for full-precision storage; stringify text/enums/bools."""
@@ -97,6 +105,7 @@ class ConfigSheet(
     SheetHoverMixin,
     MetadataNodeMixin,
     SheetRowsMixin,
+    SheetPlotMixin,
     SheetApplyMixin,
     SheetEditMixin,
 ):
@@ -126,6 +135,8 @@ class ConfigSheet(
         self._col_resize = CellBoundaryColumnResize(self.sh, on_complete=self._after_column_resize)
 
         self.sh.enable_bindings(["all"])
+        # Sort / column-insert / row-height resize off; load() re-applies after enable-all.
+        disable_unsafe_menus(self.sh)
         self.sh.edit_validation(self._on_edit)
         self.sh.extra_bindings(
             [
@@ -145,6 +156,7 @@ class ConfigSheet(
         # edges have not been read yet; ``[]`` means read with no usable edges.
         # Kept separate from config/metadata and preserved by same-path reloads.
         self._data_time_ranges: list[str] | None = None
+        self._init_plot()
 
         self._meta: dict[Any, dict] = {}
         self._invalid_iids: set[Any] = set()  # rows flagged invalid by _apply_validations
@@ -289,6 +301,7 @@ class ConfigSheet(
         sync_status: dict | None = None,
         metadata_path: str | None = None,
         newly_generated: bool = False,
+        preserve_plot: bool = False,
     ) -> None:
         self._loading = True
         # A config generated during Scan keeps its data edges as the held GUI
@@ -312,6 +325,10 @@ class ConfigSheet(
         # A path change invalidates the previous file's range; same-path reloads keep it.
         if old_path != new_path:
             self._edge_time_range = None
+            with suppress(Exception):
+                self._cancel_output_worker()
+                self._clear_output_data()
+                self._invalidate_base_cache()
         if newly and isinstance(sync_status, dict) and (edge_tr := sync_status.get("edge_tr")):
             self._edge_time_range = list(edge_tr)
         stored_overlay = getattr(self, "_time_ranges_overlay", None) if pending_overlay else None
@@ -381,7 +398,10 @@ class ConfigSheet(
             self._hide_hover_field()  # rows are about to die
             self._clear_status()
 
-            self._clear_sheet_rows()
+            keep_plot = preserve_plot or bool(getattr(self, "_plot_run_active", False))
+            if not keep_plot:
+                self._destroy_time_plot()
+            self._clear_sheet_rows(preserve_plot=keep_plot)
             self.sh.enable_bindings(["all"])
             disable_unsafe_menus(self.sh)  # enable-all restores entries — keep sort/col-insert off
 
@@ -422,6 +442,7 @@ class ConfigSheet(
         with suppress(Exception):
             self._apply_metadata_dirty_label()
         self._stretch_last_col()
+        self._schedule_time_plot(preserve=preserve_plot or bool(getattr(self, "_plot_run_active", False)))
 
     def get_edited_coefs(self) -> dict[str, Any]:
         """Read coef rows → changed-only patch for YAML write-back.
@@ -492,7 +513,7 @@ class ConfigSheet(
                 empty = not cells
                 try:
                     current = float(cells)
-                except (TypeError, ValueError):
+                except TypeError, ValueError:
                     current = cells  # string scalars (e.g. calc_version) pass through
             value = _decision(key, cells, current, empty, loaded)
             if value is not unset:
@@ -581,7 +602,7 @@ class ConfigSheet(
                 return False
             m = self._meta.get(self._iid_at_row(r), {})
             return c >= self._editable_cols(m) and not (c == _DATE_PH_COL and m.get("has_date"))
-        except (AttributeError, TypeError, ValueError, IndexError):
+        except AttributeError, TypeError, ValueError, IndexError:
             return False
 
     def _on_export_excel_menu(self) -> None:
@@ -674,7 +695,7 @@ class ConfigSheet(
         parts = []
 
         for iid, m in self._meta.items():
-            if m.get("is_metadata") or m.get("is_metadata_root"):
+            if m.get("is_metadata") or m.get("is_metadata_root") or m.get("lazy_placeholder"):
                 continue
             max_col = int(m.get("max_col") or m.get("len") or 0)
             if m.get("type") == "scalar":
@@ -884,7 +905,7 @@ class ConfigSheet(
     def _build_coefs(self, cfg: dict) -> None:
         inp = cfg.get("input", {})
 
-        path = any2str(inp.get("path", ""))
+        path = display_path(any2str(inp.get("path", "")))
         inp_iid = self._ins(
             "",
             "input",
@@ -909,7 +930,7 @@ class ConfigSheet(
         dates = coefs.get("dates", {})
         cdate = self._coefs_date_display(coefs)
 
-        coefs_path = any2str(coefs.get("path", ""))
+        coefs_path = display_path(any2str(coefs.get("path", "")))
         coefs_iid = self._ins(
             inp_iid,
             "coefs",
@@ -946,6 +967,8 @@ class ConfigSheet(
                 continue
             if sec == "input":
                 self._build_input(val if isinstance(val, dict) else {})
+            elif sec == "filter" and isinstance(val, dict):
+                self._build_filter(val)
             elif isinstance(val, dict):
                 sid = self._ins("", sec, [""] * self._nv, "")
                 for k, v in val.items():
@@ -954,7 +977,7 @@ class ConfigSheet(
                 self._ins_leaf("", sec, val)
 
     def _build_input(self, inp: dict) -> None:
-        path = any2str(inp.get("path", ""))
+        path = display_path(any2str(inp.get("path", "")))
         inp_iid = self._ins(
             "",
             "input",
@@ -1011,6 +1034,78 @@ class ConfigSheet(
             # Consumed/absent calib still renders trigger rows (enterable + boxes)
             _iid = self._ins(inp_iid, "calib", [""] * self._nv, "", meta={"path": "input.calib"})
             self._build_calib_rows(_iid, {}, _CALIB_SHAPES)
+
+    def _build_filter(self, filt: dict) -> None:
+        """Render ``filter`` with symmetric editable ``min``/``max`` key rows.
+
+        Both limits expose the same process-variable vocabulary: schema defaults
+        (``filter.max``), the current keys of either limit, and therefore every
+        key the user can edit.  Empty leaves stay blank cells instead of a
+        synthetic placeholder row; ``build_patch`` skips them on write-back.
+        """
+        sid = self._ins("", "filter", [""] * self._nv, "")
+        mins = filt.get("min") if isinstance(filt.get("min"), dict) else {}
+        maxs = filt.get("max") if isinstance(filt.get("max"), dict) else {}
+        keys = tuple(dict.fromkeys((*_FILTER_DEFAULT_KEYS, *mins, *maxs)))
+        for key, value in filt.items():
+            if key not in ("min", "max"):
+                self._ins_generic(sid, key, value)
+        for limit, values in (("min", mins), ("max", maxs)):
+            self._ins_generic(sid, limit, {**{key: None for key in keys}, **values})
+
+    def ensure_columns_for(self, columns, *, limits: tuple[str, ...] = ("min", "max")) -> bool:
+        """Materialise ``input.<limit>.<column>`` rows for legacy/unscanned files.
+
+        Scanned configs already carry these keys; this lazy path only runs for a
+        node whose ``min``/``max`` dict is empty (or holds just a placeholder).
+        Idempotent: existing user values and rows are never overwritten.
+        """
+        if not columns:
+            return False
+        meta = getattr(self, "_meta", {})
+        input_iid = next((iid for iid, m in meta.items() if m.get("path") == "input"), None)
+        if input_iid is None:
+            return False
+        changed = False
+        for limit in limits:
+            parent = next((iid for iid, m in meta.items() if m.get("path") == f"input.{limit}"), None)
+            if parent is None:
+                self._ins_generic(input_iid, limit, {})
+                parent = next((iid for iid, m in meta.items() if m.get("path") == f"input.{limit}"), None)
+            if parent is None:
+                continue
+            existing = {
+                m.get("path", "").rsplit(".", 1)[-1]
+                for child in self.sh.get_children(parent)
+                if (m := meta.get(child)) and not m.get("lazy_placeholder")
+            }
+            for child in list(self.sh.get_children(parent)):
+                if meta.get(child, {}).get("lazy_placeholder"):
+                    self._drop_lazy_placeholder(child)
+            for column in columns:
+                if column in existing:
+                    continue
+                self._ins(
+                    parent,
+                    column,
+                    [""] * self._nv,
+                    "",
+                    meta={"is_string": True, "max_col": 1},
+                )
+                changed = True
+        if changed:
+            self._rev = getattr(self, "_rev", 0) + 1
+            with suppress(Exception):
+                self.sh.redraw()
+        return changed
+
+    def _drop_lazy_placeholder(self, iid) -> None:
+        """Remove one synthetic placeholder row (best effort under tksheet)."""
+        idx = getattr(self, "_int_row_of", {}).get(iid)
+        if idx is not None:
+            with suppress(Exception):
+                self.sh.del_rows(rows=[idx], data_indexes=True)
+        self._meta.pop(iid, None)
 
     @staticmethod
     def _coefs_date_display(coefs: dict) -> str:

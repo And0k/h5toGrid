@@ -26,6 +26,7 @@ from tcm.stage_ctx import (
     advance,
     clear,
     done,
+    finalize_work,
     finish,
     set_probe,
     set_stage,
@@ -537,6 +538,39 @@ class TestAdvance:
         set_work(0)
         advance()
         assert _cv_work_done.get() == 0, "done should stay 0 when total=0"
+
+    def test_finalize_work_republishes_equal_terminal_count(self):
+        """A completed count must reach the poll even when total already equals done."""
+        from types import SimpleNamespace
+
+        from tcm_gui import progress_bridge as pb
+
+        captured: list[tuple] = []
+        mock_rt = SimpleNamespace(
+            progress_overall=SimpleNamespace(set=lambda *_: None, snapshot=lambda: (0, 0, "")),
+            progress_stage=SimpleNamespace(set=lambda *args: captured.append(("stage", *args))),
+            progress_chunk=SimpleNamespace(set=lambda *args: captured.append(("chunk", *args))),
+            progress_bank=SimpleNamespace(inner=lambda *_: None, stage_start=lambda *_: None),
+        )
+        old_rt, old_cfg = pb.get_runtime(), pb.get_cfg()
+        pb.set_runtime(mock_rt)
+        pb.set_cfg(None)
+        try:
+            set_probe("i90", 1, 1, 1, 1, stem_idx=1, n_cfgs_total=1)
+            set_stage_plan(4)
+            set_stage(1, "load")
+            set_work(13)
+            set_sublevel("read")
+            for _ in range(14):  # actual count exceeds the estimate and equals total
+                advance()
+            captured.clear()
+            assert finalize_work() == (14, 14), "finalize_work must return the actual count"
+            assert ("chunk", 14, 14, "read") in captured, (
+                f"terminal 14/14 was not republished after the last advance: {captured!r}"
+            )
+        finally:
+            pb.set_runtime(old_rt)
+            pb.set_cfg(old_cfg)
 
     def test_clear_resets_work_vars(self):
         """clear() resets work_total and work_done."""

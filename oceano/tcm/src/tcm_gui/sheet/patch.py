@@ -30,7 +30,6 @@ writing ``600.0`` (the old ``parse_float``-for-everything bug).
 
 from __future__ import annotations
 
-from utils import log_init
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -41,6 +40,8 @@ from decimal import Decimal
 from enum import Enum
 from pathlib import Path
 from typing import Any, Final, get_args, get_origin
+
+from utils import log_init
 
 from tcm.config_yaml import RESET
 from tcm_gui._cell_spec import _unwrap, as_bool, iso_secs, parse_float, resolve_dataclass_field
@@ -221,6 +222,8 @@ def assign_dotted(root: dict, path: str, value: Any) -> None:
 
 def is_skipped(path: str, meta: Mapping[str, Any]) -> bool:
     """True when *path* keeps its dedicated write path (never generic)."""
+    if meta.get("lazy_placeholder"):
+        return True
     if not path or path.startswith("_") or path.split(".", 1)[0] in _SKIP_TOP:
         return True
     if meta.get("is_metadata") or meta.get("is_metadata_root") or meta.get("has_date"):

@@ -15,7 +15,6 @@ Mixin for :class:`tcm_gui.sheet.ConfigSheet`.
 
 from __future__ import annotations
 
-from utils import log_init
 import re
 from collections.abc import Mapping
 from contextlib import suppress
@@ -23,6 +22,8 @@ from pathlib import Path
 from tkinter import TclError
 from types import SimpleNamespace
 from typing import Any, Final
+
+from utils import log_init
 
 from tcm_gui import _help, _path_field
 
@@ -33,8 +34,8 @@ from .._browse_button import (
     _is_shift_pressed,
     _pointer_inside,
 )
-from .._i18n import STRINGS as _S, fmt_status
-
+from .._i18n import STRINGS as _S
+from .._i18n import fmt_status
 from .patch import _base
 from .tint import _COMBINE_ROW_WARN
 
@@ -871,8 +872,13 @@ class SheetHoverMixin:
             self._schedule_field_hide()
             if self._status_iid is not None:
                 self._clear_status()
-            if self._empty_area_hint and self.on_hover_status is not None:
-                self.on_hover_status(self._empty_area_hint, True)
+            if self._empty_area_hint:
+                # Immediate status line: the hint is short and must not wait
+                # for the dwell delay meant for detailed help.
+                if self.on_hover_status is not None:
+                    self.on_hover_status(self._empty_area_hint, True)
+                elif (dwell := getattr(self, "on_hover_dwell", None)) is not None:
+                    dwell(self._empty_area_hint)
             return
 
         iid, row, y = hit

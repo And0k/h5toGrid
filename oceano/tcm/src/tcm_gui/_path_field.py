@@ -36,6 +36,7 @@ from ._browse_button import (
 )
 from ._help import help_for_path
 from ._i18n import STRINGS as _S
+from ._path_display import display_path
 from ._placeholder import CellPlaceholder
 
 _COL_W = 4096  # wider than any viewport — scrollable when right-aligned
@@ -205,6 +206,7 @@ class PathField(ttk.Frame):
         self.sh.pack(fill="x")
 
         self.sh.enable_bindings(["all"])
+        self.sh.disable_bindings("row_height_resize", "double_click_row_resize")
         # Intercept double-click → open Entry editor instead of tksheet's tk.Text
         self.sh.extra_bindings(
             [
@@ -232,6 +234,26 @@ class PathField(ttk.Frame):
         self.sh.MT.paste_enabled = False
         self.sh.MT.event_linker["<<Paste>>"] = self._on_paste
         self.sh.MT.bind("<<Paste>>", self._on_paste, add="+")
+        # Delete / Ctrl+X own the same problem as paste: tksheet's native
+        # handlers blank the cell directly and never commit via ``_notify`` -
+        # the field would show one path while the app keeps scanning another.
+        # Route both into the Entry editor: it mutates natively, Enter commits
+        # (rescan), Esc restores.
+        for _w in (self.sh.MT, self.sh.MT.RI, self.sh.MT.CH, self.sh.MT.TL):
+            for _seq in ("<Delete>", "<Control-x>", "<Control-X>"):
+                with suppress(TclError):
+                    _w.unbind(_seq)
+        self.sh.MT.event_linker["<<Delete>>"] = self._on_edit_key
+        self.sh.MT.event_linker["<<Cut>>"] = self._on_edit_key
+        self.sh.MT.bind("<Delete>", self._on_edit_key, add="+")
+        self.sh.MT.bind("<<Cut>>", self._on_edit_key, add="+")
+        # Undo/redo could silently revert the displayed path from tksheet's
+        # stack without a rescan (a list pick pushed an undo entry); the Entry
+        # editor has no undo either.  Drop both so the field cannot diverge
+        # from the scanned path behind the app's back.
+        self.sh.disable_bindings("undo", "redo")
+        for _ev in ("<<Undo>>", "<<Redo>>"):
+            self.sh.MT.event_linker.pop(_ev, None)
         # Combobox UX: Up/Down on the cell expands an attached dropdown.
         # tksheet's own Up/Down navigation is bound first and returns "break",
         # swallowing later handlers — drop it on this 1×1 cell (selection has
@@ -556,6 +578,7 @@ class PathField(ttk.Frame):
         return self._ph.get(self.sh, 0, 0)
 
     def set(self, value: str) -> None:
+        value = display_path(value) if value else value
         if not value and self._placeholder_simple:
             self._show_placeholder()
         else:
@@ -912,11 +935,8 @@ class PathField(ttk.Frame):
             return None  # an open editor owns paste natively
         if self._locked:
             return "break"  # search path read-only while a pipeline owns the app
-        try:
-            if self.sh.MT.dropdown.open:
-                return None  # open dropdown list owns its own editor
-        except Exception:
-            pass
+        if self._dropdown_open():
+            return None  # open dropdown list owns its own editor
         try:
             raw = self.sh.MT.clipboard_get()
         except TclError:
@@ -930,6 +950,26 @@ class PathField(ttk.Frame):
             ent.insert("insert", text)
             ent.icursor("end")
             ent.xview_moveto(1.0)
+        return "break"
+
+    def _on_edit_key(self, event=None) -> str | None:
+        """Delete / Ctrl+X on the cell → open the Entry with the whole path selected.
+
+        tksheet's native handlers blank the cell directly, bypassing ``_notify``:
+        the app keeps scanning the old path while the field shows nothing.  The
+        Entry owns every mutation instead - Delete / Cut act there natively on
+        the selection, Enter commits (rescan), Esc restores the original.
+        """
+        if self._editing or self._entry is not None:
+            return None  # an open editor owns the key natively
+        if self._locked:
+            return "break"  # search path read-only while a pipeline owns the app
+        if self._dropdown_open():
+            return None  # open dropdown list owns its own editor
+        self._begin_entry_edit()
+        if (ent := self._entry) is not None:
+            ent.selection_range(0, "end")
+            ent.icursor("end")
         return "break"
 
     def _notify(self, value: str) -> None:

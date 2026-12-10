@@ -1245,7 +1245,7 @@ def time_corr(
         action = np.zeros(t_ns.size, np.uint8)
         action[~b_in_range] |= DiagBit.OUT_OF_RANGE.value
         stats = {"n_total": 0, "rms_max": 0.0, "alarm": False, "freq": 0.0, "rms_theory": 0.0, "seg_rms": []}
-        lf.debug("process=False: UTC + range mask only")
+        lf.debug("process=False: UTC + range mask only{}", log_init.context_tag("file"))
 
     # Re-insert NaTs; always return len(t_in)
     if n_nat:
@@ -1399,6 +1399,7 @@ def save_time_corr_diagnostics(
     except Exception:
         lf.warning("Could not save diagnostics", exc_info=True)
         return None
+
 
 def get_diagnostic_save_name(t_obs_ns, p: Path):
     if p.is_dir():

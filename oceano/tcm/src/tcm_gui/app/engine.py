@@ -8,6 +8,7 @@ from __future__ import annotations
 import tkinter as tk
 from contextlib import suppress
 from queue import Empty
+from tkinter import ttk
 
 from utils import log_init
 
@@ -37,6 +38,23 @@ _lf = log_init.LoggingStyleAdapter(__name__)
 _LOG_TAIL_MIN = 1.0 - 1e-9
 
 
+def _owns_copy(widget: tk.Misc | None) -> bool:
+    """True when *widget* has a live selection its own ``<<Copy>>`` serves.
+
+    Focused editors win over :meth:`AppEngineMixin._on_copy_rich`'s log
+    fallback: otherwise a stale log selection overwrites the editor's
+    clipboard.  Text widgets cover tksheet's editor and the PathField Entry;
+    tksheet canvases copy selected cells via ``MT.ctrl_c`` (row index, header
+    and top-left delegate to the main table).
+    """
+    if isinstance(widget, tk.Text):
+        return bool(widget.tag_ranges("sel"))
+    if isinstance(widget, (tk.Entry, ttk.Entry)):
+        return bool(widget.selection_present())
+    mt = getattr(widget, "MT", widget)
+    return bool(getattr(mt, "selected", ()))
+
+
 def _put_overall(app, text: str) -> None:
     """Write the state line; fall back to a plain label on partial test hosts."""
     if (fn := getattr(app, "_set_overall_text", None)) is not None:
@@ -55,6 +73,19 @@ def _put_path(app, pct: int, state: str) -> None:
         fn(pct, state)
 
 
+def _rail_pct(snaps: dict, planned: int) -> int:
+    """Overall run percentage from per-config rail fractions.
+
+    Sums ``ProgressBank`` fractions (done=1.0, running=inner, pending=0) and
+    divides by the planned config count, so the path caption matches the
+    vertical rail instead of the coarse tick counter.  A skipped config stays
+    pending at 0 and does not inflate the denominator.
+    """
+    if not snaps or planned <= 0:
+        return 0
+    return min(100, max(0, round(100 * sum(frac for _, frac, _, _ in snaps.values()) / planned)))
+
+
 def _restore_path(app) -> None:
     """Restore the idle path caption when the host exposes the helper."""
     if (fn := getattr(app, "_restore_path_lbl", None)) is not None:
@@ -67,6 +98,7 @@ def _restore_path(app) -> None:
 _RESULT_HANDLERS = {
     WorkerEventKind.SCAN_OK: "_on_scan_ok",
     WorkerEventKind.SCAN_ERROR: "_on_scan_error",
+    WorkerEventKind.SCAN_CANCELLED: "_on_scan_cancelled",
     WorkerEventKind.SCAN_LIST: "_on_scan_list",
     WorkerEventKind.RUN_OK: "_on_run_done",
     WorkerEventKind.RUN_ERROR: "_on_run_error",
@@ -85,6 +117,8 @@ class AppEngineMixin:
         Rescheduling happens unconditionally; a unique failure is logged with
         its full traceback once (``_poll_errors``), not on every tick.
         """
+        if (watch := getattr(self, "_hangwatch", None)) is not None:
+            watch.beat()  # the hang watchdog dumps stacks if this stops
         try:
             if not self._status_font_fitted:
                 self._fit_status_font()
@@ -288,7 +322,7 @@ class AppEngineMixin:
         self._user_editing = False
         self._unfreeze_status()
 
-    def _on_copy_rich(self, event: tk.Event) -> str | None:
+    def _on_copy_rich(self, event: tk.Event | None) -> str | None:
         """Root-level ``<<Copy>>`` → rich-copy the selection of any text surface.
 
         ``_log`` is ``state='disabled'`` and ``_status_lbl`` never needs focus, so
@@ -296,18 +330,27 @@ class AppEngineMixin:
         default ``<<Copy>>`` on Entry/Text copies plain text only — never RTF
         colors.  This handler runs at root level (fires via the toplevel
         bindtag whatever holds focus) after the focused widget's class binding
-        (which already copied plain text).  When one of our text surfaces
-        carries a ``sel`` tag — the event widget if it is one, else the first
-        with a selection: serve RTF + plain via :func:`copy_rich` (overwriting
-        the plain copy) and return ``'break'`` to suppress further propagation.
-        Otherwise return ``None`` so the focused widget (e.g. ttk.Entry) keeps
-        its normal copy behaviour.
+        (which already copied plain text).  Priority:
+
+        1. The event widget itself is a surface → serve it.
+        2. The focused widget has a live selection its own copy serves (tksheet
+           Text editor, PathField Entry, sheet canvas) → return ``None`` and
+           never overwrite it with a stale log selection.
+        3. Otherwise serve the first surface with a ``sel`` tag via
+           :func:`copy_rich` and return ``'break'`` to suppress further
+           propagation.
+
+        Without step 2, editing a cell while the log kept an old selection made
+        Ctrl+C re-copy the log instead of the editor text.
         """
         surfaces = (self._log, self._status_lbl)
         focused = getattr(event, "widget", None)
-        target = next((w for w in surfaces if focused is w), None) or next(
-            (w for w in surfaces if w.tag_ranges("sel")), None
-        )
+        if focused in surfaces:
+            copy_rich(focused)
+            return "break"
+        if _owns_copy(focused):
+            return None
+        target = next((w for w in surfaces if w.tag_ranges("sel")), None)
         if target is not None:
             copy_rich(target)
             return "break"
@@ -585,11 +628,15 @@ class AppEngineMixin:
         if tot_c > 0 and (st := getattr(self, "_stage_tree", None)) is not None:
             st.set_live_progress(self._translate_desc(desc_c), cur_c, tot_c)
         cur_o, tot_o, desc_o = self.rt.progress_overall.snapshot()
+        snaps = self.rt.progress_bank.snapshot_all()
         if tot > 0:
             self._prog_stage.config(maximum=tot, value=cur)
             # Stage text is errors-only; clear stale normal text unless an
-            # error owns it (set by _surface_error until the next clean run).
-            if not self._error_active and self._prog_stage_text.cget("text"):
+            # error owns it (set by _surface_error until the next clean run)
+            # or a background plot load owns the bar (its "Рисую…" caption).
+            text_now = self._prog_stage_text.cget("text")
+            owned = getattr(self, "_plot_stage_text", "") if getattr(self, "_plot_stage_owned", False) else ""
+            if not self._error_active and text_now and text_now != owned:
                 self._prog_stage_text.config(text="")
             # Delayed show avoids flashing the row for very short operations.
             if not self._stage_hovering and not self._stage_shown and self._prog_show_job is None:
@@ -618,10 +665,10 @@ class AppEngineMixin:
             _put_overall(self, self._default_stage_text())
         else:
             _put_overall(self, f"{self._translate_scan_stage(self._cfg_state)}{self._cfg_detail}")
-        # Per-config fills → rail; aggregate overall → search-path caption.
-        snaps = self.rt.progress_bank.snapshot_all()
-        for cfg, (state, frac, _stage, _lvl) in snaps.items():
-            self._rail.set_state(cfg, state, frac)
+        # Per-config fills → rail; their mean drives the search-path caption
+        # during Run so the caption cannot run ahead of the visible rail fills.
+        for cfg, (cfg_state, frac, _stage, _lvl) in snaps.items():
+            self._rail.set_state(cfg, cfg_state, frac)
         if tot_o > 0:
             pid = getattr(self.rt, "probe_id", "") or stage_ctx.probe_id()
             state = (
@@ -631,7 +678,14 @@ class AppEngineMixin:
                 if self._scan_active
                 else ""
             )
-            _put_path(self, round(100 * cur_o / tot_o), state)
+            if snaps and getattr(self, "_run_active", False):
+                # ``tot_o`` is n_cfgs * 100 after process_loading_yaml filters
+                # skipped stems; before that it is the 0/1 "starting" sliver.
+                planned = (tot_o // 100) or len(snaps)
+                pct = _rail_pct(snaps, planned)
+            else:
+                pct = round(100 * cur_o / tot_o)
+            _put_path(self, pct, state)
 
     def _show_prog_stage(self) -> None:
         """Delayed show of the stage progress row — skipped while hover-hidden."""

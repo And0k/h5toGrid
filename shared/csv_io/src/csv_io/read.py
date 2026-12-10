@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import dataclasses
 import io
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain, dropwhile, groupby, islice
 from pathlib import Path
@@ -17,6 +19,59 @@ from utils import errors, log_init
 from csv_io import time_corr
 
 lf = log_init.LoggingStyleAdapter(__name__)
+
+# Same 1 MB window as ``tcm.csv_load.estimate_n_chunks`` so scan-side chunk
+# planning and the Run-time estimate extrapolate from an identical sample.
+SCAN_SAMPLE_BYTES = 1_000_000
+
+
+@dataclass(frozen=True)
+class CsvScanStats:
+    """Header/size sample captured with an edge read for scan-side planning.
+
+    :param columns: canonical data columns after the instrument row loader
+        (the names Run exposes as ``input.min`` / ``input.max`` keys).
+    :param skiprows: header rows the same read skipped.
+    :param file_size: loose file size in bytes (``None`` for archive members).
+    :param sample_bytes: bytes sampled from the head (``None`` when unreadable).
+    :param sample_newlines: ``\\n`` count inside the sampled head window.
+    :param path: file actually read when it differs from the requested raw
+        (the corrected ``@`` written during this scan read).
+    :param corrected: the scan cleaned the raw into ``@`` during this read.
+    """
+
+    columns: tuple[str, ...] = ()
+    skiprows: int | None = None
+    file_size: int | None = None
+    sample_bytes: int | None = None
+    sample_newlines: int | None = None
+    path: Path | None = None
+    corrected: bool = False
+
+
+def _file_scan_stats(path: Path, skiprows: int | None, columns: Iterable[str]) -> CsvScanStats:
+    """Capture ``(size, 1 MB newlines)`` for the same file the edge reader opened."""
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return CsvScanStats(columns=tuple(columns), skiprows=skiprows)
+    if file_size == 0:
+        return CsvScanStats(
+            columns=tuple(columns), skiprows=skiprows, file_size=0, sample_bytes=0, sample_newlines=0
+        )
+    n = min(file_size, SCAN_SAMPLE_BYTES)
+    try:
+        with path.open("rb") as f:
+            sample_newlines = f.read(n).count(b"\n")
+    except OSError:
+        return CsvScanStats(columns=tuple(columns), skiprows=skiprows, file_size=file_size)
+    return CsvScanStats(
+        columns=tuple(columns),
+        skiprows=skiprows,
+        file_size=file_size,
+        sample_bytes=n,
+        sample_newlines=sample_newlines,
+    )
 
 
 class NoTimeSelectedError(errors.UserInputError):
@@ -125,7 +180,10 @@ def read_csv_io(
     correct_raw: bool = False,
     encoding: str | None = None,
     sep: str | None = None,
-) -> pd.DataFrame | None:
+    return_scan_stats: bool = False,
+    scan_max_bytes: int | None = None,
+    clean_dest: Callable[[Path], Path] | None = None,
+) -> pd.DataFrame | None | tuple[pd.DataFrame | None, CsvScanStats]:
     """Read a loose CSV's edges into a DataFrame without writing diagnostics.
 
     This is the metadata-oriented entry point: it detects the column layout via
@@ -134,12 +192,21 @@ def read_csv_io(
     symmetry but never rewrites files here; raw-file correction remains a TCM
     run concern.  Returns ``None`` when the file cannot be parsed with the
     shared reader, so callers may fall back to their line parser.
+
+    :param return_scan_stats: when true, return ``(frame, CsvScanStats)`` so the
+        scan can reuse this detection for ``input.min``/``input.max`` keys and
+        chunk planning instead of scanning the header a second time.
+    :param scan_max_bytes: when set and the loose file is no larger, the scan
+        performs a full clean first (it already samples this many bytes), so the
+        raw is corrected once here instead of again at Run time.
+    :param clean_dest: corrected ``@`` path for the scan clean; required with
+        ``scan_max_bytes`` and owned by the caller's naming policy.
     """
     from csv_io.formats import config_text_params, init_input_cols
 
     p = Path(path)
     if not p.is_file():
-        return None
+        return (None, CsvScanStats()) if return_scan_stats else None
     cfg = dict(cfg_in or {})
     text_type = cfg.get("text_type") or ""
     params = config_text_params(
@@ -149,7 +216,7 @@ def read_csv_io(
         default_parts=instrument.format_parts_select(text_type) if text_type else None,
     )
     if not params:
-        return None
+        return (None, CsvScanStats()) if return_scan_stats else None
     cfg.setdefault("text_type", text_type)
     cfg.update({key: value for key, value in params.items() if key in ("header", "dtype", "skiprows")})
     if encoding:
@@ -157,6 +224,8 @@ def read_csv_io(
     if sep:
         cfg["delimiter"] = sep
     cfg = init_input_cols(cfg)
+    columns = tuple(cfg["dtype_out"].names)
+    stats = dataclasses.replace(_file_scan_stats(p, cfg.get("skiprows"), columns), path=p)
     read_args = {
         "dtype": cfg["dtype_raw"],
         "names": cfg["cols"],
@@ -170,15 +239,44 @@ def read_csv_io(
         read_args["encoding"] = encoding
     if cfg.get("delimiter"):
         read_args["delimiter"] = cfg["delimiter"]
+    # Full clean during the scan for files no larger than the density sample:
+    # the bytes are already read, and the raw disappears from Run's work.
+    edge_path = p
+    if (
+        scan_max_bytes is not None
+        and clean_dest is not None
+        and stats.file_size is not None
+        and stats.file_size <= scan_max_bytes
+        and (clean_fmt := getattr(instrument, "clean_fmt", None)) is not None
+    ):
+        from csv_io import clean
+
+        dest = clean_dest(p)
+        try:
+            df = clean.clean_csv(
+                p,
+                fmt=clean_fmt(params, sep=cfg.get("delimiter") or ",", ncols=len(cfg["cols"])),
+                dest=dest,
+                **read_args,
+            )
+            loaded = None if df.empty else instrument.loaded_row(df, cfg)
+            frame = loaded if isinstance(loaded, pd.DataFrame) else None
+            stats = dataclasses.replace(stats, path=dest, corrected=True)
+            return (frame, stats) if return_scan_stats else frame
+        except Exception:
+            lf.debug("read_csv_io: scan clean failed for {}; reading edges", p, exc_info=True)
+            edge_path = dest if dest.is_file() else p
+            stats = dataclasses.replace(
+                _file_scan_stats(edge_path, cfg.get("skiprows"), columns), path=edge_path
+            )
     try:
-        df = extract_csv_io(p, **read_args)
-        if df is None or df.empty:
-            return None
-        loaded = instrument.loaded_row(df, cfg)
-        return loaded if isinstance(loaded, pd.DataFrame) else None
+        df = extract_csv_io(edge_path, **read_args)
+        loaded = None if df is None or df.empty else instrument.loaded_row(df, cfg)
+        frame = loaded if isinstance(loaded, pd.DataFrame) else None
+        return (frame, stats) if return_scan_stats else frame
     except Exception:
         lf.debug("read_csv_io failed for {}", p, exc_info=True)
-        return None
+        return (None, stats) if return_scan_stats else None
 
 
 def csv_process(
@@ -218,21 +316,24 @@ def csv_process(
     try:
         date = df_cnv.Time
         df = df_cnv
-        lf.debug("converted csv columns with time correction")
+        lf.debug("converted csv columns with time correction{}", log_init.context_tag("file"))
     except AttributeError:
-        lf.debug("time correction (Time column only)")
+        lf.debug("time correction (Time column only){}", log_init.context_tag("file"))
         date = df_cnv
 
     if b_overlap:
         date = pd.concat([t_prev, date])
     if stage_cb:
         stage_cb()
+    # ``corr_time_mode=False`` is the explicit "mask only" mode: no snapping and
+    # no diagnostics.  Keep the historical True/string behavior unchanged.
+    process = False if first_last_row or cfg_in.get("corr_time_mode") is False else not first_last_row
     time_cor, b_ok = time_corr.time_corr(
         date,
         cfg_in,
-        process=not first_last_row,
+        process=process,
         diag_first=t_prev.shape[0] if b_overlap else 0,
-        path_save_diagnostics=path_save_diagnostics,
+        path_save_diagnostics=path_save_diagnostics if process is not False else None,
     )
     if b_overlap:
         overlap = t_prev.shape[0]
@@ -249,8 +350,9 @@ def csv_process(
     bad_times = time_cor[out_of_range]
     if n_out := int(out_of_range.sum()):
         lf.info(
-            "outside time range {:.1%} filtered out: {:s}",
+            "outside time range {:.1%} filtered out{}: {:s}",
             n_out / b_ok.size,
+            log_init.context_tag("file"),
             _compress_times(bad_times, limit=10),
         )
     if not first_last_row and not b_ok.any() and bad_times.size:

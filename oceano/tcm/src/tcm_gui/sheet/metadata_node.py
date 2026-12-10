@@ -40,9 +40,11 @@ from pathlib import Path
 from typing import Any
 
 from utils import log_init
+from utils import paths as upaths
 
 from tcm import _constants, _meta_pairs
 from tcm_gui._cell_spec import iso_secs
+from tcm_gui._path_display import display_path
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -335,6 +337,9 @@ class MetadataNodeMixin:
         _path = getattr(self, "_metadata_path", None)
         if _path is None:
             _path = self._default_metadata_path()
+        # Display and round-trip as POSIX; the filesystem layer accepts both.
+        if _path:
+            _path = display_path(_path)
         # Unsaved metadata has a real target path (non-empty) and either was
         # autofilled for a missing probe entry OR the target file is absent —
         # Run creates it.  The burst-stub path (``metadata`` supplied by the
@@ -377,6 +382,13 @@ class MetadataNodeMixin:
                 self._ins_paired_rows(sid, arr, idx)
         self._take_metadata_snapshot()
 
+    def _collapse_metadata_node(self) -> None:
+        """Collapse the metadata root so a plot operation can reclaim the height."""
+        root = next((iid for iid, m in self._meta.items() if m.get("is_metadata_root")), None)
+        if root is not None and self._is_open(root):
+            with suppress(Exception):
+                self.sh.item(root, open_=False, undo=False)
+
     def _default_metadata_path(self) -> str:
         """device_dir/info_devices.yaml (parent of ``_raw``) for the loaded data."""
         try:
@@ -390,7 +402,7 @@ class MetadataNodeMixin:
             # device file would land in the code tree — the scan owns that
             # error verdict, not this default derivation.
             probe_str = str((self._cfg.get("input", {}) or {}).get("path") or "").strip()
-            probe = Path(probe_str).absolute() if probe_str and probe_str != "." else None
+            probe = Path(upaths.path_root(probe_str)).absolute() if probe_str and probe_str != "." else None
             if probe is not None and (probe == _constants.REPO_ROOT or _constants.REPO_ROOT in probe.parents):
                 probe = None
             ddir = paths.find_dir_raw_absolute(probe).parent if probe is not None else None

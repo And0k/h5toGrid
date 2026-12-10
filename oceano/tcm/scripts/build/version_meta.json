@@ -1,10 +1,10 @@
 {
   "name": "TCM",
   "product": "tcm_gui",
-  "version": "2026.11+noh5-tcm-gui",
+  "version": "2026.12+noh5-tcm-gui",
   "filevers": [
     2026,
-    11,
+    12,
     0,
     0
   ],

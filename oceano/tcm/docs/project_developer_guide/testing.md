@@ -69,7 +69,7 @@ Behavior reference: [GUI Internals](GUI/_index.md).
 - instant-apply → `test_instant_calib.py` (pure trigger state), `test_sheet_instant_apply.py` (real sheet/App add semantics, tint, dirty state, dates)
 - metadata → `test_metadata_setup_split.py`, `test_metadata_sheet.py`
 - undo/popup → `test_sheet_popup_undo.py`
-- path field → `test_numbered_dropdown_expand.py`
+- path field → `test_numbered_dropdown_expand.py`, `test_path_field_paste.py` (paste cases are `clipboard`-marked), `test_path_field_keys.py` (Delete/Ctrl+X open the Entry instead of mutating the cell)
 - dates → `test_sheet_date_display.py`, `test_date_placeholder_edit.py`
 - hover → `test_hover_hide.py`
 - help → `test_help_parser.py`, `test_help_important_nested_tdd.py`, `test_f1_status_label.py`
@@ -78,7 +78,8 @@ Behavior reference: [GUI Internals](GUI/_index.md).
 - const/theme → `test_const_meta.py`
 - about/browser → `test_about_build_meta.py`, `test_documentation_browser.py`
 - links → `test_allowed_paths.py`
-- clipboard → `test_rtf_clipboard.py`
+- clipboard → `test_rtf_clipboard.py`, plus the marked paste/`<<Copy>>` cases in
+  `test_path_field_paste.py`, `test_placeholder_write_untrack.py`, `test_layout_independent_copy.py`
 - keyboard → `test_layout_independent_copy.py`
 - lazy fill → `test_lazy_fill.py`
 - rail → `test_tab_rail_disable.py`
@@ -94,8 +95,19 @@ Suite markers are applied automatically by
 `tests/conftest.py::pytest_collection_modifyitems` from the test's directory —
 **per-file suite `pytestmark` is forbidden** (it drifted: `-m gui` once selected
 5 of 33 files). Feature markers stay manual: `comparison` (cross-pipeline
-validation), `clipboard` (writes the real OS clipboard — deselected by default
-via `addopts = '-m "not clipboard"'`).
+validation) and `clipboard` (reads/writes the real OS clipboard). `addopts`
+deselects `clipboard` by default and enables `--strict-markers`, so a typo or an
+unregistered marker is a collection error instead of silently running.
+
+**Clipboard rule:** any test that calls Tk `clipboard_clear`/`clipboard_append`/
+`clipboard_get`, `win32clipboard`, or `copy_rich` must carry
+`@pytest.mark.clipboard` on the test itself. This includes indirect writes such
+as `MT.ctrl_v()` and `<<Copy>>` dispatched to an Entry. Do not mark pure
+builder/parser tests that never touch the OS clipboard: the marker's meaning is
+"this test changes the user's clipboard", not "this file mentions clipboard".
+Current opt-in tests live in `test_rtf_clipboard.py`, `test_path_field_paste.py`,
+`test_placeholder_write_untrack.py` (paste-tint test) and
+`test_layout_independent_copy.py` (Entry `<<Copy>>` test).
 
 Suite selectors use the markers named in [Test suites](#test-suites):
 
@@ -105,9 +117,15 @@ pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "core and not cli
 pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "xr and not clipboard" -q
 pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "calibration and not clipboard" -q
 pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "gui and not clipboard" -q
-pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q   # full, ~3.2-3.7 min
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -m "not clipboard and not gui" -q   # no Tk windows
+pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q   # full except clipboard, ~3.2-3.7 min
 pixi run -e bin-optim-tcm python -m pytest oceano/tcm/tests -q -m clipboard   # opt-in, OS clipboard
 ```
+
+For a focused change, select the owning suite (or file) instead of running the
+whole tree: `-m "xr and not clipboard"` for pipeline math, `-m "gui_sheet and
+not clipboard"` for sheet/metadata, and the explicit `-m clipboard` only when
+the change itself is clipboard-related.
 
 GUI subgroup markers are derived from filenames in
 `_tcm_gui/conftest.py::_GUI_GROUP_MARKERS`: `gui_workflow`, `gui_sheet`,

@@ -18,7 +18,6 @@ Two independent help sources — one per widget category:
 
 Companion pages: [GUI Architecture](architecture.md) ·
 [GUI Widgets](widgets.md) ·
-[GUI Key Decisions with Rationale](decisions.md) —
 index: [GUI Internals](_index.md).
 
 ## Chrome widgets: auto-registration
@@ -31,7 +30,7 @@ leading ``_``), after ``_CHROME_ALIAS`` resolution, has entries in ``STR``.
 The search-path label shares the PathField's help — one source, no duplicated
 STR keys.  For aliased roles:
 
-* ``tooltip`` = ``STR["{src}.tooltip"]``.
+* ``tooltip`` = ``STR["{src}.tooltip"]``, except ``path_lbl``: a dynamic callable (``App._path_lbl_tooltip``) returns ``STR["path_lbl.progress_tooltip"]`` while the caption shows progress, else ``STR["path_field.tooltip"]`` — resolved at hover time like dynamic statuses.
 * ``status`` is **doc + STR** = the config_reference ``path_field`` general short (pre-``####``) plus ``STR["path_field.status.dirs"]`` (default) / ``STR["path_field.status.files"]`` (Shift) — see ``_path_field._status_body`` (same augmentation as ``time_ranges.hover.*``).
 
 For every other match:
@@ -106,7 +105,7 @@ parsed once from the tables in ``config_reference.md``:
    `<mode>` tag is optional — context-dependent fields only) accumulate
    detail content into ``body[mode]``; a modeless section is stored under
    ``body[_NO_MODE]``.  Authoring contract: [§Field detail sections in
-   doc_authoring.md](doc_authoring.md#structure).
+   doc_authoring.md](../doc_authoring.md#structure).
    - **New**: `#### <mode>value</mode>` nested under a `### \`field.path\``
      heading inherits the parent field path — equivalent to a separate
      `### \`field.path\` <mode>value</mode>` heading but nests the mode
@@ -159,7 +158,7 @@ triggers a re-publish.
 When a field needs more than the table cell, its detailed documentation goes
 into a ``### `field.path` `` section; when the meaning depends on the consumer
 context, one section per context, tagged with a **mode** — authoring rules
-and examples live in [doc_authoring.md](doc_authoring.md#structure).  This
+and examples live in [doc_authoring.md](../doc_authoring.md#structure).  This
 section documents the parser and consumer internals.
 
 **Heading syntax**: ``### `dotted.field.path` `` optionally followed by

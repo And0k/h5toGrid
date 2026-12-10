@@ -72,7 +72,7 @@ def _max_incl_ds(coef: Mapping[str, Any]) -> dict:
     """1-elem ``//coef//kVabs_switch_to_linear`` dataset — scalars get a dimension, never 0-d."""
     try:
         v = float(coef["kVabs_switch_to_linear"])
-    except (KeyError, TypeError, ValueError):
+    except KeyError, TypeError, ValueError:
         return {}
     return {"//coef//kVabs_switch_to_linear": np.atleast_1d(v)} if v == v else {}
 
@@ -92,6 +92,29 @@ def _decode_scalar(v: Any) -> Any:
     return str(v) if isinstance(v, np.str_) else v
 
 
+def coefs_value_equal(left: Any, right: Any) -> bool:
+    """Return whether two coef values are equal without ambiguous array truth.
+
+    Config overrides may arrive as lists (YAML) or NumPy arrays (resolved
+    runtime coefs); a bare ``left == right`` raises ``ValueError`` for arrays
+    inside an ``if``.  Scalars, lists, tuples and arrays are compared elementwise.
+    """
+    if left is None or right is None:
+        return left is right
+    if isinstance(left, (np.ndarray, list, tuple)) or isinstance(right, (np.ndarray, list, tuple)):
+        try:
+            return bool(np.array_equal(np.asarray(left), np.asarray(right), equal_nan=True))
+        except TypeError, ValueError:
+            try:
+                return bool(np.array_equal(np.asarray(left), np.asarray(right)))
+            except TypeError, ValueError:
+                return False
+    try:
+        return bool(left == right)
+    except TypeError, ValueError:
+        return False
+
+
 def split_kvabs_threshold(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
     """Hoist legacy ``kVabs[5]`` → ``kVabs_switch_to_linear`` (io normalization).
 
@@ -105,7 +128,7 @@ def split_kvabs_threshold(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
     kv = coefs.get("kVabs")
     try:
         arr = np.asarray(kv, dtype=np.float64).ravel()
-    except (TypeError, ValueError):
+    except TypeError, ValueError:
         return coefs
     if arr.size != 6:
         return coefs
@@ -425,6 +448,33 @@ def get_coef_zeroing_matrix(Rz=None, g0xyz=None, Ag=None, Cg=None, **kwargs):
     return Rz, msg_rotated
 
 
+def resolve_prepared_coefs(
+    cfg_in: dict,
+    pcid: str,
+    ds_raw: xr.Dataset,
+    *,
+    coefs_from_file: dict | None = None,
+    calib: dict | None = None,
+) -> tuple[dict, np.ndarray | None, dict, str]:
+    """Resolve and prepare coefficients for one probe (shared by Run and paging).
+
+    Merges ``coefs_from_file`` over the config-resolved coefs, then runs a
+    single :func:`prepare_coefs` pass (zeroing / azimuth).  ``calib`` defaults
+    to ``cfg_in["calib"]``.  Returns ``(coefs_merged, coef_zeroing_matrix,
+    dates, msg)``.
+    """
+    from tcm.incl_calc.coefs import get_coefs_from_cfg
+
+    cfg_in = dict(cfg_in or {})
+    coefs = get_coefs_from_cfg(cfg_in, pcid)
+    if coefs_from_file:
+        coefs = {**coefs, **{k: v for k, v in coefs_from_file.items() if v is not None}}
+    if calib is None:
+        calib = cfg_in.get("calib") or {}
+    calib = {k: v for k, v in (calib or {}).items() if v}
+    return prepare_coefs(coefs, ds_raw, **calib)
+
+
 def prepare_coefs(
     coefs: dict,
     ds_raw: xr.Dataset,
@@ -508,14 +558,8 @@ def prepare_coefs(
 
     dates = coefs.get("dates", {})
     for k, v in coefs_new.items():
-        try:
-            cur_prev = coefs.get(k)
-            if cur_prev is not None and (
-                (cur_prev == v).all() if isinstance(cur_prev, np.ndarray) else cur_prev == v
-            ):
-                continue
-        except (KeyError, TypeError):
-            pass
+        if coefs_value_equal(coefs.get(k), v):
+            continue
         dates[k] = True
 
     return {**coefs, **coefs_new}, coef_zeroing_matrix, dates, msg_zeroed + msg_rotated + msg_oneshot

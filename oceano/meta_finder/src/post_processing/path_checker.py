@@ -9,17 +9,16 @@ This module provides functionality to:
 
 import logging
 import sys
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Iterator, List, Optional, Tuple
 
 from utils.logging_config import setup_logging
-
 
 # Add match_dirs to path to import matcher functions
 MATCH_DIRS_PATH = Path("C:/Work/Python/AB_SIO_RAS/cruises_organizer/match_dirs/src")
 if str(MATCH_DIRS_PATH) not in sys.path:
     sys.path.insert(0, str(MATCH_DIRS_PATH))
-import matcher  # noqa: E402
+import matcher
 
 # Constants for similarity matching
 MATCH_CUTOFF: float = 0.3
@@ -36,8 +35,8 @@ logger = logging.getLogger(__name__)
 
 
 def find_best_match(
-    old_path: str, candidate_paths: List[str], cutoff: float = MATCH_CUTOFF
-) -> Tuple[Optional[str], float]:
+    old_path: str, candidate_paths: list[str], cutoff: float = MATCH_CUTOFF
+) -> tuple[str | None, float]:
     """Find the best matching path from candidates.
 
     Args:
@@ -69,7 +68,7 @@ def find_best_match(
 
 def find_similar_path_in_parent(
     old_path: str, base_search_dir: Path, cutoff: float = MATCH_CUTOFF
-) -> Tuple[Optional[str], float]:
+) -> tuple[str | None, float]:
     """Search for similar paths in parent directories.
 
     When a path doesn't exist, search for similar folders in parent directories
@@ -111,7 +110,7 @@ def find_similar_path_in_parent(
     return find_best_match(old_name, candidate_dirs, cutoff)
 
 
-def read_tsv_paths(tsv_path: Path) -> List[str]:
+def read_tsv_paths(tsv_path: Path) -> list[str]:
     """Read paths from a TSV file.
 
     Args:
@@ -142,7 +141,7 @@ def read_tsv_paths(tsv_path: Path) -> List[str]:
 
 def check_path_availability(
     path: str, base_search_dir: Path, cutoff: float = MATCH_CUTOFF
-) -> Tuple[bool, Optional[str], float]:
+) -> tuple[bool, str | None, float]:
     """Check if a path exists and find similar path if not.
 
     Args:
@@ -171,8 +170,8 @@ def check_path_availability(
 
 
 def generate_path_mapping(
-    old_paths: List[str], base_search_dir: Path, cutoff: float = MATCH_CUTOFF
-) -> Iterator[Tuple[str, str]]:
+    old_paths: list[str], base_search_dir: Path, cutoff: float = MATCH_CUTOFF
+) -> Iterator[tuple[str, str]]:
     """Generate mapping from old paths to new paths.
 
     For each old path:
@@ -211,7 +210,7 @@ def generate_path_mapping(
 
 
 def write_mapping_tsv(
-    mappings: Iterator[Tuple[str, str]], output_path: Path, delimiter: str = TSV_DELIMITER
+    mappings: Iterator[tuple[str, str]], output_path: Path, delimiter: str = TSV_DELIMITER
 ) -> None:
     """Write path mappings to a TSV file.
 
@@ -223,14 +222,13 @@ def write_mapping_tsv(
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     with open(output_path, "w", encoding=ENCODING) as f:
-        for old_path, new_path in mappings:
-            f.write(f"{old_path}{delimiter}{new_path}\n")
+        f.writelines(f"{old_path}{delimiter}{new_path}\n" for old_path, new_path in mappings)
 
     logger.info(f"Wrote path mappings to {output_path}")
 
 
 def check_paths_from_tsv(
-    tsv_path: Path, output_path: Path, base_search_dir: Optional[Path] = None, cutoff: float = MATCH_CUTOFF
+    tsv_path: Path, output_path: Path, base_search_dir: Path | None = None, cutoff: float = MATCH_CUTOFF
 ) -> None:
     """Main function to check paths from TSV and generate mapping.
 
@@ -254,7 +252,7 @@ def check_paths_from_tsv(
     logger.info(f"Path checking complete. Output written to {output_path}")
 
 
-def find_tsv_files(directory: Path, pattern: str = "*_TCM.tsv") -> List[Path]:
+def find_tsv_files(directory: Path, pattern: str = "*_TCM.tsv") -> list[Path]:
     """Find TSV files matching a pattern in a directory.
 
     Args:
@@ -276,7 +274,7 @@ def find_tsv_files(directory: Path, pattern: str = "*_TCM.tsv") -> List[Path]:
 def process_all_tsv_files(
     directory: Path,
     output_suffix: str = "_path_mapping.tsv",
-    base_search_dir: Optional[Path] = None,
+    base_search_dir: Path | None = None,
     cutoff: float = MATCH_CUTOFF,
 ) -> None:
     """Process all TSV files in a directory.

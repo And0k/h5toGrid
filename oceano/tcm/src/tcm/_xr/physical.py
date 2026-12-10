@@ -82,77 +82,22 @@ def calc_velocity(
         ``Vabs``/``Vdir`` are computed internally (needed for ``v``/``u``)
         but NOT assigned — use :func:`add_vabs_vdir` for TSV export.
     """
-    Axyz = ds[["Ax", "Ay", "Az"]].to_array(dim="axis")
-    Mxyz = ds[["Mx", "My", "Mz"]].to_array(dim="axis")
-
-    # Calibration: gain matrix + offset
-    Gxyz = xr.apply_ufunc(calc.fG, Axyz, Ag, Cg, dask="parallelized")
-    Hxyz = xr.apply_ufunc(calc.fG, Mxyz, Ah, Ch, dask="parallelized")
-    incl = calc_xr._axis_first_reduce(tcm.calibration.orientation.tilt_from_vertical)(Gxyz)
-
-    # GsumMinus1 = ||Gxyz|| - 1  (reduces 'axis' dim)
-    GsumMinus1 = np.sqrt((Gxyz**2).sum("axis")) - 1
-
-    # Process-stage NaN-out: |GsumMinus1| > threshold → null inclination
-    try:
-        bad_g = np.abs(GsumMinus1) > (g_minus_1_max := filt_max["g_minus_1"])
-    except (KeyError, TypeError):
-        pass  # no threshold configured
-    else:
-        if n_bad := int(bad_g.sum()):
-            lf.warning(
-                "Acceleration |‖G‖−1| > {} in {:d} points ({:.1f}%) => inclination nulled",
-                g_minus_1_max,
-                n_bad,
-                100 * n_bad / GsumMinus1.size,
-            )
-            # Apply g_minus_1 NaN-out to inclination (legacy: incl_rad[bad] = nan)
-            incl = incl.where(~bad_g)
-
-    if kVabs is not None:
-        Vabs = xr.apply_ufunc(
-            calc.v_abs_from_incl,
-            incl,
-            kwargs=dict(
-                coefs=kVabs, calc_version=calc_version, kVabs_switch_to_linear=kVabs_switch_to_linear
-            ),
-            dask="parallelized",
-        )
-
-        # Vdir: heading from gravity × magnetic cross-product.
-        # Factor (GsumMinus1 + 1) corrects for non-unit gravity magnitude.
-        Gx = Gxyz.isel(axis=0)
-        Gy = Gxyz.isel(axis=1)
-        Gz = Gxyz.isel(axis=2)
-        Hx = Hxyz.isel(axis=0)
-        Hy = Hxyz.isel(axis=1)
-        Hz = Hxyz.isel(axis=2)
-
-        Vdir = azimuth_shift_deg - np.degrees(
-            np.arctan2(
-                (Gx * Hy - Gy * Hx) * (GsumMinus1 + 1),
-                Hz * (Gx**2 + Gy**2) - Gz * (Gx * Hx + Gy * Hy),
-            )
-        )
-
-        # Process-stage NaN-out: |HsumMinus1| > threshold → null Vdir
-        if filt_max and "h_minus_1" in filt_max and filt_max["h_minus_1"] is not None:
-            HsumMinus1 = np.sqrt((Hxyz**2).sum("axis")) - 1
-            bad_h = np.abs(HsumMinus1) > filt_max["h_minus_1"]
-            if n_bad_h := int(bad_h.sum()):
-                lf.warning(
-                    "Magnetometer |‖H‖−1| > {} in {:d} points ({:.1f}%) => Vdir nulled",
-                    filt_max["h_minus_1"],
-                    n_bad_h,
-                    100 * n_bad_h / HsumMinus1.size,
-                )
-            Vdir = Vdir.where(~bad_h)
-
-        v, u = calc.polar2dekart(Vabs, Vdir)
-        # Vabs/Vdir are NOT persisted — computed on-the-fly for TSV only (via add_vabs_vdir).
+    coefs_local = {
+        "Ag": Ag,
+        "Cg": Cg,
+        "Ah": Ah,
+        "Ch": Ch,
+        "kVabs": kVabs,
+        "azimuth_shift_deg": azimuth_shift_deg,
+        "calc_version": calc_version,
+        "kVabs_switch_to_linear": kVabs_switch_to_linear,
+    }
+    cc = calibrated_components(ds, coefs=coefs_local, filt_max=filt_max)
+    incl = cc.get("incl")
+    if kVabs is not None and "v" in cc:
+        v, u = cc["v"], cc["u"]
         ds = ds.assign(v=v, u=u, inclination=np.degrees(incl))
         ds = ds.drop_vars(["Ax", "Ay", "Az", "Mx", "My", "Mz"])
-
     return ds
 
 
@@ -247,6 +192,208 @@ def _null_first2_per_period(
         lf.debug("Burst nulling: no points nulled for {} period", period)
     ds[var] = ds[var].where(mask)
     return ds
+
+
+# --------------------------------------------------------------------------- #
+# Calibrated components (shared by calc_velocity and plot_bundle)
+# --------------------------------------------------------------------------- #
+
+
+def calibrated_components(
+    ds: xr.Dataset,
+    *,
+    coefs: Mapping[str, Any],
+    filt_max: Mapping[str, float] | None = None,
+) -> dict[str, Any]:
+    """Compute calibrated (gain+offset) components from *ds* raw variables.
+
+    Returns a dict with ``Gxyz``/``Hxyz`` (axis-first DataArrays), ``incl``
+    (radians), ``GsumMinus1``, and, when ``kVabs`` is present, ``Vabs``,
+    ``Vdir``, ``v``, ``u``.  ``filt_max`` applies the same NaN-out thresholds
+    as :func:`calc_velocity`.  Does not mutate *ds*.
+    """
+    result: dict[str, Any] = {}
+    if not all(c in ds for c in ("Ax", "Ay", "Az")):
+        return result
+    Ag = None if coefs.get("Ag") is None else np.asarray(coefs["Ag"], dtype=float)
+    Cg = None if coefs.get("Cg") is None else np.asarray(coefs["Cg"], dtype=float)
+    Ah = None if coefs.get("Ah") is None else np.asarray(coefs["Ah"], dtype=float)
+    Ch = None if coefs.get("Ch") is None else np.asarray(coefs["Ch"], dtype=float)
+
+    Axyz = ds[["Ax", "Ay", "Az"]].to_dataarray(dim="axis")
+    Mxyz = (
+        ds[["Mx", "My", "Mz"]].to_dataarray(dim="axis") if all(c in ds for c in ("Mx", "My", "Mz")) else None
+    )
+
+    Gxyz = (
+        xr.apply_ufunc(calc.fG, Axyz, Ag, Cg, dask="parallelized", output_dtypes=[np.float64])
+        if (Ag is not None and Cg is not None)
+        else Axyz
+    )
+    Hxyz = (
+        xr.apply_ufunc(calc.fG, Mxyz, Ah, Ch, dask="parallelized", output_dtypes=[np.float64])
+        if (Mxyz is not None and Ah is not None and Ch is not None)
+        else Mxyz
+    )
+    incl = calc_xr._axis_first_reduce(tcm.calibration.orientation.tilt_from_vertical)(Gxyz)
+    GsumMinus1 = np.sqrt((Gxyz**2).sum("axis")) - 1
+
+    # g_minus_1 NaN-out
+    if filt_max and "g_minus_1" in filt_max and filt_max["g_minus_1"] is not None:
+        bad_g = np.abs(GsumMinus1) > filt_max["g_minus_1"]
+        if int(bad_g.sum()):
+            lf.warning(
+                "Acceleration |‖G‖−1| > {} in {:d} points ({:.1f}%) => inclination nulled",
+                filt_max["g_minus_1"],
+                int(bad_g.sum()),
+                100 * int(bad_g.sum()) / max(GsumMinus1.size, 1),
+            )
+        incl = incl.where(~bad_g)
+
+    result.update(Gxyz=Gxyz, Hxyz=Hxyz, incl=incl, GsumMinus1=GsumMinus1)
+
+    kVabs = coefs.get("kVabs")
+    if kVabs is not None and Hxyz is not None:
+        kvabs = np.asarray(kVabs, dtype=float)
+        calc_version = str(coefs.get("calc_version") or "trigonometric(incl)")
+        kVabs_switch = coefs.get("kVabs_switch_to_linear")
+        Vabs = xr.apply_ufunc(
+            calc.v_abs_from_incl,
+            incl,
+            kwargs={"coefs": kvabs, "calc_version": calc_version, "kVabs_switch_to_linear": kVabs_switch},
+            dask="parallelized",
+            output_dtypes=[np.float64],
+        )
+        Gx, Gy, Gz = Gxyz.isel(axis=0), Gxyz.isel(axis=1), Gxyz.isel(axis=2)
+        Hx, Hy, Hz = Hxyz.isel(axis=0), Hxyz.isel(axis=1), Hxyz.isel(axis=2)
+        az = np.asarray(coefs.get("azimuth_shift_deg") or 0, dtype=float).ravel()
+        az_shift = float(az[0]) if az.size else 0.0
+        Vdir = az_shift - np.degrees(
+            np.arctan2(
+                (Gx * Hy - Gy * Hx) * (GsumMinus1 + 1),
+                Hz * (Gx**2 + Gy**2) - Gz * (Gx * Hx + Gy * Hy),
+            )
+        )
+        # h_minus_1 NaN-out
+        if filt_max and "h_minus_1" in filt_max and filt_max["h_minus_1"] is not None:
+            HsumMinus1 = np.sqrt((Hxyz**2).sum("axis")) - 1
+            bad_h = np.abs(HsumMinus1) > filt_max["h_minus_1"]
+            if int(bad_h.sum()):
+                lf.warning(
+                    "Magnetometer |‖H‖−1| > {} in {:d} points ({:.1f}%) => Vdir nulled",
+                    filt_max["h_minus_1"],
+                    int(bad_h.sum()),
+                    100 * int(bad_h.sum()) / max(HsumMinus1.size, 1),
+                )
+            Vdir = Vdir.where(~bad_h)
+        v, u = calc.polar2dekart(Vabs, Vdir)
+        result.update(Vabs=Vabs, Vdir=Vdir, v=v, u=u)
+
+    return result
+
+
+def plot_bundle(
+    ds_raw: xr.Dataset,
+    *,
+    coefs: Mapping[str, Any],
+    cfg_filter: Mapping[str, Any] | None = None,
+    coef_zeroing_matrix: np.ndarray | None = None,
+    processed: xr.Dataset | None = None,
+) -> dict[str, Any]:
+    """Build a plot bundle (raw + computed channels) from *ds_raw*.
+
+    Returns ``{"time": ndarray, "raw": {name: ndarray}, "computed": {name: ndarray}}``.
+    When *processed* is supplied, velocity/pressure are taken from it instead
+    of being recomputed.  Never mutates *ds_raw* or *processed*.
+    """
+    # plot_bundle reads every channel into NumPy anyway; materialise dask once so
+    # the kernels never see a mixed dask/numpy call (dask infers with empty coefs).
+    if getattr(ds_raw, "chunks", None):
+        ds_raw = ds_raw.compute()
+
+    c = dict(coefs or {})
+    if coef_zeroing_matrix is not None and all(k in c for k in ("Ag", "Ah")):
+        c = {
+            **c,
+            "Ag": coef_zeroing_matrix @ np.asarray(c["Ag"], dtype=float),
+            "Ah": coef_zeroing_matrix @ np.asarray(c["Ah"], dtype=float),
+        }
+
+    filt_max = (cfg_filter or {}).get("max") if isinstance(cfg_filter, Mapping) else None
+    cc = calibrated_components(ds_raw, coefs=c, filt_max=filt_max)
+
+    time = np.asarray(ds_raw["time"].values)
+    # normalise to datetime64 ns when the coordinator has a non-datetime dtype
+    if time.dtype.kind != "M":
+        time = pd.to_datetime(time, errors="coerce").to_numpy("datetime64[ns]")
+
+    raw: dict[str, np.ndarray] = {
+        name: np.asarray(ds_raw[name].values, dtype=float)
+        for name in ds_raw.data_vars
+        if np.issubdtype(ds_raw[name].dtype, np.number)
+    }
+
+    computed: dict[str, np.ndarray] = {}
+    G = cc.get("Gxyz")
+    if G is not None:
+        computed["Ax"] = np.asarray(G.isel(axis=0).values, dtype=float)
+        computed["Ay"] = np.asarray(G.isel(axis=1).values, dtype=float)
+        computed["Az - 1"] = np.asarray(G.isel(axis=2).values, dtype=float) - 1.0
+        computed["GsumMinus1"] = np.asarray(cc["GsumMinus1"].values, dtype=float)
+        computed["Inclination"] = np.degrees(np.asarray(cc["incl"].values, dtype=float))
+    H = cc.get("Hxyz")
+    if H is not None:
+        computed["Mx"] = np.asarray(H.isel(axis=0).values, dtype=float)
+        computed["My"] = np.asarray(H.isel(axis=1).values, dtype=float)
+        computed["Mz"] = np.asarray(H.isel(axis=2).values, dtype=float)
+
+    if processed is not None:
+        # velocity / pressure from processed (no recompute)
+        if "v" in processed:
+            computed["Vn"] = np.asarray(processed["v"].values, dtype=float)
+        if "u" in processed:
+            computed["Ve"] = np.asarray(processed["u"].values, dtype=float)
+        if "inclination" in processed:
+            computed["Inclination"] = np.asarray(processed["inclination"].values, dtype=float)
+        if "Pressure" in processed:
+            computed["Pressure"] = np.asarray(processed["Pressure"].values, dtype=float)
+        try:
+            pv = add_vabs_vdir(processed)
+            if "Vabs" in pv:
+                computed["Vabs"] = np.asarray(pv["Vabs"].values, dtype=float)
+            if "Vdir" in pv:
+                computed["Direction"] = np.asarray(pv["Vdir"].values, dtype=float)
+        except Exception:  # noqa: BLE001
+            lf.debug("plot_bundle: add_vabs_vdir failed", exc_info=True)
+    else:
+        if "Vabs" in cc:
+            computed["Vabs"] = np.asarray(cc["Vabs"].values, dtype=float)
+        if "Vdir" in cc:
+            computed["Direction"] = np.asarray(cc["Vdir"].values, dtype=float) % 360.0
+        if "v" in cc:
+            computed["Vn"] = np.asarray(cc["v"].values, dtype=float)
+        if "u" in cc:
+            computed["Ve"] = np.asarray(cc["u"].values, dtype=float)
+        # pressure
+        try:
+            p_ds = calc_pressure(
+                ds_raw,
+                P_t=None if c.get("P_t") is None else np.asarray(c["P_t"], dtype=float),
+                bad_p_at_bursts_starts_period=(cfg_filter or {}).get("bad_p_at_bursts_starts_period", "")
+                if isinstance(cfg_filter, Mapping)
+                else "",
+            )
+            if "Pressure" in p_ds:
+                computed["Pressure"] = np.asarray(p_ds["Pressure"].values, dtype=float)
+        except Exception:  # noqa: BLE001
+            lf.debug("plot_bundle: pressure computation failed", exc_info=True)
+
+    # raw extras
+    for name in ("P_counts", "Temp", "TempP", "Battery"):
+        if name in raw and name not in computed:
+            computed[name] = raw[name].copy()
+
+    return {"time": time, "raw": raw, "computed": computed}
 
 
 # --------------------------------------------------------------------------- #

@@ -54,7 +54,7 @@ are already in the scaled coordinate system — no multiplier needed.
 | `tk.Text` + `ttk.Scrollbar` (log) | `bg=theme.ENTRY_BG_FALLBACK`, `fg=theme.FG_DEFAULT`, `insertbackground=theme.FG_DEFAULT`; manual container replaces `ScrolledText` to get a real `ttk.Scrollbar` |
 | Log scrollbar | `ttk.Scrollbar` with `style="App.Vertical.TScrollbar"` — matches tksheet via shared theme inheritance (`scrollbar_theme_inheritance="default"`) |
 | `MarkdownLabel` (status) | `background=theme.FRAME_BG_FALLBACK`, `foreground=theme.FG_DEFAULT` |
-| `ttk.Label` + `ttk.Progressbar` (§2 status row) | inherits from `ttk.Style` (TLabel/TProgressbar) — no explicit colors |
+| `ttk.Label` + `StageProgress` (§2 status row) | `ttk.Label` inherits `TLabel`; `_prog_stage` is the custom `StageProgress` frame pair (`_stage_progress.py`): the planned-but-not-done remainder is `TAG_COLORS["warning"]`, the completed fill is `DONE_FG` (green). It is not a `ttk.Progressbar`, so it does not inherit a native theme element. |
 | `ConfigSheet` (tksheet) | `change_theme("dark")` + `scrollbar_theme_inheritance="default"` in `__init__`; `_apply_styles` uses `theme.resolved_frame_bg()` + `theme.FG_DEFAULT` |
 | `PathField` (1×1 tksheet) | `table_bg=theme.ENTRY_BG_FALLBACK`, `table_fg=theme.FG_DEFAULT` — set at construction |
 | `ttk.Entry` (PathField editor) | inherits from `ttk.Style("TEntry")` dark configuration |

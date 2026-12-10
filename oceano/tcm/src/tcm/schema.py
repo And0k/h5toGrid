@@ -20,11 +20,12 @@ class Return(StrEnum):
     """Phase-stop values for ``program.return_`` — see ``config_tuning.md#phase-stopping``."""
 
     CFG_FROM_ARGS = "<cfg_from_args>"  # config composition only (no I/O)
-    GEN_NAMES_AND_LOG = "<gen_names_and_log>"  # UNUSED — reserved, never matched in pipeline
+    # GEN_NAMES_AND_LOG = "<gen_names_and_log>"  # never matched in pipeline
     SAVED_COEFS = "<saved_coefs>"  # coef persistence (YAML+NC), stop
     SAVED_RAW = "<saved_raw>"  # coefs + raw NC save, stop
     SAVED_NOAVG = "<saved_noavg>"  # no-avg processed output, stop
     SAVED_ALL = "<saved_all>"  # all binned NC writes, stop
+    PLOT = "<plot>"  # load + coefs + plot_bundle only, no writes
     END = "<end>"  # full pipeline (default)
 
 
@@ -48,12 +49,24 @@ class Verbose(StrEnum):
 
 
 class UseH5(StrEnum):
-    """Binary-I/O policy for ``program.use_h5`` — see ``config_reference.md#program--runtime-flags``."""
+    """Binary-I/O policy for ``program.use_h5``.
+
+    Field table: ``config_reference.md#program--runtime-flags``;
+    resolution/behaviour: :class:`tcm.policy.IOPolicy`.
+    """
 
     AUTO = "auto"
     OFF = "off"
     PREFER = "prefer"
     REQUIRE = "require"
+
+
+class RunOverlay(StrEnum):
+    """Persisted-output plot source mode (``program.plot.run_overlay``)."""
+
+    OFF = "off"
+    AUTO = "auto"
+    ON = "on"
 
 
 # ---------------------------------------------------------------------------
@@ -116,7 +129,7 @@ class ConfigIn_InclProc:
     path: str | None = None
     tables: list[str] = field(default_factory=lambda: ["incl*"])
     ids: list[str] | None = None
-    prefix: str | None = "I*[_0]"
+    # prefix: str | None = "I*[_0]"  # legacy CSV discovery filter
     text_type: str | None = None
     text_line_regex: str | None = None
 
@@ -127,13 +140,13 @@ class ConfigIn_InclProc:
 
     # ── sugar (NOT structured — merged at compose, accepted via +) ──
     # min_date, max_date → merged into time_ranges by update_cfg_time_ranges
-    # M in min/max dicts → expanded to Mx/My/Mz by expand_m_shorthand
+    # M in min/max dicts → expanded to Mx/My/Mz by cli.sugar_expand_m
 
     # ── time correction ──
     dt_from_utc: int | None = 0  # timezone offset in seconds
     date_to_from: list[Any] | None = None  # sugar → dt_from_utc
     corr_time_mode: bool | str | None = (
-        True  # moved from filter: True/'increase'=snap; 'delete_inversions'=backward mask; None/False=skip
+        True  # moved from filter: True/'increase'=snap; 'delete_inversions'=cleanup, keep stamps; None/False=mask-only (no snap)
     )
     corr_time_outlier_threshold_s: float | None = 0.6  # moved from filter; _s = seconds convention
     dt_interp_between: float | None = 1.5  # gap threshold for interpolation between bursts
@@ -147,16 +160,9 @@ class ConfigIn_InclProc:
     # ── process-stage calibration correction ──
     calib: ConfigInCalib_InclProc | None = field(default_factory=ConfigInCalib_InclProc)
 
-    # ── storage wiring (legacy h5-only; UNUSED in xr-native pipeline: read_nc_log/write_nc_log use defaults) ──
-    tables_log: list[str] = field(default_factory=lambda: ["{}/logFiles"])
-
-
 @dataclass
 class ConfigFilter_InclProc:
     """``filter`` — see ``config_reference.md#filter--process-stage-quality-thresholds``."""
-
-
-
 
     min: dict[str, float] | None = field(default_factory=dict)
     max: dict[str, float] | None = field(
@@ -183,8 +189,7 @@ class ConfigOut_InclProc:
     avg_db_path: Path | None = None
     not_joined_db_path: Path | None = None
     raw_db_path: Path | None = None
-    table: str = ""  # UNUSED in xr-native (legacy h5 single-table name)
-    tables_log: list[str] = field(default_factory=lambda: ["{}/logFiles"])  # UNUSED in xr-native (legacy h5)
+    table: str = ""  # overrides the pcid used when generating per-probe configs
     overwrite_db: Annotated[str, OverwriteDb] | None = None  # modes: config_tuning.md#overwrite_db-behavior
 
     # ── binning ──
@@ -206,14 +211,29 @@ class ConfigOut_InclProc:
 
 
 @dataclass
+class ConfigPlot:
+    """Plot-window request for ``program.plot`` — see ``config_tuning.md#phase-stopping``."""
+
+    time_start: str | None = None
+    time_end: str | None = None
+    max_points: int = 0  # 0 = no decimation request / Run full view
+    page_rows: int = 500_000  # CSV page / NC dask chunk
+    anchor: str = "center"  # start | center | end
+    # Persisted-output source after Write: off | auto (RAM guard) | on (forced).
+    run_overlay: Annotated[str, RunOverlay] = RunOverlay.AUTO
+    run_overlay_min_free_mb: int = 512  # reserve + estimated output window must fit
+
+
+@dataclass
 class ConfigProgram:
     """``program`` — see ``config_reference.md#program--runtime-flags``; tuning: ``config_tuning.md#phase-stopping``."""
 
     return_: Annotated[str, Return] = Return.END  # see config_tuning.md#phase-stopping
-    b_interact: bool = False  # UNUSED in xr-native (legacy csv_load.cfg_default only)
-    log: str = ""  # UNUSED in xr-native (never read; log path derives from program.return_)
+    b_interact: bool = False  # UNUSED in xr-native (legacy csv_load/post_proc only)
+    log: str = ""  # post_proc log base only; xr-native log path derives from program.return_
     verbose: Annotated[str, Verbose] = Verbose.INFO  # Hydra verbosity only (cli.main_init)
     use_h5: Annotated[str, UseH5] = UseH5.AUTO
+    plot: ConfigPlot | None = None
 
 
 # ---------------------------------------------------------------------------
