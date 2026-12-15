@@ -55,7 +55,7 @@ def resolve_configs(data_pattern: str) -> dict[str, dict[str, Any]]:
     dict[str, dict]
         ``{pcid: cfg_dict}`` where each value is a plain ``dict`` with keys
         ``"input"``, ``"out"``, ``"filter"`` — as produced by
-        :func:`config_yaml.gen_metadata` (via :func:`config_yaml.prep_cfg_for_probe`).
+        :func:`config_yaml.gen_metadata` (via :func:`scan_probe.prep_cfg_for_probe`).
 
         ``cfg_dict["input"]`` contains resolved fields:
 

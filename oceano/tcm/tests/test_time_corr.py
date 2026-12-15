@@ -58,10 +58,14 @@ from csv_io.time_corr import (
     drain_burst_values,
     drain_freq_values,
     drain_used_freq_values,
+    edge_drops,
     make_range_mask,
     robust_freq,
+    robust_span,
     rms_quantization_theory,
     save_time_corr_diagnostics,
+    split_sections,
+    time_corr,
 )
 
 # ---------------------------------------------------------------------------
@@ -728,6 +732,115 @@ class TestSaveDiagnostics:
 
 
 # ===========================================================================
+class TestRobustSpan:
+    """robust_span: outlier-free (min, max) used for edge validation / time_ranges generation."""
+
+    def test_clean_sequence_keeps_bounds(self) -> None:
+        t = _seq(n=1000)
+        assert robust_span(t) == (t.min().item(), t.max().item())
+
+    def test_backward_section_excluded(self) -> None:
+        """A big block whose clock moved back must not set the lower bound."""
+        t = _seq(n=2000).copy()
+        t[1200:] -= 365 * 24 * 3600 * NS  # a year back for the last 40%
+        lo, hi = robust_span(t)
+        assert lo == t[0].item(), "lower bound must stay on the dominant timeline"
+        assert hi == t[:1200].max().item()
+
+    def test_short_backward_tail_excluded(self) -> None:
+        """The real-file shape: a handful of rows at the end with an older clock."""
+        t = _seq(n=2000).copy()
+        t[-5:] -= 2 * 365 * 24 * 3600 * NS
+        lo, hi = robust_span(t)
+        assert lo == t[0].item() and hi == t[:-5].max().item()
+
+    def test_forward_garbage_excluded(self) -> None:
+        """Forward junk survives the HWM (it raises it) ⇒ the tail clamp must remove it (small fraction)."""
+        t = _seq(n=2000).copy()
+        t[1000] += 100 * 365 * 24 * 3600 * NS
+        lo, hi = robust_span(t)
+        # the outer 0.1% is clamped, so compare with a few-sample tolerance
+        assert abs(lo - t[0].item()) <= 10 * NS and abs(hi - t[-1].item()) <= 10 * NS
+
+    def test_bursts_covered(self) -> None:
+        """Hole-separated bursts are real data: the span covers the whole record."""
+        t = np.concatenate([_seq(n=100) + k * 600 * NS for k in range(5)])
+        lo, hi = robust_span(t)
+        assert lo == t.min().item() and hi == t.max().item()
+
+    def test_tiny_input_trusted(self) -> None:
+        t = np.array([5 * NS, 1 * NS], dtype=np.int64)
+        assert robust_span(t) == (1 * NS, 5 * NS)
+
+
+# ===========================================================================
+class TestSplitSections:
+    """split_sections: a big back-shifted section starts a new part; small shifts stay outliers."""
+
+    def test_big_backward_section_starts_a_part(self) -> None:
+        t = np.r_[_seq(n=2000), _seq(n=2000) - 365 * 24 * 3600 * NS]
+        assert split_sections(t) == [2000]
+
+    def test_small_backward_tail_is_outlier(self) -> None:
+        t = _seq(n=2000).copy()
+        t[-5:] -= 2 * 365 * 24 * 3600 * NS
+        assert split_sections(t) == []
+
+    def test_small_shift_not_split(self) -> None:
+        t = _seq(n=2000).copy()
+        t[1000:] -= 60 * NS  # one minute back: clock drift, not a new regime
+        assert split_sections(t) == []
+
+    def test_forward_garbage_not_split(self) -> None:
+        t = _seq(n=2000).copy()
+        t[1000:1010] += 100 * 365 * 24 * 3600 * NS
+        assert split_sections(t) == []
+
+    def test_no_jumps(self) -> None:
+        assert split_sections(_seq(n=500)) == []
+
+
+# ===========================================================================
+class TestEdgeDrops:
+    """edge_drops: short out-of-span edge runs are dropped; long ones are parts."""
+
+    def test_short_tail_is_dropped(self) -> None:
+        t = _seq(n=2000).copy()
+        t[-5:] -= 2 * 365 * 24 * 3600 * NS
+        assert edge_drops(t) == [(1995, 2000)]
+
+    def test_short_head_is_dropped(self) -> None:
+        t = _seq(n=2000).copy()
+        t[:7] += 100 * 365 * 24 * 3600 * NS
+        assert edge_drops(t) == [(0, 7)]
+
+    def test_both_short_edges_are_dropped(self) -> None:
+        t = _seq(n=2000).copy()
+        t[:3] += 100 * 365 * 24 * 3600 * NS
+        t[-4:] -= 100 * 365 * 24 * 3600 * NS
+        assert edge_drops(t) == [(0, 3), (1996, 2000)]
+
+    def test_long_edge_is_left_to_split_sections(self) -> None:
+        t = _seq(n=4000).copy()
+        t[-2000:] -= 365 * 24 * 3600 * NS
+        assert edge_drops(t) == [], "a real regime change must stay a part, not be dropped"
+
+    def test_threshold_is_exclusive(self) -> None:
+        t = _seq(n=3000).copy()
+        t[-1000:] -= 2 * 365 * 24 * 3600 * NS
+        assert edge_drops(t, min_rows=1000) == [], "exactly min_rows is kept"
+        assert edge_drops(t, min_rows=1001) == [(2000, 3000)]
+
+    def test_interior_outlier_is_not_an_edge(self) -> None:
+        t = _seq(n=2000).copy()
+        t[1000:1010] += 100 * 365 * 24 * 3600 * NS
+        assert edge_drops(t) == []
+
+    def test_monotone_file_has_no_drops(self) -> None:
+        assert edge_drops(_seq(n=500)) == []
+
+
+# ===========================================================================
 class TestDisplayMatrix:
     # ===========================================================================
 
@@ -797,3 +910,26 @@ class TestPlotDiagnostics:
         assert out is not None and out.exists(), (
             "fate-only diagnostics must still render Panels 2–3 instead of being skipped"
         )
+
+class TestTimeCorrMaskOnly:
+    """``process=False`` keeps raw timestamps but the kept index must stay unique."""
+
+    def test_duplicate_hidden_by_backward_row(self) -> None:
+        # A forward spike equal to a later good row: the adjacent check keeps both
+        # (the backward rows between them are dropped).  The duplicate pass keeps the
+        # occurrence fitting its neighbours (the spike is isolated by huge gaps).
+        spike = np.datetime64("2022-11-03T08:52:06", "ns")
+        t = np.array(
+            [
+                np.datetime64("2022-11-03T08:12:05", "ns"),
+                np.datetime64("2022-11-03T08:12:10", "ns"),
+                spike,
+                np.datetime64("2022-11-03T08:52:05", "ns"),
+                spike,
+                np.datetime64("2022-11-03T08:52:07", "ns"),
+                np.datetime64("2022-11-03T08:52:08", "ns"),
+            ]
+        )
+        t_out, b_ok = time_corr(t, {}, process=False)
+        np.testing.assert_array_equal(t_out, t)  # mask-only never changes timestamps
+        assert b_ok.tolist() == [True, True, False, False, True, True, True]

@@ -33,6 +33,8 @@ STR keys.  For aliased roles:
 * ``tooltip`` = ``STR["{src}.tooltip"]``, except ``path_lbl``: a dynamic callable (``App._path_lbl_tooltip``) returns ``STR["path_lbl.progress_tooltip"]`` while the caption shows progress, else ``STR["path_field.tooltip"]`` — resolved at hover time like dynamic statuses.
 * ``status`` is **doc + STR** = the config_reference ``path_field`` general short (pre-``####``) plus ``STR["path_field.status.dirs"]`` (default) / ``STR["path_field.status.files"]`` (Shift) — see ``_path_field._status_body`` (same augmentation as ``time_ranges.hover.*``).
 
+Path-area hovers are muted entirely while the search path is locked (scan/Run): ``_on_chrome_hover`` skips ``_path_lbl`` and ``App._path_hints_muted`` gates the path-field/browse publishers (see [layout](layout.md#scan-phase-clock-cursor--search-lock)).
+
 For every other match:
 
 * ``tooltip`` = ``STR["{role}.tooltip"]`` (static string).
@@ -287,8 +289,9 @@ dwell tooltip — section short bodies and group prose never do.
 ``_show_tip`` sets ``_tip_active = True`` and renders markdown directly in
 ``_status_lbl``.  While active, ``_set_status`` is a no-op — all chrome-hover,
 poll, and log-motion status updates are suppressed.  The short error line
-lives in ``_prog_stage_text`` (§2 row), which cannot overlap the bottom-left
-tooltip — the former floater z-order dance (``_lift_status_z``) is gone.
+is appended to the sub-stage caption in ``_prog_stage_text`` (§2 row), which
+cannot overlap the bottom-left tooltip — the former floater z-order dance
+(``_lift_status_z``) is gone.
 Dismissed by
 ``_hide_tip`` on: new scan/run (``_clear_log`` / ``_on_scan_ok`` /
 ``_on_run_done``), path change (``_on_path_changed``), ``<Escape>`` (root

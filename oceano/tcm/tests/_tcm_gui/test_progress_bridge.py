@@ -6,13 +6,14 @@ Verifies the lower (stage) progress bar data path:
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
 
 from tcm_gui.app import App
 from tcm_gui.app import engine as app_engine
-from tcm_gui.progress_bank import WEIGHTS, ProgressBank, canon_stage
+from tcm_gui.progress_bank import ProgressBank, canon_stage
 from tcm_gui.progress_bridge import (
     GuiTqdm,
     get_cfg,
@@ -34,6 +35,95 @@ from tcm_gui.runtime import ProgressState, Runtime
 def rt() -> Runtime:
     """Fresh Runtime with separate progress_stage/progress_overall."""
     return Runtime()
+
+
+def test_launch_args_line(caplog):
+    """The launch-argument line is mirrored into the GUI journal."""
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    app._original_argv = ["tcm_gui.exe", "B:/data", "input.x=1"]
+    with caplog.at_level(logging.INFO):
+        App._log_launch_args(app)
+    assert "Launch arguments: tcm_gui.exe B:/data input.x=1" in caplog.text
+
+
+def test_done_caption_has_stage_and_done_marker():
+    """The terminal caption delegates to the one formatter with the done marker, never a bare 100%."""
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    calls = []
+    app._set_path_lbl_progress = lambda pct, state, **kw: calls.append((pct, state, kw))
+    App._set_done_path_caption(app, stage_key="path_state.scan")
+    from tcm_gui._i18n import STRINGS as S
+
+    assert calls == [(None, S["path_state.scan"], {"fit": True})]
+
+
+@pytest.mark.parametrize(
+    ("pct", "summary", "expected"),
+    [
+        (99, "", "{scan}: 99%"),
+        (100, "", "{scan}: {done}"),
+        (None, "", "{scan}: {done}"),
+        (None, "2 probes ok", "{scan}: {done}: 2 probes ok"),
+    ],
+    ids=["percent", "hundred-is-done", "none-is-done", "summary"],
+)
+def test_path_caption_grammar(pct, summary, expected):
+    """Every caption joins a stage and a progress/done value with ``': '``."""
+    from tcm_gui._i18n import STRINGS as S
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    text = App._path_caption(app, S["path_state.scan"], pct, summary)
+    assert text == expected.format(scan=S["path_state.scan"], done=S["done"]), text
+    assert "100%" not in text, "100% is always replaced by the done marker"
+
+
+def test_csv_load_probe_stage_publishes(rt):
+    """The scan probe's metadata/repair caption reaches progress_stage."""
+    from tcm import csv_load
+
+    set_runtime(rt)
+    csv_load.publish_stage("stage.file_repair", 5, 10)
+    assert rt.progress_stage.snapshot() == (5, 10, "stage.file_repair")
+
+
+def test_probe_sections_hides_and_restores_overall(rt, monkeypatch, caplog):
+    """A blocking repair clears the terminal 100% and restores both sinks after."""
+    from pathlib import Path
+
+    from tcm import csv_load
+
+    set_runtime(rt)
+    rt.progress_overall.set(100, 100, "4/4 Write")
+    rt.progress_stage.set(3, 4, "stage.composing")
+    rt.probe_id = "before"
+    seen = []
+    seen_probe = []
+
+    def _probe(_path, averaging_interval=None, on_stage=None):
+        on_stage("stage.file_repair", 5, 10)
+        seen.append(rt.progress_overall.snapshot())
+        seen_probe.append(rt.probe_id)
+        return SimpleNamespace(time_info=("2022-01-01 00:00:00", "2022-01-02 00:00:00", "-", "-"))
+
+    monkeypatch.setattr("meta_finder.data_proc_funcs.probe_text_file", _probe)
+    with caplog.at_level(logging.INFO):
+        csv_load.probe_text_file(Path("240101_0000@i_42.txt"), averaging_interval=2)
+    assert "Repair for 240101_0000@i_42.txt: full scan for inverted edges" in caplog.text, (
+        "repair section header"
+    )
+    assert "Repair progress for 240101_0000@i_42.txt: 50% (5/10 lines)" in caplog.text, (
+        "coarse chunk progress"
+    )
+    assert seen == [(0, 0, "")], "repair must clear the terminal caption while it runs"
+    assert seen_probe == ["i42"], "the parsed file's probe is named in the path caption"
+    assert rt.probe_id == "before", "the previous probe id is restored"
+    assert rt.progress_overall.snapshot() == (100, 100, "4/4 Write"), "overall restored after the probe"
+    assert rt.progress_stage.snapshot() == (3, 4, "stage.composing"), "stage restored after the probe"
 
 
 @pytest.fixture(autouse=True)
@@ -453,15 +543,25 @@ class TestPollPathCaption:
     """Run caption follows the rail fractions, not the coarse overall ticks."""
 
     @staticmethod
-    def _poll(monkeypatch, snaps, *, overall, run_active):
-        captured: list[tuple[int, str]] = []
-        monkeypatch.setattr(app_engine, "_put_path", lambda _app, pct, state: captured.append((pct, state)))
+    def _poll(
+        monkeypatch, snaps, *, overall, run_active, stage=None, probe_id="i76", scan_active=False
+    ):
+        captured: list[tuple[int, str, str | None]] = []
+        monkeypatch.setattr(
+            app_engine,
+            "_put_path",
+            lambda _app, pct, state, progress=None: captured.append((pct, state, progress)),
+        )
         rt = Runtime()
         rt.progress_overall.set(*overall)
+        if stage is not None:
+            rt.progress_stage.set(*stage)
         rt.progress_bank = SimpleNamespace(snapshot_all=lambda: snaps)
-        rt.probe_id = "i76"
+        rt.probe_id = probe_id
         app = type("NS", (), {"_stage_shown": App._stage_shown})()
         app.rt = rt
+        app.root = SimpleNamespace(after=lambda *_a: "job", after_cancel=lambda *_a: None)
+        app._show_prog_stage = lambda: None
         app._stage_last = (0, 0, "", 0, 0, "")
         app._stage_hovering = app._status_hovering = False
         app._error_active = False
@@ -469,13 +569,68 @@ class TestPollPathCaption:
         app._prog_show_job = None
         app._any_hovering = False
         app._run_active = run_active
-        app._scan_active = False
+        app._scan_active = scan_active
         app._rail = SimpleNamespace(set_state=lambda *_: None)
+        app._prog_stage = SimpleNamespace(config=lambda **_: None, grid_info=lambda: {})
+        app._prog_stage_text = SimpleNamespace(cget=lambda _key: "", config=lambda **_: None)
         app._translate_desc = lambda desc="": desc
         app._set_overall_text = lambda text: None
         app._poll_progress = App._poll_progress.__get__(app)
         app._poll_progress()
         return captured
+
+    @pytest.mark.parametrize(
+        "overall",
+        [
+            pytest.param((100, 100, "4/4 Write"), id="terminal-100"),
+            pytest.param((0, 1, "stage.scan"), id="scan-sliver"),
+        ],
+    )
+    def test_repair_keeps_scan_caption_but_never_done(self, monkeypatch, overall):
+        """A repair keeps the global Scan state, while the stage/overall lines explain the repair."""
+        from tcm_gui._i18n import STRINGS as S
+
+        captured = self._poll(
+            monkeypatch,
+            {},
+            overall=overall,
+            run_active=False,
+            scan_active=True,
+            stage=(10, 100, "stage.file_repair"),
+        )
+        assert captured, "the global Scan state stays visible during repair"
+        pct, state, _progress = captured[-1]
+        assert pct < 100, f"repair must never paint the done marker: {captured[-1]!r}"
+        assert state == S["path_state.scan"], captured[-1]
+
+    def test_stale_terminal_overall_never_paints_run_done(self, monkeypatch):
+        """A leftover overall 100% after Scan must not caption Run as done before Run starts."""
+        captured = self._poll(monkeypatch, {}, overall=(100, 100, "4/4 Write"), run_active=False)
+        assert captured == [], "only an active scan/run may paint the path progress"
+
+    def test_run_caption_without_probe_uses_run_state(self, monkeypatch):
+        """During Run the fallback stage is Run, never the Scan state or an empty string."""
+        from tcm_gui._i18n import STRINGS as S
+        from tcm_gui.progress_bridge import set_cfg
+
+        set_cfg(None)  # isolate from the cfg attribution of earlier tests
+        captured = self._poll(
+            monkeypatch, {}, overall=(0, 1, "starting"), run_active=True, probe_id=""
+        )
+        assert captured[-1][:2] == (0, S["path_state.proc"]), captured
+
+    def test_run_caption_uses_current_cfg_pcid(self, monkeypatch):
+        """No probe id in the stage context ⇒ the running config stem supplies the pcid."""
+        from tcm_gui.progress_bridge import set_cfg
+
+        set_cfg("240101_0000@i_42")
+        try:
+            captured = self._poll(
+                monkeypatch, {}, overall=(0, 1, "starting"), run_active=True, probe_id=""
+            )
+        finally:
+            set_cfg(None)
+        assert "i42" in captured[-1][1], captured
 
     def test_run_caption_uses_current_rail_fraction(self, monkeypatch):
         """A 90% Save-stage rail fill must render 90%, not the 100% overall tick."""
@@ -484,6 +639,7 @@ class TestPollPathCaption:
         assert captured[-1][0] == 90, (
             f"run caption must mirror the rail fill, got {captured[-1][0]} from {snaps!r}"
         )
+        assert "i76" in captured[-1][1], f"run caption names the probe: {captured[-1]!r}"
 
     def test_run_caption_denominator_excludes_filtered_pending_config(self, monkeypatch):
         """A pending cell for a config filtered out by process_loading_yaml must not lower the mean."""
@@ -498,7 +654,9 @@ class TestPollPathCaption:
 
     def test_scan_caption_still_uses_overall_progress(self, monkeypatch):
         """Scan has no bank cells, so the caption keeps the scan percentage."""
-        captured = self._poll(monkeypatch, {}, overall=(42, 100, "scan_stage.scan"), run_active=False)
+        captured = self._poll(
+            monkeypatch, {}, overall=(42, 100, "scan_stage.scan"), run_active=False, scan_active=True
+        )
         assert captured[-1][0] == 42, f"scan caption must stay overall-driven, got {captured[-1][0]}"
 
 

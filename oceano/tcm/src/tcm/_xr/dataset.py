@@ -171,6 +171,7 @@ def open_csv_chunks(
             df = df.rename_axis("time")
         ds = dataframe_to_ds(df, chunk_time=chunk_time)
         ds.attrs["csv_n_rows"] = int(df.attrs.get("n_rows", len(df)))
+        ds.attrs["csv_n_rows_chunk"] = int(df.attrs.get("n_rows_chunk", len(df)))
         yield ds, meta
 
 

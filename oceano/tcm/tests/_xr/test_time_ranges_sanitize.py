@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import tcm.scan_probe
 import xarray as xr
 from csv_io import time_corr
 
@@ -86,25 +87,25 @@ class TestMakeRangeMaskInverted:
 
 
 class TestExtractedTimeRanges:
-    """config_yaml.extracted_time_ranges: pure normalizer — the extractor self-repairs inverted edges."""
+    """scan_probe.extracted_time_ranges: pure normalizer — the extractor self-repairs inverted edges."""
 
     def test_valid_pair_normalized(self):
         """Ordered extraction passes through with space→T normalization."""
-        from tcm.config_yaml import extracted_time_ranges
+        from tcm.scan_probe import extracted_time_ranges
 
         result = extracted_time_ranges("2000-01-01 00:07:06", "2000-01-01 00:14:12", "i_p01", "@i_p1.TXT")
         assert result == ["2000-01-01T00:07:06", "2000-01-01T00:14:12"], f"kept as-is — {result=!r}"
 
     def test_inverted_pair_kept_for_main_init(self):
         """Residual inverted pair (repair impossible) is kept verbatim for main_init to strip at Run."""
-        from tcm.config_yaml import extracted_time_ranges
+        from tcm.scan_probe import extracted_time_ranges
 
         result = extracted_time_ranges("2000-01-01 00:14:12", "2000-01-01 00:07:06", "i_p01", "@i_p1.TXT")
         assert result == ["2000-01-01T00:14:12", "2000-01-01T00:07:06"], f"kept verbatim — {result=!r}"
 
     def test_missing_end_returns_none(self):
         """Half-open extraction leaves time_ranges absent (full-file load downstream)."""
-        from tcm.config_yaml import extracted_time_ranges
+        from tcm.scan_probe import extracted_time_ranges
 
         assert extracted_time_ranges("2000-01-01 00:07:06", None, "i_p01", "@i_p1.TXT") is None
 
@@ -137,7 +138,7 @@ class TestSyncInvertedMetadata:
             "extract_devices_info",
             return_value={"ip01": {"r": ["2000-01-01 00:14:12", "2000-01-01 00:07:06"]}},
         )
-        result = config_yaml.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"i_p01": [stem]})
+        result = tcm.scan_probe.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"i_p01": [stem]})
         assert result[stem]["status"] == "written", f"verbatim write recorded — {result=!r}"
         with yp.open(encoding="utf-8") as f:
             tr = (config_yaml._ry(write=False).load(f) or {}).get("input", {}).get("time_ranges")

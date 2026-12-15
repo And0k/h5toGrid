@@ -24,9 +24,10 @@ tcm/
     schema.py               ← Hydra structured config dataclasses + ConfigStore registration
     policy.py               ← h5 availability policy (IOPolicy), based on preferences (UseH5) and H5_AVAILABLE
     config_yaml.py          ← gen_metadata(), save_config_to_yaml(), stale detection,
-                              sync_yamls_devmeta_and_hydra, get_existed_cfgs, find_stale_cfgs,
-                              update_coefs_in_run_yaml, has_run_yamls, _discover_tables,
-                              prep_cfg_for_probe
+                              get_existed_cfgs, find_stale_cfgs, update_coefs_in_run_yaml,
+                              has_run_yamls, _discover_tables
+    scan_probe.py           ← per-scan probe cache, prep_cfg_for_probe, corrected source path,
+                              probe_loose_cfgs, sync_yamls_devmeta_and_hydra
     metadata.py             ← device metadata I/O (get_path_in_parents, load_file_meta, extract_devices_info)
                               extracted from veusz_helpers.common.metadata (no Veusz dependency)
     csv_load.py             ← CSV file discovery (search_csv_files), source resolution (resolve_csv_source),
@@ -711,10 +712,15 @@ are discoverable by Hydra.
 `config_yaml.gen_metadata(cfg, input_paths)`:
 1. Locate CSV files for each input path and merges results. Logs "Discovered N
    file groups" summary. Raises `FileNotFoundError` when no files match
-2. Loads edge rows (first/last) via `csv_load.load_from_csv_gen(return_="first_last_row")`
-3. Loads coefficients via `_xr.coefs.prep_cfg_for_probe()`
+2. Probes each loose text file once (`scan_probe.probe_loose_cfgs` →
+   `csv_load.probe_text_file`), caching the sample; archive/binary branches
+   use their own readers
+3. Loads coefficients via `scan_probe.prep_cfg_for_probe()`
 4. Sets `cfg1["input"]["time_ranges"]` from edge-row timestamps (under `input`
-   to survive `to_omegaconf_merge_compatible(cfg1, Config)` filtering)
+   to survive `to_omegaconf_merge_compatible(cfg1, Config)` filtering). Edges are
+   validated against the parsed-rows span and capped at the current time
+   (`scan_probe.extracted_time_ranges`): a garbage or future edge never filters
+   the real data out
 5. Yields `(cfg1, (False, pcid, None))` per source file
 
 `save_config_to_yaml()` collects `gen_metadata()` candidates and writes one
@@ -790,7 +796,7 @@ The pre-filter runs before the stem comparison because raw device file names
 ### Device-metadata `time_ranges` sync
 
 After config generation, `processing.run()` calls
-`config_yaml.sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs_existed)`
+`scan_probe.sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs_existed)`
 to push `time_ranges` from `info_devices.yaml/.json` into any run YAML that
 lacks them. Bidirectional: when device `time_range[6,7]` exists but
 `input.time_ranges` is absent or has an empty end, that end is filled from
@@ -1637,7 +1643,16 @@ For the user-facing description of input file handling, see
 
 Correction is a property of reading: `csv_load.resolve_csv_source(path) → (source, dest, read_as_is)`
 
-- an existing `@` wins: `(@, @, True)` ⇒ parsed as-is, never rewritten;
+- an existing `@` wins and is trusted: `(@, @, True)` ⇒ parsed as-is.  The undo diff is
+  its lineage record, not a precondition for trust.  A defect (inverted edges, an
+  inversion run longer than the `1000`-row constant, or a read error) demotes that
+  exact file version for the session (`Verdict.NEEDS_REPAIR`) and the next read calls
+  `csv_io.clean.refilter_csv` ⇒ the new removals merge into the **same** diff and
+  `tcm.csv_load.commit_data_edges` renames the `@` file and its diff from the data's
+  own first row; the run YAML's `input.path` follows, while its stored window and its
+  own name move only if that window was still the auto default (a user crop stays);
+  no `@…-1` copy is created.  The verdict is cached per `(path, mtime, size)`, so a
+  rewritten file is trusted again;
 - otherwise the raw is the source and `dest` is the canonical `@` name
   (`mod_name(name, add_prefix="@")`): `(raw, @, False)`; a config may reference
   `@` before it exists — the raw sibling is found and used;
@@ -1664,8 +1679,8 @@ as-is and never cleaned again.
 - `Mode.GUARDED` (`b_correct_raw=False`, plot paging): one caller-shaped read; a
   clean slice writes nothing, damage triggers one full clean and the read is
   repeated on `@`.
-- `@` inputs are read-only: dtype-rejected rows are dropped in memory with a
-  warning.
+- `@` inputs take the read-only fast path; only a detected defect repairs them (see above).
+  Without a repair, dtype-rejected rows are dropped in memory with a warning.
 
 Detection: `load_from_csv_gen` resolves each path, then calls
 `config_text_params(text_type, source)` + `init_input_cols` per file.  Different

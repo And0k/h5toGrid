@@ -67,7 +67,7 @@ is offered or read; the base CSV plot keeps working.
 | Value | Behavior |
 |-------|----------|
 | `True` (default) | **Snap-to-grid**: detects sampling frequency from data, assigns regular sub-second timestamps (e.g. 100 ms at 10 Hz). Backward jumps and spikes are removed first; surplus samples are spread forward on the grid, and only samples that cannot be placed within 1 s of their floored label are dropped (trim + outlier steps), then the clean subset is snapped. Fractional grid rates (e.g. 5.001 Hz) are allowed and usually eliminate drops; `fs_rounding` limits the allowed frequency variants. |
-| `None` / `False` | **Mask-only**: removes backward/spike samples via `b_ok` mask but does NOT snap. For integer-second N Hz data, N-1 samples per second are removed → collapses to 1 Hz. |
+| `None` / `False` | **Mask-only**: removes backward/spike samples via `b_ok` mask but does NOT snap. For integer-second N Hz data, N-1 samples per second are removed → collapses to 1 Hz. The kept index stays unique: exact duplicate timestamps (a forward spike equal to a later good row) keep the first occurrence only. |
 | `"delete_inversions"` | Runs full outlier pipeline (trim + spike + backward removal) but timestamps unchanged. Non-monotone positions masked. |
 
 **Cross-chunk grid.** During chunked load the first successfully estimated frequency is locked for the
@@ -105,7 +105,7 @@ empty), so keeping it would silently filter 100% of the data out. Behavior:
 
 | Condition | Behavior |
 |-----------|----------|
-| Scan finds inverted extraction pair (non-monotonic file) | **Warning** (`Inverted time edges [...] — repaired to parsed-rows span [...] (min at line N, max at line M)`) + YAML stores min/max over timestamp-parseable rows from the extractor's full scan (loose + archive members), not what Run will load after correction |
+| Scan finds inverted extraction pair (non-monotonic file) | **Warning** (`Inverted time edges [...] — repaired to parsed-rows span [...] (min at line N, max at line M)`) + YAML stores a robust span (median ± k·MAD envelope over timestamp-parseable rows, `csv_io.time_corr.robust_span`) from the extractor's full scan (loose + archive members), not what Run will load after correction |
 | Scan finds inverted pair with no readable file (metadata sync, unreadable file) | **Warning/error**, pair kept verbatim — `main_init` strips it at Run so the probe degrades to a full load |
 | Inverted pair still reaches load (e.g. hand-edited YAML) | **Warning** (`Inverted time_ranges ... ignored ... — full-file load`) + pair dropped; actual file min/max logged after load |
 | One CSV chunk entirely outside `time_ranges` (chunked load, `input.blocksize`) | **Info** (`Skipping empty chunk (all outside time range): ...`) + chunk skipped; later chunks continue normally |
@@ -113,6 +113,47 @@ empty), so keeping it would silently filter 100% of the data out. Behavior:
 | Full load still yields no data (`None` or 0 rows) | **Error** (`No data loaded for {pcid} — processing aborted`) → probe marked **failed**, never `ok` |
 
 Open bounds (`None`/`NaT`) are never inverted and pass through unchanged.
+
+## Auto-filled time_ranges
+
+Edges come from the file's outermost rows, so a misread year can make the generated window exclude the real data. Before `input.time_ranges` is written at Scan:
+
+| Condition | Behavior |
+|-----------|----------|
+| Edge outside the span of parsed data rows by more than a month | **Warning** (`Edge span [...] contradicts parsed rows [...] ⇒ using repaired [...]`) + the parsed span wins (kept one month of slack outside it); a later end is kept because the parsed sample may be truncated |
+| End edge after the current time | **Warning** (`Extracted end ... is in the future ⇒ capped to now`) + end capped to now (the default upper bound) |
+| Both edges after the current time | **Error** (`... entirely in the future ... - ignored`) + no `time_ranges` written (full load) |
+| Timestamp outside `datetime64[ns]` (year < 1677 or > 2262) | **Warning** (`leaving N out-of-range timestamp(s) empty`) + row keeps `NaT` and is dropped by the range/NaN path; unparseable values still forward-fill (`replacing N ...`) |
+
+## Self-correction of a generated window
+
+If a load finds the **whole input** outside `input.time_ranges` and the config is still
+scan-generated (no `- backup`/`- original` YAML sibling), the YAML is rewritten from the data span
+(`input.time_ranges [...] excluded all data of ... ⇒ corrected to [...] (no backup)`) and the load
+retried once.  An edited config is never rewritten: it gets a warning and the usual refusal.  A raw
+file that is split into parts (big back-shifted section) is read part by part, each with its own
+clock correction.  A short edge run outside the file's consensus span is dropped from the
+corrected file and kept in the undo diff, so the corrected edges stay ordered and the repair is
+not repeated.
+
+A corrected `@` file is trusted by name until a defect is actually seen (inverted edges, an
+inversion run longer than the `1000`-row constant, or a pandas read error); the undo diff is its
+lineage record, not a precondition for trust.  A demoted file is repaired by
+`csv_io.clean.refilter_csv`, which merges the new removals into the **same** undo diff;
+`tcm.csv_load.commit_data_edges` then renames the `@` file and its diff from the data's own
+first row and keeps the run YAML consistent: `input.path` always follows the data, while the
+stored window and the YAML's own date prefix change only when that window was still the auto
+default (a user crop is left alone) — no `@…-1` copy is created.  The trust verdict is cached per
+`(path, mtime, size)`, so a rewritten file is trusted again.  Long inversion sections are split
+into parts (each with its own YAML); numbered suffixes are reserved for date-prefix renames and
+real split collisions.
+
+A probe that had to repair inverted edges writes that repair back: the corrected file is
+refiltered (bad edge rows go into the undo diff) instead of keeping the inversion for the next
+probe.  A short edge run is dropped into the undo diff; a longer run is a regime change and is
+left intact with an error (`long edge run(s) … outside the consensus span`) so the file is split
+into parts instead of losing data.  The full-span repair is cached per file version, so scan and
+plot share one scan even when they run concurrently.
 
 > In the GUI, ``input.time_ranges`` / ``input.calib.time_ranges_*`` date cells
 > are validated live (``check: "sorted"``, same error color as a non-existent

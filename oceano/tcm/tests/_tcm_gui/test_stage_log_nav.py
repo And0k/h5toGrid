@@ -76,6 +76,17 @@ def _index() -> StageLogIndex:
     return idx
 
 
+def test_index_shifts_with_lines_trimmed_from_the_log_top():
+    """Deleting old widget lines must move or drop their indexed positions."""
+    idx = _index()
+
+    idx.shift(6)
+
+    assert idx.start("i90", "load") is None, "positions deleted with the trimmed lines must go"
+    assert idx.warnings("i90", "load") == ["4.0", "14.0"]
+    assert idx.start("i90", "load", "read") == "6.0"
+
+
 def _nav(top: str = "5.0") -> SimpleNamespace:
     ns = SimpleNamespace()
     ns._log = _Log(top)

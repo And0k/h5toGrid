@@ -9,6 +9,7 @@ minimal shared sample used to build it.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -217,6 +218,7 @@ def probe_path(
     sep: str | None = None,
     skip_header: int | None = None,
     edges: bool = True,
+    on_stage: Callable[[str, int, int], None] | None = None,
 ) -> ProbeSnapshot:
     """Probe *path* once and return a stage-outcome snapshot.
 
@@ -233,6 +235,7 @@ def probe_path(
         sep=sep,
         skip_header=skip_header,
         edges=edges,
+        on_stage=on_stage,
     )
     sample = (
         FileSample(

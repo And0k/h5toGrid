@@ -67,6 +67,19 @@ def test_chars_array_to_datetimeindex_fills_bad_strings():
     assert actual[1] == actual[0], f"bad entry not forward-filled: idx 0={actual[0]!r}, idx 1={actual[1]!r}"
 
 
+def test_chars_array_to_datetimeindex_never_raises_on_out_of_range():
+    """A year beyond datetime64[ns] (2422) stays empty; a bad month fills, not fatal."""
+    arr = np.array(
+        [b"2022-11-20T05:04:31", b"2422-11-20T17:00:10", b"2022-15-20T16:38:11", b"2022-11-20T05:04:32"]
+    )
+    actual = chars_array_to_datetimeindex(arr, "datetime64[ns]")
+    assert actual.dtype == "datetime64[ns]", f"time dtype must stay ns: {actual.dtype}"
+    assert actual[0] == pd.Timestamp("2022-11-20 05:04:31")
+    assert pd.isna(actual[1]), "out-of-ns-range value stays empty (dropped by input.time_ranges)"
+    assert actual[2] == actual[0], "unparseable month fills from the previous good value"
+    assert actual[3] == pd.Timestamp("2022-11-20 05:04:32")
+
+
 # --------------------------------------------------------------------------- #
 # concat_to_iso8601 — byte-string date columns → ISO 8601 strings
 # --------------------------------------------------------------------------- #

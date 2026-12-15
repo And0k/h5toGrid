@@ -20,6 +20,26 @@ lf = log_init.my_logging(__name__)
 
 century = b"20"
 
+# Limits of datetime64[ns] (the pipeline's time dtype), with one day of slack.
+_NS_MIN_TS = pd.Timestamp("1677-09-22")
+_NS_MAX_TS = pd.Timestamp("2262-04-11")
+
+
+def _ns_index(date: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """NaT for out-of-ns-range values, previous-good fill for unparseable ones.
+
+    Out-of-range values are **not** filled: ``input.time_ranges`` / NaN handling
+    drops them, while filling would silently move future/garbage rows into range.
+    """
+    oob = (date < _NS_MIN_TS) | (date > _NS_MAX_TS)
+    s = pd.Series(date).where(~oob)
+    if n_bad := int(s.isna().sum() - oob.sum()):
+        lf.warning("replacing {:d} unparseable timestamp(s) with previous", n_bad)
+        s = s.ffill()
+    if n_oob := int(oob.sum()):
+        lf.warning("leaving {:d} out-of-range timestamp(s) empty (dropped by input.time_ranges)", n_oob)
+    return pd.DatetimeIndex(s.where(~oob))
+
 
 def parse_name(name: str) -> dict[str, str] | None:
     """Extract logical probe parts from a TCM source name or glob.
@@ -90,6 +110,117 @@ def mod_name(file_in: str | PurePath, add_prefix: str = "", parse: bool = True) 
     return model, file_in.with_name(name).with_suffix(file_in.suffix)
 
 
+# Corrected names carry the start of their content as a ``yymmdd_HHMM@`` prefix
+# (the same prefix as the run YAML) and an optional ``.partN`` suffix when one
+# source line block was split off (see csv_io.clean).
+_CORR_DATE_RE = re.compile(r"^(?P<date>\d{6}_\d{4})@")
+_CORR_PART_RE = re.compile(r"\.part(?P<part>\d+)$")
+
+
+def is_corrected_name(name: str | PurePath) -> bool:
+    """Whether *name* denotes a corrected file (``@`` before the probe identity, any date prefix)."""
+    return "@" in PurePath(name).stem
+
+
+def split_corrected_stem(stem: str) -> tuple[str | None, str, int]:
+    """``221003_0752@i_b28.part2`` ⇒ ``("221003_0752", "i_b28", 2)``; defaults ``(None, stem, 1)``."""
+    m = _CORR_DATE_RE.match(stem)
+    rest = stem[m.end() :] if m else stem.lstrip("@")
+    if pm := _CORR_PART_RE.search(rest):
+        return (m["date"] if m else None), rest[: pm.start()], int(pm["part"])
+    return (m["date"] if m else None), rest, 1
+
+
+def corrected_name(file_in: str | PurePath, date_prefix: str | None = None, part: int | None = None) -> Path:
+    """Canonical corrected name ``{yymmdd_HHMM}@{pcid}[-comment][.partN].{ext}``.
+
+    *date_prefix* (``yymmdd_HHMM``) overrides a prefix already in *file_in*; *part*
+    overrides an existing ``.partN`` (the existing one is kept when None, and part 1
+    has no suffix).
+    """
+    p = PurePath(file_in)
+    date_old, stem, part_old = split_corrected_stem(p.stem)
+    date = date_prefix or date_old
+    _, norm = mod_name(stem, parse=True, add_prefix="")
+    n = part_old if part is None else part
+    name = f"{date}@{norm.stem}" if date else f"@{norm.stem}"
+    suffix = p.suffix.lower()  # corrected files are always created with a lower-case extension
+    return p.with_name(f"{name}.part{n}{suffix}" if n > 1 else f"{name}{suffix}")
+
+
+def date_prefix(value: Any) -> str:
+    """``yymmdd_HHMM`` of one time value or of a window's first edge (``""`` when absent).
+
+    A string is one timestamp (never a sequence of characters); a list/tuple is
+    a window and only its first edge is used.  This is the single prefix rule
+    shared by corrected data names and run YAML stems.
+    """
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        value = value[0] if value else None
+    if not value:
+        return ""
+    dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace(" ", "T", 1))
+    return dt.strftime("%y%m%d_%H%M")
+
+
+def dated_stem(stem: str, window: Sequence[Any]) -> str:
+    """Replace/add the ``yymmdd_HHMM@`` prefix of *stem*; an empty window keeps ``@``.
+
+    The pcid/comment text after ``@`` is preserved, so a renamed config keeps its
+    identity while the date prefix follows the window.
+    """
+    rest = stem.split("@", 1)[-1]
+    prefix = date_prefix(window)
+    return f"{prefix}@{rest}" if prefix else f"@{rest}"
+
+
+def corrected_candidates(path: str | PurePath) -> list[Path]:
+    """Existing corrected files of *path*'s probe beside it: any date prefix, parts in order.
+
+    This is the probe-wide question (rarely needed).  A probe may own several source
+    files, so prefer :func:`corrected_for` when one specific file is meant.
+    """
+    p = Path(path)
+    if not p.parent.is_dir():
+        return []
+    core = mod_name(p.name, parse=True, add_prefix="")[1]
+    pat = re.compile(
+        rf"^(\d{{6}}_\d{{4}})?@{re.escape(core.stem)}(\.part\d+)?{re.escape(core.suffix.lower())}$",
+        re.IGNORECASE,
+    )
+    return sorted(
+        {f for f in p.parent.glob(f"*@{core.stem}*{core.suffix}") if f.is_file() and pat.match(f.name)},
+        key=lambda f: (split_corrected_stem(f.stem)[2], f.name),
+    )
+
+
+def corrected_for(path: str | PurePath, date_prefix: str | None = None) -> Path | None:
+    """The corrected counterpart of **one** source file (not the whole probe).
+
+    Matching order: the exact spelling, then the same ``yymmdd_HHMM@`` prefix,
+    then the only corrected file sharing the core.  Several files with different
+    prefixes and no exact/prefix hit ⇒ ambiguous ⇒ ``None``: only the config
+    decides which source file is meant, so a probe-wide guess is never made.
+    """
+    p = Path(path)
+    if not (cands := corrected_candidates(p)):
+        return None
+    wanted = p.name.lower()
+    if exact := [c for c in cands if c.name.lower() == wanted]:
+        return exact[0]
+    prefix = date_prefix or split_corrected_stem(p.stem)[0]
+    if prefix and (by_prefix := [c for c in cands if split_corrected_stem(c.stem)[0] == prefix]):
+        return by_prefix[0]
+    if len(cands) == 1:
+        return cands[0]
+    lf.debug(
+        "{}: {} corrected variants with different prefixes ⇒ ambiguous",
+        p.name,
+        len(cands),
+    )
+    return None
+
+
 # ``pd.to_datetime`` component name → raw byte-string date column.  Parsing integer
 # components avoids the per-value decode/zfill/str.cat cost of building ISO strings.
 _DATE_COMPONENT_COLUMNS: tuple[tuple[str, str], ...] = (
@@ -102,6 +233,23 @@ _DATE_COMPONENT_COLUMNS: tuple[tuple[str, str], ...] = (
 )
 
 
+def frame_time_ns(frame: pd.DataFrame) -> np.ndarray | None:
+    """Timestamp ns of a raw TCM frame from its date component columns (``None`` when unparseable)."""
+    try:
+        return (
+            pd.DatetimeIndex(
+                pd.to_datetime(
+                    {unit: frame[col].to_numpy().astype(int) for unit, col in _DATE_COMPONENT_COLUMNS},
+                    errors="coerce",
+                )
+            )
+            .as_unit("ns")
+            .asi8
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 # =========================================================================== #
 # Low-level helpers
 # =========================================================================== #
@@ -112,7 +260,9 @@ def chars_array_to_datetimeindex(
 ) -> pd.DatetimeIndex:
     """Error-corrected conversion of byte/string date arrays to DatetimeIndex.
 
-    Bad or unparseable entries are forward-filled with the previous good value.
+    Unparseable **and out-of-ns-range** entries become NaT and are forward-filled
+    from the previous good value; a bad instrument date never raises here (the
+    time-range mask downstream drops NaT rows).
     """
     try:
         is_series = isinstance(date, pd.Series)
@@ -124,24 +274,17 @@ def chars_array_to_datetimeindex(
         pass
 
     try:
-        date = date.astype(dtype)
-    except TypeError as e:
-        print(f"Date strings converting to {dtype} error: ", errors.standard_error_info(e))
-    except ValueError as e:
-        print("Bad date: ", errors.standard_error_info(e))
+        date = date.astype(dtype)  # fast path: clean ISO arrays convert directly
+    except (TypeError, ValueError):
+        pass  # fall through to the coercion below
 
     try:
         date = pd.to_datetime(date, format=format, errors="coerce")
-        t_is_bad = date.isna()
-        if t_is_bad_sum := t_is_bad.sum():
-            lf.warning("replacing {:d} bad strings with previous", t_is_bad_sum)
-            date.ffill(inplace=True)
-        if date.dtype != dtype:
-            date = date.astype(dtype)
-    except Exception as e:
-        print("to_datetime not works", errors.standard_error_info(e))
-        raise
-    return pd.DatetimeIndex(date)
+    except (TypeError, ValueError) as exc:
+        lf.warning("timestamps unparseable ({}); all values set to NaT", errors.standard_error_info(exc))
+        date = pd.Series(pd.NaT, index=range(len(date)))
+    idx = pd.DatetimeIndex(date)
+    return _ns_index(idx).astype(dtype)
 
 
 def fill0(arr: np.ndarray, width: int) -> np.ndarray:
@@ -321,20 +464,21 @@ def loaded_tcm(
     # concat_to_iso8601).  Bad values make the integer cast fail; fall back to
     # the legacy string parser, which forward-fills unparseable entries.
     try:
-        tim_index = pd.DatetimeIndex(
-            pd.to_datetime(
-                {unit: a[col].to_numpy().astype(int) for unit, col in _DATE_COMPONENT_COLUMNS},
-                errors="coerce",
+        tim_index = _ns_index(
+            pd.DatetimeIndex(
+                pd.to_datetime(
+                    {unit: a[col].to_numpy().astype(int) for unit, col in _DATE_COMPONENT_COLUMNS},
+                    errors="coerce",
+                )
             )
         )
-        if tim_index.isna().any():
-            tim_index = pd.DatetimeIndex(pd.Series(tim_index).ffill())
     except (ValueError, TypeError) as exc:
         lf.debug("Fast date-component parsing failed ({}); using ISO string parser", exc)
         try:
             date = concat_to_iso8601(a)
         except Exception:
-            lf.exception("Can not convert date in {}", a)
+            # Never dump a chunk (a 200k-row frame formats to tens of MB) into the log.
+            lf.exception("Can not convert date in {} shape={}", type(a).__name__, getattr(a, "shape", None))
             raise
         tim_index = chars_array_to_datetimeindex(date, "datetime64[ns]")
 

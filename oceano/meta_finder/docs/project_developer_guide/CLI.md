@@ -106,7 +106,9 @@ Implementation details for the processing pipeline described in [Processing Guid
 - `data_proc_funcs.extract_time_ranges_from_combined_file(file_path, device_ids)` — Extracts time ranges for each device from combined data file.
 - `binary_processor.extract_time_range_from_binary_table()` — Extracts time metadata from binary groups/tables.
 
-**Key contract:** `parse_datetime_from_row` is format self-detecting: raw inclinometer time columns (Year,Month,Day,H[,M,S]) are rescued **before** the Excel/MATLAB serial fallback even without a `_raw` ancestor on the path (arbitrary scan dirs) — plausibility-gated (≥6 fields, integer year 1850–2200, calendar-valid) so ordinary numeric rows stay serial/garbage. Without the rescue the bare first column (year `2000`) converted as an Excel serial → `1905-06-22` and the probe loaded nothing (`test_extract_time_info_unified.py::test_raw_columns_outside_raw_dir`).
+**Key contract:** `parse_datetime_from_row` is format self-detecting: raw inclinometer time columns (Year,Month,Day,H[,M,S]) are rescued **before** the Excel/MATLAB serial fallback even without a `_raw` ancestor on the path (arbitrary scan dirs) — plausibility-gated (≥6 fields, integer year 1850–2200, calendar-valid) so ordinary numeric rows stay serial/garbage. A row that looks like a full Y,M,D,… tuple with a plausible year but an invalid calendar value (month 13, empty/garbled field) returns `None` instead of falling into the serial conversion. Without the rescue the bare first column (year `2000`) converted as an Excel serial → `1905-06-22` and the probe loaded nothing (`test_extract_time_info_unified.py::test_raw_columns_outside_raw_dir`).
+
+Time spans used for edge validation and `input.time_ranges` come from `csv_io.time_corr.robust_span` (median ± k·MAD envelope), so shifted sections and garbage years cannot widen them; a big back-shifted section of a file is committed as separate corrected parts (`csv_io.time_corr.split_sections`).
 
 ### Data processing
 

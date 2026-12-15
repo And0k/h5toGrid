@@ -38,6 +38,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 import xarray as xr
+from meta_finder import data_proc_funcs as dpf
 from utils import log_init
 
 from tcm import _constants
@@ -108,6 +109,9 @@ class PlotPage:
     row_offset: int | None = None
     row_count: int | None = None
     filled_rows: int | None = None
+    # Exact (file row, time) points contributed by a time-streamed load: they
+    # refine RowTimeMap even when the page has no row slice.
+    anchors: tuple[tuple[int, np.datetime64], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +143,7 @@ class _PageData:
     row_offset: int | None = None
     row_count: int | None = None
     filled_rows: int | None = None
+    anchors: tuple[tuple[int, np.datetime64], ...] = ()
 
 
 class RowTimeMap:
@@ -176,10 +181,13 @@ class RowTimeMap:
         """Add one loaded slice's anchors ``(row_offset, t_start)``/``(row_end, t_end)``."""
         if row_offset is None or rows is None or rows <= 0:
             return
-        for row, t in ((int(row_offset), t_start), (int(row_offset) + int(rows), t_end)):
-            with_ns = _to_ns(t)
-            if with_ns is not None:
-                self._anchors[row] = with_ns
+        self.anchor(row_offset, t_start)
+        self.anchor(int(row_offset) + int(rows), t_end)
+
+    def anchor(self, row: int, t: str | float | np.datetime64 | None) -> None:
+        """Add one exact ``(row, time)`` point (a streamed load knows both)."""
+        if (with_ns := _to_ns(t)) is not None:
+            self._anchors[int(row)] = with_ns
 
     def time_to_row(self, t: str | float | np.datetime64 | None) -> int | None:
         """Nearest/estimated data-row index for *t* (float = epoch seconds)."""
@@ -218,13 +226,18 @@ class RowTimeMap:
         return (r0, r1) if r0 <= r1 else (r1, r0)
 
     def _points(self) -> tuple[np.ndarray, np.ndarray]:
+        """Row-sorted anchors with non-decreasing time (last row per equal time).
+
+        Rows are ordered in a file, but time need not be: a defective/inverted
+        tail (or a stale scan edge) would otherwise make ``rows`` decrease with
+        ``times`` and interpolation could return rows from the wrong end.
+        """
         items = sorted(self._anchors.items())
         rows = np.fromiter((r for r, _ in items), dtype=np.int64, count=len(items))
         times = np.array([t for _, t in items], dtype="datetime64[ns]")
-        order = np.argsort(times, kind="stable")
-        times, rows = times[order], rows[order]
-        uniq, first = np.unique(times, return_index=True)
-        return rows[first], uniq
+        times = np.maximum.accumulate(times)
+        keep = np.r_[times[1:] != times[:-1], True]  # end of each equal-time run
+        return rows[keep], times[keep]
 
 
 def _to_ns(value: str | float | np.datetime64 | None) -> np.datetime64 | None:
@@ -370,6 +383,14 @@ def get_row_time_map(path: str | Path) -> RowTimeMap:
         return hit
 
 
+def forget_row_time_map(path: str | Path) -> None:
+    """Drop every cached ``RowTimeMap`` of *path* (any mtime) after a rename or rewrite."""
+    key_path = str(Path(path))
+    with _ROW_MAP_LOCK:
+        for key in [k for k in _ROW_MAP_CACHE if k[0] == key_path]:
+            del _ROW_MAP_CACHE[key]
+
+
 def estimate_total_rows(path: str | Path, skiprows: int = 0) -> int:
     """Approximate data-row count from the shared 1 MB line sample."""
     from tcm.csv_load import estimate_n_chunks
@@ -449,8 +470,10 @@ def decimate_arrays(
     n = time.size
     if max_points <= 0 or n <= max_points or not arrays:
         return time, dict(arrays), False
-    n_ch = max(1, len(arrays))
-    buckets = max(1, max_points // (2 * n_ch))
+    # One bucket per budgeted point; a bucket contributes at most two (min/max)
+    # and the union is capped below.  Dividing by the channel count here would
+    # starve correlated channels (their extrema share positions) to a few points.
+    buckets = max(1, max_points)
     idx_parts = [_bucket_index(vals, buckets) for vals in arrays.values()]
     idx = np.unique(np.concatenate(idx_parts)) if idx_parts else np.arange(n)
     if idx.size > max_points:
@@ -676,8 +699,6 @@ def _load_csv(
     cancel: threading.Event | None = None,
     on_partial: Callable[[_PageData], None] | None = None,
 ) -> _PageData:
-    from tcm.csv_load import estimate_n_chunks
-
     row_mode = window.row_offset is not None and (window.row_count or 0) <= window.page_rows
     preroll = min(max(0, window.preroll_rows), window.row_offset or 0) if row_mode else 0
     cfg = dict(cfg_in)
@@ -685,7 +706,6 @@ def _load_csv(
     # diagnostic NPZ/plot) and never create corrected @-files in the raw dir.
     cfg["corr_time_mode"] = False
     cfg["b_correct_raw"] = False
-    n_chunks = 1
     if row_mode:
         # The slice itself is the selection: never filter by time_ranges here.
         cfg.pop("time_ranges", None)
@@ -699,13 +719,10 @@ def _load_csv(
     else:
         cfg["time_ranges"] = [window.time_start, window.time_end]
         cfg["blocksize"] = window.page_rows
-        try:
-            p = Path(path)
-            if p.is_file():
-                n_chunks = estimate_n_chunks(p, window.page_rows, cfg_in.get("skiprows", 0)) or 1
-        except OSError:
-            pass
-        budget = _chunk_budget(window.max_points, n_chunks)
+        # Per chunk, not split by the whole-file chunk count: a narrow time window
+        # touches only a few chunks and must not be starved to a handful of points.
+        # The final concat decimates the union to max_points.
+        budget = window.max_points
 
     preparer = _Preparer(
         cfg_in,
@@ -720,11 +737,30 @@ def _load_csv(
     comps: list[dict] = []
     orig_count = 0
     filled = 0
+    published = False
+    rows_before = 0  # cumulative raw rows read before the current chunk
+    anchors: list[tuple[int, np.datetime64]] = []
     for ds_chunk, _meta in dataset.open_csv_chunks(path, text_type=text_type, cfg_in=cfg):
         if cancel is not None and cancel.is_set():
             break
-        filled = max(filled, int(ds_chunk.attrs.get("csv_n_rows", ds_chunk.sizes.get("time", 0))))
+        rows_after = int(ds_chunk.attrs.get("csv_n_rows") or rows_before + ds_chunk.sizes.get("time", 0))
+        # Chunks skipped for being outside the time range are never yielded, so the
+        # start of this chunk comes from its own raw length, not the previous yield.
+        rows_before = rows_after - int(
+            ds_chunk.attrs.get("csv_n_rows_chunk") or ds_chunk.sizes.get("time", 0)
+        )
+        filled = max(filled, rows_after)
         t, raw, comp = _bundle_arrays(ds_chunk, preparer, cfg_filter)
+        if not published:  # first chunk ⇒ share its timestamps with burst detection (no second head read)
+            published = True
+            try:
+                dpf.publish_burst_times(Path(path), t)
+            except Exception:  # noqa: BLE001 - sharing is an optimisation, never a requirement
+                lf.debug("burst sample publish failed for {}", Path(str(path)).name, exc_info=True)
+        if t.size and not row_mode:
+            # Exact row positions of this chunk's in-range data refine RowTimeMap,
+            # so the next zoom does not depend on a stale linear estimate.
+            anchors += ((rows_before, t[0]), (rows_after, t[-1]))
         orig_count += t.size
         t, raw, comp = _decimate_bundle(t, raw, comp, budget)
         if t.size:
@@ -740,7 +776,7 @@ def _load_csv(
     final_budget = budget if row_mode else window.max_points
     time, raw, comp, decimated = _concat_bundles(times, raws, comps, final_budget, orig_count)
     if not row_mode:
-        return _PageData(time, raw, comp, decimated)
+        return _PageData(time, raw, comp, decimated, anchors=tuple(anchors))
     effective_rows = int(window.row_count or window.page_rows) + preroll
     return _PageData(
         time,
@@ -1422,6 +1458,7 @@ def _page_from_data(data: _PageData, window: PlotWindow) -> PlotPage:
         row_offset=data.row_offset,
         row_count=data.row_count,
         filled_rows=data.filled_rows,
+        anchors=data.anchors,
     )
 
 

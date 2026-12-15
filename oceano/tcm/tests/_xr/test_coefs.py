@@ -13,6 +13,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from tcm.scan_probe import prep_cfg_for_probe
+
 try:
     import h5py
 except ImportError:  # noh5 distribution/test env
@@ -30,7 +32,7 @@ from tcm._xr.coefs import (
     save_coefs_to_nc,
 )
 from tcm.schema import ConfigInCoefs_InclProc, ConfigIn_InclProc
-from tcm.config_yaml import prep_cfg_for_probe, stamp_coef_dates, update_coefs_in_run_yaml
+from tcm.config_yaml import stamp_coef_dates, update_coefs_in_run_yaml
 from tcm.incl_calc.coefs import get_coefs, load_coefs
 
 

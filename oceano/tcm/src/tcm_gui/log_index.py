@@ -75,6 +75,27 @@ class StageLogIndex:
         self._warnings.clear()
         self._dones.clear()
 
+    def shift(self, n_lines: int) -> None:
+        """Move indexed positions up by *n_lines* deleted from the widget top."""
+        if n_lines <= 0:
+            return
+
+        def moved(index: str) -> str | None:
+            line, _, col = index.partition(".")
+            if not line.isdigit():
+                return None
+            new = int(line) - n_lines
+            return f"{new}.{col}" if new > 0 else None
+
+        self._starts = {k: m for k, v in self._starts.items() if (m := moved(v))}
+        for attr in ("_warnings", "_dones"):
+            old: dict[Key, list[str]] = getattr(self, attr)
+            setattr(
+                self,
+                attr,
+                {k: new for k, v in old.items() if (new := [m for i in v if (m := moved(i))])},
+            )
+
     # ── queries ────────────────────────────────────────────────────
     def start(self, pcid: str, name: str, sub: str | None = None) -> str | None:
         """Index of the item's own start; a missing sublevel falls back to its stage."""

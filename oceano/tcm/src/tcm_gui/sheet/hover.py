@@ -872,7 +872,7 @@ class SheetHoverMixin:
             self._schedule_field_hide()
             if self._status_iid is not None:
                 self._clear_status()
-            if self._empty_area_hint:
+            if self._empty_area_hint and not self._hint_muted:
                 # Immediate status line: the hint is short and must not wait
                 # for the dwell delay meant for detailed help.
                 if self.on_hover_status is not None:

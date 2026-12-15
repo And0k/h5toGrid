@@ -4,7 +4,9 @@ Places RTF, HTML Format, and plain text on the clipboard so Word, Outlook,
 CopyQ, and other apps preserve foreground colors and hyperlinks.  Plain-text
 targets degrade automatically.  Falls back to plain-text-only copy if
 ``pywin32`` is absent or the OS clipboard is momentarily locked
-(:func:`copy_rich`).
+(:func:`copy_rich`).  :func:`segments` (one tag-homogeneous span at a time,
+with resolved link URLs) is shared with the Markdown log export
+(:meth:`tcm_gui.log_bridge.LogText.to_markdown`).
 """
 
 from __future__ import annotations
@@ -54,25 +56,36 @@ def _palette(widget: tk.Text) -> dict[str, RGB]:
     }
 
 
-def _segments(widget: tk.Text) -> Iterator[Segment]:
+def _elide_on(widget: tk.Text, tag: str) -> bool:
+    """True when *tag* hides its text (``elide`` is a Tcl boolean)."""
+    return widget.tag_cget(tag, "elide") not in ("", "0", False)
+
+
+def segments(
+    widget: tk.Text, *, use_selection: bool = True, include_elided: bool = False
+) -> Iterator[Segment]:
     """Yield ``(start, end, fg, url)`` per single-style span of the selection (full text if none).
 
     Slices at every ``_palette`` tag boundary so each span carries one tag set;
     ``url`` resolves through the widget's optional duck-typed ``link_url_at``
     hook (:meth:`tcm_gui.md_label.MarkdownLabel.link_url_at`,
     :meth:`tcm_gui.log_bridge.LogText.link_url_at`) — widgets without it
-    simply yield ``url=None``.
+    simply yield ``url=None``.  ``use_selection=False`` always walks the whole
+    widget.  ``include_elided=False`` (default) drops spans hidden by an
+    elided tag: a copy mirrors what is visible (log DEBUG filter), while the
+    Markdown export opts back in to keep the complete buffer.
     """
     end = widget.index("end-1c")
     # Determine slice: use selection if present; coerce Tcl_Obj → str (hackable set element)
-    sel = widget.tag_ranges("sel")
+    sel = widget.tag_ranges("sel") if use_selection else ()
     start, end = (widget.index(sel[0]), widget.index(sel[1])) if sel else ("1.0", end)
     palette = _palette(widget)
     link_url_at = getattr(widget, "link_url_at", None)
+    hidden = () if include_elided else tuple(t for t in widget.tag_names() if _elide_on(widget, t))
 
     # Slice the text at every tag boundary so each segment has one tag set
     cuts: set[str] = {"1.0", end}
-    for t in palette:
+    for t in (*palette, *hidden):
         cuts.update(map(widget.index, widget.tag_ranges(t)))
 
     for a, b in itertools.pairwise(sorted(cuts, key=lambda i: tuple(map(int, i.split("."))))):
@@ -82,6 +95,8 @@ def _segments(widget: tk.Text) -> Iterator[Segment]:
         seg_b = b if widget.compare(b, "<=", end) else end
         if not widget.compare(seg_a, "<", seg_b):
             continue
+        if hidden and any(_elide_on(widget, t) for t in widget.tag_names(seg_a)):
+            continue
         fg = next((palette[t] for t in reversed(widget.tag_names(seg_a)) if t in palette), None)
         yield seg_a, seg_b, fg, link_url_at(seg_a) if link_url_at else None
 
@@ -89,13 +104,13 @@ def _segments(widget: tk.Text) -> Iterator[Segment]:
 def build_rtf(widget: tk.Text) -> str:
     """Serialize selected text to RTF, preserving foreground colors and hyperlinks.
 
-    Each :func:`_segments` span becomes one ``\\cfN`` run; link spans wrap in a
+    Each :func:`segments` span becomes one ``\\cfN`` run; link spans wrap in a
     ``\\field{\\*\\fldinst HYPERLINK "url"}`` so Word keeps them clickable
     (``\\ul`` underlined).  Falls back to full text if no selection.
     """
     colors: list[RGB] = []
     body: list[str] = []
-    for seg_a, seg_b, fg, url in _segments(widget):
+    for seg_a, seg_b, fg, url in segments(widget):
         if fg is not None and fg not in colors:
             colors.append(fg)
         seg = _esc(widget.get(seg_a, seg_b))
@@ -138,7 +153,7 @@ def build_html(widget: tk.Text) -> bytes:
     ASCII for the header) with correct byte offsets.
     """
     spans: list[str] = []
-    for seg_a, seg_b, fg, url in _segments(widget):
+    for seg_a, seg_b, fg, url in segments(widget):
         text = _esc_html(widget.get(seg_a, seg_b)).replace("\n", "<br>")
         if fg is not None:
             r, g, b_ = fg
@@ -175,8 +190,9 @@ def copy_rich(widget: tk.Text) -> None:
        to ``widget.clipboard_clear()`` + ``widget.clipboard_append`` so the
        user still gets plain text — never an unhandled exception from Ctrl+C.
     """
-    sel = widget.tag_ranges("sel")
-    plain = widget.get(widget.index(sel[0]), widget.index(sel[1])) if sel else widget.get("1.0", "end-1c")
+    # Plain text comes from the same visible spans as RTF/HTML, so hidden
+    # (elided) log lines never leak into the clipboard through the fallback.
+    plain = "".join(widget.get(a, b) for a, b, _fg, _url in segments(widget))
     try:
         import win32clipboard as wcb  # pywin32
     except ImportError:

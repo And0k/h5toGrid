@@ -540,6 +540,54 @@ def test_load_plot_page_csv_emits_partial_previews(tmp_path):
     assert sizes[-1] <= page.time.size, f"a preview never exceeds the final page: {sizes=} {page.time.size=}"
 
 
+def _write_tcm_csv(path, times) -> None:
+    rows = "\n".join(
+        f"{t.year},{t.month},{t.day},{t.hour},{t.minute},{t.second},1,2,3,4,5,6,1000,20.0,3.7" for t in times
+    )
+    path.write_text(
+        "# tcm sample\nY,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,Tempr,Bat\n" + rows + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_load_plot_page_csv_streamed_anchors_refine_row_map(tmp_path):
+    clear_cache()
+    path = tmp_path / "anchors.txt"
+    ts = pd.date_range("2026-01-01", periods=10, freq="s")
+    _write_tcm_csv(path, ts)
+    page = load_plot_page(
+        path,
+        {"coefs": _COEFS},
+        PlotWindow(time_start=str(ts[3]), time_end=str(ts[6]), max_points=100, page_rows=100),
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
+    assert page.row_offset is None and page.time.size == 4, f"time window loaded: {page.time.size=}"
+    assert page.anchors == (
+        (0, np.datetime64(ts[3], "ns")),
+        (10, np.datetime64(ts[6], "ns")),
+    ), f"streamed anchors must carry exact row positions: {page.anchors=}"
+
+
+def test_load_plot_page_csv_chunk_budget_not_split_across_file(tmp_path):
+    """A narrow window touches few chunks: the display budget must not be divided by the whole file."""
+    clear_cache()
+    path = tmp_path / "budget.txt"
+    ts = pd.date_range("2026-01-01", periods=2000, freq="s")
+    _write_tcm_csv(path, ts)
+    page = load_plot_page(
+        path,
+        {"coefs": _COEFS},
+        PlotWindow(time_start=str(ts[500]), time_end=str(ts[1500]), max_points=100, page_rows=100),
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
+    # 20 file chunks, 10 of them in range: the old whole-file split gave ~5 pts/chunk.
+    assert 50 < page.time.size <= 100, f"in-range chunks must keep the full budget: {page.time.size=}"
+
+
 def test_empty_plot_page_is_not_cached(tmp_path, mocker):
     clear_cache()
     path = tmp_path / "sample.txt"
@@ -589,6 +637,18 @@ def test_row_time_map_refines_burst_anchor():
     assert linear is not None and refined is not None, "both estimates must be available"
     assert refined == 500, f"anchored burst must map 10.5s to row 500: {refined=} (linear={linear})"
     assert refined != linear, f"burst refinement must change the estimate: linear={linear} refined={refined}"
+
+
+def test_row_time_map_stays_monotonic_with_an_inverted_anchor():
+    t0 = np.datetime64("2022-11-03T07:52:32", "ns")
+    t_tail = np.datetime64("2020-07-16T16:45:29", "ns")
+    row_map = RowTimeMap()
+    row_map.seed(t0, t_tail, 1_000_000)  # stale inverted scan edge
+    row_map.update(0, 1, t0, t0)  # the one-row page it caused
+    probes = (t_tail, t0 - np.timedelta64(1, "D"), t0, t0 + np.timedelta64(10, "h"))
+    rows = [row_map.time_to_row(t) for t in probes]
+    assert all(r is not None and r >= 0 for r in rows), f"row estimates must stay valid: {rows=}"
+    assert rows == sorted(rows), f"an inverted anchor must not reverse the row estimate: {rows=}"
 
 
 def test_row_time_map_interpolation_does_not_overflow_int64():

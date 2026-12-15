@@ -47,10 +47,16 @@ def _pattern_to_regex(name: str) -> str:
     return name
 
 
+def _is_corr_name(name: str) -> bool:
+    """A corrected file carries ``@`` in its stem, optionally after a date prefix (``221103_0752@``)."""
+    return "@" in PurePosixPath(name).stem
+
+
 def _strip_at(rel: PurePosixPath) -> PurePosixPath:
-    """Remove a leading ``@`` from the final filename component."""
+    """Drop everything before ``@`` in the final component (corrected date prefix included)."""
     name = rel.name
-    return rel.with_name(name[1:]) if name.startswith("@") and len(name) > 1 else rel
+    tail = name.split("@", 1)[1] if "@" in name else ""
+    return rel.with_name(tail) if tail else rel
 
 
 def _matches_rel(ptn: re.Pattern, rel: PurePosixPath) -> bool:
@@ -104,7 +110,7 @@ def _group_by_identity(
         elif instrument.mod_name(_name_for_mod(f), add_prefix="")[1].stem.lower() not in corr_stems:
             by_identity[identity].append(f)
     n_suppressed = sum(1 for _, _, is_corr in raw_files if not is_corr) - sum(
-        1 for files in by_identity.values() for f in files if not _name_for_mod(f).startswith("@")
+        1 for files in by_identity.values() for f in files if not _is_corr_name(_name_for_mod(f))
     )
     lf.info(
         "Files for {:d} probe{:s} found ({:d} raw suppressed by corrected counterparts) via recursive scan "
@@ -211,7 +217,7 @@ def search_csv_files_recursive(
             dir_archive / rel if dir_archive.is_dir() else Path(dir_archive.as_posix() + "/" + rel.as_posix())
         )
         if identity := instrument.probe_from_name(rel.stem.lower()):
-            raw_files.append((identity, composite, rel.name.startswith("@")))
+            raw_files.append((identity, composite, _is_corr_name(rel.name)))
         else:
             lf.debug("Skipping %s — probe_from_name failed for %s", composite, rel.name)
     if not raw_files:
@@ -277,8 +283,8 @@ def search_csv_files(
     for f in shallow_entries:
         if not f.is_file() or f.suffix.lower() not in allowed:
             continue
-        is_corrected = f.stem.startswith("@")
-        match_name = f.name[1:] if is_corrected else f.name
+        is_corrected = _is_corr_name(f.name)
+        match_name = _strip_at(PurePosixPath(f.name)).name if is_corrected else f.name
         if not (ptn.match(match_name) or ptn.match(f.name)):
             continue
         if identity := instrument.probe_from_name(f.stem.lower()):

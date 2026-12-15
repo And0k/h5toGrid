@@ -360,6 +360,10 @@ class TestLogText:
         yield w
         w.destroy()
 
+    def test_selection_visible_without_focus(self, log):
+        """The log never keeps focus; an inactive selection must use the active colour."""
+        assert log.cget("inactiveselectbackground") == log.cget("selectbackground")
+
     def test_file_shrunk_to_name(self, log, tmp_path):
         root = str(tmp_path)
         log.insert_linked(f"see {root}\\f.nc ok", (), root)
@@ -418,6 +422,41 @@ class TestLogText:
         monkeypatch.setattr(log, "link_url_at", lambda _index: "file:///C:/x/f.nc")
         log._open_link(SimpleNamespace(x=1, y=1))
         assert calls == ["file:///C:/x/f.nc"]
+
+    def test_to_markdown_keeps_links_and_escapes_text(self, log, tmp_path):
+        """Links become `[display](url)`; markup-significant log text stays literal."""
+        root = str(tmp_path)
+        uri = _allowed_paths.to_uri(f"{root}\\f.nc")
+        log.insert_linked(f"see {root}\\f.nc [x] *y* _raw a\\b", (), root)
+
+        md = log.to_markdown()
+        assert f"[f.nc]({uri})" in md, "link spans must become Markdown links"
+        assert "\\[x\\] \\*y\\*" in md, "brackets and asterisks must be escaped"
+        assert r"\_raw" in md, "underscores must be escaped"
+        assert r"a\\b" in md, "backslashes must be doubled so they survive rendering"
+
+    def test_to_markdown_hard_breaks_and_whole_buffer(self, log, tmp_path):
+        """Every line gets a hard break and a selection never narrows the export."""
+        root = str(tmp_path)
+        log.insert_linked(f"{root}\\f.nc\nsecond line", (), root)
+        log.tag_add("sel", "1.0", "1.3")
+        md = log.to_markdown()
+
+        assert "  \nsecond line" in md, "lines must keep their structure in rendered Markdown"
+        assert md.startswith("[f.nc](file:"), "the whole buffer is exported despite the selection"
+
+    def test_to_markdown_plain_text_without_links(self, log):
+        """A link-free log exports as escaped text with hard breaks."""
+        log.insert("1.0", "a_b `c`\nd")
+        assert log.to_markdown() == "a\\_b \\`c\\`  \nd"
+
+    def test_to_markdown_keeps_elided_debug(self, log):
+        """The saved file keeps hidden DEBUG (complete export), unlike a copy."""
+        log.tag_configure("debug", elide=True)
+        log.insert("1.0", "shown\n")
+        log.insert("end", "hidden\n", "debug")
+        md = log.to_markdown()
+        assert "shown" in md and "hidden" in md
 
 
 # ── drain: duck-typed insert_linked with fallback ────────────────────────────

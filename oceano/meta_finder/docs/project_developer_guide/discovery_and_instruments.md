@@ -57,6 +57,20 @@ single scan-side sample: loose TCM files go through `read_csv_io` (edges,
 canonical columns and density), archive/generic files fall back to the line
 parser plus a head header sample.  The shared-reader path no longer runs a
 second generic header probe; its stats already carry the mapped layout.
+An optional `on_stage(desc, done, total)` callback reports the head/burst
+sample (`stage.probe_metadata`) and the inverted-edge full-span repair
+(`stage.file_repair`) without coupling `meta_finder` to the GUI.
+
+Burst detection reuses timestamps already parsed by the plot loader:
+`publish_burst_times(path, times_ns)` stores the first chunk under the exact
+file version `(resolved path, mtime_ns, size)`, and
+`_extract_burst_info_from_lines(..., times_ns=...)` consumes them instead of
+re-parsing the head.  Without a published chunk the bounded head sample is
+unchanged; a changed file version never reuses stale timestamps.
+
+The inversion repair (`_full_span_time_minmax`) is single-flight per file
+version and session: scan and plot probes of the same file share one full scan
+(`full_span_cached`), and concurrent probes wait instead of duplicating it.
 `tcm.csv_load` consumes it through `columns_from_text_probe`,
 `planned_chunks_from_probe` and the exact-loose-file fallbacks
 `scan_columns_for_path` / `planned_chunks_for_path`.

@@ -13,6 +13,11 @@ from utils import init, log_init
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
+# Detection result per file version: every chunk/page of one file must not
+# rescan the header or repeat the same fallback message.  Bounded FIFO.
+_TEXT_PARAMS_CACHE: dict[tuple, dict[str, Any]] = {}
+_TEXT_PARAMS_CACHE_MAX = 64
+
 
 @dataclass(frozen=True)
 class ColumnFormats:
@@ -195,6 +200,7 @@ def format_parts_select_raw(
     header_line_pattern = re.compile(rf"^\s*[a-zA-Z]\w*\s*({sep}\s*[a-zA-Z]\w*\s*){{{min_good_cols},}}$")
     header_line = None
     max_cols = data_cols = 0
+    best_line = first_data_line = ""
 
     cm = open_text or (lambda path: path.open(encoding="utf-8-sig", errors="ignore"))
     with cm(file_path) as f:
@@ -202,8 +208,10 @@ def format_parts_select_raw(
             if not (line := line.strip()):
                 continue
             cols = line.split(sep)
-            max_cols = max(max_cols, len(cols))
+            if len(cols) > max_cols:
+                max_cols, best_line = len(cols), line
             if data_line_pattern.match(line):
+                first_data_line = first_data_line or line
                 if skiprows > 0:
                     data_cols = len(cols)
                     break
@@ -228,6 +236,16 @@ def format_parts_select_raw(
             )
             return [], None, max_bad_top_rows
         if not header_line:
+            lf.debug(
+                "{}: no header in {} row(s); sample row ({} field(s)): {!r}; "
+                "a header needs >= {} names separated by {!r}",
+                file_path.name,
+                max_bad_top_rows,
+                max_cols,
+                (first_data_line or best_line)[:200],
+                min_good_cols,
+                sep,
+            )
             return [], None, max_bad_top_rows
 
     header_cols = [col.strip() for col in header_line.split(sep)]
@@ -397,8 +415,30 @@ def config_text_params(
 
     Header detection supplies the real column layout when possible; otherwise
     *text_type* selects the instrument's default layout.  An empty dict means
-    neither source is available.
+    neither source is available.  The result is cached per file version
+    ``(path, mtime_ns, size)`` so repeated chunks/pages of one file do not
+    rescan its header or repeat the fallback message.
     """
+    key = None
+    if file_path is not None:
+        try:
+            st = file_path.stat()
+        except OSError:
+            pass  # archive member: no stable stat ⇒ no cache
+        else:
+            key = (
+                str(file_path),
+                st.st_mtime_ns,
+                st.st_size,
+                text_type,
+                min_good_cols,
+                tuple(default_parts or ()),
+                id(formats),
+                id(open_text),
+            )
+            if (hit := _TEXT_PARAMS_CACHE.get(key)) is not None:
+                return dict(hit)
+
     skiprows = None
     parts = None
     if file_path:
@@ -415,20 +455,38 @@ def config_text_params(
                 text_type,
             )
         else:
-            lf.debug(
-                "{}: found columns under header {} after {} rows", file_path.name, header_line, skiprows
-            )
+            if parts:
+                lf.debug(
+                    "{}: {} column group(s) under header {} after {} row(s): {}",
+                    file_path.name,
+                    len(parts),
+                    repr(header_line) if header_line else "none",
+                    skiprows,
+                    " | ".join(parts),
+                )
 
     if not parts:
         if not text_type:
-            return {}
+            params = {}
+            if key is not None:
+                _TEXT_PARAMS_CACHE[key] = params
+            return params
         skiprows = None  # detection failed: use the instrument's default header size
         known = ("i", "p", "b", "d", "w")
         if text_type.lower() not in known:
             raise TypeError(f"Probe model {text_type} not recognized! Known: {known}")
         parts = format_parts_select(text_type, formats, default_parts)
-        lf.warning("Falling back to default columns for text_type={}", text_type)
+        lf.warning(
+            "{}: using default columns since no header matched (text_type={})",
+            file_path.name if file_path else "?",
+            text_type,
+        )
 
     if skiprows is None:
         skiprows = formats.default_skiprows
-    return config_text_params_from_parts(parts, formats, skiprows=skiprows)
+    params = config_text_params_from_parts(parts, formats, skiprows=skiprows)
+    if key is not None:
+        _TEXT_PARAMS_CACHE[key] = dict(params)
+        while len(_TEXT_PARAMS_CACHE) > _TEXT_PARAMS_CACHE_MAX:
+            _TEXT_PARAMS_CACHE.pop(next(iter(_TEXT_PARAMS_CACHE)))
+    return params

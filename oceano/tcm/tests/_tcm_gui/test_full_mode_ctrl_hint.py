@@ -40,6 +40,7 @@ def _stub_app(**kw):
     app = App.__new__(App)
     app._full_mode = kw.get("full_mode", False)
     app._path_hovering = kw.get("path_hovering", False)
+    app._search_locked = kw.get("search_locked", False)
     app._path_field = SimpleNamespace(_path_status="base dirs", _shift_status="base files")
     app._set_status = MagicMock()
     return app
@@ -142,6 +143,53 @@ class TestHoverPublish:
         (text,), _ = app._set_status.call_args
         assert text.startswith("base files"), f"files base lost: {text!r}"
         assert _S["full_mode.ctrl_hint"] in text, f"ctrl hint missing: {text!r}"
+
+
+class TestPathHintsMuted:
+    """Path-area hints are moot while the search path is locked (scan/Run)."""
+
+    @pytest.mark.parametrize("locked", [True, False], ids=["locked", "unlocked"])
+    def test_browse_hover_publishes_only_when_unlocked(self, locked):
+        app = _stub_app(search_locked=locked)
+        app._on_browse_status("browse hint")
+        assert app._set_status.called is not locked, (
+            f"browse hint publish must be muted by the search lock ({locked=})"
+        )
+
+    @pytest.mark.parametrize("method", ["_on_top_ctrl", "_on_top_shift"], ids=["ctrl", "shift"])
+    def test_shift_ctrl_republish_muted(self, method):
+        app = _stub_app(path_hovering=True, search_locked=True)
+        getattr(app, method)(True)
+        app._set_status.assert_not_called()
+
+    def test_path_hover_in_muted(self):
+        from tcm_gui.app import App
+
+        app = _stub_app(search_locked=True)
+        app._cancel_dwell = MagicMock()
+        app._arm_dwell = MagicMock()
+        App._on_path_hover_in(app)
+        app._set_status.assert_not_called()
+        app._arm_dwell.assert_not_called()
+
+    @pytest.mark.parametrize(("locked", "expected"), [(True, 0), (False, 1)], ids=["locked", "unlocked"])
+    def test_chrome_hover_path_lbl_respects_lock(self, locked, expected):
+        from tcm_gui.app import App
+        from tcm_gui.const import set_widget_meta, widget_meta
+
+        app = _stub_app(search_locked=locked)
+        app._path_lbl = w = object()
+        app._dwell_widget = None
+        app._cancel_dwell = MagicMock()
+        app._arm_dwell = MagicMock()
+        set_widget_meta(w, status="hint")
+        try:
+            App._on_chrome_hover(app, SimpleNamespace(widget=w))
+        finally:
+            widget_meta.pop(w, None)
+        assert app._set_status.call_count == expected, (
+            f"path caption hover must publish only when unlocked ({locked=})"
+        )
 
 
 class TestFullModeCommit:

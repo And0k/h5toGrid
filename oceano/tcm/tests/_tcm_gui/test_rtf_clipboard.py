@@ -103,6 +103,25 @@ class TestRtfClipboard:
         # No color tags → empty colortbl entry
         assert "{\\colortbl;}" in rtf
 
+    def test_build_skips_elided_text(self, _tk_text):
+        """Hidden text (elide=True, e.g. DEBUG filter off) never reaches copy payloads."""
+        from tcm_gui._rtf_clipboard import build_html, build_rtf, segments
+
+        _tk_text.tag_configure("debug", foreground="#999999", elide=True)
+        _tk_text.insert("end", "visible ", "info")
+        _tk_text.insert("end", "hidden", "debug")
+        _tk_text.insert("end", " tail")
+
+        assert "hidden" not in build_rtf(_tk_text), "RTF must skip elided spans"
+        assert b"hidden" not in build_html(_tk_text), "HTML must skip elided spans"
+        assert "hidden" not in "".join(_tk_text.get(a, b) for a, b, *_ in segments(_tk_text)), (
+            "the plain-text fallback shares the same visible spans"
+        )
+        assert "visible" in build_rtf(_tk_text) and "tail" in build_rtf(_tk_text)
+
+        _tk_text.tag_configure("debug", elide=False)
+        assert "hidden" in build_rtf(_tk_text), "revealed spans must be copied again"
+
     def test_build_rtf_with_colors(self, _tk_text, capsys):
         """Colored text → colortbl + \\cf references + \\fonttbl for Word."""
         from tcm_gui._rtf_clipboard import build_rtf
@@ -132,7 +151,7 @@ class TestRtfClipboard:
 
         Pure builder test (no OS clipboard write): colors alone are not enough —
         Word must keep the link clickable, so link spans resolve their URL via
-        ``MarkdownLabel.link_url_at`` (:func:`_rtf_clipboard._segments`).
+        ``MarkdownLabel.link_url_at`` (:func:`_rtf_clipboard.segments`).
         """
         if _tk_root is None:
             pytest.skip("Tk unavailable — Tcl interpreter already destroyed")

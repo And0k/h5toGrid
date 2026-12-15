@@ -8,6 +8,8 @@ from pathlib import Path
 
 from utils import log_init
 
+from tcm import stage_ctx
+
 from .. import theme as _th
 from .._i18n import STRINGS as _S
 from ..plot import PlotLegend
@@ -266,12 +268,11 @@ class AppPlotMixin:
         appears once the pipeline frees the bar (a transition-only claim used
         to be lost forever).
         """
-        stage = getattr(self.rt, "progress_stage", None)
-        if stage is None:
+        if (stage := getattr(self.rt, "progress_stage", None)) is None:
             return
         if active:
             self._plot_stage_count += 1
-            self._plot_stage_text = text or _S.get("plot.drawing", "Drawing…")
+            self._plot_stage_text = text or _S.get("plot.drawing_by", "Drawing {kind}…").format(kind="TXT")
             self._claim_plot_stage()
             return
         self._plot_stage_count = max(0, self._plot_stage_count - 1)
@@ -279,12 +280,14 @@ class AppPlotMixin:
             with suppress(Exception):
                 self.root.after_cancel(self._plot_stage_job)
             self._plot_stage_job = None
-        if self._plot_stage_count or not self._plot_stage_owned:
+        if self._plot_stage_count:
             return
-        self._plot_stage_owned = False
-        _cur, _total, desc = stage.snapshot()
-        if desc == self._plot_stage_text:
-            stage.set(0, 0, "")
+        if self._plot_stage_owned:
+            self._plot_stage_owned = False
+            self._animate_plot_stage(False)
+            _cur, _total, desc = stage.snapshot()
+            if desc in ("", self._plot_stage_text):
+                stage.set(0, 0, "")
         with suppress(Exception):
             if self._prog_stage_text.cget("text") == self._plot_stage_text:
                 self._prog_stage_text.config(text="")
@@ -305,17 +308,30 @@ class AppPlotMixin:
             return
         self._plot_stage_owned = True
         stage.set(0, 1, self._plot_stage_text)
+        self._animate_plot_stage(True)
         with suppress(Exception):
             self._prog_stage_text.config(text=self._plot_stage_text)
 
+    def _animate_plot_stage(self, active: bool) -> None:
+        """Sweep the bar while a load has no meaningful denominator, restore it after."""
+        bar = getattr(self, "_prog_stage", None)
+        if bar is None:
+            return
+        with suppress(Exception):
+            if active:
+                bar.start_indeterminate()
+            else:
+                bar.stop_indeterminate()
+
     def _plot_run_begin(self) -> None:
         """Freeze every sheet plot and clear the previous output meta."""
-        self.rt.run_plot_meta = None
-        if isinstance(by_pcid := getattr(self.rt, "run_plot_meta_by_pcid", None), dict):
-            by_pcid.clear()
-        for cs in getattr(self, "_pages", {}).values():
-            with suppress(Exception):
-                cs._begin_run_plot()
+        with stage_ctx.section("Plot", "freeze sheet plots for the run"):
+            self.rt.run_plot_meta = None
+            if isinstance(by_pcid := getattr(self.rt, "run_plot_meta_by_pcid", None), dict):
+                by_pcid.clear()
+            for cs in getattr(self, "_pages", {}).values():
+                with suppress(Exception):
+                    cs._begin_run_plot()
 
     def _plot_run_end(self, meta=None) -> None:
         """Restore paged plots; pass each probe its post-Write meta only."""

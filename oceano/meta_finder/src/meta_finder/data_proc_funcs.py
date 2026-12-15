@@ -2,14 +2,19 @@
 Specific file processing functions for TCM Metadata Processor.
 """
 
+import functools
 import logging
 import re
 import statistics
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from meta_finder.parse_data_file_name import parse_device_id_groups, parse_filename_for_metadata
@@ -18,12 +23,18 @@ from . import config, utils_sys
 from .parse_data_file_name import normalize_device_id
 
 logger = logging.getLogger(__name__)
+_TRACE = 5  # below DEBUG: per-row parse noise; callers log the aggregate instead
 
 # Unified time-edge windows: timestamp-validated contiguous runs replace blank-line
 # tolerance everywhere time data is needed (no per-caller time postproc variants exist,
 # so windows are constants and skip_nan_rows stays the only knob).
 EDGE_TOP_WINDOW = 50
 EDGE_BOTTOM_WINDOW = 10
+
+# datetime64[ns] limits: timestamps outside (garbage years in corrupt rows) cannot
+# enter the ns-based robust span; they are filtered out before it.
+_NS_MIN_DT = datetime(1677, 9, 22)
+_NS_MAX_DT = datetime(2262, 4, 11)
 
 
 @dataclass(frozen=True)
@@ -99,6 +110,57 @@ _read_file_lines_cache: dict[
     tuple[list[str], str | None, str | None],
 ] = {}
 
+# First-chunk timestamps published by the plot loader, keyed by file version
+# (resolved path, mtime_ns, size) ⇒ burst detection reuses them instead of re-reading the head.
+_burst_head_cache: dict[tuple[str, int, int], tuple[int, ...]] = {}
+_burst_head_lock = threading.Lock()
+
+
+def _file_version(path: Path) -> tuple[str, int, int] | None:
+    """Identity of one file version; None when the file is gone."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return str(Path(path).resolve()).lower(), st.st_mtime_ns, st.st_size
+
+
+def publish_burst_times(path: Path, times_ns) -> None:
+    """Keep the first plot chunk's timestamps for burst detection (best effort, no I/O)."""
+    if (key := _file_version(Path(path))) is None:
+        return
+    with _burst_head_lock:
+        _burst_head_cache[key] = tuple(int(v) for v in times_ns)
+
+
+def burst_times(path: Path) -> tuple[int, ...] | None:
+    """Timestamps published for this exact file version, or None ⇒ the caller reads the head."""
+    if (key := _file_version(Path(path))) is None:
+        return None
+    with _burst_head_lock:
+        return _burst_head_cache.get(key)
+
+
+def forget_burst_times(path: Path) -> None:
+    """Drop cached burst timestamps of *path* (every version) after a rename or rewrite."""
+    name = str(Path(path).resolve()).lower()
+    with _burst_head_lock:
+        for key in [k for k in _burst_head_cache if k[0] == name]:
+            del _burst_head_cache[key]
+
+
+# One full inversion repair per file version and session; concurrent probes wait for it.
+_full_span_cache: dict[tuple, Future] = {}
+_full_span_lock = threading.Lock()
+
+
+def _source_version(dir_archive: Path, rel_path: PurePosixPath) -> tuple:
+    """Cache key of the source behind ``(dir_archive, rel_path)`` ⇒ path version + inner name."""
+    p = Path(dir_archive)
+    src = p / rel_path if p.is_dir() else p
+    key = _file_version(src)
+    return (*key, str(rel_path)) if key is not None else (str(src).lower(), 0, 0, str(rel_path))
+
 
 def clear_find_dated_files_cache() -> None:
     """
@@ -110,6 +172,8 @@ def clear_find_dated_files_cache() -> None:
     global _find_dated_files_cache, _read_file_lines_cache
     _find_dated_files_cache.clear()
     _read_file_lines_cache.clear()
+    with _burst_head_lock:
+        _burst_head_cache.clear()
 
 
 def _build_dated_mask_pattern(filename: str) -> re.Pattern:
@@ -400,8 +464,12 @@ def _is_raw_format(dir_archive: Path, rel_path: PurePosixPath) -> bool:
 
 
 def _open_text(path: Path, encoding: str | None = None):
-    """Open text for time-column reads (BOM-safe UTF-8 default, hint override, never raises on decode)."""
-    return open(path, "r", encoding=encoding or "utf-8-sig", errors="ignore")
+    """Open text for time-column reads (BOM-safe UTF-8 default, hint override, never raises on decode).
+
+    ``errors="replace"`` keeps a single junk byte from aborting the whole read (and
+    from silently gluing digits together as ``"ignore"`` would).
+    """
+    return open(path, "r", encoding=encoding or "utf-8-sig", errors="replace")
 
 
 def _detect_sep(lines: list[str], hint: str | None = None) -> str:
@@ -733,7 +801,7 @@ def read_file_lines_universal(
                 if (n_files := len(matching_files)) > 1
                 else ""
             )
-            logger.info(
+            logger.debug(
                 "".join(
                     [
                         "Have read lines",
@@ -779,7 +847,10 @@ def _row_has_only_nan_data(line: str, sep: str) -> bool:
 
 
 def _extract_burst_info_from_lines(
-    lines: list[str], averaging_interval: int | None, is_raw: bool = False
+    lines: list[str],
+    averaging_interval: int | None,
+    is_raw: bool = False,
+    times_ns: tuple[int, ...] | None = None,
 ) -> tuple[int | str, int | str]:
     """
     Extracts burst information (bursts_t and burst_dt) from lines by analyzing gaps in the time data.
@@ -799,34 +870,49 @@ def _extract_burst_info_from_lines(
     # Default values
     bursts_t = "-"
     burst_dt = "-"
+    span = None  # (min, max) of parsed timestamps, for edge validation
 
-    if len(lines) <= 1:  # Only header or no data
+    if len(lines) <= 1 and not times_ns:  # Only header or no data
         logger.debug("Not enough lines to analyze gaps")
-        return bursts_t, burst_dt
+        return bursts_t, burst_dt, span
 
-    # Parse time data
-    sep = "\t" if "\t" in lines[0] else "," if "," in lines[0] else " "
+    # Parse time data: a plot chunk may already have parsed the same rows.
+    timestamps = []
     n_bad = 0
-    try:
-        # Skip header and parse timestamps as tuples of (string, datetime)
-        timestamps = []
-        for line in lines[1:]:
-            dt = parse_datetime_from_row(line, is_raw=is_raw, sep=sep)
-            if dt is None:
-                n_bad += 1
-            else:
-                timestamp_str = dt.strftime("%Y-%m-%d %H:%M:%S")
-                timestamps.append((timestamp_str, to_utc_naive(dt)))
-    except Exception as e:
-        logger.error(f"Error converting lines: {e}", exc_info=True)
+    if times_ns:
+        for ns in times_ns:
+            dt = pd.Timestamp(int(ns)).to_pydatetime()
+            if _NS_MIN_DT <= dt <= _NS_MAX_DT:
+                timestamps.append((dt.strftime("%Y-%m-%d %H:%M:%S"), to_utc_naive(dt)))
+        n_bad = len(times_ns) - len(timestamps)
+        logger.debug(f"Burst detection reuses {len(timestamps)} plot timestamps")
+    else:
+        sep = "\t" if "\t" in lines[0] else "," if "," in lines[0] else " "
+        try:
+            # Skip header and parse timestamps as tuples of (string, datetime)
+            for line in lines[1:]:
+                if (dt := parse_datetime_from_row(line, is_raw=is_raw, sep=sep)) is None:
+                    n_bad += 1
+                else:
+                    timestamp_str = dt.strftime("%Y-%m-%d %H:%M:%S")
+                    timestamps.append((timestamp_str, to_utc_naive(dt)))
+        except Exception as e:
+            logger.error(f"Error converting lines: {e}", exc_info=True)
 
     if len(timestamps) < 2:
         logger.warning(
             f"Not enough valid timestamps to analyze gaps. Number of bad lines: {n_bad}/{len(lines)}"
         )
-        return bursts_t, burst_dt
+        return bursts_t, burst_dt, span
     elif n_bad:
         logger.info(f"Skipped {n_bad}/{len(lines)} bad lines, ...")
+    # Robust span: spikes and backward-shifted sections (a later block of rows with
+    # an earlier clock) must not move the edges out to their garbage years.
+    from csv_io import time_corr
+
+    t_ns = pd.DatetimeIndex([t for _, t in timestamps if _NS_MIN_DT <= t <= _NS_MAX_DT]).as_unit("ns").asi8
+    lo_ns, hi_ns = time_corr.robust_span(t_ns)
+    span = (pd.Timestamp(lo_ns).to_pydatetime(), pd.Timestamp(hi_ns).to_pydatetime())
     # Find gaps in the data.  The row interval is the known averaging interval
     # when it describes the file rows, else the median measured delta (robust to
     # burst gaps themselves); a 10 s floor keeps sparse data from splitting.
@@ -907,7 +993,30 @@ def _extract_burst_info_from_lines(
             bursts_t = int(max_bursts_t_seconds)
             burst_dt = int(max_burst_dt_seconds)
 
-    return bursts_t, burst_dt
+    return bursts_t, burst_dt, span
+
+
+_EDGE_SPAN_MARGIN = timedelta(days=30)
+
+
+def _repair_edges_with_span(
+    start: datetime,
+    end: datetime,
+    span: tuple[datetime, datetime],
+    margin: timedelta = _EDGE_SPAN_MARGIN,
+) -> tuple[datetime, datetime] | None:
+    """Replace an edge that contradicts the parsed sample span; None when both fit.
+
+    The sample always starts at the file start, so a start before every parsed row
+    is garbage, and an end before every parsed row cannot be right either.  A later
+    end is kept: a truncated sample legitimately stops before the file's end.
+    Repaired bounds keep one *margin* of slack outside the robust span so the
+    quantile-trimmed span never clips real rows at the ends.
+    """
+    lo, hi = span
+    new_start = lo - margin if not (lo - margin <= start <= hi + margin) else start
+    new_end = hi + margin if end < lo - margin else end
+    return None if (new_start, new_end) == (start, end) else (new_start, new_end)
 
 
 def to_utc_naive(dt):
@@ -990,7 +1099,7 @@ def parse_inclinometer_time_format(time_row: list[str]) -> datetime | None:
     try:
         return datetime(*[int(component) for component in time_row[:6]])
     except (ValueError, IndexError) as e:
-        logger.debug(f"Bad inclinometer time format {time_row}: {e}, continue...")
+        logger.log(_TRACE, f"Bad inclinometer time format {time_row}: {e}, continue...")
     return None
 
 
@@ -1017,8 +1126,7 @@ def parse_datetime_from_row(line: str, is_raw: bool = False, sep="\t") -> dateti
         if len(time_parts) >= 6:
             return parse_inclinometer_time_format(time_parts)
         else:
-            logger.debug(f'Raw inclinometer format line doesn\'t have 6 time components: "{line[:100]}"...')
-            return None
+            return None  # counted and summarised by the caller (no per-line record)
     else:
         # For standard format, extract timestamp from first column
         timestamp_str = line.split(sep, 1)[0].strip()
@@ -1065,20 +1173,40 @@ def parse_datetime_from_row(line: str, is_raw: bool = False, sep="\t") -> dateti
                 and len(parts) >= 6
                 and parts[0].isdigit()
                 and 1850 <= int(parts[0]) <= 2200
-                and (raw_dt := parse_inclinometer_time_format(parts))
             ):
-                return raw_dt
+                if raw_dt := parse_inclinometer_time_format(parts):
+                    return raw_dt
+                # A full Y,M,D,… tuple with a plausible year but an invalid calendar
+                # value (month 13, empty/garbled field) is a corrupt row, not a
+                # serial number: never reinterpret its first field as an Excel date.
+                return None
 
             try:
                 serial_value = float(timestamp_str)
                 iso_datetime_str = serial_to_datetime(serial_value)
                 return datetime.fromisoformat(iso_datetime_str)
             except (ValueError, TypeError) as serial_e:
-                logger.debug(
+                logger.log(
+                    _TRACE,
                     f"Failed parsing datetime from {line}: standard format failed ({e}), "
-                    f"Serial MATLAB/Excel format failed ({serial_e})"
+                    f"Serial MATLAB/Excel format failed ({serial_e})",
                 )
                 return None
+
+
+def full_span_cached(
+    dir_archive: Path,
+    rel_path: PurePosixPath,
+    *,
+    sep: str | None = None,
+    encoding: str | None = None,
+    skip_header: int | None = None,
+) -> tuple[datetime, datetime, int, int] | None:
+    """Finished full-span repair of this exact file version, or None ⇒ the caller must scan."""
+    key = (_source_version(dir_archive, rel_path), sep, encoding, skip_header)
+    with _full_span_lock:
+        fut = _full_span_cache.get(key)
+    return fut.result() if fut is not None and fut.done() and fut.exception() is None else None
 
 
 def _full_span_time_minmax(
@@ -1088,16 +1216,63 @@ def _full_span_time_minmax(
     sep: str | None = None,
     encoding: str | None = None,
     skip_header: int | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
 ) -> tuple[datetime, datetime, int, int] | None:
-    """``(min, max, min_lineno, max_lineno)`` over timestamp-parseable rows.
+    """Cached version of :func:`_full_span_scan` ⇒ one full scan per file version and session.
+
+    Scan and plot probe the same corrected file; without the cache the second probe
+    repeats the whole inversion repair.  A changed file version gets a new key, and
+    concurrent callers wait for the first scan instead of duplicating it.
+    """
+    key = (_source_version(dir_archive, rel_path), sep, encoding, skip_header)
+    with _full_span_lock:
+        fut = _full_span_cache.get(key)
+        owner = fut is None
+        if owner:
+            fut = _full_span_cache[key] = Future()
+    if owner:
+        result = None
+        try:
+            result = _full_span_scan(
+                dir_archive,
+                rel_path,
+                sep=sep,
+                encoding=encoding,
+                skip_header=skip_header,
+                on_progress=on_progress,
+            )
+        except BaseException as exc:
+            fut.set_exception(exc)
+            with _full_span_lock:
+                _full_span_cache.pop(key, None)
+            raise
+        fut.set_result(result)
+        if result is None:  # unreadable is not a stable answer ⇒ let a later probe retry
+            with _full_span_lock:
+                _full_span_cache.pop(key, None)
+    return fut.result()
+
+
+def _full_span_scan(
+    dir_archive: Path,
+    rel_path: PurePosixPath,
+    *,
+    sep: str | None = None,
+    encoding: str | None = None,
+    skip_header: int | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+) -> tuple[datetime, datetime, int, int] | None:
+    """``(min, max, min_lineno, max_lineno)`` over timestamp-parseable rows, outliers excluded.
 
     Inversion-triggered fallback for :func:`extract_time_info_from_text_file`:
     single pass over the whole file via :func:`read_file_lines_universal`
     (``max_lines=None`` = all lines; split-by-time series yield first-file lines
     + last-file tail) parsing every row with the same
-    :func:`parse_datetime_from_row` used for edges. Line numbers are 1-based
-    into the read lines (= file lines for the single-file case) so an interior
-    min/max pinpoints the wrap point. Returns None when no row parses.
+    :func:`parse_datetime_from_row` used for edges.  The span is
+    :func:`csv_io.time_corr.robust_span`: isolated spikes and backward-shifted
+    sections do not move the bounds.  Line numbers are 1-based into the read lines
+    (= file lines for the single-file case) so an interior min/max pinpoints the
+    wrap point. Returns None when no row parses.
     """
     try:
         lines, _last_line, _err = read_file_lines_universal(
@@ -1116,17 +1291,67 @@ def _full_span_time_minmax(
         return None
     is_raw = _is_raw_format(dir_archive, rel_path)
     sep = _detect_sep(lines, sep)
-    lo = hi = None
-    lo_n = hi_n = -1
+    parsed_n: list[int] = []
+    parsed_ns: list[int] = []
     for n, line in enumerate(lines, start=1):
-        if (dt := parse_datetime_from_row(line, is_raw=is_raw, sep=sep)) is None:
-            continue
-        dt = to_utc_naive(dt)
-        if lo is None or dt < lo:
-            lo, lo_n = dt, n
-        if hi is None or dt > hi:
-            hi, hi_n = dt, n
-    return (lo, hi, lo_n, hi_n) if lo is not None else None
+        if on_progress is not None and n % 2000 == 0:
+            on_progress(n, len(lines))
+        if (dt := parse_datetime_from_row(line, is_raw=is_raw, sep=sep)) is not None:
+            if (t := to_utc_naive(dt)) and _NS_MIN_DT <= t <= _NS_MAX_DT:
+                parsed_n.append(n)
+                parsed_ns.append(pd.Timestamp(t).value)
+    if not parsed_n:
+        return None
+    from csv_io import time_corr
+
+    arr = np.asarray(parsed_ns, dtype=np.int64)
+    lo_ns, hi_ns = time_corr.robust_span(arr)
+    n_by = dict(zip(arr.tolist(), parsed_n))
+    return (
+        pd.Timestamp(lo_ns).to_pydatetime(),
+        pd.Timestamp(hi_ns).to_pydatetime(),
+        n_by[lo_ns],
+        n_by[hi_ns],
+    )
+
+
+@functools.lru_cache(maxsize=32)
+def _first_row_stamp_cached(
+    path_str: str, mtime_ns: int, size: int, encoding: str | None, sep: str | None
+) -> datetime | None:
+    path = Path(path_str)
+    try:
+        lines, _, _ = read_file_lines_universal(
+            path.parent,
+            PurePosixPath(path.name),
+            max_lines=EDGE_TOP_WINDOW + 1,
+            skip_nan_rows=True,
+            encoding=encoding,
+            sep=sep,
+        )
+    except Exception:
+        return None
+    if not lines:
+        return None
+    sep_det = _detect_sep(lines, sep)
+    is_raw = _is_raw_format(path.parent, PurePosixPath(path.name))
+    start_idx, _ = _get_time_search_params(is_raw)
+    for line in lines[start_idx:]:
+        if (dt := parse_datetime_from_row(line, is_raw=is_raw, sep=sep_det)) is not None:
+            return dt
+    return None
+
+
+def first_row_stamp(path: Path, *, encoding: str | None = None, sep: str | None = None) -> datetime | None:
+    """First timestamp-valid data row of *path* (head window only, cached by file state).
+
+    Source of the corrected-name prefix: the cleaner's first kept row is at or after it.
+    """
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return None
+    return _first_row_stamp_cached(str(path), st.st_mtime_ns, st.st_size, encoding, sep)
 
 
 def _read_shared_tcm(
@@ -1147,9 +1372,14 @@ def _read_shared_tcm(
 
         if not (identity := tcm_instrument.probe_from_name(path.stem.lower())):
             return None
-        # An existing ``@`` is authoritative and read-only; otherwise a small raw
-        # is cleaned during this scan (the scan already samples its bytes).
-        at = csv_clean.lower_ext(tcm_instrument.mod_name(path.name, add_prefix="@")[1].name)
+        # An existing corrected file of THIS file is authoritative and read-only;
+        # otherwise a small raw is cleaned during this scan (the scan already samples its bytes).
+        stamp = first_row_stamp(path, encoding=encoding, sep=sep)
+        prefix = tcm_instrument.date_prefix(stamp) or None
+        if (existing := tcm_instrument.corrected_for(path, date_prefix=prefix)) is not None:
+            at = existing
+        else:
+            at = csv_clean.lower_ext(tcm_instrument.corrected_name(path, date_prefix=prefix))
         read_path = at if at.is_file() else path
         result = csv_read.read_csv_io(
             read_path,
@@ -1240,6 +1470,7 @@ def probe_text_file(
     sep: str | None = None,
     skip_header: int | None = None,
     edges: bool = True,
+    on_stage: Callable[[str, int, int], None] | None = None,
 ) -> TextFileProbe | None:
     """Probe one loose/archive path once for scan metadata, columns and density.
 
@@ -1259,6 +1490,7 @@ def probe_text_file(
                 sep=sep,
                 skip_header=skip_header,
                 edges=edges,
+                on_stage=on_stage,
             )
             return TextFileProbe(time_info=time_info, sep=sep)
         if not p.is_file():
@@ -1290,6 +1522,7 @@ def probe_text_file(
                 skip_header=skip_header,
                 known_edges=[time_info[0], time_info[1]],
                 edges=edges,
+                on_stage=on_stage,
             )
             time_info = with_burst or time_info
         else:
@@ -1300,6 +1533,7 @@ def probe_text_file(
                 sep=sep,
                 skip_header=skip_header,
                 edges=edges,
+                on_stage=on_stage,
             )
         if stats is not None:
             # The shared reader already mapped the header/columns; a separate
@@ -1361,6 +1595,7 @@ def extract_time_info_from_text_file(
     skip_header: int | None = None,
     known_edges: list[str] | None = None,
     edges: bool = True,
+    on_stage: Callable[[str, int, int], None] | None = None,
 ) -> tuple[str, str, int | str, int | str] | None:
     """
     Extracts the time range from a text file, excluding trailing NaN data rows.
@@ -1389,12 +1624,15 @@ def extract_time_info_from_text_file(
     """
     start_time, end_time = None, None
     bursts_t, burst_dt = "-", "-"
+    sample_path = dir_archive / rel_path if dir_archive.is_dir() else None
 
     try:
         # For burst detection, use time-based calculation via max_burst_time_detection
         # The read_file_lines_universal function will read lines 1 and 20 to calculate
         # the time interval, then compute how many lines are needed to cover the configured time
         # Read lines using universal function (with skip_nan_rows=True to exclude trailing NaN rows)
+        if on_stage is not None:
+            on_stage("stage.probe_metadata", 0, 0)
         lines, last_line, read_error = read_file_lines_universal(
             dir_archive,
             rel_path,
@@ -1421,12 +1659,16 @@ def extract_time_info_from_text_file(
 
         # Fast path: shared loose-file reader (TCM instrument only).  Archive
         # members and non-TCM layouts keep the line parser.
-        if edges and not known_edges and dir_archive.is_dir():
-            if shared := _read_edges_shared(dir_archive / rel_path):
-                start_time, end_time = shared
-                logger.debug(
-                    f"Shared CSV reader edges for {dir_archive.name}/{rel_path}: {start_time} - {end_time}"
-                )
+        if (
+            edges
+            and not known_edges
+            and dir_archive.is_dir()
+            and (shared := _read_edges_shared(dir_archive / rel_path))
+        ):
+            start_time, end_time = shared
+            logger.debug(
+                f"Shared CSV reader edges for {dir_archive.name}/{rel_path}: {start_time} - {end_time}"
+            )
 
         # Line parser: compatibility path and burst detection source.
         sep = _detect_sep(lines, sep)
@@ -1434,9 +1676,10 @@ def extract_time_info_from_text_file(
             window = lines[:EDGE_TOP_WINDOW]
             while window and parse_datetime_from_row(window[-1], is_raw=is_raw, sep=sep) is None:
                 window.pop()
-            if edge_line := _run_edge(window, is_raw, sep):
-                if edge_dt := parse_datetime_from_row(edge_line, is_raw=is_raw, sep=sep):
-                    start_time = to_utc_naive(edge_dt)
+            if (edge_line := _run_edge(window, is_raw, sep)) and (
+                edge_dt := parse_datetime_from_row(edge_line, is_raw=is_raw, sep=sep)
+            ):
+                start_time = to_utc_naive(edge_dt)
 
             if last_line and (end_result := parse_datetime_from_row(last_line, is_raw=is_raw, sep=sep)):
                 end_time = to_utc_naive(end_result)
@@ -1446,17 +1689,47 @@ def extract_time_info_from_text_file(
         # Inverted edges cannot order the file: repair to min/max over parsed rows.
         if start_time is not None and end_time is not None and start_time > end_time:
             bad_s, bad_e = start_time, end_time
-            if repaired := _full_span_time_minmax(
-                dir_archive, rel_path, sep=sep, encoding=encoding, skip_header=skip_header
-            ):
+            span_args = {"sep": sep, "encoding": encoding, "skip_header": skip_header}
+            repaired = full_span_cached(dir_archive, rel_path, **span_args)
+            from_cache = repaired is not None  # a concurrent/earlier probe already scanned this version
+            if repaired is None:  # first repair of this file version ⇒ announce and scan
+                if "@" in rel_path.name:
+                    logger.warning(
+                        "%s: computing parsed-rows span for inverted edges [%s, %s] "
+                        "(the caller repairs the file afterwards)",
+                        rel_path.name,
+                        bad_s,
+                        bad_e,
+                    )
+                if on_stage is not None:
+                    on_stage("stage.file_repair", 0, 1)
+                repaired = _full_span_time_minmax(
+                    dir_archive,
+                    rel_path,
+                    **span_args,
+                    on_progress=(
+                        (lambda done, total: on_stage("stage.file_repair", done, total))
+                        if on_stage is not None
+                        else None
+                    ),
+                )
+            if repaired:
                 start_time, end_time, lo_n, hi_n = repaired
                 # The caller's known edges were the inverted ones ⇒ the repaired
                 # span must win in the output below.
                 known_edges = None
                 logger.warning(
-                    f"Inverted time edges [{bad_s}, {bad_e}] in {dir_archive.name}/{rel_path} — "
-                    f"repaired to parsed-rows span [{start_time}, {end_time}] via full scan "
-                    f"(min at line {lo_n}, max at line {hi_n})"
+                    "%s/%s: %s parsed-rows span [%s, %s] for inverted edges [%s, %s] "
+                    "(min line %s, max line %s)",
+                    dir_archive.name,
+                    rel_path,
+                    "reused" if from_cache else "computed",
+                    start_time,
+                    end_time,
+                    bad_s,
+                    bad_e,
+                    lo_n,
+                    hi_n,
                 )
             else:
                 logger.error(
@@ -1468,7 +1741,27 @@ def extract_time_info_from_text_file(
         # Burst detection runs whenever data lines were read; with no known
         # averaging interval the row delta is measured inside the extractor.
         if (edges is False or start_time) and len(lines) > 1:
-            bursts_t, burst_dt = _extract_burst_info_from_lines(lines, averaging_interval, is_raw=is_raw)
+            bursts_t, burst_dt, span = _extract_burst_info_from_lines(
+                lines,
+                averaging_interval,
+                is_raw=is_raw,
+                times_ns=burst_times(sample_path) if sample_path is not None else None,
+            )
+            # Edge rows are outermost parsed lines and can be garbage (e.g. a
+            # misread year); the parsed sample span is the robust authority.
+            if (
+                span
+                and start_time
+                and end_time
+                and (repaired := _repair_edges_with_span(start_time, end_time, span))
+            ):
+                logger.warning(
+                    f"Edge span [{start_time}, {end_time}] contradicts parsed rows "
+                    f"[{span[0]}, {span[1]}] in {dir_archive.name}/{rel_path} ⇒ "
+                    f"using repaired [{repaired[0]}, {repaired[1]}]"
+                )
+                start_time, end_time = repaired
+                known_edges = None  # the repaired span must win in the output below
 
         if known_edges and len(known_edges) >= 2:
             out = (str(known_edges[0]), str(known_edges[1]), burst_dt, bursts_t)
@@ -1648,7 +1941,7 @@ def extract_time_ranges_from_combined_file(
                 if len(burst_lines) > 1:
                     # Determine if this is a raw inclinometer format file based on path
                     is_raw = _is_raw_format(dir_archive, rel_path)
-                    bursts_t, burst_dt = _extract_burst_info_from_lines(
+                    bursts_t, burst_dt, _span = _extract_burst_info_from_lines(
                         burst_lines, averaging_interval, is_raw=is_raw
                     )
                     # Store burst info for all devices (same for all in combined file)

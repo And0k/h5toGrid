@@ -8,16 +8,18 @@
 
 # ── Window chrome ──────────────────────────────────────────────────────────
 window.title: "ТСМ"
+
 default_page.stem: "Конфигурация не инициализирована"
+done: "завершено"
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Путь поиска"
 # Подсказка подписи, пока она показывает прогресс (заменяет path_field.tooltip).
 path_lbl.progress_tooltip: "Общий прогресс"
-path_state.scan: "сканирование"
-path_state.probe: "Probe {id}"
-path_state.done: "завершено: {summary}"
-path_state.done_empty: "завершено"
+path_state.scan: "Сканирование"
+path_state.probe: "{id}"
+path_state.proc: "Прибор"
+path_state.proc_done: "Обработка"
 
 # path_field=path_lbl status = doc-driven general (`config_reference_Ru.md` `path_field`) + STR suffix.
 path_field.tooltip: "Редактируйте по Enter или двойному клику или выберите кнопкой обзора"
@@ -56,10 +58,10 @@ log.menu.show_debug: "Показывать отладочные сообщени
 log.menu.hide_debug: "Скрыть отладочные сообщения"
 log.menu.select_all: "Выделить все"
 log.menu.copy: "Копировать"
-log.menu.cut: "Вырезать"
-log.menu.paste: "Вставить"
-log.menu.undo: "Отменить"
-log.menu.redo: "Повторить"
+log.menu.save: "Сохранить в файл…"
+log.menu.save_selection: "Сохранить выделение в файл…"
+log.menu.clear: "Очистить"
+log.saved: "Журнал сохранён: {path}"
 prog_stage.status: "Прогресс текущего этапа в активной конфигурации"
 tab.status: "Конфигурация {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Выбор **каталога**; удерживайте `Shift` для выбора **файлов**"
@@ -100,7 +102,7 @@ plot.source.result: "результат"
 plot.source.custom: "другой обработанный файл…"
 plot.source.custom_title: "Открыть обработанный источник"
 plot.source.custom_filter: "Обработанные NC/TSV"
-plot.drawing: "Рисую…"
+plot.drawing_by: "Рисую по {kind}…"
 plot.loading_hint: "график еще загружается, можете продолжать без него"
 plot.menu.link_plots: "Совместить все графики по времени"
 help_btn.tooltip: "Справка / О программе"
@@ -152,6 +154,8 @@ dialog.filter_coefs: "Коэфф."
 dialog.filter_search: "Данные и конфигурации"
 dialog.filter_data: "Данные"
 dialog.filter_all: "Все"
+dialog.save_log.title: "Сохранить журнал"
+dialog.save_log.filter: "Markdown"
 dialog.export_excel.title: "Сохранить Excel-калькулятор"
 dialog.export_excel.dirty: "Коэффициенты изменены и не сохранены. Использовать несохранённые значения вместо значений из YAML?"
 dialog.export_excel.filter: "Книга Excel"
@@ -192,7 +196,6 @@ run_btn.disabled_invalid_path: "Запуск обработки (не актив
 # ── Status / progress text ────────────────────────────────────────────────
 status.default: "Что прикажете?"
 status.ready: "Загружены"
-status.loading: "Загрузка\u2026"
 status.starting: "Запуск\u2026"
 # Строка подсказки при наведении на подсказку об ошибке
 status.esc_close: "*`Esc` — убрать подсказку*"
@@ -221,6 +224,9 @@ stage.generating: "Генерация конфигураций\u2026"
 stage.composing: "Сборка конфигураций\u2026"
 stage.composing_stem: "Сборка {stem}\u2026"
 stage.loading: "Загрузка"
+stage.probe_metadata: "Определение метаданных"
+stage.file_repair: "Ремонт файла"
+stage.file_repair_chunk: "Chunk {n}/{total}"
 
 # ── Scan lifecycle ────────────────────────────────────────────────────────
 scan_stage.default: "Введите выше путь к файлам данных или директории их поиска (можно с regex/glob) или конфигурации обработки"

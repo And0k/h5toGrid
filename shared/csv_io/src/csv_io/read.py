@@ -165,10 +165,17 @@ def extract_csv_io(
         return pd.DataFrame()
     try:
         return pd.read_csv(io.StringIO(buf.decode(enc)), **read_csv_args)
-    except Exception:
-        lf.exception(
-            "{}: failed decoding/parsing extremes (skip={:d} mult={:d})", path.name, skiprows or 0, mult
+    except Exception as exc:
+        # Expected for malformed data (the caller falls back): one line now,
+        # full traceback only at DEBUG.
+        lf.warning(
+            "{}: failed decoding/parsing extremes (skip={:d} mult={:d}): {}",
+            path.name,
+            skiprows or 0,
+            mult,
+            exc,
         )
+        lf.debug("extract_csv_io failure detail for {}", path.name, exc_info=True)
         raise
 
 
@@ -316,7 +323,7 @@ def csv_process(
     try:
         date = df_cnv.Time
         df = df_cnv
-        lf.debug("converted csv columns with time correction{}", log_init.context_tag("file"))
+        # lf.debug("converted csv columns with time correction{}", log_init.context_tag("file"))
     except AttributeError:
         lf.debug("time correction (Time column only){}", log_init.context_tag("file"))
         date = df_cnv
@@ -357,6 +364,12 @@ def csv_process(
         )
     if not first_last_row and not b_ok.any() and bad_times.size:
         t_start = pd.Timestamp(bad_times.min())
+        # Chunks are read in file order: once a whole chunk starts after the
+        # last range bound, the rest of the file cannot come back in range.
+        ranges = list(cfg_in.get("time_ranges") or [])
+        if ranges and len(ranges) % 2 == 0 and ranges[-1] is not None:
+            if t_start > pd.Timestamp(ranges[-1]) and isinstance(state := cfg_in.get("_state"), dict):
+                state["past_end"] = True
         raise NoTimeSelectedError(
             f"No time selected: all {b_ok.size} points outside input.time_ranges"
             f"={list(cfg_in.get('time_ranges') or [])} "

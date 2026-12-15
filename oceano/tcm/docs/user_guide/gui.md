@@ -59,7 +59,11 @@ If the search fails (the path cannot be resolved), the top search field turns
 The app shows a **clock cursor** from startup / Scan until every config and its
 metadata are loaded and functional again. While a Scan or processing run owns
 the pipeline, the search path cannot be edited or browsed and anchor picks are
-muted — the anchor list still opens for inspection (unselectable items).  Run
+muted — the anchor list still opens for inspection (unselectable items).  A
+Scan or Run start also clears the bottom-left status hint, and path/browse hints
+(including the sheet's «enter a path / edit» hint) stay suppressed until the
+phase ends: under heavy load a stale hint would otherwise cover the log for a
+long time.  Run
 does not change the cursor: tabs, logs and metadata stay editable while it
 processes.  Closing the window asks first when processing runs (**Close /
 Cancel**) or tabs have unsaved edits (**Yes = close saving only what is
@@ -303,16 +307,20 @@ messages are hidden by default; move the pointer to the log's top-right
 corner, just below the plot, to reveal the **Debug** checkbox, then tick it to
 show or hide them
   instantly. Right-click the log for the same **Show/Hide debug messages**
-  command plus the working Ctrl+letter actions (Select All, Copy, Cut, Paste,
-  Undo, Redo). Drag the thin divider above the log to resize (never below one
-  row); double-click the divider to collapse to one row, double-click again to
-  restore. File paths in log lines render as links — files show their file
+  command, Select All / Copy, **Save to file…** and **Clear**. Right-clicking
+  inside a selection switches the save entry to **Save selection to file…** and
+  exports only it. Save writes Markdown (links stay clickable) to
+  `<anchor>/cfg_proc/log/<date>_<time><scan|run>[-sel].md` by default; Clear
+  empties the log. Drag the thin divider above the log to resize (never below
+  one row); double-click the divider to collapse to one row, double-click again
+  to restore. File paths in log lines render as links — files show their file
   name, directories the full path; hovering a link shows the full path in the
   status bar, and clicking one opens it with its OS-associated application
-  (Ctrl+C copies a selection with clickable hyperlinks). Right-clicking a link
+  (Ctrl+C copies a selection with clickable hyperlinks; hidden debug messages
+  are never copied). Right-clicking a link
   opens the Windows file menu for its target; right-clicking inside a
-  selection always shows the log menu instead, so selected text can be copied
-  or cut. Hovering a link in the status bar itself shows the full path in a row
+  selection always shows the log menu instead, so selected text can be copied.
+  Hovering a link in the status bar itself shows the full path in a row
   below the status text
 - **Stage tree**: hover a tab's own segment of the narrow progress column to
   open **that config's** load → coefs → process → write tree; moving along the
@@ -415,7 +423,7 @@ embed mode, and the row-range option.
   row opens a detailed tooltip (auto-closes after 3 s; status switches settle
   in 0.3 s so quick pointer passes don't flicker). Hovering the empty area below
   the rows shows the sheet-editing hint immediately in the status bar (no dwell
-  delay).
+  delay); the hint is muted while a Scan or Run owns the app.
 - **F1**: opens the documentation browser — at the selected row's section in
   the config reference (child rows open their parent's section), at the
   `path_field` section when the path entry has focus, or the readme when

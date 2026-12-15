@@ -110,14 +110,12 @@ def _rail_progress_tab_at_screen(app: object, x_root: int, y_root: int) -> str |
 
 
 # Log context-menu commands backed by the same virtual events as the
-# layout-independent Ctrl+letter shortcuts (Ctrl+F has no handler yet).
+# layout-independent Ctrl+letter shortcuts.  The log is a disabled (read-only)
+# Text that never takes focus: Tk drops insert/delete there, so Paste, Cut,
+# Undo and Redo were inert (Cut merely copied) and are not offered.
 _LOG_MENU_SHORTCUTS = (
     ("log.menu.select_all", "Select All", "<<SelectAll>>"),
     ("log.menu.copy", "Copy", "<<Copy>>"),
-    ("log.menu.cut", "Cut", "<<Cut>>"),
-    ("log.menu.paste", "Paste", "<<Paste>>"),
-    ("log.menu.undo", "Undo", "<<Undo>>"),
-    ("log.menu.redo", "Redo", "<<Redo>>"),
 )
 
 if sys.platform == "win32":
@@ -246,7 +244,9 @@ class App(
         _threads.ensure_dispatcher()
         # Hang diagnostics: when the 300 ms poll stops beating, dump all thread
         # stacks (faulthandler) so a deadlock is provable from the log file.
-        self._hangwatch = HangWatch(Path(tempfile.gettempdir()) / "tcm_gui_hang.log")
+        self._hangwatch = HangWatch(
+            Path(tempfile.gettempdir()) / "tcm_gui_hang.log", path_source=self._hang_log_path
+        )
         self._hangwatch.start()
         # Root defaults to WARNING — pre-Hydra worker probe INFO (e.g. parent
         # B:\Cruises\BalticSea trigger) would be filtered before reaching the
@@ -282,6 +282,7 @@ class App(
         # Store original argv — Worker passes it to call_in_raw_dir which
         # extracts the data path via cli.parse_data_path(sys.argv) internally.
         self._original_argv = list(argv or sys.argv)
+        self._log_launch_args()  # first journal line, before any user action
 
         # Configuration state — drives _overall_lbl caption transitions
         self._cfg_state = ScanStage.DEFAULT
@@ -306,6 +307,7 @@ class App(
         self._stage_tree_h: int = 0  # max fitted height — stable across tabs
         # Run follow / stage-log navigation state.
         self._run_active = False  # a processing Run owns the tree follow
+        self._last_section: str = "scan"  # last started Scan/Run — log-save file name suffix
         self._pending_run = False  # start Run once a cancelled Scan has stopped
         self._scan_cancel_requested = False  # Scan is being stopped from the pause dialog
         self._run_followed_cfg: str | None = None  # last config the tree followed
@@ -543,7 +545,24 @@ class App(
         # §2b Stage progress — never gridded at build; only active stages grid
         # them (see _show_stage_progress), so the row starts collapsed.
         self._prog_stage = StageProgress(f1, length=73)
-        self._prog_stage_text = ttk.Label(f1, text="", anchor="w", justify="left")
+        # Plain tk.Label: ttk adds theme padding (3 px taller than the overall
+        # line), which would leave an empty strip and resize the sheet on toggle.
+        self._prog_stage_text = tk.Label(
+            f1,
+            text="",
+            anchor="w",
+            justify="left",
+            font=self._overall_font,
+            borderwidth=0,
+            padx=0,
+            pady=0,
+            highlightthickness=0,
+            background=tcm_gui.theme.CONFIG_TREE_BG,
+            foreground=tcm_gui.theme.FG_DEFAULT,
+        )
+        # The row keeps the overall line's height: gridding/removing the bar
+        # and its text must never resize the sheet area above.
+        self._reserve_stage_row()
         # Last-seen stage snapshot — a change = progress advanced (see _poll_progress).
         self._stage_last: tuple[int, int, str] = (0, 0, "")
 
@@ -884,6 +903,28 @@ class App(
         pages = getattr(self, "_pages", {})
         disabled = getattr(self, "_disabled_tabs", set())
         return {self._pcid_of(stem) for stem in pages if stem not in disabled}
+
+    def _hang_log_path(self) -> Path | None:
+        """Preferred hang-dump target: the newest hydra log dir of the current anchor.
+
+        Read from the watchdog thread: plain attribute/filesystem access only, no Tk.
+        ``None`` keeps the ``%TEMP%`` fallback.
+        """
+        anchor = getattr(self, "_last_scan_path", "") or ""
+        if not anchor:
+            return None
+        try:
+            from tcm import paths as tcm_paths
+
+            base = Path(str(anchor))
+            while not base.is_dir() and base != base.parent:
+                base = base.parent
+            log_root = tcm_paths.find_dir_raw_absolute(base) / "cfg_proc" / "log"
+            if log_root.is_dir() and (runs := [d for d in log_root.iterdir() if d.is_dir()]):
+                log_root = max(runs, key=lambda d: d.stat().st_mtime)  # current session's dir
+            return log_root / "gui_hang.log"
+        except Exception:
+            return None
 
     def _stage_plan_for(self, stem: str | None) -> tuple[list[str] | None, list[str] | None]:
         """Config-derived ``(logical_stages, write_subplan)``; ``(None, None)`` on failure."""
@@ -1600,8 +1641,13 @@ class App(
             except Exception:
                 pass
 
-    def _populate_log_menu(self) -> None:
-        """Rebuild the log context menu with the current debug-toggle label."""
+    def _populate_log_menu(self, selection: bool = False) -> None:
+        """Rebuild the log context menu for the current state.
+
+        *selection* is True only when the right click landed inside the current
+        selection: the save entry then exports the selection (``-sel`` name).
+        A stale selection elsewhere in the log must not switch the entry.
+        """
         menu = getattr(self, "_log_menu", None)
         if menu is None:
             return
@@ -1621,6 +1667,17 @@ class App(
                 label=str(_S.get(key, fallback)),
                 command=lambda virtual=event: self._log.event_generate(virtual),
             )
+        menu.add_separator()
+        menu.add_command(
+            label=str(
+                _S.get(
+                    "log.menu.save_selection" if selection else "log.menu.save",
+                    "Save selection to file…" if selection else "Save to file…",
+                )
+            ),
+            command=lambda sel=selection: self._save_log_to_file(selection=sel),
+        )
+        menu.add_command(label=str(_S.get("log.menu.clear", "Clear")), command=self._clear_log)
 
     def _log_selection_at(self, index: str) -> bool:
         """True when *index* lies inside the log's current selection."""
@@ -1637,8 +1694,8 @@ class App(
 
         A right-click on a file link replaces the log menu with the Windows
         Shell context menu for that file - unless the click lands inside the
-        current selection: selected text is the target then (copy, cut, ...),
-        so the ordinary log menu wins over the link menu.
+        current selection: selected text is the target then (copy, save
+        selection), so the ordinary log menu wins over the link menu.
         """
         url = None
         log = getattr(self, "_log", None)
@@ -1663,7 +1720,7 @@ class App(
 
             show_file_context_menu(url, event.x_root, event.y_root, log)
             return "break"
-        self._populate_log_menu()
+        self._populate_log_menu(selection=inside_selection)
         try:
             self._log_menu.tk_popup(event.x_root, event.y_root)
         finally:

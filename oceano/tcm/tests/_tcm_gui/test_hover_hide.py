@@ -11,8 +11,10 @@ Requirements:
 4. ``_poll_progress`` with ``tot > 0`` DOES schedule/show the row when not
    hovering
 5. ``_show_prog_stage`` skips placement while ``_stage_hovering``
-6. ``_error_active`` does NOT block hover-hide — the frozen ``tot == 0``
-   snapshot keeps the error row hidden until a new scan/run changes it
+6. Hover-hide applies only to a surfaced error row (``_error_active``) — during
+   a normal process the row stays visible, so an accidental hover cannot hide
+   live progress; the frozen ``tot == 0`` error snapshot keeps it hidden until
+   a new scan/run changes it
 
 Hide is driven entirely by root ``<Motion>`` with LIVE bounds — ``<Enter>``
 bindings were removed because ``_poll_progress`` re-grids the row mid-motion
@@ -394,6 +396,50 @@ class TestBrowseEndReleasesFreeze:
         assert seen == expected
 
 
+class TestStatusClearNow:
+    """Phase starts hard-clear the overlay: no debounce, no dwell linger."""
+
+    def test_drops_pending_and_active_overlays(self):
+        """A pending debounced switch and an active dwell both vanish at once."""
+        from tcm_gui.app import App
+
+        ns = _build_status_ns(_mod._root)
+        ns._clear_status_now = App._clear_status_now.__get__(ns)
+        ns._show_dwell_tip("detail")  # active tip owns the label
+        ns._set_status("pending hint")  # debounced switch re-armed behind it
+        assert ns._status_job is not None
+
+        ns._clear_status_now()
+
+        assert ns._status_job is None, "pending debounced switch must be dropped"
+        assert not (ns._dwell_active or ns._tip_active), "active overlays must be dropped"
+        assert ns._status_hovering is False and ns._dwell_widget is None
+        assert ns._labels[-1] == "", f"label must be emptied at once: {ns._labels=}"
+        _pump_status(ns)
+        assert "pending hint" not in ns._labels, "dropped switch must never apply"
+        ns._apply_status("AFTER", raw=True)
+        assert ns._labels[-1] == "AFTER", "later statuses must not stay blocked"
+
+    @pytest.mark.parametrize(("locked", "muted"), [(True, True), (False, False)], ids=["locked", "unlocked"])
+    def test_search_lock_mutes_page_hints(self, locked, muted):
+        """Scan/Run locks the search path → page empty-area hints are muted too."""
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tcm_gui.app import App
+
+        app = App.__new__(App)
+        app._path_field = MagicMock()
+        app._anchor_dropdown = MagicMock()
+        app._path_lbl = MagicMock()
+        page = SimpleNamespace(_hint_muted=not muted)
+        app._pages = {"a": page}
+
+        App._set_search_locked(app, locked)
+
+        assert page._hint_muted is muted, f"page hint mute must follow the search lock ({locked=})"
+
+
 def _build_app_minimal(root):
     """Build a minimal App-like object with the _build layout + poll methods.
 
@@ -413,6 +459,8 @@ def _build_app_minimal(root):
 
     from tkinter import ttk
 
+    from tcm_gui._stage_progress import StageProgress
+
     r = root
     for w in r.winfo_children():
         w.destroy()
@@ -427,8 +475,8 @@ def _build_app_minimal(root):
     f1.columnconfigure(0, weight=1)
     _overall_lbl = ttk.Label(f1, text="Default", anchor="center")
     _overall_lbl.grid(row=0, column=0, sticky="ew")
-    _prog_stage = ttk.Progressbar(f1, mode="determinate", length=220)
-    _prog_stage_text = ttk.Label(f1, text="Loading…", anchor="w", justify="left")
+    _prog_stage = StageProgress(f1, length=220)
+    _prog_stage_text = tk.Label(f1, text="Loading…", anchor="w", justify="left")
 
     from tcm_gui.app import App
 
@@ -456,6 +504,7 @@ def _build_app_minimal(root):
     ns._on_status_motion = App._on_status_motion.__get__(ns)
     ns._pointer_inside = App._pointer_inside
     ns._hide_progress_widgets = App._hide_progress_widgets.__get__(ns)
+    ns._reserve_stage_row = App._reserve_stage_row.__get__(ns)
     ns._show_stage_progress = App._show_stage_progress.__get__(ns)
     ns._hide_stage_progress = App._hide_stage_progress.__get__(ns)
     ns._poll_progress = App._poll_progress.__get__(ns)
@@ -502,11 +551,12 @@ def _fire_motion_over(ns, w):
 
 
 class TestHoverHide:
-    """The row collapses under its own widgets only; only advance restores."""
+    """An error row collapses under its own widgets on hover; only advance restores."""
 
     def test_motion_over_text_collapses_row(self):
-        """Pointer over the stage description collapses the row; alignment stays left."""
+        """Pointer over the stage description collapses an error row; alignment stays left."""
         ns = _build_app_minimal(_mod._root)
+        ns._error_active = True
         assert _is_gridded(ns._prog_stage), "premise: bar starts gridded"
         assert _is_gridded(ns._prog_stage_text), "premise: text starts gridded"
         _fire_motion_over(ns, ns._prog_stage_text)
@@ -516,12 +566,32 @@ class TestHoverHide:
         assert _anchor(ns) == "w", "hover-hide must keep the live line left-aligned"
 
     def test_motion_over_bar_collapses_row(self):
-        """Pointer over the bar collapses the row too — one group, one flag."""
+        """Pointer over the bar collapses an error row too — one group, one flag."""
         ns = _build_app_minimal(_mod._root)
+        ns._error_active = True
         _fire_motion_over(ns, ns._prog_stage)
         assert ns._stage_hovering is True
         assert not _is_gridded(ns._prog_stage) and not _is_gridded(ns._prog_stage_text)
         assert _anchor(ns) == "w", "hover-hide must keep the live line left-aligned"
+
+    def test_motion_over_row_during_process_keeps_row(self):
+        """A normal (non-error) process stays visible: an accidental hover hides nothing."""
+        ns = _build_app_minimal(_mod._root)
+        assert ns._error_active is False, "premise: no error surfaced"
+        _fire_motion_over(ns, ns._prog_stage_text)
+        assert ns._stage_hovering is False, "hover must not hide live progress"
+        assert _is_gridded(ns._prog_stage) and _is_gridded(ns._prog_stage_text)
+
+    def test_stage_text_mirrors_progress_desc(self):
+        """The caption right of the bar names the current sub-stage, not only errors."""
+        ns = _build_app_minimal(_mod._root)
+        ns.rt.progress_stage._snap = (3, 10, "stage.generating")
+        ns._poll_progress()
+        assert ns._prog_stage_text.cget("text") == ns._translate_desc("stage.generating")
+        ns._error_active = True
+        ns._prog_stage_text.config(text="Error: boom")
+        ns._poll_progress()
+        assert ns._prog_stage_text.cget("text") == "Error: boom", "an active error owns the caption"
 
     def test_motion_elsewhere_keeps_row(self):
         """<Motion> anywhere NOT over the stage widgets leaves the row shown."""
@@ -539,8 +609,9 @@ class TestHoverHide:
         assert _anchor(ns) == "w", "an active stage message must stay left-aligned"
 
     def test_motion_outside_keeps_hidden(self):
-        """Pointer leave does NOT restore — hidden state persists until advance."""
+        """Pointer leave does NOT restore an error row — hidden state persists until advance."""
         ns = _build_app_minimal(_mod._root)
+        ns._error_active = True
         _fire_motion_over(ns, ns._prog_stage_text)
         assert ns._stage_hovering is True
         # Fire motion far outside (top-left corner) — must NOT restore
@@ -570,7 +641,7 @@ class TestHoverHide:
         ns.rt.progress_overall._snap = (0, 0, "")
         ns._stage_last = (0, 0, "")
         _fire_motion_over(ns, ns._prog_stage_text)
-        assert ns._stage_hovering is True, "_error_active must not block hover-hide"
+        assert ns._stage_hovering is True, "an error row hides on hover"
         assert not _is_gridded(ns._prog_stage), "error row should hide on hover"
         # Leave + poll with unchanged snapshot → stays hidden
         _fire_motion(ns, 0, 0)
@@ -590,7 +661,8 @@ class TestHoverHide:
         ns.rt.progress_stage._snap = (5, 10, "stage.discovering")
         ns.rt.progress_overall._snap = (0, 0, "")
         ns._poll_progress()  # establishes _stage_last, row stays visible
-        _fire_motion_over(ns, ns._prog_stage_text)  # collapses the row
+        ns._stage_hovering = True
+        ns._hide_stage_progress()  # simulate a hide already in effect
         ns._poll_progress()  # same snapshot → no restore
         assert not _is_gridded(ns._prog_stage), "row should NOT be restored while hovering without advance"
 
@@ -628,8 +700,9 @@ class TestHoverHide:
         assert _anchor(ns) == "w", "expanded row must left-align the overall caption"
 
     def test_full_cycle_hide_leave_advance_restore(self):
-        """Full cycle: hide on hover → leave keeps hidden → advance + poll restores."""
+        """Full cycle: error row hides on hover → leave keeps hidden → advance + poll restores."""
         ns = _build_app_minimal(_mod._root)
+        ns._error_active = True
         ns.rt.progress_stage._snap = (5, 10, "stage.discovering")
         ns.rt.progress_overall._snap = (0, 0, "")
         ns._poll_progress()  # establishes _stage_last

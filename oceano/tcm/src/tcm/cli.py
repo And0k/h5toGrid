@@ -124,6 +124,24 @@ class AnsiStrippedFormatter(logging_config.SafeStringFormatter):
         return super().format(record)
 
 
+def _attach_gui_log_handler() -> None:
+    """Re-attach the GUI queue handler after Hydra replaced the root handlers.
+
+    The launch banner is emitted before ``Worker._wrap`` gets a chance to do
+    this, so without it the line reaches only the console/file, never
+    ``App._log``.  No-op outside the GUI.
+    """
+    try:
+        from tcm_gui.progress_bridge import get_runtime
+    except Exception:  # GUI not installed
+        return
+    if (rt := get_runtime()) is None or rt.queue_handler is None:
+        return
+    root = logging.getLogger()
+    if rt.queue_handler not in root.handlers:
+        root.addHandler(rt.queue_handler)
+
+
 def _setup_file_handler(cfg: Mapping[str, Any], enable: bool = True) -> None:
     """Create a FileHandler with the correct filename and ANSI-stripped formatting.
 
@@ -327,6 +345,7 @@ def hydra_main(
 
         # Create file handler with correct filename (before any logging)
         _setup_file_handler(cfg, enable=enable_file_logging)
+        _attach_gui_log_handler()  # the banner below must also reach App._log
 
         # Resolve use_h5: user preference × library availability
         policy.init_io(cfg)
@@ -334,16 +353,12 @@ def hydra_main(
         # Banner logging
         _io = policy.io()
         lf.info(
-            "{}. {} calls {}.{}{}",
+            "{}. {} calls {}.{}{} | argv={} | cwd={}",
             "TCM",
             caller,
             getattr(fun, "__module__", repr(fun)),
             getattr(fun, "__name__", repr(fun)),
             "" if _io else f" ({_io.reason})",
-        )
-        lf.debug(
-            "{} | argv={} | Working directory: {}",
-            Path(sys.argv[0]).stem if sys.argv else "?",
             sys.argv[1:],
             os.getcwd(),
         )

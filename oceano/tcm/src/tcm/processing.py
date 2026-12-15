@@ -24,6 +24,7 @@ from omegaconf import DictConfig, OmegaConf
 from utils import log_init
 from utils import paths as upaths
 
+import tcm.scan_probe
 from tcm import (
     _constants,
     anchors,
@@ -271,7 +272,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         _rt.progress_overall.set(0, 1, ScanStage.SCAN)
         # A failed scan must not leave stale min/max columns or chunk plans.
         if OmegaConf.select(cfg, "program.return_") == schema.Return.CFG_FROM_ARGS:
-            config_yaml.clear_scan_probes()
+            tcm.scan_probe.clear_scan_probes()
             _rt.scan_columns.clear()
             _rt.scan_chunks.clear()
             _rt.scan_metadata.clear()
@@ -327,7 +328,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             cfgs_existed, dir_cfgs = anchors.merge_existed_cfgs(_anchors, include_temporary=include_temporary)
             _newly_generated = {stem for stems in cfgs_existed.values() for stem in stems} - stems_before
         # Sync time_ranges for the single anchor.
-        sync_result = config_yaml.sync_yamls_devmeta_and_hydra(dir_raw.parent, dir_cfgs, cfgs_existed)
+        sync_result = tcm.scan_probe.sync_yamls_devmeta_and_hydra(dir_raw.parent, dir_cfgs, cfgs_existed)
         # Stash for GUI scan path (CFG_FROM_ARGS) — picked up after process_loading_yaml.
         _sync_result = sync_result
         # Warn about orphan configs pointing to non-existing files.
@@ -584,7 +585,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 _ip = _inp.get("path")
                 if not _ip:
                     continue
-                _probe = config_yaml.probe_for_path(_ip)
+                _probe = tcm.scan_probe.probe_for_path(_ip)
                 if _probe is not None:
                     from meta_finder.probe import snapshot_from_probe
 

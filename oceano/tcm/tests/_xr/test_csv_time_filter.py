@@ -193,6 +193,27 @@ class TestEmptyChunkSkipping:
         assert len(chunks) == 2
         assert sum(len(df) for df, _meta in chunks) == 4
 
+    def test_read_stops_after_chunk_past_the_window(self, tmp_path, monkeypatch):
+        """A chunk entirely after the last bound ends the read instead of scanning the file."""
+        path = _write_probe_csv(tmp_path / "@i_01.txt", "2000-01-01 00:00:00", 30)
+        cfg = {
+            "path": path,
+            "blocksize": 10,
+            "time_ranges": [None, "2000-01-01 00:00:09"],
+            "corr_time_mode": False,
+        }
+        real = csv_load.csv_process
+        calls = []
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(csv_load, "csv_process", counting)
+        chunks = list(csv_load.load_from_csv_gen({("i", 1): [path]}, cfg))
+        assert sum(len(df) for df, _meta in chunks) == 10  # rows 0..9
+        assert len(calls) == 2, f"chunk 1 is past the window ⇒ stop: {len(calls)} processed"
+
     def test_probe_chunks_share_grid_state(self, tmp_path, mocker):
         """All chunks/files of one probe receive the same grid-state object (frequency lock + origin)."""
         p1 = _write_probe_csv(tmp_path / "@i_01.txt", "2000-01-01 00:00:00", 5)

@@ -264,7 +264,11 @@ class SheetTimePlot:
         """Set view limits (not clamped); ``xlim`` may be datetime-like; ``None`` keeps it."""
         with self._undoable():
             self._apply_limits(
-                None if xlim is None else model.x_float(xlim)[1], ylim, clamp=False, notify=False, ensure=False
+                None if xlim is None else model.x_float(xlim)[1],
+                ylim,
+                clamp=False,
+                notify=False,
+                ensure=False,
             )
 
     def set_partial(self, x_done=None):
@@ -286,9 +290,13 @@ class SheetTimePlot:
         next page instead of stopping at the chunk edge.
         """
         if xlim is not None:
+            old = self._xfull
             self._xfull = model.widen(*xlim, floor=1e-3 if self._is_time else 0.0)
-            if self._home_x is not None:  # reset view follows the known source extent
-                self._home_x = _merge(self._home_x, self._xfull)
+            # Source extent is authoritative: replace (never union) a home
+            # derived from the first, possibly corrupt page.
+            self._home_x = self._xfull
+            if self._initial_x == old:
+                self._initial_x = self._xfull
         if ylim is not None:
             self._yfull = model.widen(*ylim)
             if getattr(self, "_reset_y", False) and self.ylim is not None:
@@ -329,7 +337,24 @@ class SheetTimePlot:
         ]
         lo = np.fmin.reduce([np.fmin.reduce(y, initial=np.nan) for y in ys], initial=np.nan)
         hi = np.fmax.reduce([np.fmax.reduce(y, initial=np.nan) for y in ys], initial=np.nan)
-        return model.widen(lo, hi, floor=1.0 if lo == hi else 0.0, frac=0.04) if np.isfinite(lo + hi) else None
+        return (
+            model.widen(lo, hi, floor=1.0 if lo == hi else 0.0, frac=0.04) if np.isfinite(lo + hi) else None
+        )
+
+    def widen_y_to_visible(self) -> bool:
+        """Grow (never shrink) Y to include the samples in the current X window.
+
+        Used by incremental page previews: new data must become visible without
+        moving the user's X view and without an undoable history entry.
+        """
+        if self.ylim is None or (ylim := self._visible_ylim()) is None:
+            return False
+        lo, hi = min(self.ylim[0], ylim[0]), max(self.ylim[1], ylim[1])
+        if (lo, hi) == tuple(self.ylim):
+            return False
+        self.ylim = (lo, hi)
+        self._request()
+        return True
 
     def clear_markers(self):
         """Remove every retained dashed click marker."""
@@ -1126,7 +1151,9 @@ class SheetTimePlot:
 
     # ---- processing windows ----------------------------------------------------------------------------
     def _to_x(self, cell):
-        return model.parse_cell(cell, is_time=self._is_time) if self.cell_to_x is None else self.cell_to_x(cell)
+        return (
+            model.parse_cell(cell, is_time=self._is_time) if self.cell_to_x is None else self.cell_to_x(cell)
+        )
 
     def _to_cell(self, xo, like):
         return model.encode_cell(xo, like) if self.x_to_cell is None else self.x_to_cell(xo, like)

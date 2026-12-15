@@ -179,6 +179,9 @@ def test_scan_begin_locks_search_and_shows_clock():
     app._path_lbl = MagicMock()
     app._scan_active = False
     app._search_locked = False
+    # Status overlay state _clear_status_now touches (scan start hard-clears it).
+    app._status_job = app._dwell_job = app._dwell_hide_job = None
+    app._tip_active = app._dwell_active = app._status_hovering = False
     app._begin_scan()
     app._path_field.set_locked.assert_called_once_with(True)
     app._path_field.set_busy.assert_called_once_with(True)

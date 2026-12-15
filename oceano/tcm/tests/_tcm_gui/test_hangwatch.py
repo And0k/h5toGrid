@@ -51,3 +51,29 @@ def test_dumps_are_capped_per_stall():
     assert watch.check() is False
     clock.now += 5.0
     assert watch.check() is True, "the cap resets with the next stall"
+
+
+def test_default_dump_goes_to_the_live_path_with_a_timestamp(tmp_path):
+    """The dump lands in the currently selected log dir, headed by the event time."""
+    clock = _Clock()
+    live = tmp_path / "run" / "gui_hang.log"
+    watch = HangWatch(tmp_path / "fallback.log", stall_s=10.0, clock=clock, path_source=lambda: live)
+
+    clock.now = 12.0
+    assert watch.check() is True
+
+    text = live.read_text(encoding="utf-8")
+    assert "stall 12s" in text, f"dump must carry the stall time: {text[:200]!r}"
+    assert "thread" in text.lower(), "faulthandler stacks missing"
+    assert not (tmp_path / "fallback.log").exists(), "the live path must win when it is writable"
+
+
+def test_default_dump_falls_back_when_the_live_path_is_unavailable(tmp_path):
+    clock, fallback = _Clock(), tmp_path / "fallback.log"
+    blocker = tmp_path / "blocker"
+    blocker.write_text("x", encoding="utf-8")  # a file where the live path needs a directory
+    watch = HangWatch(fallback, stall_s=1.0, clock=clock, path_source=lambda: blocker / "gui_hang.log")
+
+    clock.now = 2.0
+    assert watch.check() is True
+    assert fallback.is_file(), "an unavailable data dir must never lose the dump"

@@ -3,7 +3,7 @@ Test burst detection edge cases to verify fix for zero burst_dt issue.
 """
 import pytest
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import sys
 
 # Add src to path for imports
@@ -88,7 +88,7 @@ def test_burst_detection_edge_cases(
     lines, averaging_interval, expected_bursts_t, expected_burst_dt, description
 ):
     """Test burst detection with various edge cases."""
-    bursts_t, burst_dt = _extract_burst_info_from_lines(lines, averaging_interval)
+    bursts_t, burst_dt, _span = _extract_burst_info_from_lines(lines, averaging_interval)
 
     # Verify burst_t
     if expected_bursts_t == "-":
@@ -114,7 +114,7 @@ def test_burst_detection_edge_cases(
 def test_insufficient_lines():
     """Test that insufficient lines returns default values."""
     lines = ["Time\tValue\n", "2016-02-19 14:02:30\t1\n"]
-    bursts_t, burst_dt = _extract_burst_info_from_lines(lines, 2)
+    bursts_t, burst_dt, _span = _extract_burst_info_from_lines(lines, 2)
 
     assert bursts_t == "-", "Insufficient lines should return '-' for bursts_t"
     assert burst_dt == "-", "Insufficient lines should return '-' for burst_dt"
@@ -123,7 +123,88 @@ def test_insufficient_lines():
 def test_only_header():
     """Test that only header returns default values."""
     lines = ["Time\tValue\n"]
-    bursts_t, burst_dt = _extract_burst_info_from_lines(lines, 2)
+    bursts_t, burst_dt, _span = _extract_burst_info_from_lines(lines, 2)
 
     assert bursts_t == "-", "Only header should return '-' for bursts_t"
     assert burst_dt == "-", "Only header should return '-' for burst_dt"
+
+
+def test_edge_span_repair_replaces_garbage_edges():
+    """Edges contradicting the parsed rows are repaired; a truncated-sample end is kept."""
+    from datetime import datetime, timedelta
+
+    from meta_finder.data_proc_funcs import _EDGE_SPAN_MARGIN, _repair_edges_with_span
+
+    span = (datetime(2022, 11, 18, 19, 0), datetime(2022, 11, 20, 5, 0))
+    m = _EDGE_SPAN_MARGIN
+    # Both edges garbage (the real case: 1905 / 2020 edges against 2022 data)
+    assert _repair_edges_with_span(datetime(1905, 7, 14), datetime(2020, 7, 16), span) == (
+        span[0] - m,
+        span[1] + m,
+    )
+    # Start garbage, end later than the sample: only the start is repaired
+    assert _repair_edges_with_span(datetime(1905, 7, 14), datetime(2022, 12, 1), span) == (
+        span[0] - m,
+        datetime(2022, 12, 1),
+    )
+    # Both plausible: nothing to repair
+    assert _repair_edges_with_span(datetime(2022, 11, 19), datetime(2022, 11, 20), span) is None
+    # Margin is respected on classification: an edge just before the span is kept
+    assert _repair_edges_with_span(span[0] - timedelta(days=1), span[1], span) is None
+
+
+def test_burst_reuses_plot_times():
+    """Timestamps already parsed by the plot chunk give the same burst info as parsing lines again."""
+    from datetime import UTC
+
+    lines = [
+        "Time\tValue\n",
+        "2016-02-19 14:02:30\t1\n",
+        "2016-02-19 14:02:32\t2\n",
+        "2016-02-19 14:02:34\t3\n",
+        "2016-02-19 14:05:30\t4\n",
+        "2016-02-19 14:05:32\t5\n",
+        "2016-02-19 14:05:34\t6\n",
+        "2016-02-19 14:10:30\t7\n",
+        "2016-02-19 14:10:32\t8\n",
+    ]
+    expected = _extract_burst_info_from_lines(lines, 2)
+    times = tuple(
+        int(datetime.fromisoformat(line.split("\t")[0]).replace(tzinfo=UTC).timestamp() * 1e9)
+        for line in lines[1:]
+    )
+    got = _extract_burst_info_from_lines(lines[:1], 2, times_ns=times)
+    assert got == expected, f"plot timestamps must reproduce the line parse: {got=} != {expected=}"
+
+
+def test_published_plot_times_are_version_keyed(tmp_path):
+    """A published head is reused only for the exact file version that produced it."""
+    from meta_finder import data_proc_funcs as dpf
+
+    p = tmp_path / "i.txt"
+    p.write_text("x", encoding="utf-8")
+    assert dpf.burst_times(p) is None
+    dpf.publish_burst_times(p, [1, 2, 3])
+    assert dpf.burst_times(p) == (1, 2, 3)
+    p.write_text("xy", encoding="utf-8")  # new size ⇒ new version
+    assert dpf.burst_times(p) is None, "a changed file version is never reused"
+
+
+def test_full_span_repair_is_shared_per_file_version(tmp_path, monkeypatch):
+    """Scan and plot probes of one file version share a single full inversion scan."""
+    from meta_finder import data_proc_funcs as dpf
+
+    p = tmp_path / "i.txt"
+    p.write_text("x", encoding="utf-8")
+    span = (datetime(2024, 1, 1), datetime(2024, 1, 2), 1, 2)
+    calls = []
+    monkeypatch.setattr(dpf, "_full_span_scan", lambda *a, **k: calls.append(1) or span)
+
+    assert dpf._full_span_time_minmax(tmp_path, PurePosixPath("i.txt")) == span
+    assert dpf.full_span_cached(tmp_path, PurePosixPath("i.txt")) == span, "second probe sees the result"
+    assert dpf._full_span_time_minmax(tmp_path, PurePosixPath("i.txt")) == span
+    assert len(calls) == 1, "the second probe reuses the first full scan"
+    p.write_text("xy", encoding="utf-8")
+    assert dpf.full_span_cached(tmp_path, PurePosixPath("i.txt")) is None, "changed version is not cached"
+    dpf._full_span_time_minmax(tmp_path, PurePosixPath("i.txt"))
+    assert len(calls) == 2, "a changed file version is rescanned"

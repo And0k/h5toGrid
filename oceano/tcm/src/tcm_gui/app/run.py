@@ -13,6 +13,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
 
+from meta_finder.instruments import tcm as tcm_instrument
 from utils import errors, log_init
 
 from tcm import config_yaml
@@ -120,10 +121,11 @@ def _retarget_generated_yaml(app: Any, stem: str, yp: Path, time_ranges: Any, pa
     collision or a failed write keeps the original name.  All tab-keyed maps
     move with the stem via :func:`tcm_gui.app.reload._rebind_tabs`.
     """
-    if not config_yaml.date_prefix(time_ranges):
+    if not time_ranges:
         config_yaml.update_run_yaml(yp, patch, newly_generated=True)
         return stem
-    new_stem = config_yaml.dated_run_yaml_stem(yp.stem, time_ranges)
+    config_yaml.apply_user_window(patch, time_ranges)  # the edited window is the user's crop
+    new_stem = tcm_instrument.dated_stem(yp.stem, time_ranges)
     new_path = yp.with_name(new_stem + yp.suffix)
     if new_stem == yp.stem or new_path.exists():
         if new_stem != yp.stem:
@@ -266,6 +268,9 @@ class AppRunMixin:
                         cs._cancel_output_worker()
             self._run_btn.config(text=_S["run_btn.resume"] if gate.paused else _S["run_btn.pause"])
             return
+        # Run owns the screen from here: drop any stale hint so it cannot
+        # hang over the journal while the pipeline saturates the machine.
+        self._clear_status_now()
         # Run is the user's "stop probing, use what we already know" action.
         with suppress(Exception):
             self._cancel_probe_tasks()
@@ -306,6 +311,7 @@ class AppRunMixin:
         self._reader = None  # reopen the journal for this run
         self._stage_tree_h = 0
         self._run_active = True
+        self._last_section = "run"  # default log-save file name suffix
         self._run_followed_cfg = None
         if (chunk := getattr(self.rt, "progress_chunk", None)) is not None:
             chunk.set(0, 0, "")  # no stale count from the previous run
@@ -320,7 +326,7 @@ class AppRunMixin:
         self._run_btn.config(text=_S["run_btn.pause"])
         self.rt.progress_bank.run_start(stems)
         self._set_overall_text(_S["status.starting"])
-        self._set_path_lbl_progress(0, "")
+        self._set_path_lbl_progress(0, _S["path_state.proc"])
         self.rt.run_summary = ""
         # Search stays visible but cannot start a second (ignored) pipeline:
         # the drop-down list remains expandable, picks are muted.  No cursor

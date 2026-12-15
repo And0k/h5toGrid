@@ -252,6 +252,17 @@ def test_validate_hook_drops_rows(tmp_path):
     assert "valid" in undo(tmp_path / "t.csv").read_text(), "reason recorded"
 
 
+def test_drop_at_flags_edge_rows_into_diff(tmp_path):
+    lines = [good(i) for i in range(1, 21)]
+    raw = build(lines)
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = clean(src, drop_at=lambda d: [(0, 3)] if len(d) == 20 else [])
+    assert df["a"].tolist() == list(range(4, 21)), "edge rows are gone from the clean frame"
+    assert (tmp_path / "@t.csv").read_bytes() == build(lines[3:]), "and from the clean file"
+    assert cc.restore_csv(tmp_path / "@t.csv") == raw, "edge rows are restorable from the undo diff"
+    assert "valid" in undo(tmp_path / "t.csv").read_text(), "drop reason recorded in the diff"
+
+
 def test_idempotent_rerun_reads_at_copy(tmp_path):
     (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2)]))
     first = clean(src)
@@ -653,3 +664,201 @@ def test_stream_source_is_consumed_once(tmp_path):
     assert dest.read_bytes() == build([good(1), good(2)]), "survivors materialised"
     assert cc.diff_path(None, dest).read_bytes().count(b"\n@@ ") == 1, "undo patch written too"
     assert not list(tmp_path.glob("*.stream.tmp")), "staging file removed"
+
+
+def test_split_commit_writes_restorable_parts(tmp_path):
+    """Split commit ⇒ one file + diff per part; restoring all parts gives the original."""
+    lines = [good(i) for i in range(1, 41)]
+    lines[5] = b"2024-01-01 00:00:05,5,1.50"  # damage in part 1
+    lines[25] = b"2024-01-01 00:00:25,25"  # damage in part 2
+    raw = build(lines)
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    parts = []
+
+    def name_for(part: int, _frame: pd.DataFrame) -> pathlib.Path:
+        parts.append(tmp_path / f"p{part}.csv")
+        return parts[-1]
+
+    out = list(
+        cc.clean_chunks(
+            src,
+            dest=tmp_path / "p1.csv",
+            dtype=DTYPE,
+            split_at=lambda df: [20] if len(df) == 38 else [],
+            name_for=name_for,
+        )
+    )
+    assert sum(map(len, out)) == 38, "all surviving rows are served"
+    assert [p.name for p in parts] == ["p1.csv", "p2.csv"], "one part per section"
+    assert not src.exists(), "original consumed only after every part verified"
+    restored = b"".join(cc.restore_csv(p) for p in parts)
+    assert restored == raw, "parts restore the original in order"
+    assert all(cc.diff_path(src, p).is_file() for p in parts), "each part has its own undo patch"
+
+
+# ---- refilter_csv ------------------------------------------------------------------------------------------
+def data_lines(clean_bytes: bytes) -> list[bytes]:
+    return re.findall(rb"[^\n]*\n", clean_bytes)
+
+
+def without(clean_bytes: bytes, drop: set[int]) -> bytes:
+    """``clean_bytes`` minus the lines numbered ``drop`` (0-based, header = 0)."""
+    return b"".join(ln for i, ln in enumerate(data_lines(clean_bytes)) if i not in drop)
+
+
+def check_refiltered(d: pathlib.Path, *, before: bytes, expect_clean: bytes, df: pd.DataFrame) -> None:
+    assert (d / "@t.csv").read_bytes() == expect_clean, "clean file = old clean minus dropped lines"
+    assert all(v == before for v in run_restorers(d).values()), "every restorer still gives the same original"
+    reference = read_ref(expect_clean, dtype=None).astype(df.dtypes.to_dict())
+    pd.testing.assert_frame_equal(
+        df.reset_index(drop=True), reference, obj="frame"
+    )  # index gaps as in validate
+    assert not list(d.glob("*.tmp")), "no temp files left"
+
+
+def test_refilter_without_old_diff(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(raw := build([good(i) for i in range(1, 21)]))
+    clean(src)
+    assert not undo(src).exists(), "file was only renamed"
+
+    df = cc.refilter_csv(tmp_path / "@t.csv", validate=lambda d: (d["a"] % 5 != 0).to_numpy(), dtype=DTYPE)
+    assert df["a"].tolist() == [i for i in range(1, 21) if i % 5]
+    check_refiltered(tmp_path, before=raw, expect_clean=without(raw, {5, 10, 15, 20}), df=df)
+    assert "refiltered=4" in undo(src).read_text(), "provenance counts the new drops"
+
+
+def test_refilter_merges_into_old_diff(tmp_path):
+    lines = [good(i) for i in range(1, 31)]
+    lines[0] = b"junk"  # dropped at the head
+    lines[4] += b"\x00,zz"  # trimmed (row a=5)
+    lines[5] += b"\xff"  # trimmed (row a=6) ⇒ adjacent replacement hunk
+    lines[12] = b"1,2"  # dropped in the middle
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines, tail=b"2024-01-01 00:00:3"))
+    cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE)
+    before = cc.restore_csv(tmp_path / "@t.csv")
+    assert before == oracle(raw)[1], "premise: old pair restores the sanitised original"
+    old_clean = (tmp_path / "@t.csv").read_bytes()
+
+    # drop: right after the head hunk (a=2), the trimmed a=5 (inside a `+` range), a=13..14 touching the
+    # middle hunk, and the last row
+    gone = {2, 5, 13, 14, 30}
+    df = cc.refilter_csv(
+        tmp_path / "@t.csv", fmt=TRIM_FMT, validate=lambda d: (~d["a"].isin(gone)).to_numpy(), dtype=DTYPE
+    )
+    kept_a = [
+        int(x)
+        for x in re.findall(rb"\n\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,(\d+),", (tmp_path / "@t.csv").read_bytes())
+    ]
+    assert df["a"].tolist() == kept_a, "frame ≡ file"
+    assert gone.isdisjoint(kept_a) and {6, 7, 12}.issubset(kept_a), (
+        "exactly the requested rows left, trimmed a=6 stays"
+    )
+    check_refiltered(tmp_path, before=before, expect_clean=(tmp_path / "@t.csv").read_bytes(), df=df)
+    assert len(old_clean) > (tmp_path / "@t.csv").stat().st_size
+
+
+def test_refilter_tail_rows_truncate_in_place(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(raw := build([good(i) for i in range(1, 21)]))
+    clean(src)
+    inode = (tmp_path / "@t.csv").stat().st_ino
+    df = cc.refilter_csv(tmp_path / "@t.csv", validate=lambda d: (d["a"] <= 17).to_numpy(), dtype=DTYPE)
+    assert (tmp_path / "@t.csv").stat().st_ino == inode, "same inode ⇒ truncated, nothing copied"
+    check_refiltered(tmp_path, before=raw, expect_clean=without(raw, {18, 19, 20}), df=df)
+
+
+def test_refilter_explicit_lines_and_twice(tmp_path):
+    lines = [good(i) for i in range(1, 21)]
+    lines[3] += b",xx"
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    cc.clean_csv(src, fmt=TRIM_FMT, dtype=DTYPE)
+    before = cc.restore_csv(tmp_path / "@t.csv")
+
+    cc.refilter_csv(tmp_path / "@t.csv", fmt=TRIM_FMT, lines=[1, 4, 9], dtype=DTYPE)
+    mid = (tmp_path / "@t.csv").read_bytes()
+    df = cc.refilter_csv(tmp_path / "@t.csv", fmt=TRIM_FMT, lines=[1, 2, 3, 11], dtype=DTYPE)  # second round
+    assert "refiltered=" in undo(src).read_text()
+    check_refiltered(tmp_path, before=before, expect_clean=without(mid, {1, 2, 3, 11}), df=df)
+    assert before == oracle(raw)[1]
+
+
+def test_refilter_nothing_to_do_changes_nothing(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(raw := build([good(i) for i in range(1, 6)]))
+    clean(src)
+    df = cc.refilter_csv(tmp_path / "@t.csv", validate=lambda d: np.ones(len(d), dtype=bool), dtype=DTYPE)
+    assert len(df) == 5 and (tmp_path / "@t.csv").read_bytes() == raw and not undo(src).exists()
+
+
+def test_refilter_stricter_fmt_drops_more(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(raw := build([good(i) for i in range(1, 11)]))
+    clean(src)
+    strict = cc.Fmt(allowed=bytes(set(cc._ASCII_OK) - {ord("7")}))  # rows holding '7' are now invalid
+    df = cc.refilter_csv(tmp_path / "@t.csv", fmt=strict, dtype=DTYPE)
+    bad = {i for i, ln in enumerate(data_lines(raw)) if i and b"7" in ln}
+    assert bad and (tmp_path / "@t.csv").read_bytes() == without(raw, bad)
+    assert len(df) == 10 - len(bad) and cc.restore_csv(tmp_path / "@t.csv") == raw
+    assert "bytes" in undo(src).read_text(), "reason from the rescan"
+
+
+def test_diff_for_another_clean_version_is_refused(tmp_path):
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2), good(3)]))
+    clean(src)
+    (tmp_path / "@t.csv").write_bytes((tmp_path / "@t.csv").read_bytes() + b"extra\n")  # edited by hand
+    with pytest.raises(ValueError, match="diff expects"):
+        cc.restore_csv(tmp_path / "@t.csv")
+    with pytest.raises(ValueError, match="diff expects"):
+        cc.refilter_csv(tmp_path / "@t.csv", lines=[1], dtype=DTYPE)
+
+
+def test_refilter_verification_failure_leaves_files_untouched(tmp_path, monkeypatch):
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", *(good(i) for i in range(2, 12))]))
+    clean(src)
+    snap = {p.name: p.read_bytes() for p in tmp_path.iterdir()}
+    real = cc._unidiff
+    monkeypatch.setattr(
+        cc,
+        "_unidiff",
+        lambda *a, **k: real(*a, **k).replace(b"+1,0 @@", b"+3,0 @@", 1) + b"@@ -1,1 +99,0 @@ x\n-q\n",
+    )
+    with pytest.raises(RuntimeError, match="refilter round-trip mismatch"):
+        cc.refilter_csv(tmp_path / "@t.csv", lines=[3, 4], dtype=DTYPE)
+    assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == snap, (
+        "clean file and diff untouched, no temps"
+    )
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_fuzz_refilter(tmp_path, seed):
+    rng = random.Random(seed)
+    defects = [b"", b"junk", b"1,2", b"\x00,\xff,\x80,\x01"]
+    lines = [
+        rng.choice(defects)
+        if (r := rng.random()) < 0.15
+        else good(i) + rng.choice(GLUED)
+        if r < 0.35
+        else good(i)
+        for i in range(rng.randint(3, 40))
+    ]
+    raw = build(lines, eol=rng.choice([b"\n", b"\r\n"]), tail=rng.choice([b"", good(7), b"7,7"]))
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    cc.clean_csv(src, fmt=TRIM_FMT)
+    before = cc.restore_csv(tmp_path / "@t.csv")
+    assert before == oracle(raw)[1]
+
+    for _ in range(rng.randint(1, 3)):  # several rounds of random extra drops, incl. tail / head runs
+        current = (tmp_path / "@t.csv").read_bytes()
+        n = len(data_lines(current))
+        if n < 2:
+            break
+        drop = set(rng.sample(range(1, n), rng.randint(0, n - 1)))
+        if rng.random() < 0.3:
+            drop |= set(range(max(1, n - rng.randint(1, 3)), n))  # a tail run ⇒ in-place path
+        df = cc.refilter_csv(tmp_path / "@t.csv", fmt=TRIM_FMT, lines=sorted(drop))
+        expect = without(current, drop)
+        assert (tmp_path / "@t.csv").read_bytes() == expect, f"seed={seed} clean content"
+        pd.testing.assert_frame_equal(
+            df.reset_index(drop=True),
+            read_ref(expect, dtype=None),
+            obj=f"seed={seed} frame",
+            check_dtype=df.shape[0] > 0,  # an empty frame: inferred str vs object is not about this module
+        )
+        assert all(v == before for v in run_restorers(tmp_path).values()), f"seed={seed} restore"

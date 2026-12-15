@@ -250,6 +250,21 @@ def test_paged_loads_union_the_extent_and_reset_returns_home():
     )
 
 
+def test_source_extent_replaces_a_stale_home():
+    """A later authoritative extent must fix reset, not union with a corrupt first page."""
+    plot = _series_plot()
+    plot.set_series([Trace(np.arange(11.0), np.linspace(0.0, 1.0, 11), "u")])
+    plot.set_series([Trace(np.arange(20.0, 31.0), np.linspace(5.0, 6.0, 11), "u")], reset_view=False)
+    assert plot._home_x == pytest.approx((0.0, 10.0)), f"premise: home from the first page: {plot._home_x=}"
+    plot.set_data_extent(xlim=(5.0, 15.0))  # authoritative source extent
+    assert plot._home_x == pytest.approx((5.0, 15.0)), (
+        f"source extent must replace a home derived from the first page: {plot._home_x=}"
+    )
+    plot.set_limits(xlim=(20.0, 30.0))
+    plot.reset_view()
+    assert plot.xlim == pytest.approx((5.0, 15.0)), f"reset must use the source extent: {plot.xlim=}"
+
+
 def test_reset_keeps_following_pages_for_the_full_y_extent():
     """A reset only knows loaded pages: later pages must still settle its Y."""
     plot = _series_plot()
@@ -354,6 +369,28 @@ def test_fit_y_expands_for_the_selected_lines():
     plot.fit_y()
     y0, y1 = plot.ylim
     assert y0 <= 10.0 and y1 >= 30.0, f"fit Y must cover every selected sample: {plot.ylim=}"
+
+
+def test_widen_y_to_visible_grows_but_never_shrinks():
+    x = np.arange(3.0)
+    line = prepare(Trace(x, np.array([10.0, 20.0, 30.0]), "test"))
+    plot = _bare_plot(
+        xlim=(0.0, 2.0),
+        ylim=(0.0, 1.0),
+        _xfull=(0.0, 2.0),
+        _yfull=(0.0, 100.0),
+        _is_time=False,
+        _lines=[line],
+        _request=lambda: None,
+        on_view_changed=None,
+    )
+    assert plot.widen_y_to_visible() is True
+    y0, y1 = plot.ylim
+    assert y0 <= 10.0 and y1 >= 30.0, f"new samples must widen Y: {plot.ylim=}"
+    span = y1 - y0
+    plot.ylim = (y0 - 5.0, y1 + 5.0)
+    assert plot.widen_y_to_visible() is False, "an already wider Y window must not shrink"
+    assert plot.ylim[1] - plot.ylim[0] == pytest.approx(span + 10.0)
 
 
 @pytest.mark.parametrize(

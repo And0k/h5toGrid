@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 
+import tcm.scan_probe
+
 import h5py
 import numpy as np
 import yaml
@@ -83,7 +85,7 @@ def test_binary_generation_supplies_time_ranges_and_stable_sync(tmp_path, monkey
         "note",
     ]
     (raw_dir / "info_devices.yaml").write_text(yaml.safe_dump({"ip01": metadata_row}))
-    result = config_yaml.sync_yamls_devmeta_and_hydra(raw_dir, run_dir, {pcid: [yaml_files[0].stem]})
+    result = tcm.scan_probe.sync_yamls_devmeta_and_hydra(raw_dir, run_dir, {pcid: [yaml_files[0].stem]})
     assert result[yaml_files[0].stem]["status"] == "kept", (
         "generated configs with both edges must not be rewritten"
     )

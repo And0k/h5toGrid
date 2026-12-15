@@ -12,6 +12,7 @@ import pytest
 from omegaconf import DictConfig, OmegaConf
 
 from tcm import _constants, cli, config_yaml, processing
+import tcm.scan_probe
 from tcm.schema import Return
 
 # ---------------------------------------------------------------------------
@@ -55,7 +56,7 @@ def _mock_config_yaml(mocker, *, existed=None, stale=None, save_ret=None):
     mocker.patch.object(config_yaml, "get_existed_cfgs", return_value=existed or {})
     mocker.patch.object(config_yaml, "find_stale_cfgs", return_value=set())
     mocker.patch.object(config_yaml, "save_config_to_yaml", return_value=save_ret or {})
-    mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+    mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +112,7 @@ class TestRunPipeline:
         )
         mocker.patch.object(config_yaml, "find_stale_cfgs", return_value=set())
         mocker.patch.object(config_yaml, "save_config_to_yaml", return_value={})
-        mock_sync = mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mock_sync = mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
 
         def _load_matching_stem(yaml_path):
             """Return config with input.path stem matching the YAML stem."""
@@ -182,7 +183,7 @@ class TestRunPipeline:
             (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {raw_file}\n")
 
         mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_fake_save)
-        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         mock_proc = mocker.patch.object(processing, "run_processing")
 
         processing.run(cfg)
@@ -207,7 +208,7 @@ class TestRunPipeline:
             (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {raw_file}\n")
 
         mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_fake_save)
-        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         mock_proc = mocker.patch.object(processing, "run_processing")
 
         processing.run(cfg)
@@ -239,7 +240,7 @@ class TestRunPipeline:
         mocker.patch.object(config_yaml, "get_existed_cfgs", side_effect=[{}, {"i01": ["@i_01"]}])
         mocker.patch.object(config_yaml, "find_stale_cfgs", return_value=set())
         mocker.patch.object(config_yaml, "save_config_to_yaml", return_value={})
-        mock_sync = mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mock_sync = mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
 
         def _load_matching_stem(yaml_path):
             yaml_stem = Path(yaml_path).stem.rsplit("@", 1)[-1]
@@ -515,7 +516,7 @@ class TestRunPipeline:
         )
         mocker.patch.object(config_yaml, "find_stale_cfgs", return_value=set())
         mock_save = mocker.patch.object(config_yaml, "save_config_to_yaml")
-        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         mocker.patch.object(processing, "run_processing")
 
         cfg = DictConfig(
@@ -613,7 +614,7 @@ class TestBinaryInputSkipsDiscovery:
         cfg = self._cfg(tmp_path, ["incl_p05"])
         mock_get = mocker.patch.object(config_yaml, "get_existed_cfgs")
         mock_save = mocker.patch.object(config_yaml, "save_config_to_yaml")
-        mock_sync = mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mock_sync = mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         mock_proc = mocker.patch.object(processing, "run_processing")
 
         processing.run(cfg)
@@ -630,8 +631,9 @@ class TestBinaryInputSkipsDiscovery:
         cfg = self._cfg(tmp_path, ["incl63"])
         cfg.input.path = cfg.input.path.replace(".nc", ext)
         mocker.patch.object(processing, "run_processing")
-        for name in ("get_existed_cfgs", "save_config_to_yaml", "sync_yamls_devmeta_and_hydra"):
+        for name in ("get_existed_cfgs", "save_config_to_yaml"):
             mocker.patch(f"tcm.config_yaml.{name}")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         processing.run(cfg)  # must not raise / not fall through to discovery
 
     def test_one_run_processing_per_table(self, tmp_path, mocker):
@@ -639,7 +641,7 @@ class TestBinaryInputSkipsDiscovery:
         cfg = self._cfg(tmp_path, ["incl63", "incl64"])
         mocker.patch.object(config_yaml, "get_existed_cfgs")
         mocker.patch.object(config_yaml, "save_config_to_yaml")
-        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         mock_proc = mocker.patch.object(processing, "run_processing")
 
         processing.run(cfg)
@@ -883,7 +885,7 @@ class TestCounterpartMatching:
         dir_cfgs = tmp_path / "run"
         dir_cfgs.mkdir()
         (dir_cfgs / "notes.yaml").write_text("input:\n  path: x\n", encoding="utf-8")
-        result = config_yaml.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"notes": ["notes"]})
+        result = tcm.scan_probe.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"notes": ["notes"]})
         assert result is None, "no metadata file must yield no sync result"
 
 
@@ -908,7 +910,7 @@ class TestRunDirWithoutRaw:
             "tcm.config_yaml.gen_metadata",
             return_value=iter([(cfg1, (False, "i_p01", None))]),
         )
-        mocker.patch.object(config_yaml, "sync_yamls_devmeta_and_hydra")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
         return data_dir
 
     @staticmethod

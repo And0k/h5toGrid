@@ -2,7 +2,8 @@
 
 `clean_chunks(source)` / `clean_csv(source)` validate a raw instrument log and leave behind `@name`
 (clean file) + `<original stem>(@name).diff` (standard undo patch, only if something was changed).
-Correction is a property of **reading**: an existing `@name` is parsed as-is and never rewritten.
+Correction is a property of **reading**: an existing `@name` is parsed as-is and never rewritten; a
+defect found later demotes it and `refilter_csv` drops more lines into the same undo patch.
 Replaces the old flow *regex per line → write clean copy → pandas read*.
 
 ```python
@@ -37,6 +38,13 @@ cc.restore_csv("@tcm_001.csv")  # ⇒ sanitised original, bytes
   warning and the file is never rewritten. Delete it to force re-cleaning.
 - `source` may be a binary block stream (an archive member): it is consumed once into the flat
   staging file and the normal pipeline runs on that file.
+- `split_at(df)` + `name_for(part, df)` (optional, `Mode.FULL` only): a non-empty boundary list
+  commits the output as several parts instead of one file. Each part is a standalone table (same
+  head, its rows) with its own undo patch, and restoring all parts in order reproduces the
+  original. The original is removed only after every part verified.
+- `drop_at(df)` (optional, `Mode.FULL` only): row ranges to remove before splitting. Their lines are
+  flagged like a rejected validation row, so they are written to the undo patch and never to the
+  clean file. Used for short out-of-consensus edge runs that would otherwise invert the file edges.
 
 ## What you get
 
@@ -47,10 +55,31 @@ cc.restore_csv("@tcm_001.csv")  # ⇒ sanitised original, bytes
 | Head / middle damaged, or any line trimmed | one streaming write of survivors | `@name` + diff |
 | Head lines older than `keep_head` | one streaming write (the old head is cut) | `@name` + diff |
 | `@name` already exists | nothing | parsed as-is, read-only |
+| `split_at` returns boundaries | one streaming write per part | `part1`, `part2`, … each with its own diff |
 
 The original is deleted only after the **round trip is verified** (restore(`@name`, diff) must equal
 the sanitised original byte-for-byte).  Mismatch ⇒ the original stays in place (it is not proven bad) and
 only the temp outputs go to `quarantine/`, `RuntimeError`.
+
+## Correcting an already clean file (`refilter_csv`)
+
+`refilter_csv(clean, *, lines=(), validate=None, fmt=Fmt(), **read_kwargs)` drops **more** lines from an
+existing `@name` and rewrites it in place:
+
+- `lines` are 0-based clean-file line numbers (head excluded); `validate` is the same
+  `DataFrame ⇒ bool mask` hook as `clean_csv`, applied to the rows of the clean file.
+- The undo patch stays **one** patch: new removals are merged into the existing hunks (`_merge_hunks`),
+  so `patch -R`, `git apply -R --unidiff-zero` and `restore_csv` keep working. Adjacent removals fuse
+  into one hunk; a removed trimmed replacement becomes a plain `-` line.
+- Before anything is replaced, `restore(new pair) == restore(old pair)` is verified block-wise. A
+  mismatch raises `RuntimeError` and leaves both files untouched.
+- A tail-only drop truncates in place; otherwise `@name` is rewritten once. The metadata gains
+  `refiltered=<n>` and `clean_size` is recomputed for the new file.
+- A diff whose recorded `clean_size` does not match `@name` (hand-edited, or a crash between the two
+  replacements) is refused by `restore_csv`/`refilter_csv` with `ValueError`.
+
+The diff is the **lineage record**, not a precondition for trusting `@name`: a healthy corrected file
+is read as-is with or without a diff; an empty diff still marks a processed archive member.
 
 ## Advantages over regex-per-line + copy + read
 
@@ -79,7 +108,7 @@ only the temp outputs go to `quarantine/`, `RuntimeError`.
 | `BYTES` | byte outside `Fmt.allowed` (default TAB + printable ASCII) — includes NUL, non-UTF-8, **lone CR** |
 | `TAIL` | last line has no LF ⇒ may be cut mid-number |
 | `PARSE` | pandas rejected the row (dtype, encoding) |
-| `VALID` | your `validate` hook rejected it |
+| `VALID` | your `validate` hook or an edge-window drop rejected it |
 | `TRIM` | not dropped ⇒ replaced by its valid prefix |
 | `HEAD` | head line older than the last `Fmt.keep_head` ones |
 
@@ -151,10 +180,11 @@ parse (same header and kwargs) and are merged back by line number (file order, `
 
 | Name | Purpose |
 |---|---|
-| `clean_chunks(source, *, fmt, dest, chunksize, mode, validate, **read_kwargs)` | read-time entry point ⇒ DataFrame chunks; corrects a raw or reads `@` as-is |
-| `clean_csv(source, *, fmt, validate, dest, **read_kwargs)` | `clean_chunks(Mode.FULL)` concatenated ⇒ one `DataFrame` |
+| `clean_chunks(source, *, fmt, dest, chunksize, mode, validate, split_at, name_for, drop_at, **read_kwargs)` | read-time entry point ⇒ DataFrame chunks; corrects a raw or reads `@` as-is |
+| `clean_csv(source, *, fmt, validate, dest, drop_at, **read_kwargs)` | `clean_chunks(Mode.FULL)` concatenated ⇒ one `DataFrame` |
 | `Mode` | `FULL` (correct and commit) / `GUARDED` (one read, repair only on damage) |
 | `Fmt(sep, n_head, ncols, allowed, drop_unterminated, row, keep_head)` | table layout and validity rules |
 | `restore_csv(clean, *, diff=None, out=None)` | pure-Python undo ⇒ sanitised original bytes |
+| `refilter_csv(clean, *, lines, validate, fmt, **read_kwargs)` | drop more lines from `@` ⇒ merge them into the same undo patch |
 | `scan(raw, *, fmt)` ⇒ `Lines` | low-level per-line flags (numpy), for diagnostics |
 | `Why` | `IntFlag` of drop/replace reasons |

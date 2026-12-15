@@ -114,6 +114,25 @@ class AppStatusMixin:
         """Switch idle centering ↔ run left alignment of the state line."""
         self._set_overall_text(getattr(self, "_overall_last", "") or "", justify=justify)
 
+    @property
+    def _path_hints_muted(self) -> bool:
+        """True while the search path is locked (scan/Run) — its hints are moot."""
+        return bool(getattr(self, "_search_locked", False))
+
+    def _clear_status_now(self) -> None:
+        """Hard-clear the status overlay: no debounce, no dwell linger.
+
+        Phase starts (scan/Run) own the screen: a hint shown just before the
+        click must not hang over the journal under heavy load, and a pending
+        debounced switch must not bring it back afterwards.
+        """
+        self._cancel_status_job()
+        self._hide_tip()  # tip/dwell overlays + their jobs
+        self._status_hovering = False
+        self._status_last_text = ""
+        self._status_lbl_f1_anchor = None
+        self._status_lbl.set_text("", raw=True)
+
     def _path_fill_fg(self, *, done: bool = False) -> str:
         """Caption colour = the vertical rail's progress fill (green for terminal)."""
         if (rail := getattr(self, "_rail", None)) is None:
@@ -126,21 +145,44 @@ class AppStatusMixin:
             return _S.get("path_lbl.progress_tooltip") or _S.get("path_field.tooltip", "")
         return _S.get("path_field.tooltip", "")
 
-    def _set_path_lbl_progress(
-        self, pct: int, state: str, *, width: int | None = None, fit: bool = False
-    ) -> None:
-        """Put ``{pct}% {state}`` in the search-path caption (bold, rail fill colour).
+    def _path_caption(
+        self, state: str, pct: int | None, summary: str = "", progress: str | None = None
+    ) -> str:
+        """One caption grammar ⇒ ``"{stage}: {progress}[: {summary}]"``.
 
-        *state* is already localized and carries **no** index; the final
-        statistics may request a wider label.  Text after ``%`` is never
-        capitalized by this helper.  While the caption shows progress its
-        tooltip becomes ``path_lbl.progress_tooltip`` and its colour the
-        vertical rail fill (``done`` fill for the terminal statistics).
+        *progress* defaults to ``"{pct}%"`` below 100 and the localized ``done``
+        marker at 100 or when *pct* is None; callers may pass an explicit
+        textual progress (e.g. ``Probe i_1/3``) ⇒ never a bare percentage, a bare
+        stage or a literal 100%.
+        """
+        stage = state or _S.get("path_state.proc", "")
+        if progress is None:
+            progress = _S.get("done", "done") if pct is None or pct >= 100 else f"{pct}%"
+        return ": ".join(p for p in (stage, progress, summary) if p)
+
+    def _set_path_lbl_progress(
+        self,
+        pct: int | None,
+        state: str,
+        *,
+        progress: str | None = None,
+        summary: str = "",
+        width: int | None = None,
+        fit: bool = False,
+    ) -> None:
+        """Put ``{stage}: {pct}%`` / ``{stage}: done`` in the search-path caption (bold, rail fill).
+
+        ``pct=None`` or ``pct >= 100`` shows the localized ``done`` marker instead of a
+        percentage; *progress* overrides that derived value with an explicit text.
+        *state* is already localized and carries **no** index; the final statistics may
+        request a wider label.  Text after ``%`` is never capitalized by this helper.
+        While the caption shows progress its tooltip becomes ``path_lbl.progress_tooltip``
+        and its colour the vertical rail fill (``done`` fill for the terminal statistics).
         """
         if (lbl := getattr(self, "_path_lbl", None)) is None:
             return
         self._path_progress_active = True
-        text = f"{pct}% {state}".strip()
+        text = self._path_caption(state, pct, summary, progress)
         busy_w = getattr(self, "_path_lbl_busy_width", getattr(self, "_path_lbl_idle_width", 1))
         if fit:
             width = 0  # natural width: exactly the final statistics
@@ -164,8 +206,8 @@ class AppStatusMixin:
         probe = fmt_status(_S.get("path_state.probe", "Probe {id}"), id="x" * max(map(len, ids), default=0))
         self._path_lbl_busy_width = 1 + max(
             len(getattr(self, "_path_lbl_default", "")),
-            len(f"100% {_S.get('path_state.scan', 'scan')}"),
-            len(f"100% {probe}") if ids else 0,
+            len(self._path_caption(_S.get("path_state.scan", "scan"), 100)),
+            len(self._path_caption(probe, 100)) if ids else 0,
         )
 
     def _restore_path_lbl(self) -> None:
@@ -213,6 +255,8 @@ class AppStatusMixin:
     def _on_chrome_hover(self, event: tk.Event) -> None:
         """Generic chrome hover: show widget's status text; arm dwell tooltip."""
         w = event.widget
+        if self._path_hints_muted and w is getattr(self, "_path_lbl", None):
+            return  # path locked (scan/Run): its edit hints are moot
         if status := get_widget_meta(w, "status"):
             self._chrome_hovering = w
             # Widget's F1 anchor (if any) — stored for both status and dwell.
@@ -308,7 +352,7 @@ class AppStatusMixin:
         if not self._status_lbl.rerender():
             if self._initial_scan and not self._stage_shown:
                 self._show_stage_progress()
-                self._prog_stage_text.config(text=_S["status.loading"])
+                self._prog_stage_text.config(text=_S["stage.probe_metadata"])
                 self._show_scan_caption()
             elif not self._initial_scan:
                 self._set_status(_S["status.ready"], raw=True)
@@ -349,6 +393,8 @@ class AppStatusMixin:
     def _on_path_hover_in(self) -> None:
         """Mouse enters PathField — show doc-driven status; Shift swaps to browse mode hint."""
         self._path_hovering = True
+        if self._path_hints_muted:
+            return  # path locked (scan/Run): edit/browse hints are moot
         # Show Shift-aware text on entry; the BrowseOverlay's 80 ms polling
         # re-publishes via _resolve_hint() for ongoing Shift toggles.
         status = self._top_hover_status()
@@ -386,6 +432,8 @@ class AppStatusMixin:
         """
         self._browse_hovering = bool(text)
         self._browse_status_text = text
+        if self._path_hints_muted:
+            return  # path locked (scan/Run): browse hints are moot
         if text:
             self._set_status(self._with_ctrl_hint(text))
         elif self._path_hovering:
@@ -442,9 +490,11 @@ class AppStatusMixin:
         """Hover-hide the stage widgets under the live pointer.
 
         Shown always; the row collapses only when the pointer is over the bar
-        or the stage text.  ``<Enter>`` can't "catch" the mouse here: the poll
-        re-grids the widgets mid-motion with the pointer already inside, so
-        root ``<Motion>`` + per-event live bounds is the reliable trigger.
+        or the stage text **and** the row belongs to a surfaced error
+        (``_error_active``): during a normal process an accidental hover must
+        not hide live progress.  ``<Enter>`` can't "catch" the mouse here: the
+        poll re-grids the widgets mid-motion with the pointer already inside,
+        so root ``<Motion>`` + per-event live bounds is the reliable trigger.
 
         Once hidden, the row STAYS collapsed after the pointer leaves —
         restoration is exclusively programmatic: progress advance
@@ -452,7 +502,8 @@ class AppStatusMixin:
         placement (``_show_stage_progress``).
         """
         if (
-            not self._stage_hovering
+            self._error_active
+            and not self._stage_hovering
             and self._stage_shown
             and (
                 self._pointer_inside(event, self._prog_stage)
@@ -467,6 +518,20 @@ class AppStatusMixin:
         """True while the stage progress widgets are gridded in the status row."""
         return bool(self._prog_stage.grid_info())
 
+    def _reserve_stage_row(self) -> None:
+        """Pin the stage row to the overall line's height.
+
+        The bar and its text live in row 0 of the status frame and are gridded
+        only while active (``grid_remove`` frees their horizontal space).  The
+        line height comes from the overall caption: the bar is clamped to it
+        (flat rectangles clip safely) and the caption label is a plain
+        ``tk.Label`` without theme padding, so showing/hiding them never
+        resizes the sheet area or leaves an empty strip under the line.
+        """
+        line = self._overall_lbl.winfo_reqheight()
+        self._overall_lbl.master.rowconfigure(0, minsize=line)
+        self._prog_stage.fit_height(line)
+
     def _show_stage_progress(self) -> None:
         """Grid bar + stage text into the row, left-align the overall caption.
 
@@ -474,6 +539,7 @@ class AppStatusMixin:
         hover-hidden row re-appears.
         """
         self._stage_hovering = False
+        self._reserve_stage_row()  # a font-scale change may have changed the line height
         self._prog_stage.grid(row=0, column=1, padx=(8, 4))
         self._prog_stage_text.grid(row=0, column=2, sticky="w")
         _justify(self, "left")
@@ -527,9 +593,10 @@ class AppStatusMixin:
 
         Fires every 80 ms from the BrowseOverlay Shift poll when the state
         transitions (dir ↔ file).  Only updates when ``_path_hovering`` is
-        True so irrelevant Shift events from other overlays are ignored.
+        True and the path is unlocked so irrelevant Shift events from other
+        overlays are ignored.
         """
-        if not self._path_hovering:
+        if not self._path_hovering or self._path_hints_muted:
             return
         self._set_status(self._top_hover_status(is_file))
 
@@ -538,9 +605,10 @@ class AppStatusMixin:
 
         Fires from the BrowseOverlay Ctrl poll on transitions.  Only updates
         when ``_path_hovering`` is True (pointer on the field itself — the
-        button case re-publishes through :meth:`_on_browse_status` directly).
+        button case re-publishes through :meth:`_on_browse_status` directly)
+        and the path is unlocked (scan/Run mutes its hints).
         """
-        if not self._path_hovering:
+        if not self._path_hovering or self._path_hints_muted:
             return
         self._set_status(self._top_hover_status())
 

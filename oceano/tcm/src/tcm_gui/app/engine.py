@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import tkinter as tk
 from contextlib import suppress
+from datetime import datetime
+from pathlib import Path
 from queue import Empty
-from tkinter import ttk
+from tkinter import filedialog, messagebox, ttk
 
 from utils import log_init
 
@@ -36,6 +38,10 @@ _lf = log_init.LoggingStyleAdapter(__name__)
 # (even one line in a huge log) lands below it.  The epsilon only absorbs
 # floating-point noise, never a real scroll step.
 _LOG_TAIL_MIN = 1.0 - 1e-9
+_LOG_DRAIN_MAX = 200  # records per 300 ms poll: a burst backlog must never freeze Tk
+_LOG_MAX_LINES = 20_000  # log-widget cap; the journal/file log keeps the full history
+_LOG_KEEP_LINES = 10_000  # trim target on overflow (hysteresis amortises the delete)
+_REPAIR_CHUNK_LINES = 2000  # repair progress granularity reported by `_full_span_time_minmax`
 
 
 def _owns_copy(widget: tk.Misc | None) -> bool:
@@ -67,10 +73,22 @@ def _put_overall(app, text: str) -> None:
         lbl.config(text=text)
 
 
-def _put_path(app, pct: int, state: str) -> None:
+def _pcid_from_cfg(stem: str | None) -> str:
+    """Probe id of a run-config stem (``240101_0000@i_1`` ⇒ ``i_1``); the stem itself on failure."""
+    if not stem:
+        return ""
+    try:
+        from tcm import format as tcm_format
+
+        return tcm_format.to_pcid_from_name(tcm_format.stem_to_pcid(stem))
+    except Exception:  # noqa: BLE001 - a display fallback must never break the poll
+        return stem
+
+
+def _put_path(app, pct: int | None, state: str, progress: str | None = None) -> None:
     """Update the path caption when the host exposes the rich helper."""
     if (fn := getattr(app, "_set_path_lbl_progress", None)) is not None:
-        fn(pct, state)
+        fn(pct, state, progress=progress)
 
 
 def _rail_pct(snaps: dict, planned: int) -> int:
@@ -281,21 +299,31 @@ class AppEngineMixin:
         def _on_line(rec, line: str) -> None:
             self._log_index.observe(rec, line)
 
-        if (
-            drain(
-                self.rt.log_queue,
-                self._log,
-                self._allowed_dir(),
-                on_record=_on_record,
-                on_line=_on_line,
-            )
-            and self._log_autoscroll
-            and not getattr(self, "_log_scroll_pending", False)
-        ):
+        n = drain(
+            self.rt.log_queue,
+            self._log,
+            self._allowed_dir(),
+            on_record=_on_record,
+            on_line=_on_line,
+            limit=_LOG_DRAIN_MAX,
+        )
+        if n:
+            self._trim_log()
+        if n and self._log_autoscroll and not getattr(self, "_log_scroll_pending", False):
             self._log.see("end")
         self._log.config(state="disabled")
         if st is not None and self._stage_tree_shown:
             self._place_stage_tree()
+
+    def _trim_log(self) -> None:
+        """Keep the log widget bounded: drop the oldest lines (the file log keeps them)."""
+        last_line = int(self._log.index("end-1c").split(".")[0])
+        if last_line <= _LOG_MAX_LINES:
+            return
+        drop = last_line - _LOG_KEEP_LINES
+        self._log.delete("1.0", f"{drop + 1}.0")
+        if (idx := getattr(self, "_log_index", None)) is not None:
+            idx.shift(drop)
 
     def _follow_run_record(self, rec) -> None:
         """Remap the tree (and the tab, unless editing) to each new run config."""
@@ -418,6 +446,10 @@ class AppEngineMixin:
         if (dd := getattr(self, "_anchor_dropdown", None)) is not None:
             with suppress(Exception):
                 dd.set_selectable(not locked)
+        # "Enter a path / edit params" hints are moot while a pipeline owns
+        # the app — mute them on every page (new pages inherit in _add_page).
+        for cs in getattr(self, "_pages", {}).values():
+            cs._hint_muted = locked
         self._sync_path_lbl_cursor()
 
     def _sync_path_lbl_cursor(self) -> None:
@@ -454,6 +486,10 @@ class AppEngineMixin:
         if getattr(self, "_scan_active", False):
             return
         self._scan_active = True
+        self._last_section = "scan"  # default log-save file name suffix
+        # A hint captured just before the commit must not hang over the
+        # journal under heavy load (no debounce, no dwell linger).
+        self._clear_status_now()
         self._set_search_locked(True)
         self._set_busy_cursor(True)
         if (rt := getattr(self, "rt", None)) is not None and (
@@ -629,15 +665,25 @@ class AppEngineMixin:
             st.set_live_progress(self._translate_desc(desc_c), cur_c, tot_c)
         cur_o, tot_o, desc_o = self.rt.progress_overall.snapshot()
         snaps = self.rt.progress_bank.snapshot_all()
+        repairing = desc == "stage.file_repair"
+        # A repair keeps the global Scan state visible, but it may never paint the
+        # done marker: the stage bar carries its Chunk counter and the overall line
+        # its "Repairing file" suffix.
         if tot > 0:
             self._prog_stage.config(maximum=tot, value=cur)
-            # Stage text is errors-only; clear stale normal text unless an
-            # error owns it (set by _surface_error until the next clean run)
-            # or a background plot load owns the bar (its "Рисую…" caption).
-            text_now = self._prog_stage_text.cget("text")
-            owned = getattr(self, "_plot_stage_text", "") if getattr(self, "_plot_stage_owned", False) else ""
-            if not self._error_active and text_now and text_now != owned:
-                self._prog_stage_text.config(text="")
+            # The caption mirrors the bar: current sub-stage name (e.g.
+            # "discovering", "composing:<stem>", "Рисую…").  A surfaced error
+            # owns the text until the next clean run.
+            if not self._error_active:
+                if desc == "stage.file_repair" and tot > 0:
+                    n_chunks = -(-tot // _REPAIR_CHUNK_LINES)
+                    n = min(cur // _REPAIR_CHUNK_LINES + 1, n_chunks)
+                    text = fmt_status(
+                        _S.get("stage.file_repair_chunk", "Chunk {n}/{total}"), n=n, total=n_chunks
+                    )
+                else:
+                    text = self._translate_desc(desc) if desc else ""
+                self._prog_stage_text.config(text=text)
             # Delayed show avoids flashing the row for very short operations.
             if not self._stage_hovering and not self._stage_shown and self._prog_show_job is None:
                 self._prog_show_job = self.root.after(400, self._show_prog_stage)
@@ -651,13 +697,22 @@ class AppEngineMixin:
             # text stays on screen until the next ok scan/run clears it.
             if not self._initial_scan and not self._error_active and self._stage_shown:
                 self._hide_stage_progress()
+            if not self._error_active and not self._initial_scan:
+                self._prog_stage_text.config(text="")
             # Stage inactive: consume a one-shot clear signal (set at each
             # probe start via progress_stage.clear_and_reset) so stale text is
             # wiped exactly once; otherwise leave _status alone — explicit
             # setters own it ("Ready", "Done …", hover hints).
             if not self._any_hovering and self.rt.progress_stage.consume_clear():
                 self._set_status("", raw=True)
-        if tot_o > 0:
+        # Overall line: one sentence per global state; Scan keeps its own text.
+        scan_active = bool(getattr(self, "_scan_active", False))
+        if scan_active:
+            text = _S.get("scan_stage.scan", "")
+            if repairing:
+                text += f" ({_S.get('stage.file_repair', 'repair')})"
+            _put_overall(self, text)
+        elif tot_o > 0:
             # desc_o carries the full formatted hierarchy or a ScanStage key.
             _put_overall(self, self._translate_desc(desc_o) or "")
         elif self._cfg_state == ScanStage.DEFAULT:
@@ -669,23 +724,43 @@ class AppEngineMixin:
         # during Run so the caption cannot run ahead of the visible rail fills.
         for cfg, (cfg_state, frac, _stage, _lvl) in snaps.items():
             self._rail.set_state(cfg, cfg_state, frac)
-        if tot_o > 0:
-            pid = getattr(self.rt, "probe_id", "") or stage_ctx.probe_id()
-            state = (
-                fmt_status(_S.get("path_state.probe", "Probe {id}"), id=pid)
-                if pid
-                else _S.get("path_state.scan", "scan")
-                if self._scan_active
-                else ""
-            )
-            if snaps and getattr(self, "_run_active", False):
+        run_active = bool(getattr(self, "_run_active", False))
+        if scan_active or run_active:
+            if snaps and run_active:
                 # ``tot_o`` is n_cfgs * 100 after process_loading_yaml filters
                 # skipped stems; before that it is the 0/1 "starting" sliver.
                 planned = (tot_o // 100) or len(snaps)
                 pct = _rail_pct(snaps, planned)
             else:
-                pct = round(100 * cur_o / tot_o)
-            _put_path(self, pct, state)
+                pct = round(100 * cur_o / tot_o) if tot_o > 0 else 0
+            if repairing:  # the terminal marker belongs to the next global state
+                pct = min(pct, 99)
+            if scan_active:
+                pid = getattr(self.rt, "probe_id", "") or stage_ctx.probe_id()
+                progress = None
+                if pid:  # name the file being probed; otherwise the scan percentage
+                    _, _, _, n_probes, *_ = stage_ctx.snapshot()
+                    n_probes = n_probes or len(getattr(self, "_pages", {}))
+                    progress = fmt_status(
+                        _S.get("path_state.probe", "Probe {id}"),
+                        id=f"{pid}/{n_probes}" if n_probes else pid,
+                    )
+                _put_path(self, pct, _S.get("path_state.scan", "scan"), progress=progress)
+            else:
+                from ..progress_bridge import get_cfg
+
+                pid = (
+                    getattr(self.rt, "probe_id", "")
+                    or stage_ctx.probe_id()
+                    or _pcid_from_cfg(get_cfg())
+                    or _pcid_from_cfg(getattr(self, "_current", None))
+                )
+                state = (
+                    fmt_status(_S.get("path_state.probe", "Probe {id}"), id=pid)
+                    if pid
+                    else _S.get("path_state.proc", "Probe")
+                )
+                _put_path(self, pct, state)
 
     def _show_prog_stage(self) -> None:
         """Delayed show of the stage progress row — skipped while hover-hidden."""
@@ -750,6 +825,43 @@ class AppEngineMixin:
         self._error_active = False
         self._stage_tree_error_pcid = None
         self._hide_tip()
+
+    def _save_log_to_file(self, selection: bool = False) -> None:
+        """Save the log (or its selection) as Markdown under the anchor's ``cfg_proc/log``.
+
+        *selection* is the menu decision: True only when the right click that
+        opened the menu landed inside the selection (a stale selection elsewhere
+        must not silently narrow the export).  The default name is
+        ``{ISO date}_{HH-MM}{scan|run}{-sel}.md``: Scan and Run both clear the
+        log when they start, so the last started section is exactly what the
+        buffer holds; ``-sel`` marks a selection export.  Links survive as
+        ``[text](file: URI)`` (see :meth:`tcm_gui.log_bridge.LogText.to_markdown`).
+        """
+        anchor = next(iter(self._device_anchors()), Path(self._path_field.get() or "."))
+        log_dir = anchor / "cfg_proc" / "log"
+        stamp = datetime.now().strftime("%Y-%m-%d_%H-%M")
+        target = filedialog.asksaveasfilename(
+            parent=self.root,
+            title=_S.get("dialog.save_log.title", "Save log"),
+            defaultextension=".md",
+            filetypes=[(_S.get("dialog.save_log.filter", "Markdown"), "*.md")],
+            initialfile=f"{stamp}{getattr(self, '_last_section', 'scan')}{'-sel' if selection else ''}.md",
+            initialdir=str(log_dir if log_dir.is_dir() else anchor),
+        )
+        if not target:
+            return
+        path = Path(target)
+        if path.suffix.lower() != ".md":
+            path = path.with_suffix(".md")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(self._log.to_markdown(selection=selection), encoding="utf-8")
+        except Exception as exc:
+            _lf.exception("Saving log to {} failed", path)
+            messagebox.showerror(_S.get("dialog.save_log.title", "Save log"), str(exc), parent=self.root)
+            return
+        self._set_status(fmt_status(_S.get("log.saved", "Log saved: {path}"), path=path), raw=True)
+        _lf.debug("Log saved to {}", path)
 
     def _report_tk_exception(self, exc, val, tb) -> None:
         """Tkinter callback exception → full traceback in the log + short status.

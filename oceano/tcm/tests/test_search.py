@@ -222,11 +222,13 @@ def test_multi_composite_matches_relative_paths(tmp_path):
 
 
 def test_split_path_pattern_finds_existing_root_and_keeps_dirs(tmp_path):
+    from pathlib import PurePosixPath
+
     from utils.paths import split_path_pattern
 
     raw = tmp_path / "_raw"
     raw.mkdir()
     root, pattern = split_path_pattern(f"{raw.as_posix()}/sub*/i*.txt")
 
-    assert root == raw
+    assert root == PurePosixPath(raw.as_posix()), "root is the POSIX spelling of the existing dir"
     assert pattern == "sub*/i*.txt"

@@ -47,10 +47,10 @@ All fields are defined in [`tcm/schema.py`](../../src/tcm/schema.py) via the `Co
 | `coefs` = see [§coefs](#inputcoefs--calibration-coefficients) | Calibration coefficients and its metadata. Loaded from the calibration file on first run for a specific probe. |
 | `date_to_from` = `None` | Two timestamps of one moment — [true, instrument reading]: the difference becomes the clock offset `dt_from_utc`. Fill when the instrument clock is off. |
 | `dt_from_utc` = `0` | Offset from UTC in seconds. |
-| `time_ranges` = `None` | Processing time window `[start, end, …]` in ISO format. Auto-filled from the data on first run — narrow it to process the needed period, give several pairs to skip the gaps between them[↓](#inputtime_ranges) |
+| `time_ranges` = `None` | Processing time window `[start, end, …]` in ISO format. Auto-filled from the data on first run (edges validated against the parsed rows and capped at the current time) — narrow it to process the needed period, give several pairs to skip the gaps between them[↓](#inputtime_ranges) |
 | `min` = `{}` | Hard lower bounds on raw sensor values. Rows outside bounds are **removed entirely** (not just NaN'd). `M` expands to `Mx`/`My`/`Mz`[↓](#input-min-max) |
 | `max` = `{}` | Hard upper bounds on raw sensor values. Same `M` expansion as `min`[↓](#inputmax) |
-| `corr_time_mode` = `True` | Integer-second timestamp handling: `True`/`'increase'` = snap to sub-second grid, `None`/`False` = mask-only (no snap), `"delete_inversions"` = full outlier cleanup but keep timestamps. |
+| `corr_time_mode` = `True` | Integer-second timestamp handling: `True`/`'increase'` = snap to sub-second grid, `None`/`False` = mask-only (no snap; exact duplicate timestamps keep the first occurrence), `"delete_inversions"` = full outlier cleanup but keep timestamps. |
 | `corr_time_outlier_threshold_s` = `0.6` | Spike detection sensitivity (seconds). Lower = stricter. Samples deviating more than this from neighbors are flagged. |
 | `dt_interp_between` = `1.5` | Minimum gap (seconds) to distinguish a real data hole from jitter within a burst. |
 | `dt_hole_warning` = `600` | Alert threshold for data gaps (seconds). Gaps larger than this trigger a warning. `None` disables. |
@@ -63,7 +63,7 @@ Field types: [`ConfigIn_InclProc` dataclass](../../src/tcm/schema.py)
 
 
 This fields can be passed through CLI directly or through YAML configs, that live at `cfg_proc/run/{yymmdd_hhmm}@pcid[-comment].yaml` inside the raw data directory. Here:
-- `yymmdd_hhmm` — timestamp from `input.time_ranges[0]` or row files 1st row (absent when not found);
+- `yymmdd_hhmm` — timestamp from `input.time_ranges[0]` (the data window is written there when empty, so an untouched config shows the data start; a user crop overrides it). The corrected **data** file name always uses its own first row instead (absent when not found);
 - pcid — canonical identificator, e.g. `i3.txt` → `i03`;
 - `-comment` — the source-name part after the pcid (case and `-`/`_` separators normalized:
   `INKL_P05_маг.TXT` → `-маг`) — multiple files of one probe get distinct, collision-free names.

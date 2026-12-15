@@ -39,8 +39,8 @@ the correct calibration values, then re-run.
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │  1. Discovery & Config Generation                           │
-│     Scan raw data → group by probe identity (pcid)          │
-│     Generate per-probe YAML configs (idempotent)            │
+│     Scan raw data → group files by probe identity (pcid)   │
+│     Generate per-file YAML configs (idempotent)             │
 ├─────────────────────────────────────────────────────────────┤
 │  2. Loading & Preparation                                   │
 │     Load raw data (txt/csv/nc/h5)                           │

@@ -121,10 +121,25 @@ probe identity parts. Three regex steps (first match wins):
 
 ### Corrected file naming
 
-[`mod_name()`](../../../meta_finder/src/meta_finder/instruments/tcm.py) normalizes raw filenames to
-`@{type}_{model}{number}-{comment}.{ext}` — leading zeros stripped
-(`INKL_090` → `@i_90.TXT`), trailing suffix preserved as `-comment`
-(`INKL_P05_0_v_trube` → `@i_p5-0_v_trube.TXT`).
+[`corrected_name()`](../../../meta_finder/src/meta_finder/instruments/tcm.py) normalizes raw filenames to
+`{yymmdd_HHMM}@{type}_{model}{number}-{comment}.{ext}` where the prefix is the start of the file's first
+kept row (the run YAML prefix instead follows its `input.time_ranges[0]`: the data default when
+untouched, the user's crop after an edit) — leading zeros stripped
+(`INKL_090` → `240715_1012@i_90.TXT`), trailing suffix preserved as `-comment`
+(`INKL_P05_0_v_trube` → `240715_1012@i_p5-0_v_trube.TXT`).  A legacy `@i_90.txt`
+without a prefix is still recognized.  Because one probe can own several source
+files, the corrected counterpart of a file is resolved specifically
+([`corrected_for()`](../../../meta_finder/src/meta_finder/instruments/tcm.py)):
+exact spelling, then the same date prefix, then the only file of the probe core;
+several prefixes without an exact/prefix hit are ambiguous and never guessed
+(the config picks the file).
+
+When a large later block of the file has its clock moved back, the corrected
+output is split: `221103_0752@i_b28.txt` + `221003_0752@i_b28.part2.txt`, each part
+standing alone (same header, its rows) with its own
+`INKL_B28(221003_0752@i_b28.part2.txt).diff`.  Restoring every part in order
+reproduces the original file.  A small shifted tail (a few corrupt rows) is an
+outlier, not a part.
 
 The corrected stem is **not** the canonical pcid (`i_90`, `i_p5` vs `i90`,
 `i_p05`: `_` always present, number unpadded) — normalize via
@@ -242,7 +257,7 @@ configuration needed.
 
 Implementation: [`incl_calc.coefs.get_coefs_from_cfg()`](../../src/tcm/incl_calc/coefs.py)
 builds the three-tier chain, driven by
-[`config_yaml.prep_cfg_for_probe()`](../../src/tcm/config_yaml.py). HDF5 paths
+[`scan_probe.prep_cfg_for_probe()`](../../src/tcm/scan_probe.py). HDF5 paths
 are gated on `H5_AVAILABLE` — when h5py is not installed the h5 candidate is
 silently skipped.
 

@@ -17,10 +17,11 @@ from queue import Empty
 from tkinter import ttk
 from typing import Any
 
+from meta_finder.probe import ProbeStage, probe_path
 from omegaconf import OmegaConf
 from utils import log_init
 
-from tcm import _meta_pairs, format, incl_calc, paths, schema, to_omegaconf
+from tcm import _meta_pairs, csv_load, format, incl_calc, paths, schema, to_omegaconf
 from tcm.states import ScanStage
 from tcm_gui.cli_cfg import ensure_full_cfg
 
@@ -176,11 +177,15 @@ def _scan_snapshot_for(app: object, path: Any) -> Any | None:
     return None
 
 
-def _deliver_probe_snapshot(app: object, stem: str, snapshot: Any) -> None:
-    """Deliver one partial ProbeSnapshot without touching Tk from a worker."""
+def _deliver_probe_snapshot(app: object, stem: str, snapshot: Any, repaired: tuple | None = None) -> None:
+    """Deliver one partial ProbeSnapshot without touching Tk from a worker.
+
+    *repaired* is the ``(new_data_path, edges)`` outcome of a durable repair;
+    the main thread applies it to the tab before the snapshot fields.
+    """
     if threading.current_thread() is threading.main_thread():
         if (apply := getattr(app, "_apply_probe_snapshot", None)) is not None:
-            apply(stem, snapshot)
+            apply(stem, snapshot, repaired)
             return
         # Minimal test host: flatten the final snapshot onto the legacy patcher.
         info = getattr(snapshot, "time_info", None)
@@ -191,7 +196,7 @@ def _deliver_probe_snapshot(app: object, stem: str, snapshot: Any) -> None:
         )
         app._apply_lazy_fill(stem, tr, info[2] if info else None, info[3] if info else None)
     elif (queue := getattr(app, "_probe_queue", None)) is not None:
-        queue.put((stem, snapshot))
+        queue.put((stem, snapshot, repaired))
     else:
         _lf.debug("Probe snapshot dropped for {} — no main-thread queue", stem)
 
@@ -583,6 +588,9 @@ class AppPagesMixin:
             return  # both file edges and burst are already known for this path
         cfg = getattr(cs, "_cfg", None) or getattr(cs, "_data", None) or {}
         cs._lazy_pending = True  # type: ignore[attr-defined]
+        if not (getattr(self, "_run_active", False) or getattr(self, "_scan_active", False)):
+            with suppress(Exception):
+                self._restore_path_lbl()  # a probe is active: no terminal 100% caption
         task = ProbeTask(stem)
         getattr(self, "_probe_tasks", {})[stem] = task  # type: ignore[attr-defined]
 
@@ -590,6 +598,7 @@ class AppPagesMixin:
             input_cfg = (cfg.get("input") or {}) if isinstance(cfg, dict) else {}
             path_str = input_cfg.get("path", "")
             snapshot = None
+            repaired = None
             try:
                 if path_str and not task.cancelled:
                     cached = _scan_snapshot_for(self, path_str)
@@ -597,32 +606,38 @@ class AppPagesMixin:
                         snapshot = cached
                         _lf.debug("Lazy fill {}: reused scan metadata for {}", stem, path_str)
                     else:
-                        from meta_finder.probe import probe_path
-
-                        snapshot = probe_path(
-                            path_str,
-                            averaging_interval=input_cfg.get("averaging_interval"),
-                        )
+                        with csv_load.probe_repair_scope(path_str) as on_stage:
+                            snapshot = probe_path(
+                                path_str,
+                                averaging_interval=input_cfg.get("averaging_interval"),
+                                on_stage=on_stage,
+                            )
+                        repaired = getattr(on_stage, "repaired", None)
             except Exception:
                 _lf.debug("Staged metadata probe failed for {}", stem, exc_info=True)
             finally:
                 getattr(self, "_probe_tasks", {}).pop(stem, None)  # type: ignore[attr-defined]
-            if snapshot is not None:
+            if snapshot is not None or repaired is not None:
                 task.last_snapshot = snapshot
-                _deliver_probe_snapshot(self, stem, snapshot)
+                _deliver_probe_snapshot(self, stem, snapshot, repaired)
             else:
                 _deliver_lazy_fill(self, stem, None, None, None)
 
         threading.Thread(target=_work, daemon=True).start()
 
-    def _apply_probe_snapshot(self, stem: str, snapshot: Any) -> None:
-        """Apply independently available snapshot fields on the Tk main thread."""
-        from meta_finder.probe import ProbeStage
+    def _apply_probe_snapshot(self, stem: str, snapshot: Any, repaired: tuple | None = None) -> None:
+        """Apply independently available snapshot fields on the Tk main thread.
 
+        A durable repair runs first: its renamed data path and new edges update
+        the tab holders/cells, then the snapshot window fills the remaining gaps.
+        """
         cs = self._pages.get(stem)
         if cs is None:
             return
-        info = getattr(snapshot, "time_info", None)
+        if repaired is not None:
+            with suppress(Exception):
+                reload.apply_data_edges(self, cs, *repaired)
+        info = getattr(snapshot, "time_info", None) if snapshot is not None else None
         time_ranges = None
         bdt = bst = None
         if info and info[0] and info[1]:
@@ -630,8 +645,14 @@ class AppPagesMixin:
         if info:
             bdt = None if info[2] in ("-", None) else info[2]
             bst = None if info[3] in ("-", None) else info[3]
+        if time_ranges is None and repaired is not None and repaired[1]:
+            time_ranges = [str(v) for v in repaired[1]]  # keep the committed span, never wipe it to []
         cs._lazy_columns = tuple(getattr(snapshot, "columns", ()) or ())  # type: ignore[attr-defined]
-        final = snapshot.done((ProbeStage.LAYOUT, ProbeStage.COLUMNS, ProbeStage.EDGES, ProbeStage.BURST))
+        final = (
+            snapshot.done((ProbeStage.LAYOUT, ProbeStage.COLUMNS, ProbeStage.EDGES, ProbeStage.BURST))
+            if snapshot is not None
+            else True
+        )
         self._apply_lazy_fill(stem, time_ranges, bdt, bst, final=final)
 
     def _cancel_probe_tasks(self) -> None:
@@ -642,11 +663,11 @@ class AppPagesMixin:
         if (queue := getattr(self, "_probe_queue", None)) is not None:
             while True:
                 try:
-                    stem, snapshot = queue.get_nowait()
+                    stem, snapshot, repaired = queue.get_nowait()
                 except Empty:
                     break
                 with suppress(Exception):
-                    self._apply_probe_snapshot(stem, snapshot)
+                    self._apply_probe_snapshot(stem, snapshot, repaired)
 
     def _poll_lazy_fill(self) -> None:
         """Apply one completed background lazy-fill result per poll tick.
@@ -656,12 +677,12 @@ class AppPagesMixin:
         """
         if (probe_queue := getattr(self, "_probe_queue", None)) is not None:
             try:
-                stem, snapshot = probe_queue.get_nowait()
+                stem, snapshot, repaired = probe_queue.get_nowait()
             except Empty:
                 pass
             else:
                 try:
-                    self._apply_probe_snapshot(stem, snapshot)
+                    self._apply_probe_snapshot(stem, snapshot, repaired)
                 except Exception:
                     _lf.exception("Probe snapshot apply failed for {}", stem)
                 return
@@ -693,6 +714,7 @@ class AppPagesMixin:
         cs = self._pages.get(stem)
         if cs is None:
             return
+        reloaded = False
         try:
             # Hold the file-edge window for input.time_ranges defaults — the
             # live sheet cells may later be emptied by the user.  A final read
@@ -738,8 +760,16 @@ class AppPagesMixin:
                     if view_state is not None:
                         cs.apply_view_state(view_state)
                     cs.sh.redraw()
+                    reloaded = True
                 except Exception:
                     pass
+            # A late edge window must repaint tint/validation even when no reload
+            # happened (dirty tab, or a completed read with no edges at all).
+            if not reloaded:
+                with suppress(Exception):
+                    cs._apply_time_ranges_tint()
+                    cs._apply_validations()
+                    cs.sh.redraw()
             # Lazy column materialisation for full-mode legacy/unscanned files.
             # Simplified mode intentionally hides input.min/max, so inserting
             # rows there would reveal a section the mode contract omits.  New
@@ -782,6 +812,12 @@ class AppPagesMixin:
                 cs._lazy_pending = not final  # type: ignore[attr-defined]
                 if final:
                     cs._lazy_burst_checked = True  # type: ignore[attr-defined]
+                    if not (getattr(self, "_run_active", False) or getattr(self, "_scan_active", False)):
+                        reader = getattr(self, "_reader", None)
+                        if reader is not None and reader.ended:
+                            self._set_done_path_caption(stage_key="path_state.scan")
+                        else:
+                            self._restore_path_lbl()
             except Exception:
                 pass
 
@@ -844,9 +880,9 @@ class AppPagesMixin:
         self._initial_scan = True
         self._set_cfg_ui_disabled(False)  # search activity — drop the inert look
         # Show the stage row immediately (skip "Ready" → "Loading…" transition).
-        self._set_status("", raw=True)
+        # Status was already hard-cleared by _begin_scan.
         self._show_stage_progress()
-        self._prog_stage_text.config(text=_S["status.loading"])
+        self._prog_stage_text.config(text=_S["stage.probe_metadata"])
         # The overall caption switches with the stage row above, not on the next poll.
         self._show_scan_caption()
         self._scan()
@@ -859,6 +895,10 @@ class AppPagesMixin:
         except Exception as exc:
             _lf.exception("Scan start failed")
             self._abort_scan(exc)
+
+    def _log_launch_args(self) -> None:
+        """Mirror the process launch line into the GUI journal (survives log clears)."""
+        _lf.info("Launch arguments: {}", " ".join(self._original_argv))
 
     def _scan_impl(self) -> None:
         path = self._path_field.get().strip()
@@ -882,6 +922,7 @@ class AppPagesMixin:
                 except Exception:
                     pass
         self._clear_log()
+        self._log_launch_args()  # the clear must not erase the process launch line
         # Live path field — not the stale startup argv — drives the scan,
         # so a GUI browse selection of ``_raw`` rescans that directory.
         # YAML auto-detection (`.yaml`/`.yml` → `input.yaml_path` filter)
@@ -975,6 +1016,8 @@ class AppPagesMixin:
             if yaml_path is not None
             else ("empty_area.unsaved_full" if self._full_mode else "empty_area.unsaved")
         ]
+        # Pages may be created mid-scan: inherit the current pipeline mute.
+        cs._hint_muted = bool(getattr(self, "_search_locked", False))
         self._pages[stem] = cs
         # Cross-tab metadata sync: a metadata mutation on this sheet fans out
         # to same-identity peers (same device file + pcid).  _metadata_identity
@@ -985,6 +1028,7 @@ class AppPagesMixin:
         cs.on_plot_hover = self._on_plot_hover
         cs.on_plot_log = self._on_plot_log
         cs.on_plot_loading = self._on_plot_loading
+        cs.on_plot_progress = self._on_plot_progress
         cs.on_plot_ready = lambda stem=stem: self._on_plot_ready(stem)
         cs.on_plot_view = lambda xlim, stem=stem: self._on_plot_view_changed(stem, xlim)
         cs.on_plot_link = self._set_plot_link
@@ -1308,17 +1352,26 @@ class AppPagesMixin:
                 sync_status=ss,
                 metadata_path=str(metadata_path) if metadata_path else None,
             )
-            # Mark burst-autofilled sheet dirty so Run persists it to info_devices.yaml
-            if burst_filled:
-                cs = self._pages.get(stem)
-                if cs is not None:
-                    cs._metadata_unsaved = True
+            cs = self._pages.get(stem)
+            # File edges are already known from the scan snapshot: seed them now
+            # so time_ranges tint/validation is correct before the tab is opened
+            # (an old config would otherwise keep its stale window until a lazy read).
+            if cs is not None and scan_path and (snapshot := _scan_snapshot_for(self, scan_path)) is not None:
+                if (info := getattr(snapshot, "time_info", None)) and info[0] and info[1]:
+                    cs._data_time_ranges = [str(info[0]).replace(" ", "T"), str(info[1]).replace(" ", "T")]
                     with suppress(Exception):
-                        cs._apply_metadata_dirty_label()
+                        cs._apply_time_ranges_tint()
                         cs._apply_validations()
                         cs.sh.redraw()
-                    # Ensure rail shows metadata dirty (config stays clean)
-                    self._rail.set_dirty(stem, False, True)
+            # Mark burst-autofilled sheet dirty so Run persists it to info_devices.yaml
+            if burst_filled and cs is not None:
+                cs._metadata_unsaved = True
+                with suppress(Exception):
+                    cs._apply_metadata_dirty_label()
+                    cs._apply_validations()
+                    cs.sh.redraw()
+                # Ensure rail shows metadata dirty (config stays clean)
+                self._rail.set_dirty(stem, False, True)
         if self._tab_of:  # top tab gets rail indicator + the raised (visible) page
             self._select_tab(next(iter(self._tab_of)))
         # Restore stage tree from the last run's journal (if present).  The
@@ -1363,7 +1416,7 @@ class AppPagesMixin:
         self._set_status(_S["status.ready"], raw=True)
         self._set_overall_text(self._translate_scan_stage(self._cfg_state))
         if reader is not None and reader.ended:
-            self._set_done_path_caption(reader.summary)
+            self._set_done_path_caption(stage_key="path_state.scan")
         else:
             self._restore_path_lbl()
         try:
@@ -1377,14 +1430,13 @@ class AppPagesMixin:
             if callable(motion):
                 motion()
 
-    def _set_done_path_caption(self, summary: str) -> None:
-        """Show the terminal ``100% done: …`` caption from a live or journal summary."""
-        done_text = (
-            fmt_status(_S.get("path_state.done", "done: {summary}"), summary=summary)
-            if summary
-            else _S.get("path_state.done_empty", "done")
-        )
-        self._set_path_lbl_progress(100, done_text, fit=True)
+    def _set_done_path_caption(self, *, stage_key: str = "path_state.proc_done") -> None:
+        """Show the terminal global state as ``{stage}: {done}`` (never a bare 100%).
+
+        *stage_key* is ``path_state.scan`` after a scan or ``path_state.proc_done``
+        after a run; the done marker comes from ``done`` in the active locale.
+        """
+        self._set_path_lbl_progress(None, _S.get(stage_key, ""), fit=True)
 
     def _on_run_done(self, run: RunResult) -> None:
         try:
@@ -1402,7 +1454,7 @@ class AppPagesMixin:
             self._cfg_state = ScanStage.DONE
             self._cfg_detail = ""
             self._set_overall_text(self._translate_scan_stage(self._cfg_state))
-            self._set_done_path_caption(getattr(self.rt, "run_summary", "") or "")
+            self._set_done_path_caption()
             self.rt.progress_overall.set(0, 0, "")
             self._reader = None
             failed_active = getattr(self, "_stage_tree_pcid", None) in (run.failed or [])

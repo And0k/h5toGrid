@@ -677,6 +677,10 @@ class TestScanTabs:
         app._path_field = MagicMock()
         app._path_field.get.return_value = "   "  # whitespace-only → empty
         app._clear_log = MagicMock()
+        app._status_lbl = MagicMock()
+        # Status overlay state _clear_status_now touches (scan start hard-clears it).
+        app._status_job = app._dwell_job = app._dwell_hide_job = None
+        app._tip_active = app._dwell_active = app._status_hovering = False
         app.wk = MagicMock()
         app._original_argv = ["prog"]
         app._scan()

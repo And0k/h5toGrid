@@ -13,6 +13,7 @@ import faulthandler
 import threading
 import time
 from collections.abc import Callable
+from datetime import datetime
 from pathlib import Path
 
 
@@ -27,6 +28,7 @@ class HangWatch:
         max_dumps: int = 3,
         clock: Callable[[], float] = time.monotonic,
         dump: Callable[[], None] | None = None,
+        path_source: Callable[[], Path | None] | None = None,
     ) -> None:
         self.path = Path(path)
         self.stall_s = stall_s
@@ -34,6 +36,7 @@ class HangWatch:
         self.max_dumps = max_dumps
         self._clock = clock
         self._dump = dump
+        self._path_source = path_source
         self._last = clock()
         self._dumps = 0
         self._stop = threading.Event()
@@ -55,9 +58,19 @@ class HangWatch:
         self._dumps += 1
         if (dump := self._dump) is not None:
             dump()
-        else:
-            with self.path.open("a", encoding="utf-8") as fh:
-                faulthandler.dump_traceback(file=fh, all_threads=True)
+            return True
+        path = self.path
+        if self._path_source is not None and (live := self._path_source()) is not None:
+            path = Path(live)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fh = path.open("a", encoding="utf-8")
+        except OSError:  # data dir unavailable ⇒ never lose the dump
+            fh = self.path.open("a", encoding="utf-8")
+        with fh:
+            # Timestamped header: faulthandler itself prints no event time.
+            fh.write(f"\n===== {datetime.now():%Y-%m-%d %H:%M:%S} stall {self.stalled():.0f}s =====\n")
+            faulthandler.dump_traceback(file=fh, all_threads=True)
         return True
 
     def _loop(self) -> None:

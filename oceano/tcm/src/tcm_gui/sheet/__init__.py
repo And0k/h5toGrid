@@ -216,6 +216,9 @@ class ConfigSheet(
         self.on_validity_change: Callable[[], None] | None = None
         # (hover_status dict removed — time_ranges detail is live via _time_ranges_detail)
         self._empty_area_hint: str = ""  # shown on hover below last row
+        # Suppressed while a pipeline owns the app (scan/Run): the hint tells
+        # the user to enter a path or edit params, which is moot then.
+        self._hint_muted: bool = False
         self._status_iid: Any = None
         # Track which canvas owns the current status: "tree" (RI) or "data" (MT).
         # Moving between tree column and data cell on the SAME row must re-publish.

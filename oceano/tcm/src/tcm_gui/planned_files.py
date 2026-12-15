@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from tcm import _constants, config_yaml, paths, plan, vsz_gen
+from meta_finder.instruments import tcm as tcm_instrument
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,7 +87,7 @@ def planned_files(cfg, pcid: str) -> PlannedFiles:
         nc.append(combined)
 
     if resolved.has_tsv and out.get("text_path") and (text_dir := layout.resolve("text")):
-        prefix = config_yaml.date_prefix(cfg_in.get("time_ranges") or [])
+        prefix = tcm_instrument.date_prefix(cfg_in.get("time_ranges") or [])
         if prefix:
             for dt_bin in resolved.bins:
                 if dt_bin < resolved.min_save:

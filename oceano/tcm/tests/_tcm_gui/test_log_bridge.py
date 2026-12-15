@@ -336,6 +336,69 @@ class TestQueueHandlerPersistsAcrossTasks:
         assert n_with_reset == 2, f"after reset_dedup the boundary record must enqueue; got {n_with_reset}"
 
 
+def test_drain_limit_leaves_the_rest_queued():
+    """A burst backlog drains in bounded batches so the Tk loop is never frozen."""
+    from tcm_gui.log_bridge import QueueHandler, drain
+    from tcm_gui.runtime import PauseGate
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    for k in range(5):
+        h.emit(logging.LogRecord("test", logging.INFO, "", 0, f"m{k}", (), None, "run"))
+    w = _TagText()
+
+    assert drain(q, w, limit=2) == 2
+    assert q.qsize() == 3, "the rest must stay queued for the next poll"
+    assert drain(q, w) == 3
+    assert q.empty()
+
+
+def test_oversized_record_is_truncated_in_the_gui():
+    """A DataFrame-sized message must never reach the Text widget whole."""
+    from tcm_gui.log_bridge import _LOG_MSG_MAX, QueueHandler
+    from tcm_gui.runtime import PauseGate
+
+    q: Queue = Queue()
+    h = QueueHandler(q, PauseGate())
+    h.emit(logging.LogRecord("test", logging.INFO, "", 0, "x" * (_LOG_MSG_MAX * 2), (), None, "run"))
+
+    msg = q.get_nowait().getMessage()
+    assert len(msg) < _LOG_MSG_MAX + 100, "record text must be capped before it is queued"
+    assert "truncated" in msg
+
+
+def test_trim_log_drops_oldest_lines_and_shifts_index():
+    """The widget cap deletes from the top and moves the stage index with it."""
+    from unittest.mock import MagicMock
+
+    from tcm_gui.app.engine import _LOG_KEEP_LINES, _LOG_MAX_LINES, AppEngineMixin
+
+    host = AppEngineMixin()
+    host._log = MagicMock()
+    host._log.index.return_value = f"{_LOG_MAX_LINES + 500}.0"
+    host._log_index = MagicMock()
+
+    host._trim_log()
+
+    drop = _LOG_MAX_LINES + 500 - _LOG_KEEP_LINES
+    host._log.delete.assert_called_once_with("1.0", f"{drop + 1}.0")
+    host._log_index.shift.assert_called_once_with(drop)
+
+
+def test_trim_log_keeps_a_small_log_untouched():
+    from unittest.mock import MagicMock
+
+    from tcm_gui.app.engine import AppEngineMixin
+
+    host = AppEngineMixin()
+    host._log = MagicMock()
+    host._log.index.return_value = "100.0"
+
+    host._trim_log()
+
+    host._log.delete.assert_not_called()
+
+
 class _TagText:
     """Minimal Text stand-in capturing the tag of each inserted chunk."""
 

@@ -83,6 +83,109 @@ def _rebind_tabs(app: Any, rebinds: Mapping[str, str] | None) -> None:
         app._update_window_title()
 
 
+def _norm_edge(value: Any) -> str:
+    """Comparable text of one window edge (space and ``T`` spellings are equal)."""
+    return str(value).strip().replace(" ", "T")
+
+
+def _set_cell(sheet: Any, iid: Any, col: int, value: Any) -> None:
+    """Write one tksheet cell by tree iid (tracked writer, no redraw)."""
+    if (row := sheet._row_map().get(iid)) is None:
+        return
+    with suppress(Exception):
+        sheet.sh.set_cell_data(row, col, value, redraw=False)
+
+
+def _set_input_path(sheet: Any, path: str) -> None:
+    """Point the sheet's ``input.path`` cell and loaded cfg at *path*."""
+    if isinstance(getattr(sheet, "_cfg", None), dict):
+        sheet._cfg.setdefault("input", {})["path"] = path
+    iid = next((i for i, m in sheet._meta.items() if m.get("type") == "input"), None)
+    if iid is not None:
+        _set_cell(sheet, iid, 0, path)
+
+
+def _replace_auto_time_ranges(sheet: Any, old: list[str], new: list[str]) -> bool:
+    """Replace ``input.time_ranges`` cells only while they still mirror *old* (auto value).
+
+    Hand-edited cells (a real crop) never match and stay untouched; empty cells keep
+    their ghost default, which follows the new held window.
+    """
+    iid = sheet._time_ranges_iid()
+    if iid is None:
+        return False
+    meta = sheet._meta[iid]
+    n_cols = sheet._own_cols(meta)
+    cells = [sheet._cell_str(iid, j) for j in range(n_cols)]
+    if [_norm_edge(v) for v in cells if v] != [_norm_edge(v) for v in old if v]:
+        return False
+    for j in range(n_cols):
+        _set_cell(sheet, iid, j, new[j] if j < len(new) else "")
+    return True
+
+
+def apply_data_edges(app: Any, sheet: Any, data: Path, edges: list[str] | None) -> None:
+    """Refresh one tab after its corrected data file was renamed / its edges changed.
+
+    Called on the Tk main thread with the result of a durable repair.  The tab
+    maps follow the run YAML (which :func:`tcm.csv_load.commit_data_edges` may
+    have retargeted), the ``input.path`` cell and cfg point at the new data file,
+    the held data window is updated, and an auto-written ``input.time_ranges``
+    (still equal to the old window) is replaced by the new default while a user
+    crop survives.  Tint, ghost defaults, validations and the plot then follow
+    the same holders; the old path's row-time map is dropped and the current view
+    is re-requested.
+    """
+    data = Path(data)
+    new_edges = [str(v).strip() for v in (edges or []) if v is not None and str(v).strip()]
+    old_edges = [
+        str(v)
+        for v in (getattr(sheet, "_edge_time_range", None) or getattr(sheet, "_data_time_ranges", None) or [])
+    ]
+    old_path = str(((getattr(sheet, "_cfg", {}) or {}).get("input") or {}).get("path") or "")
+    stem = getattr(sheet, "_page_stem", "")
+    yp = (getattr(app, "_yaml_paths", {}) or {}).get(stem)
+    if (new_yp := yp if yp and Path(yp).is_file() else config_yaml.find_run_yaml(data)) is not None:
+        if new_yp.stem != stem:
+            _rebind_tabs(app, {stem: str(new_yp)})
+
+    _set_input_path(sheet, str(data))
+    if new_edges:
+        sheet._data_time_ranges = list(new_edges)
+        if getattr(sheet, "_edge_time_range", None) is not None:
+            sheet._edge_time_range = list(new_edges)
+    if new_edges and _replace_auto_time_ranges(sheet, old_edges, new_edges):
+        if isinstance(getattr(sheet, "_cfg", None), dict):
+            config_yaml.replace_auto_window(sheet._cfg, old_edges, new_edges)
+        sheet._time_ranges_overlay = None
+        sheet._newly_generated_overlay = False
+        _lf.info("Tab {}: auto time_ranges replaced by {}", stem, new_edges)
+
+    for name in (
+        "_apply_placeholders",
+        "_apply_time_ranges_tint",
+        "_apply_combine_tint",
+        "_apply_validations",
+        "_apply_node_label_colors",
+    ):
+        with suppress(Exception):
+            getattr(sheet, name)()
+    with suppress(Exception):
+        sheet.sh.redraw()
+
+    # Plot caches key on (path, mtime): forget the old path and rebuild the view.
+    if old_path and old_path != str(data):
+        with suppress(Exception):
+            from meta_finder.data_proc_funcs import forget_burst_times
+            from tcm._xr.plot import forget_row_time_map
+
+            forget_row_time_map(old_path)
+            forget_burst_times(Path(old_path))
+    with suppress(Exception):
+        sheet._invalidate_base_cache()
+        sheet._schedule_time_plot()
+
+
 def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -> bool:
     """Reload one processed tab from the whole on-disk YAML.
 

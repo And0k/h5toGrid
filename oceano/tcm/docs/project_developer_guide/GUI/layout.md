@@ -11,6 +11,14 @@ root
 │
 ├── row=0: path field (§1)
 │
+│   row=0 §1 path caption: _path_lbl carries `{pct}% Probe {id}` during a
+│   run and `{pct}% scan` during scan (bold; no `0.` index); the final
+│   caption is `100% done: {statistics}` widened to fit the summary.
+│   While it shows progress its fg is the rail progress fill (TabRail
+│   `run`; `done` for the final caption) and its hover tooltip reads
+│   `path_lbl.progress_tooltip` ("Overall progress") instead of the
+│   path-field edit hint.  Idle text returns to `Search path` (default fg).
+│
 ├── row=1: status row (§2) — COLLAPSES when the stage progress is inactive
 │   └── f1 (ttk.Frame)
 │       ├── column=0 (weight=1): _overall_lbl (tk.Text, read-only)
@@ -24,17 +32,10 @@ root
 │       │   During run: `1/4. Load›1/3. Read›Chunk 2/10` (no probe here)
 │       ├── column=1: _prog_stage (StageProgress, length=73)        ┐ gridded
 │       └── column=2: _prog_stage_text (ttk.Label, anchor="w")      ┘ together
-│           Errors only (normal stage names live in _overall_lbl).  Both are
+│           Current sub-stage name (errors take precedence); the full
+│           hierarchy lives in _overall_lbl. Both are
 │           grid_remove'd when tot == 0 (and at build); column 0 then
 │           re-expands, but a live hierarchy stays left-aligned.
-│
-│   row=0 §1 path caption: _path_lbl carries `{pct}% Probe {id}` during a
-│   run and `{pct}% scan` during scan (bold; no `0.` index); the final
-│   caption is `100% done: {statistics}` widened to fit the summary.
-│   While it shows progress its fg is the rail progress fill (TabRail
-│   `run`; `done` for the final caption) and its hover tooltip reads
-│   `path_lbl.progress_tooltip` ("Overall progress") instead of the
-│   path-field edit hint.  Idle text returns to `Search path` (default fg).
 │
 ├── row=2: main area (§3)
 │   └── _main (ttk.Frame)
@@ -94,6 +95,7 @@ control it:
 | `_on_scan_ok` | scan completion | `_status_lbl` | `"Ready"` |
 | `_on_run_done` | run completion | `_status_lbl` | terminal `[# Done]` summary |
 | `_on_path_hover_in` | mouse enters path field | `_status_lbl` | hover hint |
+| `_begin_scan` / `_on_run` | scan / Run start | `_status_lbl` | `""` — hard clear (`_clear_status_now`: pending debounce + dwell dropped, no linger) |
 | `_poll_progress` (clear flag) | probe boundary | `_status_lbl` | `""` (one-shot) |
 
 `_poll_progress` only writes `""` when `progress_stage.consume_clear()`
@@ -124,6 +126,17 @@ slow machines keep the clock until the button is actually visible.  The 120 ms
 hover-intent watch was removed: `watch` now has one meaning.  A late FocusOut
 commit is ignored and the field restored to `_last_scan_path`.
 
+Phase starts also hard-clear `_status_lbl` (`_clear_status_now`, from
+`_begin_scan` and `_on_run`): a hint captured just before the click must not
+hang over the journal when the machine is loaded.  While `_search_locked`
+(scan **and** Run), path-area hover hints are muted (`_path_hints_muted`):
+path field, path caption, browse button and its Shift/Ctrl recompositions
+publish nothing, and each page's `_empty_area_hint` ("enter a path / edit
+params") is suppressed via `ConfigSheet._hint_muted`, set by
+`_set_search_locked` and inherited by pages created mid-scan.  Journal,
+stage-tree, rail and plot hovers, the Run button and the progress caption
+stay live.
+
 Decision matrix for `_status_lbl` clearing (``_any_hovering`` = ``_path_hovering``
 or ``_nb_hovering`` or ``_chrome_hovering is not None`` or ``_browse_hovering``).
 Stage `desc` is rendered in `_overall_lbl`; `_prog_stage_text` receives only
@@ -145,14 +158,17 @@ their own dedicated hover handling (``_path_field``, ``nb``, ``_log``) are skipp
 
 ``_on_chrome_hover`` reads ``get_widget_meta(w, "status")`` (static string or
 live callable) and writes to ``self._status``.  ``_on_chrome_leave`` clears
-``_chrome_hovering`` so the poll cycle can resume writing status.
+``_chrome_hovering`` so the poll cycle can resume writing status.  While the
+search path is locked (scan/Run) the ``_path_lbl`` hover is skipped
+(``_path_hints_muted``) — its edit/browse hints are moot.
 
 ### Hover-hide for the stage progress row
 
-Shown always while active; the row collapses only while the pointer is over
-the bar **or** the stage text, or the user starts an editing interaction.
-Root ``<Motion>`` (``_on_status_motion``) checks both widgets' live bboxes
-(``_pointer_inside``) — bar and text hide together as one group
+Shown always while active; a surfaced **error** row (``_error_active``)
+collapses while the pointer is over the bar **or** the stage text, or the user
+starts an editing interaction.  During a normal process an accidental hover
+hides nothing.  Root ``<Motion>`` (``_on_status_motion``) checks both widgets'
+live bboxes (``_pointer_inside``) — bar and text hide together as one group
 (``_stage_hovering``).
 
 1. Pointer over a gridded stage widget → ``_stage_hovering`` is set and both
@@ -184,12 +200,12 @@ boundary crossing, so the widgets can never "catch" the mouse that way
 only when the pointer is genuinely over the widgets and never on motion
 elsewhere.
 
-**Error row hides too**: ``_error_active`` does NOT veto hover-hide — the
-error row collapses when the pointer is over it, exactly like live progress.
-While active, the stage snapshot is frozen (``tot == 0``), so it stays hidden
-until a fresh scan/run changes the snapshot (or expands it explicitly); the
-error itself persists until cleared by ``_clear_log`` / ``_on_scan_ok`` /
-``_on_run_done`` / ``_on_path_changed``.
+**Only an error row hides on hover**: ``_error_active`` is the gate for
+hover-hide, so live progress stays visible until the error is dismissed.  While
+active, the stage snapshot is frozen (``tot == 0``), so it stays hidden until a
+fresh scan/run changes the snapshot (or expands it explicitly); the error itself
+persists until cleared by ``_clear_log`` / ``_on_scan_ok`` / ``_on_run_done`` /
+``_on_path_changed``.
 
 ``_show_stage_progress()`` is the single expansion point; it also clears
 ``_stage_hovering`` — any explicit expansion is a programmatic activation.

@@ -44,7 +44,7 @@ from queue import Empty, Queue
 from tcm.stage_ctx import StageContextFilter
 from tcm.states import DONE_MARK
 
-from . import _allowed_paths, const, progress_bridge, theme
+from . import _allowed_paths, _rtf_clipboard, const, progress_bridge, theme
 from ._shell_context_menu import show_file_context_menu as show_file_context_menu
 from .browser.browser import open_md_link
 from .md_label import LinkActivationMixin, bind_link_activation
@@ -60,7 +60,26 @@ _STAGE_PREFIX_RE = re.compile(r"^(\[#+ [^\]]*\])")
 # Timestamp (10) + longest function name (``_extract_burst_info_from_lines``,
 # 30) + margin.  Tk tab stops are distances, not character counts; "30m" is
 # 30 millimetres and is narrower than that prefix, so the tab would collapse.
-_LOG_TAB_COLUMNS = 20  # | 45  ну и что, тогда они будут торчать в другую сторону, а остальным куча пустого места - компромисс: сделать чтоб сколько-то выравнивалось достаточно.
+_LOG_TAB_COLUMNS = 20  # | 45 ну и что, тогда они будут торчать в другую сторону, а остальным куча пустого места - компромисс: сделать чтоб сколько-то выравнивалось достаточно.
+_LOG_MSG_MAX = 20_000  # chars kept per GUI record; the file log keeps the full text
+
+
+# Markdown-significant characters in plain log text: log lines are prose, not
+# markup, so `[# stage]`, `a*b*`, `_raw`, `<tag>` must render literally.  A lone
+# backslash matters most on Windows paths (`C:\_raw` would eat the `_`).
+_MD_SPECIAL = re.compile(r"([\\`*_\[\]<>])")
+
+
+def _md_escape(text: str) -> str:
+    """Escape Markdown-significant characters so log text renders literally."""
+    return _MD_SPECIAL.sub(r"\\\1", text)
+
+
+def _capped(text: str) -> str:
+    """Truncate one GUI-displayed text chunk (a huge record must not stall Tk)."""
+    if len(text) <= _LOG_MSG_MAX:
+        return text
+    return f"{text[:_LOG_MSG_MAX]} … (truncated {len(text) - _LOG_MSG_MAX} chars)"
 
 
 def split_stage_prefix(msg: str) -> tuple[str, str]:
@@ -127,7 +146,7 @@ class QueueHandler(logging.Handler):
             # % in user content) — keep the record's raw text and move on:
             # the GUI log must still receive it and the caller must never crash.
             text = str(rec.msg)
-        rec.msg, rec.args = text, ()
+        rec.msg, rec.args = _capped(text), ()
         key = (rec.funcName, text)
         if key == self._last_key:
             return
@@ -183,7 +202,7 @@ def _aligned(tags) -> tuple[str, ...]:
     return (tags, "aligned") if isinstance(tags, str) else (*tags, "aligned")
 
 
-def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
+def drain(q: Queue, w, root: str = "", on_record=None, on_line=None, limit: int | None = None) -> int:
     """Drain queue → Text.  Returns count of appended records.
 
     Boundary marks (``stage_fresh > 0``) are already baked into
@@ -192,6 +211,8 @@ def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
     root)`` when the widget provides it (path auto-linking under the *root*
     allowed dir); plain widgets fall back to a plain insert.
 
+    *limit* caps the records handled in this call; the rest stay queued for the
+    next poll, so a burst backlog can never freeze the Tk event loop.
     *on_line* receives ``(rec, line)`` with the widget index the record's first
     chunk will occupy, immediately before insertion — the hook for a live
     stage log index.
@@ -205,7 +226,7 @@ def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
             w.insert("end", text, tags)
 
     n = 0
-    while True:
+    while limit is None or n < limit:
         try:
             rec = q.get_nowait()
         except Empty:
@@ -257,7 +278,7 @@ def drain(q: Queue, w, root: str = "", on_record=None, on_line=None) -> int:
             w.insert("end", f"{rec.funcName}\t", _func_tags(rec, tag))
             insert(f"{msg}\n", _aligned(tag))
         if rec.exc_info:  # exception records: full traceback — exact error location
-            insert("".join(traceback.format_exception(*rec.exc_info)), tag)
+            insert(_capped("".join(traceback.format_exception(*rec.exc_info))), tag)
     return n
 
 
@@ -277,6 +298,10 @@ class LogText(LinkActivationMixin, tk.Text):
 
     def __init__(self, master=None, **kwargs) -> None:
         super().__init__(master, **kwargs)
+        # The log never keeps keyboard focus (disabled Text), and an unfocused
+        # Text hides its selection when the inactive colour is empty: without
+        # this, Select All / mouse selections vanish once focus moves elsewhere.
+        self.configure(inactiveselectbackground=self.cget("selectbackground"))
         self.tag_configure("loglink", foreground=theme.LINK_FG, underline=True)
         self.tag_configure("srclink", foreground=theme.FUNC_COLOR)
         tab_px = tkfont.Font(self, self.cget("font")).measure("0" * _LOG_TAB_COLUMNS)
@@ -330,6 +355,22 @@ class LogText(LinkActivationMixin, tk.Text):
     def link_at(self, x: int, y: int) -> str | None:
         """Target URL of the link span at widget coordinates ``(x, y)``."""
         return self.link_url_at(f"@{x},{y}")
+
+    def to_markdown(self, *, selection: bool = False) -> str:
+        """Buffer (or its selection) as Markdown: link spans become ``[text](url)``.
+
+        Plain text is :func:`_md_escape`-escaped; every line gets a Markdown
+        hard break (two trailing spaces) so viewers keep the log's line
+        structure instead of reflowing it into one paragraph.  Elided DEBUG
+        spans stay included (``include_elided=True``): the saved file is a
+        complete export, unlike a copy which mirrors the visible text.
+        """
+        md = "".join(
+            f"[{_md_escape(text)}]({url})" if url else _md_escape(text)
+            for a, b, _fg, url in _rtf_clipboard.segments(self, use_selection=selection, include_elided=True)
+            if (text := self.get(a, b))
+        )
+        return md.replace("\n", "  \n")
 
     def _activate_link(self, url: str) -> None:
         """Open the activated log/source link through the shared router."""

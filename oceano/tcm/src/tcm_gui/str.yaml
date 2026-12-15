@@ -11,16 +11,18 @@
 
 # ── Window chrome ──────────────────────────────────────────────────────────
 window.title: "TCM"
+
 default_page.stem: "Configuration not initialized"
+done: "done"
 
 # ── Chrome widget tooltips / hover status ─────────────────────────────────
 path_lbl.text: "Search path"
 # Caption tooltip while it shows progress (replaces path_field.tooltip).
 path_lbl.progress_tooltip: "Overall progress"
-path_state.scan: "scan"
-path_state.probe: "Probe {id}"
-path_state.done: "done: {summary}"
-path_state.done_empty: "done"
+path_state.scan: "Scan"
+path_state.probe: "{id}"
+path_state.proc: "Probe"
+path_state.proc_done: "Processing"
 
 # path_field=path_lbl status = doc-driven general (`config_reference.md` `path_field`) + STR suffix.
 path_field.tooltip: "Edit by Enter or double-clicking or select using the browse button"
@@ -59,10 +61,10 @@ log.menu.show_debug: "Show debug messages"
 log.menu.hide_debug: "Hide debug messages"
 log.menu.select_all: "Select All"
 log.menu.copy: "Copy"
-log.menu.cut: "Cut"
-log.menu.paste: "Paste"
-log.menu.undo: "Undo"
-log.menu.redo: "Redo"
+log.menu.save: "Save to file…"
+log.menu.save_selection: "Save selection to file…"
+log.menu.clear: "Clear"
+log.saved: "Log saved: {path}"
 prog_stage.status: "Current stage progress within the active configuration"
 tab.status: "Configuration {path}"  # template — _add_page formats {path}; bare (backtick-free) full path auto-links to the file name
 browse_btn.status: "Hold `Shift` to select files instead of directory"
@@ -99,7 +101,7 @@ plot.source.result: "result"
 plot.source.custom: "other processed file…"
 plot.source.custom_title: "Open processed source"
 plot.source.custom_filter: "Processed NC/TSV"
-plot.drawing: "Drawing…"
+plot.drawing_by: "Drawing {kind}…"
 plot.loading_hint: "Plot is still loading - you can keep working without it"
 plot.menu.link_plots: "Combine all plots by time"
 help_btn.tooltip: "Help / About"
@@ -151,6 +153,8 @@ dialog.filter_coefs: "Coefs"
 dialog.filter_search: "Data & configs"
 dialog.filter_data: "Data"
 dialog.filter_all: "All"
+dialog.save_log.title: "Save log"
+dialog.save_log.filter: "Markdown"
 dialog.export_excel.title: "Save Excel calculator"
 dialog.export_excel.dirty: "Coefficients have unsaved changes. Use the unsaved values instead of the YAML file values?"
 dialog.export_excel.filter: "Excel workbook"
@@ -191,7 +195,6 @@ run_btn.disabled_invalid_path: "Run processing (inactive: configurations must no
 # ── Status / progress text ────────────────────────────────────────────────
 status.default: "Ready"
 status.ready: "Loaded"
-status.loading: "Loading\u2026"
 status.starting: "Starting\u2026"
 # Error-tooltip hover row — reminds the user how to dismiss the persistent tip.
 status.esc_close: "*`Esc` to close*"
@@ -220,6 +223,9 @@ stage.generating: "Generating configs\u2026"
 stage.composing: "Composing configs\u2026"
 stage.composing_stem: "Composing {stem}\u2026"
 stage.loading: "Loading"
+stage.probe_metadata: "Detecting metadata"
+stage.file_repair: "Repairing file"
+stage.file_repair_chunk: "Chunk {n}/{total}"
 
 # ── Scan lifecycle ────────────────────────────────────────────────────────
 scan_stage.default: "Processing configuration: generate/find by entering above directory\\file/glob/regex for data/configuration"

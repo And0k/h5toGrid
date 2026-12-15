@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tkinter as tk
 from types import SimpleNamespace
 
@@ -10,6 +11,7 @@ import pytest
 import tcm_gui._shell_context_menu as _shell_menu
 from tcm_gui._i18n import STRINGS as _S
 from tcm_gui.app import App
+from tcm_gui.app import engine as _engine
 from tcm_gui.log_bridge import LogText
 
 
@@ -33,10 +35,13 @@ def log_app(root):
     log.insert("end", "debug row\n", "debug")
     log.insert("end", "info row\n", "info")
     ns = SimpleNamespace(
+        root=root,
         _log=log,
         _log_show_debug=False,
         _log_debug_var=tk.BooleanVar(root, value=False),
         _log_menu=tk.Menu(root, tearoff=0),
+        _save_log_to_file=lambda: None,
+        _clear_log=lambda: None,
     )
     ns._set_log_debug = App._set_log_debug.__get__(ns)
     ns._toggle_log_debug = App._toggle_log_debug.__get__(ns)
@@ -122,8 +127,12 @@ def test_right_click_outside_selection_keeps_shell_menu(menu_app, tmp_path):
     assert menu_app.popped == []
 
 
-def test_log_menu_contains_debug_toggle_and_working_shortcuts(log_app):
-    """The context menu toggles debug and mirrors every implemented Ctrl+letter action."""
+def test_log_menu_contains_debug_toggle_shortcuts_and_log_actions(log_app):
+    """The context menu toggles debug, keeps live shortcuts, saves and clears.
+
+    Paste/Cut/Undo/Redo are gone: the log is a disabled Text that never takes
+    focus, so Tk dropped those edits (Cut only copied).
+    """
     log_app._populate_log_menu()
     menu = log_app._log_menu
     labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) == "command"]
@@ -132,12 +141,98 @@ def test_log_menu_contains_debug_toggle_and_working_shortcuts(log_app):
     assert labels[1:] == [
         _S["log.menu.select_all"],
         _S["log.menu.copy"],
-        _S["log.menu.cut"],
-        _S["log.menu.paste"],
-        _S["log.menu.undo"],
-        _S["log.menu.redo"],
-    ], f"Ctrl+letter actions missing from the log menu - {labels!r}"
+        _S["log.menu.save"],
+        _S["log.menu.clear"],
+    ], f"log menu actions missing - {labels!r}"
 
     log_app._toggle_log_debug()
     log_app._populate_log_menu()
     assert menu.entrycget(0, "label") == _S["log.menu.hide_debug"], "toggle label must follow state"
+
+    log_app._log.tag_add("sel", "1.0", "1.2")
+    log_app._populate_log_menu()  # right click outside the selection
+    labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) == "command"]
+    assert _S["log.menu.save"] in labels and _S["log.menu.save_selection"] not in labels, (
+        "a stale selection elsewhere must not switch the save entry"
+    )
+
+    log_app._populate_log_menu(selection=True)  # right click inside the selection
+    labels = [menu.entrycget(i, "label") for i in range(menu.index("end") + 1) if menu.type(i) == "command"]
+    assert _S["log.menu.save_selection"] in labels, (
+        "a right click in the selection must switch the save entry"
+    )
+
+
+@pytest.fixture()
+def save_app(log_app, tmp_path):
+    """Log app surface wired for ``_save_log_to_file`` (dialog faked per test)."""
+    anchor = tmp_path / "dev" / "_raw"
+    (anchor / "cfg_proc" / "log").mkdir(parents=True)
+    log_app._device_anchors = lambda: [anchor]
+    log_app._path_field = SimpleNamespace(get=lambda: str(anchor))
+    log_app._last_section = "run"
+    log_app.anchor = anchor
+    log_app.status = []
+    log_app._set_status = lambda text, *a, **k: log_app.status.append((text, a, k))
+    log_app._save_log_to_file = App._save_log_to_file.__get__(log_app)
+    return log_app
+
+
+def _fake_dialog(monkeypatch, result):
+    """Patch the save dialog to return *result*; collect its kwargs."""
+    calls = []
+
+    def fake(**kwargs):
+        calls.append(kwargs)
+        return result
+
+    monkeypatch.setattr(_engine.filedialog, "asksaveasfilename", fake)
+    return calls
+
+
+def test_save_log_defaults_to_anchor_log_dir_and_section_name(save_app, monkeypatch):
+    """Dialog defaults: cfg_proc/log under the anchor, `yyyy-mm-dd_HH-MM{section}.md`."""
+    calls = _fake_dialog(monkeypatch, "")
+    save_app._save_log_to_file()
+
+    assert calls, "the save dialog must open"
+    kwargs = calls[0]
+    assert kwargs["initialdir"] == str(save_app.anchor / "cfg_proc" / "log")
+    assert re.fullmatch(r"\d{4}-\d{2}-\d{2}_\d{2}-\d{2}run\.md", kwargs["initialfile"]), kwargs["initialfile"]
+    assert kwargs["filetypes"] == [(_S["dialog.save_log.filter"], "*.md")], "only *.md is offered"
+
+
+def test_save_log_writes_markdown_with_links(save_app, monkeypatch, tmp_path):
+    """The whole log lands as Markdown (links kept); a missing .md suffix and dir are created."""
+    root = str(tmp_path)
+    save_app._log.insert_linked(f"see {root}\\f.nc", (), root)
+    target = tmp_path / "out" / "mylog"  # no suffix, missing parent
+    _fake_dialog(monkeypatch, str(target))
+    save_app._save_log_to_file()
+
+    saved = target.with_suffix(".md")
+    assert saved.is_file(), "the .md suffix must be enforced"
+    text = saved.read_text(encoding="utf-8")
+    assert "[f.nc](file:" in text, "link spans must survive as Markdown links"
+    assert "  \n" in text, "lines must carry Markdown hard breaks"
+    assert save_app.status and str(saved) in save_app.status[0][0], "the saved path must reach the status"
+
+
+def test_save_log_selection_uses_sel_name_and_content(save_app, monkeypatch, tmp_path):
+    """A selection saves only its text and appends ``-sel`` to the default name."""
+    save_app._log.delete("1.0", "end")
+    save_app._log.insert("1.0", "keep\ndrop\n")
+    save_app._log.tag_add("sel", "1.0", "1.4")  # "keep" only
+    target = tmp_path / "sel"
+    calls = _fake_dialog(monkeypatch, str(target))
+    save_app._save_log_to_file(selection=True)
+
+    assert calls[0]["initialfile"].endswith("run-sel.md"), calls[0]["initialfile"]
+    assert target.with_suffix(".md").read_text(encoding="utf-8") == "keep"
+
+
+def test_save_log_cancel_writes_nothing(save_app, monkeypatch):
+    """Dismissing the dialog is a no-op."""
+    _fake_dialog(monkeypatch, "")
+    save_app._save_log_to_file()
+    assert save_app.status == []

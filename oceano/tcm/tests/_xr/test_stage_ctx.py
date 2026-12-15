@@ -28,6 +28,8 @@ from tcm.stage_ctx import (
     done,
     finalize_work,
     finish,
+    note,
+    section,
     set_probe,
     set_stage,
     set_stage_plan,
@@ -236,6 +238,31 @@ class TestBuildPrefix:
             "terminal boundary must be the last run record"
         )
 
+    def test_note_emits_probe_mark_without_state_change(self, stage_logger, caplog):
+        """A section note is INFO with the probe mark, but opens no stage."""
+        set_probe("i90", 1, 1, 1, 1)
+        caplog.clear()
+        note("Metadata for @i90.txt: head + burst sample")
+        assert "[# Probe i90] Metadata for @i90.txt: head + burst sample" in caplog.text
+
+    def test_section_nests_and_stays_out_of_the_probe_tree(self, stage_logger, caplog):
+        """Plot/Burst sections render as a hierarchy but the journal ignores them as probes."""
+        from tcm_gui import journal
+
+        with section("Plot", "load page"):
+            assert _build_prefix() == "Plot"
+            with section("Load"):
+                assert _build_prefix() == f"Plot{HIER}Load"
+        assert _build_prefix() == "", "section must reset on exit"
+        assert "[# Plot] load page" in caplog.text
+        assert f"[## Plot{HIER}Load] Load" in caplog.text
+        assert journal.parse_prefix(f"Plot{HIER}Load") is None, "non-Probe sections never enter the tree"
+
+        set_probe("i90", 1, 1, 1, 1)
+        with section("Burst"):
+            assert _build_prefix() == f"Probe i90{HIER}Burst", "a section appends to an active probe"
+        assert snapshot()[6] == "", "note must not change the stage context"
+
     def test_done_emits_optional_counter_marker(self, stage_logger, caplog):
         """Stage/substage done marks carry an optional done/total counter."""
         set_probe("i90", 1, 1, 1, 1)
@@ -300,6 +327,23 @@ class TestImmediatePublication:
             overall = next(row[1] for row in captured if row[0] == "overall")
             assert overall.endswith(f"1/3.{THIN}Read{HIER}Chunk 2/10"), (
                 f"overall must carry the indexed sublevel and chunk: {overall!r}"
+            )
+        finally:
+            pb.set_runtime(old_rt)
+
+    def test_sublevel_in_a_bare_section_does_not_claim_the_stage_bar(self):
+        """A plot section is not a pipeline stage: its sublevel must not clear the bar text."""
+        from tcm_gui import progress_bridge as pb
+
+        mock_rt, captured = self._capture_runtime()
+        old_rt = pb.get_runtime()
+        pb.set_runtime(mock_rt)
+        try:
+            captured.clear()
+            with section("Plot", "load page"):
+                set_sublevel("time_correction")
+            assert not [row for row in captured if row[0] in ("stage", "overall")], (
+                f"a section owns no stage-bar slot: {captured!r}"
             )
         finally:
             pb.set_runtime(old_rt)

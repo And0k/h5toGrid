@@ -36,6 +36,7 @@ the logical ``write`` stage; their bin counters travel as ``Chunk n/N``.
 
 from __future__ import annotations
 
+import contextlib
 import contextvars
 import logging
 import sys
@@ -79,6 +80,9 @@ _cv_stage_name = contextvars.ContextVar("stage_name", default="")
 _cv_sub = contextvars.ContextVar("sublevel", default="")
 _cv_sub_idx = contextvars.ContextVar("sub_idx", default=0)
 _cv_sub_total = contextvars.ContextVar("sub_total", default=0)
+# Non-probe section stack (Plot, Zoom, …): rendered before/without a probe and ignored
+# by the journal's probe tree because its prefix does not start with ``Probe ``.
+_cv_section: contextvars.ContextVar[tuple[str, ...]] = contextvars.ContextVar("section", default=())
 # Boundary mark armed by the setters: 1 probe / 2 stage / 3 sublevel;
 # consumed by StageContextFilter on the first record that passes it.
 _cv_fresh = contextvars.ContextVar("fresh", default=0)
@@ -117,6 +121,7 @@ _ALL_CVS = (
     (_cv_sub, ""),
     (_cv_sub_idx, 0),
     (_cv_sub_total, 0),
+    (_cv_section, ()),
     (_cv_fresh, 0),
     (_cv_terminal, False),
     (_cv_mark_override, ""),
@@ -287,6 +292,40 @@ def done(
         _cv_fresh.set(0)
 
 
+def note(details: str, *args) -> None:
+    """Emit an INFO boundary note for the current scope without changing state.
+
+    The record carries the same ``[# …]`` mark a stage boundary would: probe
+    level when no stage is open, stage/sublevel depth otherwise.  Used for
+    human-readable section starts/ends that are not progress ticks.
+    """
+    level = 3 if _cv_sub.get() else 2 if _cv_stage_name.get() else 1 if _cv_probe_id.get() else 0
+    _cv_fresh.set(max(level, len(_cv_section.get())))
+    try:
+        _lf.info(details.format(*args) if args else details, stacklevel=2)
+    finally:
+        _cv_fresh.set(0)
+
+
+@contextlib.contextmanager
+def section(name: str, details: str = "", *args):
+    """Open a non-probe section (``Plot``, ``Zoom``, …) for the span of a ``with`` block.
+
+    Nested sections stack with the hierarchy separator: ``Plot`` → ``Plot›Load`` →
+    ``Plot›Load›Chunk``.  The prefix never starts with ``Probe `` when no probe is
+    active, so the journal's probe tree ignores these records while the console
+    and log file still show and colour them.
+    """
+    prev = _cv_section.get()
+    token = _cv_section.set((*prev, name))
+    _cv_fresh.set(len(prev) + 1)
+    try:
+        _lf.info(details or "%s", *args if details else (name,), stacklevel=2)
+        yield
+    finally:
+        _cv_section.reset(token)
+
+
 def set_stage_plan(n_active: int, stages: list | None = None) -> None:
     """Record the active tick count and the unique logical stage plan.
 
@@ -379,9 +418,10 @@ def set_sublevel(
         _cv_chunk_total.set(chunk_total)
         _cv_chunk_leaf.set(name)
     _cv_fresh.set(3)
-    done, total = _chunk_now()
-    _publish_stage(_cv_chunk_leaf.get() or name, done, total)
-    _publish_overall()
+    if _cv_stage_name.get():  # a bare section (Plot) owns no stage-bar slot
+        done, total = _chunk_now()
+        _publish_stage(_cv_chunk_leaf.get() or name, done, total)
+        _publish_overall()
     # The GUI may poll progress_chunk after a fast kernel has already advanced;
     # attach the pass counter to the boundary record so no index is lost.
     extra = {"stage_chunk": (chunk or 0, chunk_total)} if chunk_total is not None else {}
@@ -614,9 +654,9 @@ def _build_prefix() -> str:
     if override := _cv_mark_override.get():
         return override
     pid = _cv_probe_id.get()
-    if not pid:
-        return ""
-    return HIER.join([f"Probe {pid}", *_stage_items(indexed=False)])
+    items = [f"Probe {pid}", *_stage_items(indexed=False)] if pid else []
+    items += list(_cv_section.get())
+    return HIER.join(items) if items else ""
 
 
 def _build_display() -> str:
@@ -626,7 +666,7 @@ def _build_display() -> str:
     starts at the stage level (run-level combine still renders its stage).
     """
     chunk = _chunk()
-    return HIER.join(filter(None, (*_stage_items(), chunk)))
+    return HIER.join(filter(None, (*_stage_items(), *_cv_section.get(), chunk)))
 
 
 class StageContextFilter(logging.Filter):
@@ -668,17 +708,18 @@ class StageContextFilter(logging.Filter):
         except Exception:  # noqa: BLE001 — never crash logging on a bad record
             original = str(record.msg)
         record.stage_prefix = prefix  # type: ignore[attr-defined]
-        # Hierarchy depth: 1 = probe/Done, 2 = stage, 3 = sublevel.
+        # Hierarchy depth: 1 = probe/Done, 2 = stage, 3 = sublevel; a section stack adds its depth.
+        sec = len(_cv_section.get())
         if _cv_terminal.get():
             stage_level = 1
         elif _cv_sub.get():
-            stage_level = 3
+            stage_level = max(3, sec)
         elif _cv_stage_name.get():
-            stage_level = 2
+            stage_level = max(2, sec)
         elif _cv_probe_id.get():
-            stage_level = 1
+            stage_level = max(1, sec)
         else:
-            stage_level = 0
+            stage_level = sec
         record.stage_level = stage_level  # type: ignore[attr-defined]
         if getattr(record, "_stage_ctx_done", False):
             # Already processed by another handler — keep attributes consistent.

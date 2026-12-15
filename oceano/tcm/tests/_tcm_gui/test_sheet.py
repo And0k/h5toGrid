@@ -1559,8 +1559,19 @@ class TestOnEditCoordinateless:
         assert cs._on_edit(self._ev(row=0, column=0, value="abc")) is None
 
 
-def test_empty_area_hint_goes_to_status_not_dwell():
-    """The short empty-area hint must show immediately, not after the dwell delay."""
+@pytest.mark.parametrize(
+    ("muted", "expected"),
+    [
+        pytest.param(False, [("status", "EDIT HINT", True)], id="hint"),
+        pytest.param(True, [], id="muted-while-pipeline-runs"),
+    ],
+)
+def test_empty_area_hint_goes_to_status_not_dwell(muted, expected):
+    """The short empty-area hint must show immediately, not after the dwell delay.
+
+    A pipeline phase mutes it: "enter a path / edit params" is moot during
+    scan/Run.
+    """
     from types import SimpleNamespace
 
     from tcm_gui.sheet.hover import SheetHoverMixin
@@ -1572,12 +1583,11 @@ def test_empty_area_hint_goes_to_status_not_dwell():
         _status_iid=None,
         _clear_status=lambda: None,
         _empty_area_hint="EDIT HINT",
+        _hint_muted=muted,
         on_hover_status=lambda msg, md: calls.append(("status", msg, md)),
         on_hover_dwell=lambda msg: calls.append(("dwell", msg)),
     )
 
     SheetHoverMixin._on_sheet_motion(host, SimpleNamespace(x=1, y=1))
 
-    assert calls == [("status", "EDIT HINT", True)], (
-        f"empty-area hint must be an immediate status message - {calls=}"
-    )
+    assert calls == expected, f"empty-area hint publish mismatch ({muted=}) - {calls=}"

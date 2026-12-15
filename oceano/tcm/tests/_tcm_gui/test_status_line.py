@@ -69,23 +69,66 @@ def test_denominator_is_subscript(view):
     assert w.get(*first) == "/4", "the first denominator is the stage total"
 
 
+def test_stage_row_height_is_reserved_for_bar_and_text(root):
+    """Showing/hiding the stage bar must not resize the row (2 px = an extra plot render)."""
+    from tcm_gui._stage_progress import StageProgress
+
+    app = App.__new__(App)
+    f1 = ttk.Frame(root)
+    try:
+        app._overall_lbl = tk.Text(
+            f1, height=1, wrap="none", borderwidth=0, highlightthickness=0, padx=0, pady=0
+        )
+        app._overall_lbl.grid(row=0, column=0, sticky="ew")
+        app._prog_stage = StageProgress(f1, height=60)  # far taller than the text line
+        app._prog_stage_text = tk.Label(
+            f1,
+            text="",
+            anchor="w",
+            borderwidth=0,
+            padx=0,
+            pady=0,
+            highlightthickness=0,
+            font=tkfont.nametofont("TkDefaultFont"),
+        )
+        app._reserve_stage_row = App._reserve_stage_row.__get__(app)
+        app._reserve_stage_row()
+        root.update_idletasks()
+        reserved = f1.winfo_reqheight()
+        assert reserved == app._overall_lbl.winfo_reqheight(), (
+            f"the row must be exactly the overall line: {reserved=} {app._overall_lbl.winfo_reqheight()=}"
+        )
+        assert app._prog_stage.winfo_reqheight() <= reserved, "the bar must be clipped to the line"
+        app._prog_stage.grid(row=0, column=1)
+        app._prog_stage_text.grid(row=0, column=2)
+        root.update_idletasks()
+        assert f1.winfo_reqheight() == reserved, "showing the stage widgets must not grow the row"
+        app._prog_stage.grid_remove()
+        app._prog_stage_text.grid_remove()
+        root.update_idletasks()
+        assert f1.winfo_reqheight() == reserved, "hiding them must not shrink the row"
+    finally:
+        f1.destroy()
+
+
 def test_path_caption_has_no_index_and_expands_for_statistics(root):
     app = App.__new__(App)
     app._path_lbl = ttk.Label(root)
     app._path_lbl_default = "Search path"
-    app._path_lbl_idle_width = len("100% scan") + 1
-    app._path_lbl_busy_width = len("100% Probe i666") + 1
+    app._path_lbl_idle_width = len("scan: 100%") + 1
+    app._path_lbl_busy_width = len("Probe i666: 100%") + 1
     app._path_lbl_font = tkfont.nametofont("TkDefaultFont")
     app._path_lbl_bold = tkfont.nametofont("TkDefaultFont").copy()
     app._set_path_lbl_progress = App._set_path_lbl_progress.__get__(app)
     app._set_path_lbl_progress(42, "Probe i66")
-    assert app._path_lbl.cget("text") == "42% Probe i66", "probe state must have no 0. index"
+    assert app._path_lbl.cget("text") == "Probe i66: 42%", "stage first, progress joined with ': '"
     busy_width = int(app._path_lbl.cget("width"))
     app._set_path_lbl_progress(73, "Probe i66666")
     assert int(app._path_lbl.cget("width")) == busy_width, "busy caption width must stay fixed"
-    done = "\u0437\u0430\u0432\u0435\u0440\u0448\u0435\u043d\u043e: 2 probes: i90, i67 ok"
-    app._set_path_lbl_progress(100, done, fit=True)
-    assert app._path_lbl.cget("text") == f"100% {done}", "final state must keep lowercase after %"
+    app._set_path_lbl_progress(100, STRINGS["path_state.scan"], summary="2 probes: i90, i67 ok", fit=True)
+    assert app._path_lbl.cget("text") == (
+        f"{STRINGS['path_state.scan']}: {STRINGS['done']}: 2 probes: i90, i67 ok"
+    ), "100% is replaced by the localized done marker"
     assert int(app._path_lbl.cget("width")) == 0, "final caption must use natural text width"
 
 

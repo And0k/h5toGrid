@@ -32,8 +32,26 @@ Rendering: `App._poll_progress` reads `bank.snapshot_all()` →
 percentage is the mean of those rail fractions (`_rail_pct`), divided by the
 filtered `n_cfgs` from `progress_overall.total // 100`; a config skipped by
 `process_loading_yaml` stays pending at 0 and therefore does not enlarge the
-denominator.  Scan and terminal captions keep using `progress_overall`:
-`{pct}% Probe {id}` / `{pct}% scan` / `100% done: {summary}`.
+denominator.  The path caption shows exactly one **global state** at a time
+(`App._path_caption`), and `_put_path` only runs while Scan or Run is active:
+
+| State | Caption |
+|---|---|
+| idle | `path_lbl.text` ⇒ “Search path” |
+| Scan, probe known | `Scan: Probe {id}/{n}` |
+| Scan, no probe yet | `Scan: {pct}%` |
+| Scan end | `Scan: done` (kept until another global state) |
+| Run | `Probe {id}: {pct}%` (`Probe: {pct}%` before an id is known) |
+| Run end | `Processing: done` |
+
+The grammar is `{stage}: {progress}`: the stage is never shown alone, the
+progress is never shown alone, and `100%` is always replaced by the localized
+`done` marker (`str*.yaml`).  During Scan `_overall_lbl` stays
+`scan_stage.scan` (“Search/generation of configurations…”) and appends
+`(stage.file_repair)` while a repair runs; the probe hierarchy does not replace
+it.  The path caption keeps the same global Scan state during the repair, but a
+repair clamps it below 100 so it can never paint the `done` marker; the stage
+bar carries the repair chunk counter.
 
 **Terminal states are final**: `stage_start` only acts on `pending`/`running`
 cells.  Post-loop phases (h5 `combine`) still carry the last config's
@@ -49,8 +67,23 @@ attribution detach).
 Per-item progress via `GuiTqdm` — a tqdm replacement that routes
 `(n, total, desc)` to `progress_stage` (read by `App._poll_progress`).  The
 bar shows the current substage chunk; its unfilled trough is the planned but
-not yet done part and uses the warning colour, while `_prog_stage_text` is
-reserved for surfaced errors; the human-readable hierarchy stays in `_overall_lbl`.
+not yet done part and uses the warning colour, while `_prog_stage_text` mirrors
+the bar's sub-stage name (a surfaced error takes precedence); the
+human-readable hierarchy stays in `_overall_lbl`.  Long or interruptible
+substeps live here: plot paging shows “Рисую по TXT/NC/TSV…” (`plot.drawing_by`,
+the file kind the source selector reads), and a blocking
+file repair shows its `Chunk {n}/{total}` block counter (2000-line granularity,
+`stage.file_repair_chunk`).  The text is cleared when the operation ends.
+
+**Plot activity** uses a non-probe section (`stage_ctx.section("Plot")`): records render
+`[# Plot]`, `[## Plot›Load]`, `[### Plot›Load›Chunk]`, but `journal.parse_prefix` ignores any
+prefix that does not start with `Probe `, so these never enter the probe tree.  A bare section
+publishes no stage-bar slot (`stage_ctx.set_sublevel` only publishes inside a pipeline stage),
+so a plot sublevel cannot overwrite the “Рисую…” caption.  While the plot owns the bar, chunk
+previews advance it through `AppPlotMixin._on_plot_progress` (monotonic, clamped below 100 %);
+previews are cumulative, so one poll applies only the newest queued one.  When paging
+ends, `AppPlotMixin._on_plot_loading(False)` releases the stage bar and clears
+`_prog_stage_text`; the caption must not persist until the next interaction.
 
 Two code paths activate `GuiTqdm`:
 - **Binning loop** (`physical.py`): `get_tqdm_class() or tqdm` — iterates bins,
@@ -103,10 +136,21 @@ debug row (timestamp, function, message/traceback) carries the `debug` tag and
 placed at the log's top-right corner, shifted down with Run by
 `_run_overlay_drop`; the same 600 ms delayed motion rules show it only while
 the pointer is in that hot corner or on the checkbox. The
-right-click menu exposes the same toggle plus the working `<<SelectAll>>`,
-`<<Copy>>`, `<<Cut>>`, `<<Paste>>`, `<<Undo>>`, and `<<Redo>>` virtual events.
-Toggling only flips `elide`, so restored sections, stage-log indices, and
-copy/export retain the complete buffer.
+right-click menu exposes the same toggle plus the working `<<SelectAll>>`
+and `<<Copy>>` virtual events, **Save to file…** (label becomes **Save
+selection to file…** when the right click lands inside the selection) and
+**Clear**. Paste, Cut,
+Undo and Redo are not offered: the log is a disabled `Text` that never takes
+focus, so Tk drops those edits (Cut only copied). Save writes Markdown
+through `LogText.to_markdown(selection=…)` (links kept, see
+[Architecture](architecture.md#log_bridgepy)) into
+`{anchor}/cfg_proc/log/{yyyy-mm-dd_HH-MM}{scan|run}{-sel}.md` by default;
+Clear is the existing `_clear_log` (queue flush + widget + stage index
+reset). Toggling only flips `elide`, so restored sections and stage-log
+indices survive, but the consumers now differ: copy skips elided spans
+(`_rtf_clipboard.segments` default `include_elided=False`, so hidden DEBUG
+never reaches the clipboard in any format), while the file export keeps the
+complete buffer (`include_elided=True`).
 
 **Selection.** Live boundaries (`enter_stage` / `enter_sublevel`) select the
 processing row without firing the click-navigation callback, so Run visibly

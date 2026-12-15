@@ -4,10 +4,15 @@ Companion pages: [GUI Widgets](widgets.md) · [GUI Architecture](architecture.md
 index: [GUI Internals](_index.md).
 
 `Ctrl+C` on the log `tk.Text` widget calls `copy_rich` from
-[`_rtf_clipboard.py`](`_rtf_clipboard.py`).  `_segments` walks all tag
-boundaries, maps each tag's `foreground` to an 8-bit RGB via `winfo_rgb`, and
+[`_rtf_clipboard.py`](`_rtf_clipboard.py`).  `segments` walks all tag
+boundaries, skips spans hidden by an elided tag by default (a copy mirrors the
+visible log; the Markdown export reuses it with
+`use_selection=False, include_elided=True`), maps each tag's `foreground` to
+an 8-bit RGB via `winfo_rgb`, and
 resolves link URLs duck-typed through `MarkdownLabel.link_url_at` and
-`LogText.link_url_at` (widgets without the hook simply carry no URL).  `build_rtf` emits a
+`LogText.link_url_at` (widgets without the hook simply carry no URL).  The
+plain-text fallback concatenates the same visible spans, so all three formats
+agree.  `build_rtf` emits a
 single `{\cfN …}` run per span into an RTF `\colortbl`; link spans wrap in
 `{\field{\*\fldinst{HYPERLINK "url"}}{\fldrslt …}}` (+`\ul`) so Word keeps
 them clickable, `build_html` wraps them in `<a href>`.  Three formats are

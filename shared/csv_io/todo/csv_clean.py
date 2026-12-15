@@ -1,0 +1,1000 @@
+"""Crash-safe sanitiser of instrument CSV/TSV logs ⇒ ``@name`` (clean copy) + ``@name.diff`` (undo patch).
+
+Cost ∝ bytes *scanned*, writes ∝ bytes *damaged* wherever the filesystem allows ⇒ typical damage (a few
+lines at the start and/or end of an otherwise intact file) never costs a second pass over the middle.
+Memory ≈ 3.6·`_BLOCK_BYTES` + bytes of flagged lines + the DataFrame ⇒ independent of file size.
+
+Pipeline
+    1. `scan`      numpy on LF-aligned raw blocks (``np.fromfile`` offset/count ⇒ no open handle, Windows-safe);
+                   per-line `Why` flags {empty, ≠ncols fields, bad byte, tail} derived from *positions of rare
+                   events* (separators, forbidden bytes, lone CR), not per-line reductions. Only flagged lines
+                   are kept (numbers, offsets, bytes) + a block index ⇒ any line is re-found in O(block).
+    2. parse       pandas C engine reads the ORIGINAL path with ``skiprows`` = flagged lines ⇒ no copy, no join
+                   (``encoding_errors="replace"`` ⇒ junk bytes in skipped lines are harmless). Lone CR in the
+                   file (pandas counts lines differently) or non-ASCII ``Fmt.allowed`` ⇒ survivors are streamed
+                   to a temp file instead. EAFP ⇒ on error block-wise bisection flags the guilty rows.
+    2b. trim       optional ``Fmt.row`` regex ⇒ flagged LF-terminated lines with junk AFTER a valid row keep the
+                   row (``re.match`` prefix) ⇒ the few trimmed lines get a second, small parse (same head and
+                   kwargs) and are merged back by line number; pandas-rejected ones become plain drops.
+    3. ``validate`` optional ``DataFrame ⇒ bool mask`` hook ⇒ semantic checks (ranges, monotone time, dates).
+    4. commit      nothing flagged ⇒ ``name → @name`` rename (0 bytes written);
+                   survivors = file prefix (tail damage only, nothing trimmed) ⇒ ``truncate`` in place + rename
+                   (0 bytes of data written); otherwise one streaming write (no portable way to cut a file's
+                   head). Changed lines ⇒ ``@name.diff`` (unified ``-U0``, orig→clean: ``-`` original with bad
+                   bytes ⇒ ``?``, ``+`` trimmed replacement). Round trip is verified BEFORE the original is
+                   touched ⇒ restore(``@name``, diff) streamed block-wise and compared with the sanitised
+                   original; mismatch ⇒ ``quarantine/``.
+
+Undo (exact except replaced bytes):  ``patch -R --binary -o name @name -i @name.diff``  ≡  `restore_csv`.
+Later, more lines can be dropped from ``@name`` with `refilter_csv` ⇒ the diff stays ONE patch (hunks merged).
+
+Assumptions
+    - no quoted fields (``quoting=QUOTE_NONE``); the first ``n_head`` lines fit one block; flagged lines are
+      held in RAM ⇒ a file that is mostly junk costs ≈ its size; the file does not change while processed.
+    - tail path: a crash between ``truncate`` and rename can lose only the audit diff of already-junk lines.
+    - pandas silently leaves unparsable ``parse_dates`` columns as ``object`` ⇒ check dates in ``validate``;
+      ``dtype`` conflicts (e.g. ``"1.2.3"`` in a float column) raise ⇒ localised by bisection.
+
+See also: pandas ``on_bad_lines`` callable gets fields only, no line number (pandas-dev/pandas#61978);
+GNU patch(1) ``--binary``; ``git apply -R --unidiff-zero``.
+"""
+
+import collections
+import contextlib
+import csv
+import dataclasses
+import enum
+import functools
+import io
+import itertools
+import logging
+import os
+import pathlib
+import re
+import time
+import typing
+from collections.abc import Callable, Iterable, Iterator
+
+import numpy as np
+import pandas as pd
+
+__all__ = ["Fmt", "Lines", "Why", "clean_csv", "refilter_csv", "restore_csv", "scan"]
+
+log = logging.getLogger(__name__)
+
+PREFIX = "@"  # name prefix ⇒ file is checked ⇒ clean
+_LF, _CR = 10, 13
+_ASCII_OK = bytes([9, *range(32, 127)])  # TAB + printable ASCII
+_SAN = bytes.maketrans(bytes(sorted(set(range(256)) - set(_ASCII_OK))), b"?" * (256 - len(_ASCII_OK)))
+_NO_EOL = b"\\ No newline at end of file\n"
+_BLOCK_BYTES = 1 << 25  # file block ⇒ transient scan memory ≈ 3.6× this; read as a global at call ⇒ patchable
+_BLOCK = 1 << 14  # rows per bisection block ⇒ ≈ 3·block row-parses per bad row
+_PARSE_ERRORS = (ValueError, OverflowError, TypeError)  # UnicodeDecodeError, ParserError ⊂ ValueError
+_LINES = re.compile(rb"[^\n]*\n|[^\n]+")  # split on LF only (bytes.splitlines also splits on lone CR)
+_HUNK = re.compile(
+    rb"@@ -(\d+),(\d+) \+(\d+),(\d+) @@ ?(\S*)"
+)  # old start, removed, new start, added, reasons
+_META = re.compile(rb"# (\w+)=(.*)")  # provenance line of a diff header
+_EMPTY = np.empty(0, dtype=np.uint8)
+
+
+class Why(enum.IntFlag):
+    """Reasons to drop a line (bit flags ⇒ combinable)."""
+
+    EMPTY = 1  # blank line
+    FIELDS = 2  # ≠ ncols fields
+    BYTES = 4  # byte outside `Fmt.allowed`, or lone CR
+    TAIL = 8  # unterminated last line ⇒ row may be truncated
+    PARSE = 16  # pandas rejected the row (dtype, encoding)
+    VALID = 32  # ``validate`` hook rejected the row
+    TRIM = 64  # not dropped ⇒ replaced by its valid prefix (`Fmt.row`); other bits say why it was flagged
+
+
+_NOT_TRIM = 0xFF ^ Why.TRIM.value  # uint8 mask clearing the TRIM bit
+_TRIMMABLE = Why.FIELDS | Why.BYTES  # junk after a row; EMPTY and TAIL lines are never trimmed
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class Fmt:
+    """Table layout ⇒ ``n_head`` leading lines are kept verbatim, the last one names the columns.
+
+    ``row`` (bytes regex, optional) enables trimming ⇒ for a flagged, LF-terminated line the longest PREFIX
+    matched by ``re.match`` is kept and the trailing junk is cut (e.g. ``rb"\\d{4}-\\d\\d-\\d\\d [\\d:]{8},\\d+,\\d+\\.\\d+(?![\\d.])"``).
+    The prefix must still obey the byte/field rules. Risk ⇒ junk that overwrote digits can leave a shorter,
+    still valid number (``125`` → ``12\\x00``) ⇒ end the pattern with a lookahead that forbids continuation.
+    Unterminated tail lines are never trimmed (cut mid-number is the typical failure there).
+    """
+
+    sep: str = ","
+    n_head: int = 1
+    ncols: int | None = None  # None ⇒ inferred from the last head line
+    allowed: bytes = _ASCII_OK  # data-line bytes besides `sep`, LF and the CR of CRLF
+    drop_unterminated: bool = True  # last line without LF ⇒ possibly truncated ⇒ drop
+    row: bytes | re.Pattern | None = None  # valid-row pattern ⇒ trim junk after it instead of dropping
+
+    def __post_init__(self):
+        assert self.ncols or self.n_head, "ncols is required when n_head == 0"
+
+    @property
+    def ascii_only(self) -> bool:
+        """Surviving data lines are pure ASCII ⇒ junk bytes can only sit in lines pandas skips."""
+        return max(self.allowed, default=0) < 0x80
+
+
+_FMT = Fmt()  # immutable default for `clean_csv`
+
+
+class Lines(typing.NamedTuple):
+    """Flagged lines of a file (arrays ∝ #flagged) + the block index that re-locates any line."""
+
+    line: np.ndarray  # int64 line numbers, ascending
+    starts: np.ndarray  # absolute byte offset of the line start
+    ce: np.ndarray  # content end ⇒ before the CR|LF terminator
+    stops: np.ndarray  # past the terminator
+    why: np.ndarray  # uint8 `Why` flags (never 0)
+    text: list[bytes]  # original bytes of each flagged line, terminator included
+    ncols: int
+    lone_cr: int  # CRs not directly before LF ⇒ pandas would count extra lines ⇒ ``skiprows`` unusable
+    n_lines: int
+    size: int  # file size in bytes
+    head: bytes  # the ``n_head`` leading lines
+    bounds: np.ndarray  # byte offset of each scan block, + file size
+    first: np.ndarray  # number of the first line of each scan block, + n_lines
+    trim: dict[int, bytes]  # line number → replacement (valid prefix + original terminator) for TRIM lines
+
+
+def _scan_block(
+    raw: np.ndarray, *, fmt: Fmt, ncols: int | None, n_head: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Flag every line of ``raw`` (uint8, LF-aligned) ⇒ (starts, ce, stops, why, ncols, lone CRs).
+
+    Rare events are located by position and attributed to lines with ``searchsorted``/``bincount``.
+    Field counts take a fast path ⇒ if every line holds exactly ``ncols-1`` separators, the i-th block of
+    that many sorted positions sits inside line i (and only then) ⇒ O(n_lines) comparison; else exact counts.
+    ``n_head`` leading lines are never flagged; ``ncols=None`` ⇒ counted on the last head line.
+    """
+    lf = np.flatnonzero(raw == _LF)
+    starts = np.r_[0, lf + 1]
+    starts = starts[starts < raw.size]  # final LF opens no phantom line
+    ends = np.r_[lf, raw.size][: starts.size]  # LF index ⇒ raw.size when unterminated
+    terminated = ends < raw.size
+    cr = terminated & (ends > starts) & (raw[np.maximum(ends - 1, 0)] == _CR)  # CR of CRLF
+    ce, stops = ends - cr, ends + terminated
+
+    # fields ⇒ ncols from the header line, then exact-count check
+    sep = ord(fmt.sep)
+    ps = np.flatnonzero(raw == sep)
+    h = fmt.n_head - 1
+    ncols = ncols or (np.searchsorted(ps, ends[h]) - np.searchsorted(ps, starts[h])).item() + 1
+    try:
+        blocks = ps.reshape(-1, ncols - 1)
+        exact = blocks.shape[0] == starts.size and ((blocks[:, 0] >= starts) & (blocks[:, -1] < ends)).all()
+    except ValueError:  # ps.size % m ≠ 0, or m == 0
+        exact = False
+    wrong_fields = (
+        np.zeros(starts.size, dtype=bool)
+        if exact
+        else np.ediff1d(np.r_[np.searchsorted(ps, starts), ps.size]) != ncols - 1
+    )
+
+    # forbidden bytes and lone CRs (CR directly before LF is the terminator)
+    bad_lut = np.ones(256, dtype=bool)
+    bad_lut[[*fmt.allowed, _LF, _CR, sep]] = False
+    crp = np.flatnonzero(raw == _CR)
+    lone = crp[raw[np.minimum(crp + 1, raw.size - 1)] != _LF]
+    offending = np.r_[np.flatnonzero(bad_lut[raw]), lone]
+    n_bad = np.bincount(np.searchsorted(starts, offending, side="right") - 1, minlength=starts.size)
+
+    empty = ce == starts
+    why = (
+        empty * Why.EMPTY.value
+        | (wrong_fields & ~empty) * Why.FIELDS.value
+        | (n_bad > 0) * Why.BYTES.value
+        | (~terminated & fmt.drop_unterminated) * Why.TAIL.value
+    ).astype(np.uint8)
+    why[:n_head] = 0
+    return starts, ce, stops, why, ncols, lone.size
+
+
+_COLUMNS = {"line": np.int64, "starts": np.int64, "ce": np.int64, "stops": np.int64, "why": np.uint8}
+
+
+def _collect(blocks: Iterable[tuple[int, np.ndarray]], *, fmt: Fmt, size: int) -> Lines:
+    """Scan ``(offset, LF-aligned block)`` pairs one by one ⇒ keep flagged lines only (+ block index)."""
+    parts, text, ncols, lone, line0, head = {k: [] for k in _COLUMNS}, [], fmt.ncols, 0, 0, b""
+    bounds, first = [0], [0]
+    for k, (off, buf) in enumerate(blocks):
+        starts, ce, stops, why, ncols, n_lone = _scan_block(
+            buf, fmt=fmt, ncols=ncols, n_head=0 if k else fmt.n_head
+        )
+        if not k:  # head lines sit in the first block (`_source` guarantees their LFs)
+            head = buf[: stops[fmt.n_head - 1] if fmt.n_head else 0].tobytes()
+        bad = np.flatnonzero(why)
+        for key, value in zip(
+            _COLUMNS, (line0 + bad, off + starts[bad], off + ce[bad], off + stops[bad], why[bad])
+        ):
+            parts[key].append(value)
+        text += [buf[s:e].tobytes() for s, e in zip(starts[bad].tolist(), stops[bad].tolist())]
+        lone, line0 = lone + n_lone, line0 + starts.size
+        bounds.append(off + buf.size)
+        first.append(line0)
+    cols = {key: np.concatenate([np.empty(0, dtype=dt), *parts[key]]) for key, dt in _COLUMNS.items()}
+    return Lines(
+        **cols,
+        text=text,
+        ncols=ncols or 0,
+        lone_cr=lone,
+        n_lines=line0,
+        size=size,
+        head=head,
+        bounds=np.array(bounds),
+        first=np.array(first),
+        trim={},
+    )
+
+
+def scan(raw: np.ndarray, *, fmt: Fmt) -> Lines:
+    """Flag the lines of an in-memory buffer (uint8) as one block ⇒ `Lines` holds the flagged ones only."""
+    return _collect([(0, raw)], fmt=fmt, size=raw.size)
+
+
+def _past_last_lf(buf: np.ndarray) -> int:
+    """Index past the last LF of ``buf`` (0 ⇒ none) ⇒ searches a growing window from the end."""
+    w = 1 << 12
+    while True:
+        if (lf := np.flatnonzero(buf[-w:] == _LF)).size:
+            return buf.size - min(w, buf.size) + lf[-1].item() + 1
+        if w >= buf.size:
+            return 0
+        w *= 8
+
+
+def _source(path: pathlib.Path, *, size: int, need_lf: int) -> Iterator[tuple[int, np.ndarray]]:
+    """LF-aligned blocks of ≈ `_BLOCK_BYTES` ⇒ ``(offset, bytes)``; a longer line grows its block.
+
+    The first block holds ≥ ``need_lf`` LFs ⇒ the head lines (and the header's field count) are complete.
+    """
+    off, n = 0, _BLOCK_BYTES
+    while off < size:
+        buf = np.fromfile(path, dtype=np.uint8, count=min(n, size - off), offset=off)
+        if off + buf.size < size:  # not EOF ⇒ cut after the last LF
+            if not (cut := _past_last_lf(buf)) or (not off and np.count_nonzero(buf == _LF) < need_lf):
+                n *= 2  # no LF, or too few head lines ⇒ read more
+                continue
+            buf = buf[:cut]
+        yield off, buf
+        off, n = off + buf.size, _BLOCK_BYTES
+
+
+def _read_blocks(path: pathlib.Path, bounds: np.ndarray) -> Iterator[np.ndarray]:
+    """Re-read the scan blocks ``[bounds[k], bounds[k+1])`` of ``path``."""
+    for b0, b1 in itertools.pairwise(bounds.tolist()):
+        yield np.fromfile(path, dtype=np.uint8, count=b1 - b0, offset=b0)
+
+
+def _file_blocks(path: pathlib.Path) -> Iterator[np.ndarray]:
+    """Whole file in blocks of `_BLOCK_BYTES` (arbitrary cuts, not LF-aligned)."""
+    size = os.path.getsize(path)
+    for off in range(0, size, _BLOCK_BYTES):
+        yield np.fromfile(path, dtype=np.uint8, count=min(_BLOCK_BYTES, size - off), offset=off)
+
+
+def _prefix(blocks: Iterable[np.ndarray], n: int) -> Iterator[np.ndarray]:
+    """First ``n`` bytes of a block stream."""
+    for b in blocks:
+        if n <= 0:
+            return
+        yield b[:n]
+        n -= b.size
+
+
+def _salvage(st: Lines, *, fmt: Fmt) -> dict[int, bytes]:
+    """Replacement lines ⇒ valid prefix (``fmt.row`` prefix match) + original terminator, by line number.
+
+    Only LF-terminated lines flagged FIELDS/BYTES qualify, and only if junk really follows the match; the
+    prefix must obey the byte and field rules too. Python work ∝ #flagged lines, independent of file size.
+    """
+    row, sep = re.compile(fmt.row), fmt.sep.encode()
+    keep = fmt.allowed + sep  # bytes a trimmed line may consist of
+    eligible = ((st.why & _TRIMMABLE.value) > 0) & ((st.why & Why.TAIL.value) == 0) & (st.stops > st.ce)
+    out = {}
+    for p in np.flatnonzero(eligible).tolist():
+        text, n = st.text[p], (st.ce[p] - st.starts[p]).item()
+        if (m := row.match(text[:n])) and 0 < (k := m.end()) < n:
+            head = text[:k]
+            if head.count(sep) + 1 == st.ncols and not head.translate(None, delete=keep):
+                out[st.line[p].item()] = head + text[n:]
+    return out
+
+
+def _splice_blocks(path: pathlib.Path, st: Lines, *, repl: Callable[[int], bytes]) -> Iterator[list]:
+    """Per scan block ⇒ chunks of the file with the flagged line at position ``p`` of ``st`` ⇒ ``repl(p)``."""
+    for (b0, b1), buf in zip(itertools.pairwise(st.bounds.tolist()), _read_blocks(path, st.bounds)):
+        lo, hi = np.searchsorted(st.starts, [b0, b1]).tolist()
+        chunks, pos = [], 0
+        for p, s, e in zip(range(lo, hi), (st.starts[lo:hi] - b0).tolist(), (st.stops[lo:hi] - b0).tolist()):
+            chunks += [buf[pos:s], repl(p)]
+            pos = e
+        yield [*chunks, buf[pos:]]
+
+
+def _splice(path: pathlib.Path, st: Lines, *, repl: Callable[[int], bytes]) -> Iterator:
+    """Flat stream of `_splice_blocks` chunks."""
+    return itertools.chain.from_iterable(_splice_blocks(path, st, repl=repl))
+
+
+def _arrays(chunks: Iterable) -> Iterator[np.ndarray]:
+    """Non-empty bytes-like chunks as uint8 views ⇒ lazily."""
+    return (a for c in chunks if (a := np.frombuffer(c, dtype=np.uint8)).size)
+
+
+def _same_bytes(xs: Iterable, ys: Iterable) -> bool:
+    """Do two streams of bytes-like chunks hold identical bytes? ⇒ lazy, no concatenation copy.
+
+    Segments that start at the same address (views of one buffer) are equal by identity ⇒ cost ∝ bytes that
+    actually differ in provenance.
+    """
+    xs, ys = _arrays(xs), _arrays(ys)
+    x, y = next(xs, _EMPTY), next(ys, _EMPTY)
+    while x.size and y.size:
+        n = min(x.size, y.size)
+        if x.ctypes.data != y.ctypes.data and not np.array_equal(x[:n], y[:n]):
+            return False
+        x, y = x[n:], y[n:]
+        x, y = (x if x.size else next(xs, _EMPTY)), (y if y.size else next(ys, _EMPTY))
+    return not x.size and not y.size
+
+
+def _sanitised(st: Lines) -> list[bytes]:
+    """Flagged lines as the diff shows them ⇒ content through ``_SAN`` (bad bytes ⇒ ``?``) + terminator."""
+    return [
+        t[: (n := c - s)].translate(_SAN) + t[n:]
+        for t, s, c in zip(st.text, st.starts.tolist(), st.ce.tolist())
+    ]
+
+
+def _label(flags: int) -> str:
+    return "+".join(m.name.lower() for m in Why(flags))
+
+
+def _unidiff(st: Lines, *, name: str, meta: dict[str, object]) -> bytes:
+    """Unified ``-U0`` diff orig→clean ⇒ one hunk per run of flagged lines (``@@ -L,n +K,m @@ reasons``).
+
+    Body = all ``n`` original lines (``-``, bad bytes ⇒ ``?``), then the ``m`` trimmed replacements (``+``).
+    ``K`` = clean-file lines before the hunk (+1 when ``m > 0``, the unified-diff convention for non-empty
+    ranges) ⇒ ``L - 1 - net lines removed earlier``. Leading ``#`` lines are skipped by patch(1) as
+    garbage/comments ⇒ carry provenance. CRLF terminators are kept verbatim, unterminated last line ⇒
+    ``\\ No newline at end of file``.
+    """
+    san, open_ = _sanitised(st), (st.stops == st.ce).tolist()
+    out = [f"# {k}={v}\n".encode() for k, v in meta.items()]
+    out += [f"--- {name}\n".encode(), f"+++ {PREFIX}{name}\n".encode()]
+    gone = 0  # net lines removed by earlier hunks ⇒ old→new line-number shift
+    for run in np.split(np.arange(st.line.size), np.flatnonzero(np.ediff1d(st.line) > 1) + 1):
+        first, why = st.line[run[0]].item(), np.bitwise_or.reduce(st.why[run]).item()
+        added = [st.trim[ln] for ln in st.line[run].tolist() if ln in st.trim]
+        new = first - gone + bool(added)  # 1-based start of the replacements, else lines before the hunk
+        out.append(f"@@ -{first + 1},{run.size} +{new},{len(added)} @@ {_label(why)}\n".encode())
+        gone += run.size - len(added)
+        for p in run.tolist():
+            out += [b"-", san[p], *([b"\n", _NO_EOL] if open_[p] else [])]
+        out += [b"+" + line for line in added]
+    return b"".join(out)
+
+
+class Hunk(typing.NamedTuple):
+    """One hunk of `_unidiff` ⇒ coordinates are lines of the CLEAN file (``at``) and of the original (``first``)."""
+
+    first: int  # original lines before the hunk (0-based number of its first removed line)
+    at: int  # clean lines before the hunk
+    added: int  # clean lines it replaces (trimmed rows)
+    why: int  # `Why` bits of its reasons label
+    minus: list[bytes]  # removed original lines (``_SAN``-sanitised, terminator included)
+    plus: list[bytes]  # replacement lines as in the clean file
+
+
+def _parse_diff(diff: bytes) -> list[Hunk]:
+    """Hunks of `_unidiff` ⇒ ``Hunk`` list, file order. Malformed input raises ``ValueError``."""
+    it, hunks = iter(_LINES.findall(diff)), []
+    for line in it:
+        if m := _HUNK.match(line):
+            first, n, start, added = map(int, m.groups()[:4])
+            minus = [ln[1:] for ln in itertools.islice(it, n)]
+            if len(minus) != n:
+                raise ValueError("diff ends inside a hunk")
+            why = sum(Why[w].value for w in m[5].decode().upper().split("+") if w in Why.__members__)
+            hunks.append(Hunk(first - 1, start - bool(added), added, why, minus, []))
+        elif line.startswith(b"\\"):  # marker ⇒ last removed line had no LF
+            hunks[-1].minus[-1] = hunks[-1].minus[-1].removesuffix(b"\n")
+        elif hunks and line.startswith(b"+"):  # replacement line (the `+++` header precedes all hunks)
+            hunks[-1].plus.append(line[1:])
+    return hunks
+
+
+def _meta(diff: bytes) -> dict[str, str]:
+    """Provenance of a diff ⇒ its leading ``# key=value`` lines."""
+    head = itertools.takewhile(lambda ln: ln.startswith(b"#"), _LINES.findall(diff))
+    return {m[1].decode(): m[2].decode() for ln in head if (m := _META.fullmatch(ln.rstrip(b"\n")))}
+
+
+def _check_pair(clean: pathlib.Path, diff: bytes) -> None:
+    """Refuse a diff written for another version of ``clean`` ⇒ recorded ``clean_size`` ≠ file size."""
+    if (want := _meta(diff).get("clean_size")) is not None and int(want) != (have := clean.stat().st_size):
+        raise ValueError(
+            f"{clean.name}: diff expects {want} bytes, file has {have} ⇒ edited or interrupted refilter?"
+        )
+
+
+def _restore_stream(kept: Iterable[np.ndarray], diff: bytes) -> Iterator:
+    """Sanitised original ⇒ chunks of the clean file (``kept``, any cuts) with the hunks of ``diff`` spliced in.
+
+    A hunk boundary is "after the t-th LF" ⇒ blocks are only counted (LFs) and cut at boundaries ⇒ O(#hunks)
+    Python work, memory O(block). Inconsistent hunks raise ``ValueError``.
+    """
+    events = collections.deque(
+        itertools.chain.from_iterable(((h.at, h.minus), (h.at + h.added, None)) for h in _parse_diff(diff))
+    )
+    seen, emit = 0, True  # LFs before the current block; copy (True) or skip the replaced clean lines
+    for blk in kept:
+        lf = np.flatnonzero(blk == _LF)
+        cur, end = 0, seen + lf.size
+        while events and events[0][0] <= end:
+            t, minus = events.popleft()
+            if t < seen:
+                raise ValueError("hunks out of order")
+            o = lf[t - seen - 1].item() + 1 if t > seen else 0  # byte offset right after the t-th LF
+            if emit:
+                yield blk[cur:o]
+            cur = o
+            emit = minus is None
+            yield from minus or ()
+        if emit:
+            yield blk[cur:]
+        seen = end
+    for t, minus in events:  # boundaries at EOF
+        if t != seen:
+            raise ValueError("hunk beyond end of file")
+        yield from minus or ()
+
+
+def restore_csv(
+    clean: str | os.PathLike, *, diff: str | os.PathLike | None = None, out: str | os.PathLike | None = None
+) -> bytes | None:
+    """Re-insert the removed lines of ``diff`` (default ``<clean>.diff``) into ``clean`` ⇒ sanitised original.
+
+    Pure-Python twin of ``patch -R --binary`` for ``-U0`` hunks of this module. Returns the bytes, or ⇒ with
+    ``out`` ⇒ streams them to that file block-wise (O(block) memory) and returns None.
+    """
+    clean = pathlib.Path(clean)
+    diff = pathlib.Path(diff or clean.with_name(f"{clean.name}.diff"))
+    _check_pair(clean, patch := diff.read_bytes())
+    chunks = _restore_stream(_file_blocks(clean), patch)
+    if out is None:
+        return b"".join(chunks)
+    with pathlib.Path(out).open(mode="wb") as f:
+        f.writelines(chunks)
+
+
+def _block_probe(
+    read: Callable, *, head: bytes, body: bytes, off: np.ndarray
+) -> Callable[[int, int], object]:
+    """``probe(lo, hi)`` ⇒ parse rows ``[lo, hi)`` of ``body`` (``off`` = row byte offsets) with the head."""
+    return lambda lo, hi: read(io.BytesIO(head + body[off[lo] : off[hi]]))
+
+
+def _trim_probe(
+    read: Callable, *, head: bytes, trim: dict[int, bytes], idx: np.ndarray
+) -> Callable[[int, int], object]:
+    """``probe(lo, hi)`` ⇒ parse the trimmed lines ``idx[lo:hi]`` (line numbers, file order) with the head."""
+    return lambda lo, hi: read(io.BytesIO(head + b"".join(trim[i] for i in idx[lo:hi].tolist())))
+
+
+def _bisect(probe: Callable[[int, int], object], *, n: int) -> np.ndarray:
+    """Positions in ``range(n)`` whose isolated parse raises ⇒ EAFP ⇒ only failing spans are split.
+
+    Cost ≈ 1 parse of everything + ≈ 3·`_BLOCK` row-parses per bad row (bad rows in one block share it).
+    """
+
+    def rec(lo: int, hi: int) -> list[int]:
+        try:
+            probe(lo, hi)
+        except _PARSE_ERRORS:
+            return [lo] if hi - lo == 1 else [*rec(lo, mid := (lo + hi) // 2), *rec(mid, hi)]
+        return []
+
+    blocks = (rec(lo, min(lo + _BLOCK, n)) for lo in range(0, n, _BLOCK))  # global read at call ⇒ patchable
+    return np.fromiter(itertools.chain.from_iterable(blocks), dtype=np.int64)
+
+
+def _nth_free(flagged: np.ndarray, k: np.ndarray) -> np.ndarray:
+    """The ``k``-th (0-based) non-negative integer absent from the ascending ``flagged`` ⇒ vectorised."""
+    return k + np.searchsorted(flagged - np.arange(flagged.size), k, side="right")
+
+
+def _locate(path: pathlib.Path, st: Lines, *, read: Callable, n_head: int) -> np.ndarray:
+    """Line numbers of the surviving rows pandas rejects ⇒ survivors are joined and bisected block by block."""
+    hits = []
+    for k, chunks in enumerate(_splice_blocks(path, st, repl=lambda p: b"")):
+        body = b"".join(chunks)[len(st.head) if not k else 0 :]  # head lines are never flagged
+        free = np.setdiff1d(
+            np.arange(st.first[k] + (n_head if not k else 0), st.first[k + 1]), st.line, assume_unique=True
+        )
+        off = np.unique(np.r_[0, np.flatnonzero(np.frombuffer(body, dtype=np.uint8) == _LF) + 1, len(body)])
+        assert off.size - 1 == free.size, (
+            f"block {k}: {off.size - 1} survivor rows ≠ {free.size} line numbers"
+        )
+        probe = _block_probe(read, head=st.head, body=body, off=off)
+        hits.append(free[_bisect(probe, n=free.size)])
+    return np.concatenate([np.empty(0, dtype=np.int64), *hits])
+
+
+def _extract(path: pathlib.Path, st: Lines, lines: np.ndarray) -> tuple[np.ndarray, ...]:
+    """Layout and bytes of surviving ``lines`` (ascending) ⇒ ``(starts, ce, stops, text)`` ⇒ one read per block."""
+    blk = np.searchsorted(st.first, lines, side="right") - 1
+    parts = []
+    for b in np.unique(blk).tolist():
+        b0, b1 = st.bounds[b].item(), st.bounds[b + 1].item()
+        buf = np.fromfile(path, dtype=np.uint8, count=b1 - b0, offset=b0)
+        lf = np.flatnonzero(buf == _LF)
+        j = lines[blk == b] - st.first[b]
+        s, e = np.r_[0, lf + 1][j], np.r_[lf, buf.size][j]  # start, LF index ⇒ buf.size when unterminated
+        term = e < buf.size
+        ce = e - (term & (e > s) & (buf[np.maximum(e - 1, 0)] == _CR))
+        stop = e + term
+        parts.append(
+            (b0 + s, b0 + ce, b0 + stop, [buf[a:z].tobytes() for a, z in zip(s.tolist(), stop.tolist())])
+        )
+    starts, ce, stops, texts = zip(*parts)
+    return (
+        np.concatenate(starts),
+        np.concatenate(ce),
+        np.concatenate(stops),
+        [*itertools.chain.from_iterable(texts)],
+    )
+
+
+def _flag_more(path: pathlib.Path, st: Lines, lines: np.ndarray, bits: int) -> Lines:
+    """Add ``bits`` to data ``lines`` (ascending, unique) ⇒ new `Lines`.
+
+    Lines already flagged (TRIM) gain the bits, lose TRIM and their replacement ⇒ plain drops. Surviving
+    lines are cut out of the file (`_extract`) and merged in line order.
+    """
+    pos = np.searchsorted(st.line, lines)
+    known = np.zeros(lines.size, dtype=bool)
+    known[inb] = st.line[pos[inb := pos < st.line.size]] == lines[inb]
+    st.why[pos[known]] = (st.why[pos[known]] | bits) & _NOT_TRIM
+    for ln in lines[known].tolist():
+        st.trim.pop(ln, None)
+    if not (new := lines[~known]).size:
+        return st
+    starts, ce, stops, text = _extract(path, st, new)
+    order = np.argsort(line := np.r_[st.line, new], kind="stable")
+    merge = lambda old, add: np.r_[old, add][order]
+    all_text = [*st.text, *text]
+    return st._replace(
+        line=line[order],
+        starts=merge(st.starts, starts),
+        ce=merge(st.ce, ce),
+        stops=merge(st.stops, stops),
+        why=merge(st.why, np.full(new.size, bits, dtype=np.uint8)),
+        text=[all_text[i] for i in order.tolist()],
+    )
+
+
+def _replaced(st: Lines) -> int:
+    """Bytes of flagged lines that `_SAN` turns into ``?`` in the diff."""
+    return sum(
+        len(t[: c - s].translate(None, delete=_ASCII_OK))
+        for t, s, c in zip(st.text, st.starts.tolist(), st.ce.tolist())
+    )
+
+
+def _is_suffix(st: Lines) -> bool:
+    """Flagged lines are exactly the last ones, none trimmed ⇔ survivors form a non-empty file prefix."""
+    first, last = st.line[0].item(), st.line[-1].item()
+    return not st.trim and first > 0 and last == st.n_lines - 1 and st.line.size == last - first + 1
+
+
+def _publish(path: pathlib.Path, *, st: Lines) -> tuple[int, str]:
+    """Produce ``@name`` + ``@name.diff`` ⇒ verify the round trip ⇒ only then touch the original.
+
+    Survivors = one file prefix ⇒ ``truncate`` in place (no data written). Otherwise survivors (+ trimmed
+    lines) are streamed to a temp file. The diff is always written to a temp file and read back; restoring
+    ``kept`` (the temp file, or the prefix of the original) with it must reproduce the sanitised original
+    (`_same_bytes`, streamed block-wise). Mismatch ⇒ original and temp files go to ``quarantine/`` and
+    `RuntimeError` is raised. Returns (bytes replaced by ``?`` in the diff, "truncated" | "rewritten").
+    """
+    done, diff = (path.with_name(f"{PREFIX}{path.name}{s}") for s in ("", ".diff"))
+    tmp_clean, tmp_diff = (p.with_name(f"{p.name}.tmp") for p in (done, diff))
+    lines, in_place = st.line.tolist(), _is_suffix(st)
+    cut = st.starts[0].item()  # first flagged byte ⇒ length of the surviving prefix
+    replaced = _replaced(st)
+
+    meta = {
+        "tool": "csv_clean",
+        "restore": f"patch -R --binary -o {path.name} {done.name} -i {diff.name}",
+        "orig_size": st.size,
+        "clean_size": st.size - sum(map(len, st.text)) + sum(map(len, st.trim.values())),
+        "lines": st.n_lines,
+        "removed": len(lines) - len(st.trim),
+        "trimmed": len(st.trim),
+        "bytes_replaced": replaced,
+    }
+    tmp_diff.write_bytes(_unidiff(st, name=path.name, meta=meta))
+    if not in_place:
+        with tmp_clean.open(mode="wb") as f:
+            f.writelines(_splice(path, st, repl=lambda p: st.trim.get(lines[p], b"")))
+
+    # `kept` = clean file read back from disk (the comparison also proves the write), or the original's prefix
+    kept = _prefix(_read_blocks(path, st.bounds), cut) if in_place else _file_blocks(tmp_clean)
+    try:
+        verified = _same_bytes(
+            _restore_stream(kept, tmp_diff.read_bytes()), _splice(path, st, repl=_sanitised(st).__getitem__)
+        )
+    except (
+        IndexError,
+        ValueError,
+        RuntimeError,
+    ):  # malformed diff (hunk beyond EOF, short hunk) ⇒ same verdict
+        verified = False
+    if not verified:
+        qdir = path.parent / "quarantine"
+        qdir.mkdir(exist_ok=True)
+        for p in (path, tmp_clean, tmp_diff):
+            with contextlib.suppress(FileNotFoundError):  # tmp_clean does not exist on the in-place path
+                os.replace(p, dst=qdir / p.name)
+        raise RuntimeError(f"round-trip mismatch ⇒ {path.name} and temp outputs moved to {qdir}")
+
+    # diff first ⇒ a crash in between leaves the original ⇒ rerun is idempotent
+    os.replace(tmp_diff, dst=diff)
+    if in_place:
+        os.truncate(path, length=cut)
+        os.replace(path, dst=done)
+    else:
+        os.replace(tmp_clean, dst=done)
+        path.unlink()
+    return replaced, "truncated" if in_place else "rewritten"
+
+
+def _reader(fmt: Fmt, read_kwargs: dict) -> functools.partial:
+    """``pd.read_csv`` with the table layout of ``fmt`` + the caller's kwargs."""
+    defaults = {
+        "sep": fmt.sep,
+        "header": 0 if fmt.n_head else None,
+        "skiprows": max(fmt.n_head - 1, 0),
+        "quoting": csv.QUOTE_NONE,
+    }
+    return functools.partial(pd.read_csv, **(defaults | read_kwargs))
+
+
+def _read_survivors(path: pathlib.Path, st: Lines, *, fmt: Fmt, read: Callable) -> pd.DataFrame:
+    """pandas rows of the lines nobody flagged ⇒ straight from disk with ``skiprows``, else via a temp file.
+
+    pandas counts lines like `scan` (blank lines included) unless a lone CR splits one ⇒ then buffer; it
+    decodes skipped lines too ⇒ junk bytes there need errors="replace", harmless iff survivors are ASCII.
+    """
+    if not st.lone_cr and fmt.ascii_only:
+        return read(path, skiprows=[*range(fmt.n_head - 1), *st.line.tolist()], encoding_errors="replace")
+    return _parse_survivors(path, st, read=read)
+
+
+def _parse_survivors(path: pathlib.Path, st: Lines, *, read: Callable) -> pd.DataFrame:
+    """Buffered fallback ⇒ stream the survivors to a temp file ⇒ parse that (lone CR, non-ASCII ``allowed``)."""
+    tmp = path.with_name(f"{path.name}.parse.tmp")
+    try:
+        with tmp.open(mode="wb") as f:
+            f.writelines(_splice(path, st, repl=lambda p: b""))
+        return read(tmp)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _clean(path: pathlib.Path, *, fmt: Fmt, validate: Callable | None, read_kwargs: dict) -> pd.DataFrame:
+    done = path.with_name(f"{PREFIX}{path.name}")
+    read = _reader(fmt, read_kwargs)
+    read_buf = functools.partial(read, **({"encoding_errors": "replace"} if fmt.ascii_only else {}))
+    marks = [time.perf_counter()]
+
+    try:
+        size = os.path.getsize(path)
+    except FileNotFoundError:  # EAFP ⇒ original gone ⇒ already cleaned ⇒ trust the @-copy
+        log.info("%s: no original ⇒ reading %s", path.name, done.name)
+        return read(done)
+
+    st = _collect(_source(path, size=size, need_lf=fmt.n_head), fmt=fmt, size=size)
+    if fmt.row is not None:  # junk after a valid row ⇒ keep the row, cut the junk
+        st.trim.update(_salvage(st, fmt=fmt))
+        st.why[np.searchsorted(st.line, np.fromiter(st.trim, dtype=np.int64))] |= Why.TRIM.value
+    marks.append(time.perf_counter())
+    census = lambda: {m.name.lower(): n.item() for m in Why if (n := np.count_nonzero(st.why & m.value))}
+    log.debug(
+        "%s: size=%d lines=%d blocks=%d ncols=%d lone_cr=%d flagged=%s",
+        path.name,
+        size,
+        st.n_lines,
+        st.bounds.size - 1,
+        st.ncols,
+        st.lone_cr,
+        census(),
+    )
+
+    while True:  # 1 round + 1 per pandas-rejection batch ⇒ each round flags ≥ 1 new line
+        try:
+            df = _read_survivors(path, st, fmt=fmt, read=read)
+        except _PARSE_ERRORS:
+            if not (hit := _locate(path, st, read=read_buf, n_head=fmt.n_head)).size:
+                raise  # not attributable to rows (header, kwargs) ⇒ surface pandas' own message
+            st = _flag_more(path, st, hit, Why.PARSE.value)
+            log.warning("%s: pandas rejected %d row(s), first at line %d", path.name, hit.size, hit[0] + 1)
+        else:
+            break
+    n_main = st.n_lines - fmt.n_head - st.line.size  # data lines nobody flagged
+    assert df.shape[0] == n_main, (
+        f"pandas rows {df.shape[0]} ≠ data lines {n_main} ⇒ skip_blank_lines/comment/nrows in kwargs?"
+    )
+
+    # trimmed lines ⇒ second, small parse (same head and kwargs); rejected ones fall back to a plain drop
+    idx, df_t = np.empty(0, dtype=np.int64), None
+    while st.trim:
+        idx = np.fromiter(sorted(st.trim), dtype=np.int64)
+        probe = _trim_probe(read_buf, head=st.head, trim=st.trim, idx=idx)
+        try:
+            df_t = probe(0, idx.size)
+        except _PARSE_ERRORS:
+            if not (hit := _bisect(probe, n=idx.size)).size:
+                raise
+            st = _flag_more(
+                path, st, idx[hit], 0
+            )  # TRIM cleared, replacement dropped ⇒ still flagged by FIELDS/BYTES
+            log.warning(
+                "%s: pandas rejected %d trimmed row(s), first at line %d",
+                path.name,
+                hit.size,
+                idx[hit[0]] + 1,
+            )
+        else:
+            break
+    if df_t is not None:
+        assert df_t.shape[0] == idx.size, f"pandas rows {df_t.shape[0]} ≠ trimmed lines {idx.size}"
+        dropped = st.line[(st.why & Why.TRIM.value) == 0]
+        at = idx - fmt.n_head - np.searchsorted(dropped, idx)  # output row of each trimmed line
+        df = pd.concat([df, df_t])
+        if (at != n_main + np.arange(idx.size)).any():  # trimmed rows sit before the end ⇒ interleave
+            is_trim = np.zeros(n_main + idx.size, dtype=bool)
+            is_trim[at] = True
+            order = np.empty(is_trim.size, dtype=np.int64)
+            order[~is_trim], order[is_trim] = np.arange(n_main), n_main + np.arange(idx.size)
+            df = df.iloc[order]
+        if (
+            ic := read_kwargs.get("index_col")
+        ) is None or ic is False:  # `0 == False` ⇒ not `in (None, False)`
+            df = df.reset_index(drop=True)
+
+    if validate is not None:
+        good = np.asarray(validate(df), dtype=bool)
+        assert good.size == df.shape[0], f"validate returned {good.size} flags for {df.shape[0]} rows"
+        if not good.all():
+            dropped = st.line[(st.why & Why.TRIM.value) == 0]  # output row r ↔ r-th line not dropped so far
+            bad = _nth_free(dropped, np.flatnonzero(~good) + fmt.n_head)
+            st = _flag_more(path, st, bad, Why.VALID.value)  # a trimmed row failing validation is dropped
+            df = df[good]
+    marks.append(time.perf_counter())
+
+    # commit ⇒ nothing flagged ⇒ rename only
+    replaced, mode = 0, "renamed"
+    if n_bad := st.line.size:
+        replaced, mode = _publish(path, st=st)
+    else:
+        path.with_name(f"{done.name}.diff").unlink(missing_ok=True)  # stale undo-patch would mislead
+        os.replace(path, dst=done)
+    marks.append(time.perf_counter())
+
+    log.log(
+        logging.WARNING if n_bad else logging.INFO,
+        "%s: %s rows=%d dropped=%d trimmed=%d why=%s replaced_bytes=%d "
+        "t[scan, parse, commit]=%.3f/%.3f/%.3f s",
+        path.name,
+        mode,
+        df.shape[0],
+        n_bad - len(st.trim),
+        len(st.trim),
+        census(),
+        replaced,
+        *np.ediff1d(marks),
+    )
+    return df
+
+
+def clean_csv(
+    path: str | os.PathLike, *, fmt: Fmt = _FMT, validate: Callable | None = None, **read_kwargs
+) -> pd.DataFrame:
+    """Validate ``path`` ⇒ return parsed DataFrame ⇒ leave ``@name`` (+ ``@name.diff`` iff lines were changed).
+
+    Parameters
+        path         instrument file; absent ⇒ ``@name`` is read instead (idempotent re-run).
+        fmt          `Fmt` table layout ⇒ byte-level validity rules; ``fmt.row`` ⇒ trim junk, not drop the line.
+        validate     ``DataFrame ⇒ bool mask`` (True ⇒ keep); positional ⇒ row i ↔ i-th surviving data line.
+        read_kwargs  forwarded to `pandas.read_csv` (dtype, index_col, usecols, ...) ⇒ explicit ``dtype`` is
+                     what lets pandas itself reject rows; ``nrows``/``comment``/``skip_blank_lines`` break
+                     the row↔line bijection ⇒ AssertionError.
+
+    Returns the DataFrame of surviving rows ⇒ ``df.to_xarray()`` for the xarray form.
+    """
+    path = pathlib.Path(path)
+    try:
+        return _clean(path, fmt=fmt, validate=validate, read_kwargs=read_kwargs)
+    except Exception:
+        log.exception("%s: cleaning failed", path)
+        raise
+
+
+def _merge_hunks(hunks: list[Hunk], st: Lines) -> Lines:
+    """Flagged lines of the ORIGINAL file once the clean-file lines ``st.line`` are dropped too ⇒ for `_unidiff`.
+
+    Hunks speak in clean-file lines, so a newly dropped clean line ``j`` is either
+    - a trimmed replacement (inside the ``+`` range of a hunk) ⇒ it just vanishes, the hunk keeps its ``-``
+      lines (their reasons gain the new bits), or
+    - a survivor between hunks ⇒ a new original line numbered ``j`` + net lines the earlier hunks removed;
+      `_unidiff` fuses it with a neighbouring hunk when the original line numbers touch.
+    Old lines carry the (already sanitised) text of the ``-`` lines; which ``-`` line a ``+`` replaced is not
+    recorded and not needed ⇒ the first ``m`` lines of a hunk take its ``m`` surviving replacements in order.
+    """
+    at, added = (np.array([getattr(h, f) for h in hunks], dtype=np.int64) for f in ("at", "added"))
+    net = np.array([len(h.minus) for h in hunks], dtype=np.int64) - added
+    k = np.searchsorted(np.r_[-1, at], st.line, side="right") - 1  # 1 + last hunk starting at/before the line
+    inside = st.line < np.r_[-1, at + added][k]  # k = 0 is a sentinel ⇒ never inside
+    gone, extra = (
+        collections.defaultdict(set),
+        collections.defaultdict(int),
+    )  # dropped `+` rows, their reasons
+    for p in np.flatnonzero(inside).tolist():
+        gone[k[p] - 1].add(st.line[p].item() - at[k[p] - 1].item())
+        extra[k[p] - 1] |= st.why[p].item() & _NOT_TRIM
+
+    line, text, why, trim = [], [], [], {}
+    for i, h in enumerate(hunks):
+        plus = [t for j, t in enumerate(h.plus) if j not in gone[i]]
+        for j, t in enumerate(h.minus):
+            line.append(h.first + j)
+            text.append(t)
+            why.append(((h.why & _NOT_TRIM) | extra[i]) | (Why.TRIM.value if j < len(plus) else 0))
+            if j < len(plus):
+                trim[h.first + j] = plus[j]
+    free = np.flatnonzero(~inside)  # survivors dropped now
+    shift = np.r_[0, np.cumsum(net)][np.searchsorted(at + added, st.line[free], side="right")]
+    text += [st.text[p] for p in free.tolist()]
+    order = np.argsort(line := np.r_[line, st.line[free] + shift].astype(np.int64), kind="stable")
+    n = np.array([len(t) - (2 if t.endswith(b"\r\n") else t.endswith(b"\n")) for t in text], dtype=np.int64)
+    return Lines(
+        line=line[order],
+        starts=np.zeros(order.size, dtype=np.int64),  # offsets are meaningless here ⇒ content length = ce - 0
+        ce=n[order],
+        stops=np.array([len(t) for t in text], dtype=np.int64)[order],
+        why=np.r_[np.array(why, dtype=np.uint8), st.why[free]][order].astype(np.uint8),
+        text=[text[i] for i in order.tolist()],
+        ncols=st.ncols,
+        lone_cr=0,
+        n_lines=0,
+        size=0,
+        head=b"",
+        bounds=np.empty(0, dtype=np.int64),
+        first=np.empty(0, dtype=np.int64),
+        trim=trim,
+    )
+
+
+def _refilter(
+    clean: pathlib.Path, *, lines: Iterable[int], validate: Callable | None, fmt: Fmt, read_kwargs: dict
+) -> pd.DataFrame:
+    assert clean.name.startswith(PREFIX), f"{clean.name} is not an {PREFIX}-file produced by clean_csv"
+    name, diff = clean.name.removeprefix(PREFIX), clean.with_name(f"{clean.name}.diff")
+    try:
+        old = diff.read_bytes()
+    except FileNotFoundError:  # EAFP ⇒ the file was only renamed ⇒ nothing removed yet
+        old = b""
+    _check_pair(clean, old)
+    read, size = _reader(fmt, read_kwargs), clean.stat().st_size
+
+    # rescan the clean file ⇒ a stricter ``fmt`` flags more lines; then rows to drop ⇒ clean-file line numbers
+    st = _collect(_source(clean, size=size, need_lf=fmt.n_head), fmt=fmt, size=size)
+    df = _read_survivors(clean, st, fmt=fmt, read=read)
+    keep = np.ones(df.shape[0], dtype=bool) if validate is None else np.asarray(validate(df), dtype=bool)
+    assert keep.size == df.shape[0], f"validate returned {keep.size} flags for {df.shape[0]} rows"
+    if (given := np.unique(np.fromiter(lines, dtype=np.int64))).size:
+        assert fmt.n_head <= given[0] and given[-1] < st.n_lines, (
+            f"lines must be data lines 0..{st.n_lines - 1}"
+        )
+        rows = (
+            (own := np.setdiff1d(given, st.line, assume_unique=True))
+            - fmt.n_head
+            - np.searchsorted(st.line, own)
+        )
+        keep[rows] = False
+    new = _nth_free(
+        st.line, np.flatnonzero(~keep) + fmt.n_head
+    )  # row r ↔ r-th line not flagged by the rescan
+    if not (new.size or st.line.size):
+        log.info("%s: nothing to drop", clean.name)
+        return df
+    st = _flag_more(
+        clean, st, new, Why.VALID.value
+    )  # now: all clean-file lines to drop, with text and offsets
+
+    merged = _merge_hunks(_parse_diff(old), st)
+    meta = _meta(old) or {
+        "tool": "csv_clean",
+        "restore": f"patch -R --binary -o {name} {clean.name} -i {diff.name}",
+        "orig_size": size,
+        "lines": st.n_lines,
+    }
+    meta |= {
+        "clean_size": size - sum(map(len, st.text)),
+        "removed": merged.line.size - len(merged.trim),
+        "trimmed": len(merged.trim),
+        "bytes_replaced": int(meta.get("bytes_replaced", 0)) + _replaced(merged),
+        "refiltered": int(meta.get("refiltered", 0)) + st.line.size,
+    }
+    new_diff = _unidiff(merged, name=name, meta=meta)
+
+    # the same machinery as `_publish`, but the reference is the old pair ⇒ restore(new) must equal restore(old)
+    tmp_clean, tmp_diff = clean.with_name(f"{clean.name}.tmp"), diff.with_name(f"{diff.name}.tmp")
+    cut, in_place = st.starts[0].item(), _is_suffix(st)
+    tmp_diff.write_bytes(new_diff)
+    if not in_place:
+        with tmp_clean.open(mode="wb") as f:
+            f.writelines(_splice(clean, st, repl=lambda p: b""))
+    kept = _prefix(_read_blocks(clean, st.bounds), cut) if in_place else _file_blocks(tmp_clean)
+    try:
+        verified = _same_bytes(_restore_stream(kept, new_diff), _restore_stream(_file_blocks(clean), old))
+    except (IndexError, ValueError, RuntimeError):  # malformed diff ⇒ same verdict
+        verified = False
+    if not verified:
+        for p in (tmp_clean, tmp_diff):
+            p.unlink(missing_ok=True)
+        raise RuntimeError(f"refilter round-trip mismatch ⇒ {clean.name} and {diff.name} left untouched")
+
+    # diff first (as in `_publish`); a crash between the two steps is caught later by `_check_pair`
+    os.replace(tmp_diff, dst=diff)
+    if in_place:
+        os.truncate(clean, length=cut)
+    else:
+        os.replace(tmp_clean, dst=clean)
+    log.warning(
+        "%s: refiltered %d more line(s), %s",
+        clean.name,
+        st.line.size,
+        "truncated" if in_place else "rewritten",
+    )
+    return df[keep]
+
+
+def refilter_csv(
+    clean: str | os.PathLike,
+    *,
+    lines: Iterable[int] = (),
+    validate: Callable | None = None,
+    fmt: Fmt = _FMT,
+    **read_kwargs,
+) -> pd.DataFrame:
+    """Drop MORE lines from an already cleaned ``@name`` ⇒ rewrite it and merge the removals into ``@name.diff``.
+
+    Parameters
+        clean        ``@name`` file of `clean_csv` (its ``.diff`` is optional ⇒ a file that was only renamed).
+        lines        0-based line numbers of the clean file to drop (head lines excluded).
+        validate     ``DataFrame ⇒ bool mask`` (True ⇒ keep) on the rows of the clean file, as in `clean_csv`.
+        fmt          layout and byte rules ⇒ the clean file is rescanned, a stricter ``fmt`` drops more lines too.
+        read_kwargs  forwarded to `pandas.read_csv`; use the same as for `clean_csv`.
+
+    The merged diff still maps ``@name`` ⇒ sanitised ORIGINAL (one patch, not a chain): ``patch -R`` and
+    `restore_csv` work as before. Before anything is replaced ``restore(new pair) == restore(old pair)`` is
+    verified block-wise, else `RuntimeError` and both files are left untouched. Dropping only the last lines
+    truncates in place, otherwise ``@name`` is rewritten once. A diff whose ``clean_size`` does not match the
+    file (hand-edited, or a crash between the two replacements) makes `restore_csv`/this function raise.
+    Returns the DataFrame of the rows kept.
+    """
+    clean = pathlib.Path(clean)
+    try:
+        return _refilter(clean, lines=lines, validate=validate, fmt=fmt, read_kwargs=read_kwargs)
+    except Exception:
+        log.exception("%s: refiltering failed", clean)
+        raise

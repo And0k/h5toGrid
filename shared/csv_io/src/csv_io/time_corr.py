@@ -43,6 +43,9 @@ lf = log_init.LoggingStyleAdapter(__name__)
 NS = 1_000_000_000  # 1 s in ns (int64)
 NS_F = np.float64(NS)
 
+# Envelope width (robust sigmas) of robust_span.
+_SPAN_K = 6.0
+
 # Per-chunk burst metadata collected during a probe load; processing.py drains after each probe.
 _BURST_VALUES: list[tuple[float, float]] = []
 
@@ -766,6 +769,11 @@ def _hwm_check(
     return t_clean >= np.maximum.accumulate(t_clean) - threshold_ns
 
 
+def _iso_ns(t: int) -> str:
+    """ISO label of an epoch-ns value (OS-independent: no ``datetime.fromtimestamp`` range limits)."""
+    return np.datetime_as_string(np.datetime64(int(t), "ns"), unit="s")
+
+
 def _remove_outliers_combined(
     t_ns: NDArray[np.int64],
     dt_step_ns: int,
@@ -784,21 +792,117 @@ def _remove_outliers_combined(
         lf.info(
             "bilateral spikes: {} at {}",
             n_spikes,
-            [
-                datetime.fromtimestamp(int(t) / NS_F, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
-                for t in t_ns[~b_bilateral][:10]
-            ],
+            [_iso_ns(t) for t in t_ns[~b_bilateral][:10]],
         )
     if n_back:
         lf.info(
             "HWM backward: {} pts [{} … {}]",
             n_back,
-            *[
-                datetime.fromtimestamp(int(t) / NS_F, tz=UTC).strftime("%Y-%m-%dT%H:%M:%S")
-                for t in t_ns[~b_hwm][[0, -1]]
-            ],
+            *[_iso_ns(t) for t in t_ns[~b_hwm][[0, -1]]],
         )
     return b_bilateral & b_hwm, b_bilateral, b_hwm, {"n_spikes": n_spikes, "n_backward": n_back}
+
+
+def split_sections(
+    t_ns: NDArray[np.int64],
+    *,
+    min_rows: int = 1000,
+    min_frac: float = 0.01,
+    min_shift_ns: int = 3600 * NS,
+    threshold_ns: int | None = None,
+) -> list[int]:
+    """Row indices where a big backward-shifted section starts ⇒ corrected-file parts.
+
+    A backward jump (``t[i] < t[i−1]`` by more than *threshold_ns*, default 0.6 s) is a
+    part boundary only when the rows before it and the shifted section after it are
+    both big (≥ ``max(min_rows, min_frac·n)``) and the shift is ≥ *min_shift_ns*.
+    A small backward tail (a few corrupt rows) is an outlier, not a part: the
+    section must also be followed by a return to the pre-jump timeline, or run to
+    the end.  Companion of :func:`robust_span` (same outlier notion, different
+    question: is the shift a *section*?).
+    """
+    t = np.asarray(t_ns, dtype=np.int64)
+    n = t.size
+    if n < 2:
+        return []
+    threshold_ns = int(threshold_ns if threshold_ns is not None else 0.6 * NS)
+    min_len = max(min_rows, int(min_frac * n))
+    out: list[int] = []
+    prev = 0
+    for i in (np.flatnonzero(np.ediff1d(t) < -threshold_ns) + 1).tolist():
+        if i - prev < min_len or t[i - 1] - t[i] < min_shift_ns:
+            continue
+        ret = np.flatnonzero(t[i:] >= t[i - 1] - threshold_ns)  # timeline returns to the pre-jump level
+        if (int(ret[0]) if ret.size else n - i) < min_len:
+            continue
+        out.append(i)
+        prev = i
+    return out
+
+
+def robust_span(
+    t_ns: NDArray[np.int64],
+    *,
+    k: float = _SPAN_K,
+) -> tuple[int, int]:
+    """Outlier-free ``(min, max)`` of *t_ns*: median ± k·MAD envelope.
+
+    Companion of the outlier logic in :func:`_correct_time`, but for *bounds* instead of a mask:
+    the HWM cannot be used directly because one garbage value ahead raises the high-water mark
+    and condemns every later good row.  The median and the median absolute deviation are immune
+    to up to 50 % contamination, so shifted sections (a file clock moved back), isolated spikes
+    and forward junk all fall outside ``median ± k·1.4826·MAD`` and cannot widen the span.
+    Real holes are irrelevant here: bursts spread over the whole deployment still fit the
+    envelope because MAD scales with the data spread.
+
+    :param k: envelope width in robust sigmas (default :data:`_SPAN_K`).
+    :returns: ``(lo, hi)`` in ns, clipped to the input's own min/max.
+    """
+    t = np.asarray(t_ns, dtype=np.int64)
+    if t.size < 3:  # too few points for any consensus: trust them
+        return (t.min().item(), t.max().item()) if t.size else (0, 0)
+    med = np.median(t)
+    mad = np.median(np.abs(t - med))
+    if not mad:  # more than half the values identical: the envelope is exactly the median
+        return int(max(med, t.min())), int(min(med, t.max()))
+    lim = k * 1.4826 * mad
+    keep = np.abs(t - med) <= lim
+    return int(t[keep].min()), int(t[keep].max())
+
+
+def edge_drops(
+    t_ns: NDArray[np.int64],
+    *,
+    min_rows: int = 1000,
+) -> list[tuple[int, int]]:
+    """Short out-of-consensus runs at the file edges ⇒ row ranges to drop.
+
+    A leading/trailing run outside :func:`robust_span` (garbage clock, a
+    shifted edge block) inverts the file edges.  Dropping it while shorter
+    than *min_rows* keeps the corrected file edge-monotonic; the dropped rows
+    stay in the undo diff.  Longer runs are regime changes for
+    :func:`split_sections`, not junk.
+
+    :returns: ascending ``[(row_lo, row_hi)]`` ranges (empty ⇒ keep the file).
+    """
+    t = np.asarray(t_ns, dtype=np.int64)
+    if t.size < 2:
+        return []
+    ok = t != np.iinfo(np.int64).min  # NaT sentinel
+    if not ok.any():
+        return []
+    lo, hi = robust_span(t[ok])
+    inside = ok & (t >= lo) & (t <= hi)
+    if inside.all() or not inside.any():
+        return []
+    first = int(np.argmax(inside))
+    last = t.size - 1 - int(np.argmax(inside[::-1]))
+    out: list[tuple[int, int]] = []
+    if 0 < first < min_rows:
+        out.append((0, first))
+    if last + 1 < t.size and t.size - 1 - last < min_rows:
+        out.append((last + 1, t.size))
+    return out
 
 
 # =============================================================================
@@ -1242,6 +1346,25 @@ def time_corr(
     else:
         t_c = t_ns
         b_mono = (np.ediff1d(t_c, to_begin=1) > 0) & b_in_range
+        # The adjacent check misses a duplicate when a dropped backward row sits between two
+        # equal values (a forward spike equal to a later good row).  Keep the occurrence that
+        # fits its raw neighbours best: the spike is isolated by huge gaps, the good row is not.
+        idx_kept = np.flatnonzero(b_mono)
+        if idx_kept.size:
+            _, inv, counts = np.unique(t_c[idx_kept], return_inverse=True, return_counts=True)
+            b_unique = np.ones(idx_kept.size, bool)
+            for grp in np.flatnonzero(counts > 1):
+                members = np.flatnonzero(inv == grp)  # positions in idx_kept
+                dup_pos = idx_kept[members]
+
+                def neighbour_gap(i: int) -> int:
+                    prev = t_c[i - 1] if i else t_c[i]
+                    nxt = t_c[i + 1] if i + 1 < t_c.size else t_c[i]
+                    return int(abs(int(t_c[i]) - int(prev)) + abs(int(nxt) - int(t_c[i])))
+
+                best = min(dup_pos.tolist(), key=neighbour_gap)
+                b_unique[members[dup_pos != best]] = False
+            b_mono[idx_kept[~b_unique]] = False
         action = np.zeros(t_ns.size, np.uint8)
         action[~b_in_range] |= DiagBit.OUT_OF_RANGE.value
         stats = {"n_total": 0, "rms_max": 0.0, "alarm": False, "freq": 0.0, "rms_theory": 0.0, "seg_rms": []}
