@@ -2,7 +2,7 @@
 
 Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.md).
 
-### Scan
+## Scan
 
 ```
 Browse / Enter input.path
@@ -35,7 +35,7 @@ therefore skips its `csv_load.search_csv_files` probe for it and lets
 named like the config and fail before the YAML branch.  Regression:
 `tests/_tcm_gui/test_gui_scan_run.py::TestGuiScan::test_scan_yaml_trigger_skips_data_discovery`.
 
-### Run
+## Run
 
 ```
 Edit coefs in tabs → tab title gets "*" (dirty indicator, polled 300ms)
@@ -85,7 +85,7 @@ The `run_processing` line expands to the per-config stage sequence in
 [Processing Guide §Pipeline flow](../../user_guide/processing.md#pipeline-flow-per-config-run_processing);
 the stage tree mirrors those stages and their sublevels while Run is active.
 
-### Poll loop resilience
+## Poll loop resilience
 
 `_poll` runs each step (`_poll_dirty_tabs`, `_poll_logs`, `_poll_progress`,
 `_poll_results`) under its own `try`.  A failing step is logged once per
@@ -100,7 +100,7 @@ Pause stranded.  A crash inside a result handler is caught in
 clear the clock/search lock, reset bars + Run button, DEFAULT caption) and
 run kinds release the search lock + reset Run.
 
-### Post-Run tab reload
+## Post-Run tab reload
 
 `app.reload.reload_tabs_after_run` rebuilds each successfully processed tab from its
 updated run YAML with `ConfigSheet.load(..., preserve_plot=True)`: the plot bitmap and
@@ -120,7 +120,7 @@ array-safe emptiness (`value is not None and len(value) > 0`) — a bare
 multi-element coef on reload.  Tests:
 `test_sheet.py::TestCoefsPathChildRow::test_numpy_resolved_coefs_render`.
 
-### Pause / Resume
+## Pause / Resume
 
 ```
 Click Run while processing → PauseGate
@@ -143,7 +143,7 @@ Recoverable IO error → tcm.recovery.retry_recoverable
   → auto-resume after the delay and retry the same operation
 ```
 
-### Thread startup and hang diagnostics
+## Thread startup and hang diagnostics
 
 - GUI callbacks never call ``Thread.start()`` directly: ``tcm_gui._threads.spawn()``
   queues the work to a dispatcher started at app startup (``ensure_dispatcher``).

@@ -42,9 +42,10 @@ cc.restore_csv("@tcm_001.csv")  # ⇒ sanitised original, bytes
   commits the output as several parts instead of one file. Each part is a standalone table (same
   head, its rows) with its own undo patch, and restoring all parts in order reproduces the
   original. The original is removed only after every part verified.
-- `drop_at(df)` (optional, `Mode.FULL` only): row ranges to remove before splitting. Their lines are
+- `drop_at(df)` (optional): row ranges to remove before committing. Their lines are
   flagged like a rejected validation row, so they are written to the undo patch and never to the
-  clean file. Used for short out-of-consensus edge runs that would otherwise invert the file edges.
+  clean file. Applied in `Mode.FULL` and in the `Mode.GUARDED` fallback clean. Used for short
+  out-of-consensus edge runs that would otherwise invert the file edges.
 
 ## What you get
 
@@ -63,11 +64,14 @@ only the temp outputs go to `quarantine/`, `RuntimeError`.
 
 ## Correcting an already clean file (`refilter_csv`)
 
-`refilter_csv(clean, *, lines=(), validate=None, fmt=Fmt(), **read_kwargs)` drops **more** lines from an
-existing `@name` and rewrites it in place:
+`refilter_csv(clean, *, lines=(), validate=None, fmt=Fmt(), parse=True, **read_kwargs)` drops **more**
+lines from an existing `@name` and rewrites it in place:
 
 - `lines` are 0-based clean-file line numbers (head excluded); `validate` is the same
   `DataFrame ⇒ bool mask` hook as `clean_csv`, applied to the rows of the clean file.
+- `parse=False` (only without `validate`) skips the pandas read: the new drops are exactly `lines`
+  minus the rescan's flagged ones, so memory stays block-bounded (scan + line arrays + diff).
+  The file and its diff are still rewritten; the return value is `None` instead of the kept rows.
 - The undo patch stays **one** patch: new removals are merged into the existing hunks (`_merge_hunks`),
   so `patch -R`, `git apply -R --unidiff-zero` and `restore_csv` keep working. Adjacent removals fuse
   into one hunk; a removed trimmed replacement becomes a plain `-` line.
@@ -148,7 +152,10 @@ parse (same header and kwargs) and are merged back by line number (file order, `
   restores exactly; `meta bytes_replaced` counts the others.
 - CRLF terminators are preserved verbatim in the clean file and diff. GNU `patch` needs `--binary`.
 - A **lone CR** (not before LF) flags the line `BYTES`, and pandas would count it as a line break ⇒
-  the main parse falls back to a buffered join (slower, still correct).
+  the main parse falls back to a buffered join (slower, still correct). The join is staged in a
+  unique temp file beside the source (`tempfile.mkstemp`, `{name}.*.parse.tmp`): concurrent reads of
+  one file (plot page + pipeline) must never share a staging path, or their writes and cleanups
+  collide on Windows (sharing violations / `OSError` Errno 22).
 - Non-ASCII `Fmt.allowed` (e.g. `µ`) ⇒ survivors may hold high bytes ⇒ buffered path with strict
   UTF-8 decoding, so pandas can still reject undecodable rows. ASCII-only `allowed` ⇒ direct path
   with `encoding_errors="replace"` (pandas decodes skipped lines too).

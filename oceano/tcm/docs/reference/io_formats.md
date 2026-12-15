@@ -132,7 +132,10 @@ files, the corrected counterpart of a file is resolved specifically
 ([`corrected_for()`](../../../meta_finder/src/meta_finder/instruments/tcm.py)):
 exact spelling, then the same date prefix, then the only file of the probe core;
 several prefixes without an exact/prefix hit are ambiguous and never guessed
-(the config picks the file).
+(the config picks the file).  Names without a probe number are not probe files:
+`corrected_name()` returns them unchanged and `corrected_for()` finds nothing
+(`has_probe_number()`), so a directory bookkeeping file like `info_devices.yaml`
+is never normalized or parsed as a probe.
 
 When a large later block of the file has its clock moved back, the corrected
 output is split: `221103_0752@i_b28.txt` + `221003_0752@i_b28.part2.txt`, each part

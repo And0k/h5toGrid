@@ -18,7 +18,7 @@ from .data import (
 )
 from .legend import CheckBoxFlow, PlotLegend
 from .model import DARK, LIGHT, Colors, Trace
-from .sources import OutputSource, discover_output_sources, source_from_path
+from .sources import OutputSource, TimeBounds, discover_output_sources, source_from_path, source_time_bounds
 
 __all__ = [
     "CHANNEL_COLORS",
@@ -33,6 +33,7 @@ __all__ = [
     "PlotLegend",
     "PlotSource",
     "SheetTimePlot",
+    "TimeBounds",
     "Trace",
     "channel_label",
     "channel_names",
@@ -43,5 +44,6 @@ __all__ = [
     "plot_data_from_dataset",
     "plot_data_from_page",
     "source_from_path",
+    "source_time_bounds",
     "traces_for",
 ]

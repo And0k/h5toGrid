@@ -93,6 +93,15 @@ def test_corrected_for_is_specific_not_probe_wide(tmp_path):
     assert tcm.corrected_for(raw) == a, "the only file of the core resolves"
 
 
+def test_non_probe_name_is_left_alone(tmp_path):
+    """A name without a probe number (info_devices.yaml) is never normalized or listed."""
+    info = tmp_path / "info_devices.yaml"
+    info.write_text("x", encoding="utf-8")
+    assert not tcm.has_probe_number("info_devices")
+    assert tcm.corrected_name(info) == info
+    assert tcm.corrected_candidates(info) == []
+
+
 @pytest.mark.parametrize(
     "value,expected",
     [

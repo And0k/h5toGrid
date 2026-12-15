@@ -128,7 +128,7 @@ def apply_data_edges(app: Any, sheet: Any, data: Path, edges: list[str] | None) 
     """Refresh one tab after its corrected data file was renamed / its edges changed.
 
     Called on the Tk main thread with the result of a durable repair.  The tab
-    maps follow the run YAML (which :func:`tcm.csv_load.commit_data_edges` may
+    maps follow the run YAML (which :func:`tcm.repair.commit_data_edges` may
     have retargeted), the ``input.path`` cell and cfg point at the new data file,
     the held data window is updated, and an auto-written ``input.time_ranges``
     (still equal to the old window) is replaced by the new default while a user
@@ -235,3 +235,4 @@ def reload_tabs_after_run(
     _rebind_tabs(app, rebinds)
     processed_pcids = set(processed or [])
     return sum(reload_tab_after_run(app, stem, sheet, processed_pcids) for stem, sheet in app._pages.items())
+

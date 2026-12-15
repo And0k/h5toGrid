@@ -1648,7 +1648,7 @@ Correction is a property of reading: `csv_load.resolve_csv_source(path) → (sou
   inversion run longer than the `1000`-row constant, or a read error) demotes that
   exact file version for the session (`Verdict.NEEDS_REPAIR`) and the next read calls
   `csv_io.clean.refilter_csv` ⇒ the new removals merge into the **same** diff and
-  `tcm.csv_load.commit_data_edges` renames the `@` file and its diff from the data's
+  `tcm.repair.commit_data_edges` renames the `@` file and its diff from the data's
   own first row; the run YAML's `input.path` follows, while its stored window and its
   own name move only if that window was still the auto default (a user crop stays);
   no `@…-1` copy is created.  The verdict is cached per `(path, mtime, size)`, so a
@@ -1825,3 +1825,4 @@ configs when the same probe has differently-formatted filenames (`i_090` vs
 
 Suite layout, marker contract, and the workflow→test map live in
 [Testing the tcm Suites](testing.md).
+

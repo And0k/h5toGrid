@@ -32,7 +32,7 @@ from meta_finder.discovery import search_csv_files as _search_csv_files
 from meta_finder.instruments import tcm as tcm_instrument
 from utils import errors, init, log_init
 
-from . import _constants, format, paths, policy, stage_ctx
+from . import _constants, format, paths, policy, repair, stage_ctx
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -180,125 +180,6 @@ def set_verdict(path: Path, verdict: Verdict) -> None:
         return
     with _VERDICTS_LOCK:
         _VERDICTS[key] = verdict
-
-
-def has_undo_diff(corrected: Path) -> Path | None:
-    """Unique ``*({corrected name}).diff`` beside a corrected file ⇒ lineage record, or None."""
-    matches = sorted(corrected.parent.glob(f"*({corrected.name}).diff"))
-    return matches[0] if len(matches) == 1 else None
-
-
-def _same_bytes(a: Path, b: Path) -> bool:
-    """Byte equality of two existing files (size first, streamed compare)."""
-    import filecmp
-
-    try:
-        return a.stat().st_size == b.stat().st_size and filecmp.cmp(a, b, shallow=False)
-    except OSError:
-        return False
-
-
-def _rename_file(src: Path, dst: Path) -> bool:
-    """Rename *src* to *dst*; an identical existing target drops *src*, any other collision aborts."""
-    if dst == src:
-        return True
-    if dst.exists():
-        if not _same_bytes(src, dst):
-            lf.warning("{}: rename target {} exists with different content ⇒ kept", src.name, dst.name)
-            return False
-        src.unlink(missing_ok=True)
-        lf.info("{}: identical {} already exists ⇒ dropped the old name", src.name, dst.name)
-        return True
-    try:
-        src.replace(dst)
-    except OSError:
-        lf.warning("{}: rename to {} failed", src.name, dst.name, exc_info=True)
-        return False
-    return True
-
-
-def commit_data_edges(data: Path, edges: Sequence[Any], yaml_path: Path | None = None) -> Path:
-    """Rename a corrected data file (and its undo diff) from its own first data row.
-
-    The ``@`` prefix always follows the first valid data row (falling back to
-    *edges*), never ``input.time_ranges``.  When *yaml_path* is the run YAML of
-    this data, its ``input.path`` always follows the renamed data; its stored
-    window and its own name move only while the window is still the auto default
-    (empty, or prefixed like the old data name) — a real user crop keeps both.
-    Same-directory renames only, no copies.  Returns the (possibly unchanged)
-    data path.
-    """
-    data = Path(data)
-    if not tcm_instrument.is_corrected_name(data.name):
-        return data
-    data_old = data
-    old_prefix = tcm_instrument.split_corrected_stem(data.stem)[0]
-    prefix = tcm_instrument.date_prefix(dpf.first_row_stamp(data)) or tcm_instrument.date_prefix(edges)
-    new_data = (
-        csv_clean.lower_ext(tcm_instrument.corrected_name(data, date_prefix=prefix)) if prefix else data
-    )
-
-    # The undo diff name embeds the data name ⇒ it moves with the data file; a
-    # failed diff rename restores the data name (has_undo_diff matches by name).
-    if new_data != data:
-        old_diff = has_undo_diff(data)
-        if old_diff is None:
-            if _rename_file(data, new_data):
-                data = new_data
-        else:
-            marker = f"({data.name})".lower()
-            pos = old_diff.name.lower().find(marker)
-            if pos < 0:  # unexpected diff spelling: never rename data without its lineage
-                lf.warning(
-                    "{}: undo diff {} does not embed the data name ⇒ data kept", data.name, old_diff.name
-                )
-                return data
-            new_diff = old_diff.with_name(
-                old_diff.name[:pos] + f"({new_data.name})" + old_diff.name[pos + len(marker) :]
-            )
-            if _rename_file(data, new_data):
-                if _rename_file(old_diff, new_diff):
-                    data = new_data
-                elif _rename_file(new_data, data):
-                    lf.warning("{}: diff rename failed ⇒ data rename aborted", data.name)
-
-    # The YAML always follows the data file it points at; its own name and the
-    # stored window move only while the window is still the auto default (empty,
-    # or prefixed like the old data name).  A user crop is never touched here.
-    if yaml_path is not None and Path(yaml_path).is_file():
-        from tcm import config_yaml  # local: config_yaml imports this module
-
-        yaml_path = Path(yaml_path)
-        try:
-            with yaml_path.open(encoding="utf-8") as fp:
-                doc = config_yaml._ry(write=False).load(fp) or {}
-        except Exception:
-            lf.warning("{}: unreadable run YAML ⇒ kept", yaml_path.name, exc_info=True)
-            return data
-        inp = doc.get("input") or {}
-        stored = inp.get("time_ranges") or []
-        patch: dict[str, Any] = {}
-        if data != data_old and Path(str(inp.get("path") or "")).name.lower() == data_old.name.lower():
-            patch["path"] = data.as_posix()
-        auto = not stored or (old_prefix is not None and tcm_instrument.date_prefix(stored) == old_prefix)
-        if auto and edges:
-            new_tr = [str(edges[0]).replace(" ", "T", 1), str(edges[-1]).replace(" ", "T", 1)]
-            patch["time_ranges"] = new_tr
-        elif stored:
-            lf.debug("{}: user crop {} kept after data edges changed", yaml_path.name, stored)
-        if patch:
-            new_yaml = (
-                yaml_path.with_name(f"{tcm_instrument.dated_stem(yaml_path.stem, patch['time_ranges'])}.yaml")
-                if "time_ranges" in patch
-                else yaml_path
-            )
-            config_yaml.update_run_yaml(
-                yaml_path,
-                {"input": patch},
-                backup=False,
-                target_path=new_yaml if new_yaml != yaml_path else None,
-            )
-    return data
 
 
 def resolve_csv_source(path: str | Path) -> tuple[Path, Path, bool]:
@@ -472,26 +353,29 @@ _REPAIR_TRIED: set[tuple[str, int, int]] = set()  # file versions whose edge rep
 
 
 def _repair_after_probe(path: Path, probe=None) -> tuple[Path, list[str] | None] | None:
-    """Make an in-memory inverted-edge repair durable: drop the bad edge rows into the undo diff.
+    """Make a blocked metadata probe durable: create the corrected file from the raw, or refilter the ``@``.
 
-    The probe only computes a min/max span; without this the corrected file keeps
-    its inverted edges and every later probe (plot included) repeats the full scan.
-    The ``@`` name and its undo diff are committed from the repaired data (see
-    :func:`commit_data_edges`).  A version whose repair changes nothing is
-    remembered ⇒ no retry loop.  Returns ``(data path, span)`` when the file
-    changed, else None.
+    The probe cannot order inverted edges; instead of scanning the data for a throwaway
+    span, the corrected lineage is produced once - the same creation the Run read does
+    (edge drops + parts) for a raw source, :func:`tcm.repair.repair_source` (merge into
+    the single undo diff) for an existing ``@`` - and the caller re-probes it.
+    The ``@`` name and undo diff follow the data (:func:`tcm.repair.commit_data_edges`).
+    A version whose repair changes nothing is remembered ⇒ no retry loop.
+    Returns ``(data path, span)`` when a corrected file is ready, else None.
     """
-    if not path.is_file() or not tcm_instrument.is_corrected_name(path.name):
+    requested = Path(path)
+    source, dest, read_as_is = resolve_csv_source(requested)
+    if not source.is_file():
         return None
     try:
-        key = _verdict_key(path)
+        key = _verdict_key(source)
         with _VERDICTS_LOCK:
             if key in _REPAIR_TRIED:
                 return None
         sep = getattr(probe, "sep", None) or cfg_default["in"]["delimiter"]
-        pcid = format.stem_to_pcid(path.stem)
+        pcid = format.stem_to_pcid(source.stem)
         text_type = pcid.split("_", 1)[1][:1] if "_" in pcid else pcid[:1]
-        fmt_cur = _clean_fmt(path, config_text_params(text_type or None, path), sep=sep)
+        fmt_cur = _clean_fmt(source, config_text_params(text_type or None, source), sep=sep)
         ncols = fmt_cur.ncols
         # The loader always reads with header=None (skiprows owns the head area) ⇒ so does the repair.
         read_kwargs: dict[str, Any] = {"header": None}
@@ -506,31 +390,52 @@ def _repair_after_probe(path: Path, probe=None) -> tuple[Path, list[str] | None]
                 "SS",
                 *(f"c{i}" for i in range(6, ncols)),
             ]
-        before = path.stat()
-        from tcm import config_yaml, scan_probe  # local: they import this module
+        before = source.stat()
+        from tcm import config_yaml  # local: it imports this module
 
-        lf.warning("{}: repair started (dropping inverted edge rows into the undo diff)", path.name)
-        result = scan_probe.repair_source(
-            config_yaml.find_run_yaml(path), path, fmt=fmt_cur, read_kwargs=read_kwargs
-        )
+        span: list[str] | None = None
+        if read_as_is:  # existing @: refilter into its lineage
+            lf.warning("{}: repair started (dropping inverted edge rows into the undo diff)", source.name)
+            result = repair.repair_source(
+                config_yaml.find_run_yaml(source), source, fmt=fmt_cur, read_kwargs=read_kwargs
+            )
+            if result is None:
+                return None
+            new_path, span = result
+        else:  # raw: create the corrected file once, exactly like the Run read would
+            split_at, name_for, drop_at = _split_hooks(source)
+            lf.warning("{}: repair started (creating {} with edge drops)", source.name, dest.name)
+            for _ in csv_clean.clean_chunks(
+                source,
+                fmt=fmt_cur,
+                dest=dest,
+                chunksize=None,
+                mode=csv_clean.Mode.FULL,
+                split_at=split_at,
+                name_for=name_for,
+                drop_at=drop_at,
+                **read_kwargs,
+            ):
+                pass
+            new_path = resolve_csv_source(requested)[0]
     except Exception:  # noqa: BLE001 - a repair failure must not abort the scan
-        lf.exception("{}: durable edge repair failed", path.name)
+        lf.exception("{}: durable edge repair failed", requested.name)
         return None
-    if result is None:
-        return None
-    new_path, span = result
-    if new_path != path:
-        scan_probe.move_scan_probe(path, new_path)
+
+    if new_path != source:
+        from tcm import scan_probe  # local: it imports this module
+
+        scan_probe.move_scan_probe(source, new_path)
     after = new_path.stat()
-    if new_path == path and (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns):
+    if new_path == source and (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns):
         with _VERDICTS_LOCK:
             _REPAIR_TRIED.add(key)
-        lf.warning("{}: repair skipped (file unchanged)", path.name)
+        lf.warning("{}: repair skipped (file unchanged)", new_path.name)
         return None
     if span:
         lf.warning(
             "{}: repair done (span {} – {} in {}, undo diff updated)",
-            path.name,
+            requested.name,
             *span,
             new_path.name,
         )
@@ -539,16 +444,16 @@ def _repair_after_probe(path: Path, probe=None) -> tuple[Path, list[str] | None]
 
 @contextmanager
 def probe_repair_scope(path: str | Path, on_stage=None):
-    """Yield an ``on_stage`` sink for one probe and write back an inverted-edge repair.
+    """Yield an ``on_stage`` sink for one probe and write back a blocked-edge repair.
 
     Single path for every probe entry (scan, lazy plot fill): the sink tracks
-    ``stage.file_repair`` and, on exit, :func:`_repair_after_probe` drops those rows
-    into the corrected file and its undo diff.  Without ``on_stage`` the scope
-    opens its own :func:`probe_sections`.
+    ``stage.file_repair`` and, on exit, :func:`_repair_after_probe` creates or
+    refilters the corrected file.  Without ``on_stage`` the scope opens its own
+    :func:`probe_sections`.
 
     The yielded sink is callable as ``on_stage`` and, after the block, carries
-    ``.repaired = (new_data_path, span)`` when the file changed (else None), so a
-    caller can refresh its path/window holders without a second resolution.
+    ``.repaired = (new_data_path, span)`` when a corrected file is ready (else None),
+    so a caller can re-probe it without a second resolution.
     """
     repaired: list[bool] = []
 
@@ -565,18 +470,23 @@ def probe_repair_scope(path: str | Path, on_stage=None):
         with probe_sections(Path(path).name) as sink:
             yield track
     if repaired:
-        track.repaired = _repair_after_probe(resolve_csv_source(Path(path))[0])  # type: ignore[attr-defined]
+        track.repaired = _repair_after_probe(Path(path))  # type: ignore[attr-defined]
 
 
 def probe_text_file(*args, on_stage=None, **kwargs):
-    """Thin re-export of :func:`meta_finder.data_proc_funcs.probe_text_file`.
+    """Probe one path; blocked edges repair the corrected file instead of scanning the data.
 
     Every probe (scan sidecars, lazy tab fill) reports its metadata/repair
     sub-stage through :func:`probe_sections` unless the caller supplies its own.
-    An inverted-edge repair is written back to the corrected file before returning.
+    The probe never scans the data for a span (``full_span=False``): when the edges
+    cannot be ordered, the corrected lineage is created or refiltered once and the
+    probe is repeated on it, so metadata comes from the repaired file.
     """
     with probe_repair_scope(args[0] if args else "", on_stage) as track:
-        return dpf.probe_text_file(*args, on_stage=track, **kwargs)
+        probe = dpf.probe_text_file(*args, on_stage=track, full_span=False, **kwargs)
+    if track.repaired:
+        probe = dpf.probe_text_file(track.repaired[0], on_stage=on_stage, full_span=False, **kwargs)
+    return probe
 
 
 def columns_from_text_probe(probe, cfg_in=None, text_type=None) -> tuple[str, ...]:
@@ -945,13 +855,11 @@ def csv_read_gen(
             )
             dest_cur = csv_clean.lower_ext(cfg_in.get("_dest") or tcm_instrument.corrected_name(path))
             chunks = read_csv_args.get("chunksize")
-            # A big back-shifted section of a raw file is committed as separate parts; paged
-            # reads and already-corrected files keep the plain path.
-            split_at, name_for, drop_at = (
-                _split_hooks(Path(path))
-                if mode is csv_clean.Mode.FULL and not read_as_is and not (row_offset and b_correct)
-                else (None, None, None)
-            )
+            # Edge drops go into the undo diff at EVERY commit (guarded fallback included);
+            # only a FULL-mode commit may split the file into parts or rename them.
+            split_at, name_for, drop_at = _split_hooks(Path(path))
+            if mode is not csv_clean.Mode.FULL or (row_offset and b_correct):
+                split_at = name_for = None
             if layout_ap.is_archive_composite(Path(path)):
                 with _open_binary_stream(path) as _src:
                     blocks = iter(lambda: _src.read(csv_clean._BLOCK_BYTES), b"")
@@ -1153,7 +1061,7 @@ def _refilter_corrected(path: Path, cfg_in: Mapping[str, Any], read_args: Mappin
     )
     args = {k: v for k, v in read_args.items() if k not in ("chunksize", "on_bad_lines", "skiprows")}
     args.setdefault("index_col", False)
-    lineage = has_undo_diff(path)
+    lineage = repair.has_undo_diff(path)
     lf.info(
         "{}: untrusted corrected file ⇒ refiltering into {}",
         path.name,
@@ -1162,7 +1070,7 @@ def _refilter_corrected(path: Path, cfg_in: Mapping[str, Any], read_args: Mappin
     from tcm import scan_probe  # local: scan_probe imports this module
 
     yp = cfg_in.get("_yaml_path")
-    result = scan_probe.repair_source(Path(str(yp)) if yp else None, path, fmt=fmt_cur, read_kwargs=args)
+    result = repair.repair_source(Path(str(yp)) if yp else None, path, fmt=fmt_cur, read_kwargs=args)
     if result is None:
         return None
     new_path, span = result
@@ -1179,7 +1087,8 @@ def _split_hooks(path: Path):
     ``split_at`` uses :func:`csv_io.time_corr.split_sections` (a big back-shifted
     section starts a part); ``name_for`` names each part
     ``{part start yymmdd_HHMM}@{pcid}[.partN].{ext}``; ``drop_at`` removes short
-    edge runs outside the consensus span (they go to the undo diff).
+    edge runs outside the consensus span (they go to the undo diff) through the
+    shared :func:`tcm.repair.edge_ranges` policy.
     """
 
     def split_at(frame: pd.DataFrame) -> list[int]:
@@ -1193,8 +1102,7 @@ def _split_hooks(path: Path):
         return csv_clean.lower_ext(tcm_instrument.corrected_name(path, date_prefix=prefix, part=part_no))
 
     def drop_at(frame: pd.DataFrame) -> list[tuple[int, int]]:
-        t = tcm_instrument.frame_time_ns(frame)
-        return time_corr.edge_drops(t) if t is not None else []
+        return repair.edge_ranges(frame)
 
     return split_at, name_for, drop_at
 

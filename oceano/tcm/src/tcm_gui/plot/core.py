@@ -163,6 +163,7 @@ class SheetTimePlot:
         self._home_x = None  # reset_view X: source extent (page loads never shrink it)
         self._initial_x = None  # the untouched first-page X window (a home state too)
         self._reset_y = False  # a reset is waiting for the full-source page to settle Y
+        self._user_x_moved = False  # a real X gesture since the last reset (owner: follow-data)
         self._link_x = None  # shared X window while plots are combined by time
         self._partial_x = None  # last loaded time of an in-flight page; the rest is shaded
         self._mods, self._pointer = 0, None  # live Shift/Ctrl bits | last pointer px
@@ -458,6 +459,7 @@ class SheetTimePlot:
                 *self.ylim,
             )
         if notify and self.on_view_changed is not None and self.xlim != before[0]:
+            self._user_x_moved = True  # the owner decides follow-data: a reset clears it first
             self.on_view_changed(self.xlim)
 
     @contextlib.contextmanager

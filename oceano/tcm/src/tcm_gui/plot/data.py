@@ -198,19 +198,35 @@ def _merge_channels(parts, lens, idx):
     }
 
 
+def _epoch_pair(time: np.ndarray) -> tuple[float, float]:
+    """First/last sample as epoch seconds (datetime64 or numeric X)."""
+    if time.dtype.kind == "M":
+        ns = time.astype("datetime64[ns]").astype(np.int64)
+        return float(ns[0]) / 1e9, float(ns[-1]) / 1e9
+    return float(time[0]), float(time[-1])
+
+
 def merge_pages(old: PlotData | None, new: PlotData, *, keep=None, cap=None) -> PlotData:
     """Union of two consecutive pages of one source: a sparse page never erases drawn data.
 
     Paging is approximate, so a small pan can land on a chunk holding only a few
     samples of the view; showing it alone makes the trace collapse or vanish.
     Only overlapping pages merge (a page far from the old window is a genuine
-    move and replaces it).  Samples are deduplicated by time with *new* winning,
-    pruned to one extra view span around *keep*, and bounded to *cap* samples
-    nearest the view so long panning stays memory-bounded.
+    move and replaces it) - unless that far page misses the view while the old
+    data still hits it: a wrong row estimate must never blank the plot.
+    Samples are deduplicated by time with *new* winning, pruned to one extra
+    view span around *keep*, and bounded to *cap* samples by extrema-preserving
+    decimation so the whole span stays covered, not just its edges.
     """
     if old is None or not old.time.size or not new.time.size:
         return new
     if max(old.time[0], new.time[0]) > min(old.time[-1], new.time[-1]):  # disjoint windows
+        if keep is not None:
+            k0, k1 = sorted(float(v) for v in keep)
+            old0, old1 = _epoch_pair(old.time)
+            new0, new1 = _epoch_pair(new.time)
+            if old0 <= k1 and old1 >= k0 and not (new0 <= k1 and new1 >= k0):
+                return old  # the new page is out of view: keep what is drawn
         return new
     time = np.concatenate([old.time, new.time])
     order = np.argsort(time, kind="stable")  # equal stamps: old sorts before new
@@ -220,21 +236,38 @@ def merge_pages(old: PlotData | None, new: PlotData, *, keep=None, cap=None) -> 
     raw = _merge_channels((old.raw, new.raw), (old.time.size, new.time.size), idx)
     computed = _merge_channels((old.computed, new.computed), (old.time.size, new.time.size), idx)
     t = time.astype("datetime64[ns]").astype(np.int64) / 1e9 if time.dtype.kind == "M" else time.astype(float)
-    keep_sel = np.ones(time.size, dtype=bool)
+    sel = np.arange(time.size)
     if keep is not None:
         x0, x1 = sorted(float(v) for v in keep)
         span = x1 - x0
-        keep_sel = (t >= x0 - span) & (t <= x1 + span)
-        if cap and keep_sel.sum() > cap:  # keep the samples nearest the view
-            dist = np.minimum(np.abs(t - x0), np.abs(t - x1))
-            keep_sel[np.flatnonzero(keep_sel)[np.argsort(dist[keep_sel], kind="stable")[cap:]]] = False
+        sel = np.flatnonzero((t >= x0 - span) & (t <= x1 + span))
+    if cap and sel.size > cap:
+        # Bound memory without losing coverage: extrema-preserving decimation over
+        # the kept span (nearest-to-view pruning blanked the middle between two
+        # dense edge clusters).
+        time_c, merged, _ = _decimate_arrays(
+            time[sel],
+            {
+                **{k: v[sel] for k, v in raw.items()},
+                **{f"__c__{k}": v[sel] for k, v in computed.items()},
+            },
+            cap,
+        )
+        return PlotData(
+            path=new.path,
+            time=time_c,
+            raw={k: v for k, v in merged.items() if not k.startswith("__c__")},
+            computed={k[len("__c__") :]: v for k, v in merged.items() if k.startswith("__c__")},
+            row_offset=new.row_offset,
+            row_count=time_c.size,
+        )
     return PlotData(
         path=new.path,
-        time=time[keep_sel],
-        raw={k: v[keep_sel] for k, v in raw.items()},
-        computed={k: v[keep_sel] for k, v in computed.items()},
+        time=time[sel],
+        raw={k: v[sel] for k, v in raw.items()},
+        computed={k: v[sel] for k, v in computed.items()},
         row_offset=new.row_offset,
-        row_count=int(keep_sel.sum()),
+        row_count=int(sel.size),
     )
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import replace
+from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +14,8 @@ import pytest
 
 import tcm_gui.sheet.plot as sheet_plot
 from tcm._xr.plot import PlotPage, PlotWindow, clear_cache, get_row_time_map
-from tcm_gui.plot.data import PlotData, PlotSource
+from tcm_gui.plot.data import PlotData, PlotSource, merge_pages
+from tcm_gui.plot.sources import OutputSource, source_time_bounds
 from tcm_gui.sheet.plot import SheetPlotMixin
 
 
@@ -57,7 +60,7 @@ def _epoch(iso: str) -> float:
     return np.datetime64(iso, "ns").astype("int64") / 1e9
 
 
-def _page(*, t0: str, t1: str, row_offset=0, row_count=100) -> PlotPage:
+def _page(*, t0: str, t1: str, row_offset=0, row_count=100, anchors=()) -> PlotPage:
     time = np.array([t0], dtype="datetime64[ns]")
     return PlotPage(
         time=time,
@@ -65,11 +68,12 @@ def _page(*, t0: str, t1: str, row_offset=0, row_count=100) -> PlotPage:
         computed={},
         time_bounds=(t0, t1),
         decimated=False,
-        has_prev=row_offset > 0,
+        has_prev=row_offset is not None and row_offset > 0,
         has_next=True,
         row_offset=row_offset,
         row_count=row_count,
         filled_rows=row_count,
+        anchors=anchors,
     )
 
 
@@ -170,6 +174,21 @@ def test_short_duration_uses_unit_abbreviations():
     assert _fmt_dur(np.timedelta64(3, "D")) == "3.0D"
 
 
+@pytest.mark.parametrize(
+    "bounds",
+    [("", ""), ("2022-11-03T10:50:00", "2022-11-03T10:50:01")],
+    ids=["no-samples", "valid"],
+)
+def test_bounds_epoch_maps_page_bounds(bounds):
+    expected = (
+        None
+        if not all(bounds)
+        else tuple(datetime.fromisoformat(v).replace(tzinfo=timezone.utc).timestamp() for v in bounds)
+    )
+    actual = sheet_plot._bounds_epoch(bounds)
+    assert actual == expected, f"{bounds=}: {expected=!r}, {actual=!r}"
+
+
 def test_row_map_records_time_streamed_anchors(csv_path):
     sheet = _FakeSheet(csv_path)
     t_a, t_b = "2022-11-03T10:44:31", "2022-11-03T11:18:31"
@@ -187,6 +206,65 @@ def test_row_map_records_time_streamed_anchors(csv_path):
     row_map = get_row_time_map(csv_path)
     assert row_map.time_to_row(t_a) == 100 and row_map.time_to_row(t_b) == 200, (
         "streamed anchors must refine the row map"
+    )
+
+
+def test_chunk_progress_uses_the_row_map_plan(csv_path):
+    """Time-streamed progress has the same sampled-line denominator as the stage tree."""
+    sheet = _FakeSheet(csv_path)
+    row_map = get_row_time_map(csv_path)
+    row_map.seed("2024-01-01T00:00:00", "2024-01-01T01:00:00", 12_000)
+    window = PlotWindow(time_start="2024-01-01T00:10:00", time_end="2024-01-01T00:20:00", page_rows=1000)
+    page = _page(
+        t0="2024-01-01T00:10:00",
+        t1="2024-01-01T00:11:00",
+        row_offset=None,
+        anchors=(
+            (1000, np.datetime64("2024-01-01T00:10:00")),
+            (1500, np.datetime64("2024-01-01T00:11:00")),
+        ),
+    )
+    assert sheet._plot_chunk_progress(page, window) == (2, 4), (
+        f"rows up to the window end are the plan: {sheet._plot_chunk_progress(page, window)=}"
+    )
+
+
+def test_poll_forwards_chunk_progress(csv_path, mocker):
+    sheet = _FakeSheet(csv_path)
+    get_row_time_map(csv_path).seed("2024-01-01T00:00:00", "2024-01-01T01:00:00", 12_000)
+    seen = []
+    sheet.on_plot_progress = lambda done, total: seen.append((done, total))
+    mocker.patch.object(sheet, "_apply_partial")
+    requested = PlotWindow(time_start="2024-01-01T00:10:00", time_end="2024-01-01T00:20:00", page_rows=1000)
+    page = _page(
+        t0="2024-01-01T00:10:00",
+        t1="2024-01-01T00:11:00",
+        row_offset=None,
+        anchors=(
+            (1000, np.datetime64("2024-01-01T00:10:00")),
+            (1500, np.datetime64("2024-01-01T00:11:00")),
+        ),
+    )
+    sheet._plot_token = 5
+    sheet._plot_loading = True
+    sheet._plot_queue.put((5, requested, False, page, None, True))
+    sheet._poll_plot_load()
+    assert seen == [(2, 4)], f"the chunk plan must reach the stage bar: {seen=}"
+
+
+def test_burst_density_comes_from_metadata(csv_path):
+    """burst_dt/bursts_t metadata turn row interpolation into active-time interpolation."""
+    sheet = _FakeSheet(csv_path)
+    sheet._metadata = ["p", "b", "bd", "s", 0, 0, "t0", "t1", 60, 600, ""]
+    row_map = get_row_time_map(csv_path)
+    row_map.seed("2024-01-01T00:00:00", "2024-01-01T01:00:00", 12_000)
+    plain = row_map.rows_for_span("2024-01-01T00:20:00", "2024-01-01T00:20:10")
+    sheet._apply_burst_density(row_map)
+    burst = row_map.rows_for_span("2024-01-01T00:20:00", "2024-01-01T00:20:10")
+    assert plain is not None and burst is not None
+    assert burst[0] == plain[0] == 4000, f"both agree at a period-aligned point: {plain=} {burst=}"
+    assert burst[1] - burst[0] >= 9 * (plain[1] - plain[0]), (
+        f"60/600 duty is ~10x denser than wall time: {plain=} {burst=}"
     )
 
 
@@ -352,7 +430,7 @@ def test_empty_page_retries_once_then_stops(csv_path, mocker):
         time=np.empty(0, dtype="datetime64[ns]"),
         raw={},
         computed={},
-        time_bounds=(None, None),
+        time_bounds=("", ""),
         decimated=False,
         has_prev=True,
         has_next=True,
@@ -575,21 +653,64 @@ def test_source_labels_name_each_source_file(csv_path, tmp_path, mocker):
 
 
 def test_plot_busy_mirrors_paging_to_stage_indicator(csv_path):
+    """The caption names the running load, read from the same source as the selector."""
     sheet = _FakeSheet(csv_path)
     events: list[tuple[bool, str]] = []
     sheet.on_plot_loading = lambda active, text: events.append((active, text))
+    drawing = sheet_plot._S["plot.drawing_by"].format
     sheet._plot_loading = True
     sheet._sync_plot_busy()
-    assert events == [(True, sheet_plot._S["plot.drawing_by"].format(kind="TXT"))], f"{events=}"
+    assert events == [(True, drawing(kind="TXT"))], f"{events=}"
+    # The selector (source of truth) now points at a TSV output.
+    sheet._plot_source = PlotSource.OUTPUT
+    sheet._plot_output_source = OutputSource(
+        kind="tsv", paths=(csv_path.with_suffix(".tsv"),), tbl="i01", bin_s=None
+    )
     sheet._plot_output_loading = True
     sheet._sync_plot_busy()
-    assert len(events) == 1, "one active load set must produce one transition"
+    assert len(events) == 1, "the base read still owns the caption"
     sheet._plot_loading = False
     sheet._sync_plot_busy()
-    assert len(events) == 1, "the output load still owns the indicator"
+    assert events[-1] == (True, drawing(kind="TSV")), (
+        f"the caption must name the remaining load, not the settled one: {events=}"
+    )
     sheet._plot_output_loading = False
     sheet._sync_plot_busy()
     assert events[-1] == (False, ""), f"{events=}"
+
+
+def test_rebuild_keeps_the_output_source_without_a_base_read(csv_path, mocker):
+    """A full refresh while the output owns the plot must not start a CSV read."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = PlotSource.OUTPUT
+    sheet._plot_output_available = True
+    base = mocker.patch.object(sheet, "_request_page")
+    outp = mocker.patch.object(sheet, "_request_output_page")
+    sheet._refresh_time_plot()
+    base.assert_not_called()
+    outp.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("source", "available", "starts"),
+    [
+        pytest.param(PlotSource.LIVE_CALC, True, True, id="base-source-starts"),
+        pytest.param(PlotSource.OUTPUT, True, False, id="output-owns-the-plot"),
+        pytest.param(PlotSource.OUTPUT, False, True, id="unavailable-output-falls-back"),
+    ],
+)
+def test_base_read_start_respects_the_owning_source(csv_path, mocker, source, available, starts):
+    """A corrective retry or flushed target must not bypass a source switch."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = source
+    sheet._plot_output_available = available
+    spawn = mocker.patch.object(sheet_plot.gui_threads, "spawn")
+    mocker.patch.object(sheet, "_schedule_plot_poll")
+    sheet._request_page(PlotWindow(time_start="2024-01-01T00:00:00", time_end="2024-01-01T01:00:00"))
+    assert (spawn.call_count == 1) is starts, (
+        f"base read must start only when no available output owns the plot: "
+        f"{source=} {available=} {spawn.call_count=}"
+    )
 
 
 def test_stage_indicator_shows_and_clears_plot_loading():
@@ -613,6 +734,15 @@ def test_stage_indicator_shows_and_clears_plot_loading():
         def config(self, **kw):
             self.text = kw.get("text", self.text)
 
+    class _Bar:
+        active = False
+
+        def start_indeterminate(self):
+            _Bar.active = True
+
+        def stop_indeterminate(self):
+            _Bar.active = False
+
     from tcm_gui.app import App
 
     app = App.__new__(App)
@@ -620,46 +750,36 @@ def test_stage_indicator_shows_and_clears_plot_loading():
     app._plot_stage_count = 0
     app._plot_stage_owned = False
     app._prog_stage_text = _Label()
+    app._prog_stage = _Bar()
     App._on_plot_loading(app, True, "Рисую…")
     assert app.rt.progress_stage.value == (0, 1, "Рисую…")
     assert app._prog_stage_text.text == "Рисую…", "the drawing caption must sit right of the bar"
-    App._on_plot_progress(app, 50, 100)
-    assert app.rt.progress_stage.value == (50, 100, "Рисую…"), "chunk progress must move the bar"
-    App._on_plot_progress(app, 10, 100)
-    assert app.rt.progress_stage.value[0] == 50, "progress must never regress"
-    App._on_plot_progress(app, 100, 100)
-    assert app.rt.progress_stage.value[0] == 99, "a load never reports a premature 100 %"
+    assert _Bar.active is True, "an unknown-duration load must animate the bar instead of a frozen 0 %"
+    App._on_plot_progress(app, 2, 4)
+    assert _Bar.active is False, "a real chunk plan must replace the sweep"
+    assert app.rt.progress_stage.value == (2, 4, "Рисую…"), "the chunk plan must drive the bar"
     App._on_plot_loading(app, False)
     assert app.rt.progress_stage.value == (0, 0, ""), "finished plot load must release the stage bar"
     assert app._prog_stage_text.text == "", "the drawing caption must be cleared with the bar"
-    App._on_plot_progress(app, 50, 100)
-    assert app.rt.progress_stage.value == (0, 0, ""), "released bar must ignore late progress"
 
 
 def test_plot_source_kind_follows_selector(csv_path):
     sheet = _FakeSheet(csv_path)
-    sheet._plot_source = PlotSource.RAW
-    assert sheet._plot_source_kind() == "TXT", "a text source must read as TXT"
-    sheet._plot_source = PlotSource.OUTPUT
-    sheet._plot_output_path = csv_path.with_suffix(".tsv")
-    assert sheet._plot_source_kind() == "TSV", "a persisted TSV output must read as TSV"
-    sheet._plot_output_path = csv_path.with_suffix(".nc")
-    assert sheet._plot_source_kind() == "NC", "a NetCDF output must read as NC"
+    assert sheet._kind_of(csv_path) == "TXT", "a text source must read as TXT"
+    assert sheet._kind_of(csv_path.with_suffix(".tsv")) == "TSV", "a persisted TSV output"
+    assert sheet._kind_of(csv_path.with_suffix(".nc")) == "NC", "a NetCDF output"
 
 
-def test_partial_never_moves_a_user_view(csv_path, mocker):
-    """Previews grow X only at home: a zoom or pan view stays exactly as set."""
+def test_partial_grows_initial_view_until_a_user_view(csv_path, mocker):
+    """The initial view keeps growing over every chunk; only a user X choice stops it."""
     sheet = _FakeSheet(csv_path)
 
     class _Plot:
         def __init__(self):
             self.xlim = (_epoch("2024-01-01T00:00:00"), _epoch("2024-01-01T01:00:00"))
-            self.home = False
             self.partials = []
             self.limits = []
-
-        def at_home(self):
-            return self.home
+            self.widened_at = []
 
         def set_partial(self, value):
             self.partials.append(value)
@@ -669,21 +789,69 @@ def test_partial_never_moves_a_user_view(csv_path, mocker):
             self.xlim = xlim
 
         def widen_y_to_visible(self):
+            self.widened_at.append(self.xlim)
             return False
 
     tp = _Plot()
     sheet._time_plot = tp
     mocker.patch.object(sheet, "_render_traces")
 
-    sheet._apply_partial(_page(t0="2024-01-01T00:10:00", t1="2024-01-01T01:30:00"), PlotWindow())
-    assert not tp.limits, f"a user view must never move (or shrink) during loading: {tp.limits=}"
-    assert tp.partials[-1] is None
+    def two_sample(page):
+        """A realistic preview: samples reach both page bounds."""
+        return replace(page, time=np.array(page.time_bounds, dtype="datetime64[ns]"))
 
-    tp.home = True  # after a reset the view follows the data again
-    sheet._apply_partial(_page(t0="2024-01-01T00:30:00", t1="2024-01-01T02:30:00"), PlotWindow())
+    sheet._apply_partial(two_sample(_page(t0="2024-01-01T00:10:00", t1="2024-01-01T01:30:00")), PlotWindow())
+    sheet._apply_partial(two_sample(_page(t0="2024-01-01T00:20:00", t1="2024-01-01T02:30:00")), PlotWindow())
     assert tp.limits[-1] == (_epoch("2024-01-01T00:00:00"), _epoch("2024-01-01T02:30:00")), (
-        f"home view must grow with the loaded data: {tp.limits=}"
+        f"the initial view must follow every chunk, not freeze after the first: {tp.limits=}"
     )
+    assert tp.widened_at[-1] == tp.xlim, (
+        f"Y must widen over the already grown view, not one chunk behind it: {tp.widened_at=} {tp.xlim=}"
+    )
+
+    sheet._plot_follow_data = False  # a user zoom/pan
+    n_limits = len(tp.limits)
+    sheet._apply_partial(two_sample(_page(t0="2024-01-01T00:30:00", t1="2024-01-01T05:00:00")), PlotWindow())
+    assert len(tp.limits) == n_limits, f"a user view must never move during loading: {tp.limits=}"
+
+
+def test_user_view_flag_comes_from_plot_gesture_state(csv_path):
+    """Follow survives a reset (even a clamped one) and stops on any real X gesture."""
+    sheet = _FakeSheet(csv_path)
+
+    class _Plot:
+        xlim = (_epoch("2024-01-01T00:00:00"), _epoch("2024-01-01T00:10:00"))
+        _reset_y = False
+        _user_x_moved = False
+
+    sheet._time_plot = _Plot()
+    sheet._plot_follow_data = False  # an earlier gesture
+    sheet._on_view_changed(sheet._time_plot.xlim)
+    assert sheet._plot_follow_data is False, "a plain view notify must not re-enable following"
+    sheet._time_plot._reset_y = True  # reset view: xlim may be widened/clamped, never exactly home
+    sheet._on_view_changed(sheet._time_plot.xlim)
+    assert sheet._plot_follow_data is True, "a reset must follow the data again"
+    assert sheet._plot_source_user is False, "a reset is not a source choice"
+    sheet._time_plot._reset_y = False
+    sheet._time_plot._user_x_moved = True  # pan/zoom
+    sheet._on_view_changed(sheet._time_plot.xlim)
+    assert sheet._plot_follow_data is False, "a pan/zoom must stop following the data"
+    assert sheet._plot_source_user is True, "the user now drives this view: no auto source switch"
+
+
+def test_sticky_follow_survives_auto_plot_state_change(csv_path):
+    """fit_y / a fresh trace set clear ``_reset_y`` without a gesture: follow must stay."""
+    sheet = _FakeSheet(csv_path)
+
+    class _Plot:
+        xlim = (_epoch("2024-01-01T00:00:00"), _epoch("2024-01-01T00:10:00"))
+        _reset_y = False  # cleared by the automatic fit_y after a page
+        _user_x_moved = False
+
+    sheet._time_plot = _Plot()
+    sheet._plot_follow_data = True
+    sheet._on_view_changed(sheet._time_plot.xlim)
+    assert sheet._plot_follow_data is True, "an automatic state change must not stop following"
 
 
 def test_poll_coalesces_chunk_previews(csv_path, mocker):
@@ -702,6 +870,47 @@ def test_poll_coalesces_chunk_previews(csv_path, mocker):
     )
 
 
+def test_preview_renders_are_throttled(csv_path, mocker):
+    """Back-to-back previews render at most once per interval; the next preview carries the data."""
+    sheet = _FakeSheet(csv_path)
+    partial = mocker.patch.object(sheet, "_apply_partial")
+    requested = PlotWindow(row_offset=0, row_count=100, page_rows=200_000)
+    first = _page(t0="2024-01-01T00:00:01", t1="2024-01-01T00:00:01", row_offset=0)
+    second = _page(t0="2024-01-01T00:00:02", t1="2024-01-01T00:00:02", row_offset=0)
+    sheet._plot_token = 9
+    sheet._plot_loading = True
+    sheet._plot_queue.put((9, requested, False, first, None, True))
+    sheet._poll_plot_load()
+    sheet._plot_queue.put((9, requested, False, second, None, True))
+    sheet._poll_plot_load()
+    assert partial.call_args_list == [mocker.call(first, requested)], (
+        f"the second preview must wait for the interval: {partial.call_args_list=}"
+    )
+    sheet._plot_preview_last = 0.0  # as if the interval elapsed
+    sheet._plot_queue.put((9, requested, False, second, None, True))
+    sheet._poll_plot_load()
+    assert partial.call_args_list[-1] == mocker.call(second, requested), "an overdue preview renders"
+
+
+def test_output_preview_renders_are_throttled(csv_path, mocker):
+    """The TSV output previews obey the same render throttle as the base previews."""
+    sheet = _FakeSheet(csv_path)
+    partial = mocker.patch.object(sheet, "_apply_partial")
+    requested = PlotWindow(row_offset=0, row_count=100, page_rows=200_000)
+    first = _page(t0="2024-01-01T00:00:01", t1="2024-01-01T00:00:01", row_offset=0)
+    second = _page(t0="2024-01-01T00:00:02", t1="2024-01-01T00:00:02", row_offset=0)
+    sheet._plot_source = PlotSource.OUTPUT
+    sheet._plot_output_token = 4
+    sheet._plot_output_loading = True
+    sheet._plot_output_queue.put((4, requested, first, True))
+    sheet._poll_output_page()
+    sheet._plot_output_queue.put((4, requested, second, True))
+    sheet._poll_output_page()
+    assert partial.call_args_list == [mocker.call(first, requested, output=True)], (
+        f"the second output preview must wait for the interval: {partial.call_args_list=}"
+    )
+
+
 def test_poll_keeps_settled_page_behind_previews(csv_path, mocker):
     """A settled page in the queue must not be dropped with the older previews."""
     sheet = _FakeSheet(csv_path)
@@ -717,6 +926,120 @@ def test_poll_keeps_settled_page_behind_previews(csv_path, mocker):
     sheet._poll_plot_load()
     applied.assert_called_once()
     assert applied.call_args.args[0] is final, f"the settled page must win: {applied.call_args=}"
+
+
+def test_out_of_view_page_never_blanks_the_plot():
+    """A wrong row estimate loads a far chunk: the drawn view must survive it."""
+    old = PlotData(
+        path=Path("x"),
+        time=np.array(["2024-01-01T00:00:00", "2024-01-01T00:10:00"], dtype="datetime64[ns]"),
+        raw={},
+        computed={},
+    )
+    far = PlotData(
+        path=Path("x"),
+        time=np.array(["2024-02-01T00:00:00", "2024-02-01T00:10:00"], dtype="datetime64[ns]"),
+        raw={},
+        computed={},
+    )
+    view = (_epoch("2024-01-01T00:00:00"), _epoch("2024-01-01T00:10:00"))
+    assert merge_pages(old, far, keep=view) is old, "an out-of-view page must not erase drawn data"
+    elsewhere = (_epoch("2024-03-01T00:00:00"), _epoch("2024-03-02T00:00:00"))
+    assert merge_pages(old, far, keep=elsewhere) is far, "a genuine move still replaces"
+
+
+def test_base_preview_never_touches_an_output_view(csv_path, mocker):
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = PlotSource.OUTPUT
+    render = mocker.patch.object(sheet, "_render_traces")
+    sheet._apply_partial(_page(t0="2024-01-01T00:00:00", t1="2024-01-01T00:00:05"), PlotWindow())
+    render.assert_not_called()
+    assert sheet._plot_data is None, "a base preview must not repaint the output view"
+
+
+def test_unchanged_preview_is_not_rendered(csv_path, mocker):
+    """A cumulative preview that adds no sample must not trigger a full canvas redraw."""
+    sheet = _FakeSheet(csv_path)
+    render = mocker.patch.object(sheet, "_render_traces")
+    page = _page(t0="2024-01-01T00:00:00", t1="2024-01-01T00:00:05")
+    sheet._apply_partial(page, PlotWindow())
+    sheet._apply_partial(page, PlotWindow())
+    assert render.call_count == 1, f"identical previews render once: {render.call_count=}"
+
+
+def test_cumulative_preview_replaces_instead_of_unions(csv_path, mocker):
+    """Each preview already covers everything loaded: unioning them blew past the cap."""
+    sheet = _FakeSheet(csv_path)
+    mocker.patch.object(sheet, "_render_traces")
+
+    def preview(t0: str, t1: str) -> PlotPage:
+        time = np.arange(
+            np.datetime64(t0, "ns"), np.datetime64(t1, "ns"), np.timedelta64(1, "h"), dtype="datetime64[ns]"
+        )
+        return PlotPage(
+            time=time,
+            raw={},
+            computed={},
+            time_bounds=(t0, t1),
+            decimated=False,
+            has_prev=False,
+            has_next=False,
+        )
+
+    first = preview("2024-01-01T00:00:00", "2024-01-01T03:00:00")
+    second = preview("2024-01-01T00:00:00", "2024-01-01T05:00:00")
+    sheet._apply_partial(first, PlotWindow())
+    sheet._apply_partial(second, PlotWindow())
+    assert sheet._plot_data.time.size == second.time.size, (
+        f"the newest cumulative preview supersedes the older one: {sheet._plot_data.time.size=}"
+    )
+    assert np.array_equal(sheet._plot_data.time, second.time), "the drawn page must be the newest preview"
+
+
+def _tsv_source(tmp_path, name: str, rows: list[str]) -> OutputSource:
+    path = tmp_path / name
+    path.write_text("Time\tv\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    return OutputSource(kind="tsv", paths=(path,), tbl="i01", bin_s=None)
+
+
+def test_source_time_bounds_reads_tsv_head_and_tail(tmp_path):
+    """Bounds come from the head (time + step) and the tail, not a full file read."""
+    source = _tsv_source(
+        tmp_path, "c.tsv", ["2024-01-01 00:00:00\t1", "2024-01-01 00:00:05\t2", "2024-01-01 00:10:00\t3"]
+    )
+    bounds = source_time_bounds(source)
+    assert bounds.start == np.datetime64("2024-01-01T00:00:00", "ns"), f"{bounds=}"
+    assert bounds.end == np.datetime64("2024-01-01T00:10:00", "ns"), f"{bounds=}"
+    assert bounds.step_s == 5.0, f"{bounds=}"
+    assert bounds.covers("2024-01-01T00:00:05", "2024-01-01T00:09:55", tol_s=5.0), "one step short is fine"
+    assert not bounds.covers("2024-01-01T00:00:00", "2024-01-01T00:20:00", tol_s=5.0), "a missing tail"
+
+
+def test_auto_source_switch_requires_full_time_range_coverage(csv_path, tmp_path):
+    """Auto pick only a source spanning input.time_ranges (within its step)."""
+    source = _tsv_source(
+        tmp_path, "a.tsv", ["2024-01-01 00:00:01\t1", "2024-01-01 00:00:02\t2", "2024-01-01 00:59:59\t3"]
+    )
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_output_sources = (source,)
+    sheet._plot_output_available = True
+    sheet._cfg["input"]["time_ranges"] = ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]
+    sheet._ensure_plot_source()
+    assert sheet._plot_source is PlotSource.OUTPUT, "a full-covering output must be picked"
+    assert sheet._plot_output_source is source, "the picked source must be the covering one"
+
+
+def test_auto_source_switch_skips_a_partial_source(csv_path, tmp_path):
+    """A source covering only one edge must not replace the base plot."""
+    source = _tsv_source(
+        tmp_path, "b.tsv", ["2024-01-01 00:30:00\t1", "2024-01-01 00:30:01\t2", "2024-01-01 01:00:00\t3"]
+    )
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_output_sources = (source,)
+    sheet._plot_output_available = True
+    sheet._cfg["input"]["time_ranges"] = ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]
+    sheet._ensure_plot_source()
+    assert sheet._plot_source is PlotSource.LIVE_CALC, "only a fully covering source may auto-win"
 
 
 def test_hover_hint_joins_coordinates_and_clears_after_load(csv_path, mocker):

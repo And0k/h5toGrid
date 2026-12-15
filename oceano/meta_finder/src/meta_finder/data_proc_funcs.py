@@ -149,6 +149,28 @@ def forget_burst_times(path: Path) -> None:
             del _burst_head_cache[key]
 
 
+def burst_active_seconds(span_s: float, bursts_t=None, burst_dt=None) -> float:
+    """Data-active seconds of a wall span in burst mode.
+
+    A record active ``burst_dt`` of every ``bursts_t`` has gaps of
+    ``bursts_t - burst_dt``: a span shorter than one burst is fully active,
+    longer spans lose those gaps (on average, without the burst phase).  Used
+    for row-count estimates so a zoom inside a burst is not mistaken for a
+    couple of rows, and for any span metadata derived from wall time.
+    """
+    span = max(float(span_s), 0.0)
+    try:
+        period, active = float(bursts_t or 0), float(burst_dt or 0)
+    except (TypeError, ValueError):
+        return span
+    if period <= 0 or active <= 0 or active >= period:
+        return span
+    if span <= active:
+        return span
+    n_full = int(span // period)
+    return n_full * active + min(span - n_full * period, active)
+
+
 # One full inversion repair per file version and session; concurrent probes wait for it.
 _full_span_cache: dict[tuple, Future] = {}
 _full_span_lock = threading.Lock()
@@ -1470,6 +1492,7 @@ def probe_text_file(
     sep: str | None = None,
     skip_header: int | None = None,
     edges: bool = True,
+    full_span: bool = True,
     on_stage: Callable[[str, int, int], None] | None = None,
 ) -> TextFileProbe | None:
     """Probe one loose/archive path once for scan metadata, columns and density.
@@ -1477,6 +1500,8 @@ def probe_text_file(
     Loose TCM files use the shared ``csv_io`` reader for edges and canonical
     columns; archive members and generic layouts use the line parser plus a head
     header sample.  Returns ``None`` only when the path is missing or unreadable.
+    ``full_span=False`` never scans the data for inverted edges: the caller is
+    told through ``stage.file_repair`` and owns a durable repair instead.
     """
     p = Path(path)
     try:
@@ -1490,6 +1515,7 @@ def probe_text_file(
                 sep=sep,
                 skip_header=skip_header,
                 edges=edges,
+                full_span=full_span,
                 on_stage=on_stage,
             )
             return TextFileProbe(time_info=time_info, sep=sep)
@@ -1522,6 +1548,7 @@ def probe_text_file(
                 skip_header=skip_header,
                 known_edges=[time_info[0], time_info[1]],
                 edges=edges,
+                full_span=full_span,
                 on_stage=on_stage,
             )
             time_info = with_burst or time_info
@@ -1533,6 +1560,7 @@ def probe_text_file(
                 sep=sep,
                 skip_header=skip_header,
                 edges=edges,
+                full_span=full_span,
                 on_stage=on_stage,
             )
         if stats is not None:
@@ -1595,6 +1623,7 @@ def extract_time_info_from_text_file(
     skip_header: int | None = None,
     known_edges: list[str] | None = None,
     edges: bool = True,
+    full_span: bool = True,
     on_stage: Callable[[str, int, int], None] | None = None,
 ) -> tuple[str, str, int | str, int | str] | None:
     """
@@ -1608,6 +1637,9 @@ def extract_time_info_from_text_file(
     Inverted edges (start > end, i.e. a non-monotonic file) self-repair to min/max
     over timestamp-parseable rows via a full scan (:func:`_full_span_time_minmax`,
     rare path only) — a scan-time span, not what Run will load after correction.
+    ``full_span=False`` skips that scan (the caller repairs the file durably
+    instead) while still reporting ``stage.file_repair`` to ``on_stage``; the
+    parsed sample span still repairs the edges when available.
 
     Args:
         dir_archive: The path to the text file or archive file with format
@@ -1690,53 +1722,61 @@ def extract_time_info_from_text_file(
         if start_time is not None and end_time is not None and start_time > end_time:
             bad_s, bad_e = start_time, end_time
             span_args = {"sep": sep, "encoding": encoding, "skip_header": skip_header}
-            repaired = full_span_cached(dir_archive, rel_path, **span_args)
-            from_cache = repaired is not None  # a concurrent/earlier probe already scanned this version
-            if repaired is None:  # first repair of this file version ⇒ announce and scan
-                if "@" in rel_path.name:
-                    logger.warning(
-                        "%s: computing parsed-rows span for inverted edges [%s, %s] "
-                        "(the caller repairs the file afterwards)",
-                        rel_path.name,
-                        bad_s,
-                        bad_e,
-                    )
+            if not full_span:  # the caller repairs the file durably and reads the result
                 if on_stage is not None:
                     on_stage("stage.file_repair", 0, 1)
-                repaired = _full_span_time_minmax(
-                    dir_archive,
-                    rel_path,
-                    **span_args,
-                    on_progress=(
-                        (lambda done, total: on_stage("stage.file_repair", done, total))
-                        if on_stage is not None
-                        else None
-                    ),
-                )
-            if repaired:
-                start_time, end_time, lo_n, hi_n = repaired
-                # The caller's known edges were the inverted ones ⇒ the repaired
-                # span must win in the output below.
-                known_edges = None
                 logger.warning(
-                    "%s/%s: %s parsed-rows span [%s, %s] for inverted edges [%s, %s] "
-                    "(min line %s, max line %s)",
-                    dir_archive.name,
-                    rel_path,
-                    "reused" if from_cache else "computed",
-                    start_time,
-                    end_time,
-                    bad_s,
-                    bad_e,
-                    lo_n,
-                    hi_n,
+                    f"Inverted edges [{bad_s}, {bad_e}] in {dir_archive.name}/{rel_path} ⇒ "
+                    "no full scan (the caller repairs the file first)"
                 )
             else:
-                logger.error(
-                    f"Inverted time edges [{bad_s}, {bad_e}] in {dir_archive.name}/{rel_path} "
-                    f"and no parseable rows on full scan — no time range extracted"
-                )
-                return None
+                repaired = full_span_cached(dir_archive, rel_path, **span_args)
+                from_cache = repaired is not None  # concurrent/earlier probe already scanned this version
+                if repaired is None:  # first repair of this file version ⇒ announce and scan
+                    if "@" in rel_path.name:
+                        logger.warning(
+                            "%s: computing parsed-rows span for inverted edges [%s, %s] "
+                            "(the caller repairs the file afterwards)",
+                            rel_path.name,
+                            bad_s,
+                            bad_e,
+                        )
+                    if on_stage is not None:
+                        on_stage("stage.file_repair", 0, 1)
+                    repaired = _full_span_time_minmax(
+                        dir_archive,
+                        rel_path,
+                        **span_args,
+                        on_progress=(
+                            (lambda done, total: on_stage("stage.file_repair", done, total))
+                            if on_stage is not None
+                            else None
+                        ),
+                    )
+                if repaired:
+                    start_time, end_time, lo_n, hi_n = repaired
+                    # The caller's known edges were the inverted ones ⇒ the repaired
+                    # span must win in the output below.
+                    known_edges = None
+                    logger.warning(
+                        "%s/%s: %s parsed-rows span [%s, %s] for inverted edges [%s, %s] "
+                        "(min line %s, max line %s)",
+                        dir_archive.name,
+                        rel_path,
+                        "reused" if from_cache else "computed",
+                        start_time,
+                        end_time,
+                        bad_s,
+                        bad_e,
+                        lo_n,
+                        hi_n,
+                    )
+                else:
+                    logger.error(
+                        f"Inverted time edges [{bad_s}, {bad_e}] in {dir_archive.name}/{rel_path} "
+                        f"and no parseable rows on full scan — no time range extracted"
+                    )
+                    return None
 
         # Burst detection runs whenever data lines were read; with no known
         # averaging interval the row delta is measured inside the extractor.

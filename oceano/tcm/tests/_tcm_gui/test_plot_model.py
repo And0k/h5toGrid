@@ -79,8 +79,8 @@ def test_merge_pages_prunes_around_the_view_and_caps():
         _data(np.arange(1000.0), np.arange(1000.0)), _data([500.0], [0.0]), keep=(500.0, 501.0), cap=3
     )
     assert merged.time.size == 3, f"cap must bound the merged page: {merged.time=}"
-    assert np.all(np.abs(merged.time - 500.5) <= 2.0), (
-        f"kept samples must be nearest the view: {merged.time=}"
+    assert merged.time[0] == 499.0 and merged.time[-1] == 502.0, (
+        f"the cap must keep the whole span, not only the samples nearest the view: {merged.time=}"
     )
 
 

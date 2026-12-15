@@ -105,7 +105,7 @@ empty), so keeping it would silently filter 100% of the data out. Behavior:
 
 | Condition | Behavior |
 |-----------|----------|
-| Scan finds inverted extraction pair (non-monotonic file) | **Warning** (`Inverted time edges [...] — repaired to parsed-rows span [...] (min at line N, max at line M)`) + YAML stores a robust span (median ± k·MAD envelope over timestamp-parseable rows, `csv_io.time_corr.robust_span`) from the extractor's full scan (loose + archive members), not what Run will load after correction |
+| Scan finds inverted extraction pair (non-monotonic file) | **Warning** + the corrected file is created (raw) or refiltered (existing `@`) once, short edge runs going into the undo diff, and the probe is repeated on it — the data is never scanned just for a span (`full_span=False`). Callers of `meta_finder` that keep the default still repair to a robust span (median ± k·MAD envelope, `csv_io.time_corr.robust_span`) from the extractor's full scan |
 | Scan finds inverted pair with no readable file (metadata sync, unreadable file) | **Warning/error**, pair kept verbatim — `main_init` strips it at Run so the probe degrades to a full load |
 | Inverted pair still reaches load (e.g. hand-edited YAML) | **Warning** (`Inverted time_ranges ... ignored ... — full-file load`) + pair dropped; actual file min/max logged after load |
 | One CSV chunk entirely outside `time_ranges` (chunked load, `input.blocksize`) | **Info** (`Skipping empty chunk (all outside time range): ...`) + chunk skipped; later chunks continue normally |
@@ -140,7 +140,7 @@ A corrected `@` file is trusted by name until a defect is actually seen (inverte
 inversion run longer than the `1000`-row constant, or a pandas read error); the undo diff is its
 lineage record, not a precondition for trust.  A demoted file is repaired by
 `csv_io.clean.refilter_csv`, which merges the new removals into the **same** undo diff;
-`tcm.csv_load.commit_data_edges` then renames the `@` file and its diff from the data's own
+`tcm.repair.commit_data_edges` then renames the `@` file and its diff from the data's own
 first row and keeps the run YAML consistent: `input.path` always follows the data, while the
 stored window and the YAML's own date prefix change only when that window was still the auto
 default (a user crop is left alone) — no `@…-1` copy is created.  The trust verdict is cached per
@@ -148,12 +148,13 @@ default (a user crop is left alone) — no `@…-1` copy is created.  The trust 
 into parts (each with its own YAML); numbered suffixes are reserved for date-prefix renames and
 real split collisions.
 
-A probe that had to repair inverted edges writes that repair back: the corrected file is
-refiltered (bad edge rows go into the undo diff) instead of keeping the inversion for the next
-probe.  A short edge run is dropped into the undo diff; a longer run is a regime change and is
-left intact with an error (`long edge run(s) … outside the consensus span`) so the file is split
-into parts instead of losing data.  The full-span repair is cached per file version, so scan and
-plot share one scan even when they run concurrently.
+A probe that cannot order inverted edges produces the corrected file once instead of scanning the
+data: a raw source is cleaned exactly like the Run read (short edge runs dropped into the undo diff
+via `tcm.repair.edge_ranges`, big back-shifted sections split into parts), an existing `@` is
+refiltered by `tcm.repair.repair_source`, and the probe is repeated on the result.  A short edge run
+is dropped; a longer run is a regime change and is left intact with an error (`long edge run(s) …
+outside the consensus span`) so the file is split into parts instead of losing data.  The corrected
+file therefore exists after Scan, and Run reads it as-is without repeating the correction.
 
 > In the GUI, ``input.time_ranges`` / ``input.calib.time_ranges_*`` date cells
 > are validated live (``check: "sorted"``, same error color as a non-existent
@@ -440,3 +441,4 @@ directive tells Hydra to merge this YAML's contents at the Config root rather th
 
 Minimal viable config, azimuth calibration, and filter expansion are
 documented in [the configuration guide](../user_guide/configuration.md).
+

@@ -12,6 +12,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
+import pandas as pd
+import xarray as xr
+
 from tcm import paths, plan
 from tcm._xr import storage
 
@@ -52,6 +56,120 @@ def _mtime(path: Path) -> int:
         return path.stat().st_mtime_ns
     except OSError:
         return 0
+
+
+@dataclass(frozen=True, slots=True)
+class TimeBounds:
+    """First/last sample time of a source and its sampling step (seconds)."""
+
+    start: np.datetime64 | None
+    end: np.datetime64 | None
+    step_s: float
+
+    def covers(self, start, end, *, tol_s: float = 0.0) -> bool:
+        """True when the source spans ``[start, end]`` within *tol_s* seconds.
+
+        *tol_s* absorbs the source's own discretisation: a bound short by one
+        sampling period (or output bin) still counts as covering.
+        """
+        if self.start is None or self.end is None or start is None or end is None:
+            return False
+        tol = np.timedelta64(int(round(float(tol_s) * 1e9)), "ns")
+        return self.start <= np.datetime64(start, "ns") + tol and self.end >= np.datetime64(end, "ns") - tol
+
+
+def _time_column(frame: pd.DataFrame) -> str:
+    """The time column of a processed TSV frame (``Time`` or the first one)."""
+    return "Time" if "Time" in frame.columns else str(frame.columns[0])
+
+
+def _tsv_head_time(path: Path, n: int = 2) -> tuple[np.datetime64 | None, float]:
+    """First sample time and step (s) from the file head (header + *n* rows)."""
+    head = pd.read_csv(path, sep="\t", nrows=n, low_memory=False)
+    if head.empty:
+        return None, 0.0
+    time = pd.to_datetime(head[_time_column(head)], errors="coerce").dropna()
+    if time.empty:
+        return None, 0.0
+    step = (time.iloc[1] - time.iloc[0]).total_seconds() if len(time) > 1 else 0.0
+    return time.iloc[0].to_datetime64(), max(0.0, step)
+
+
+_TAIL_BYTES = 1 << 16
+
+
+def _tsv_tail_time(path: Path) -> np.datetime64 | None:
+    """Timestamp of the last data row, from a bounded binary tail read."""
+    with path.open("rb") as f:
+        f.seek(0, 2)
+        end = f.tell()
+        f.seek(max(0, end - _TAIL_BYTES))
+        lines = [line for line in f.read().splitlines() if line.strip()]
+    if not lines:
+        return None
+    if end > _TAIL_BYTES:
+        lines = lines[1:]  # the first line of the tail block may be cut
+    for line in reversed(lines):
+        field = line.split(b"\t", 1)[0].strip()
+        try:
+            stamp = pd.to_datetime(field.decode("ascii", "replace"))
+        except ValueError, TypeError:
+            continue  # a header line
+        return None if pd.isna(stamp) else stamp.to_datetime64()
+    return None
+
+
+def _tsv_time_bounds(paths: tuple[Path, ...]) -> TimeBounds | None:
+    """Bounds of a split TSV group: head of the first file, tail of the last."""
+    start, step = _tsv_head_time(paths[0])
+    end = _tsv_tail_time(paths[-1])
+    if start is None and end is None:
+        return None
+    return TimeBounds(start, end, step)
+
+
+def _nc_time_bounds(path: Path, tbl: str) -> TimeBounds | None:
+    """Time extent of one NC group; only the coordinate's ends are read."""
+    with xr.open_dataset(path, group=tbl, engine=storage.nc_engine) as ds:
+        # A real TCM group has ``time`` as a dimension coordinate; a bare dataset
+        # may hold it as a plain variable on a phony dimension - both are the axis.
+        if "time" not in ds.variables or not ds["time"].size:
+            return None
+        time, n = ds["time"], int(ds["time"].size)
+        axis = time.dims[0]
+        start, end = (pd.Timestamp(time.isel({axis: i}).item()).to_datetime64() for i in (0, n - 1))
+    step = float((end - start) / (n - 1) / np.timedelta64(1, "s")) if n > 1 else 0.0
+    return TimeBounds(start, end, step)
+
+
+_BOUNDS_CACHE: dict[tuple, TimeBounds | None] = {}
+_BOUNDS_MAX = 64
+
+
+def source_time_bounds(source: OutputSource) -> TimeBounds | None:
+    """Cached time coverage of *source* (``None`` when it cannot be read).
+
+    TSV groups read the first file's head and the last file's tail; NC groups
+    read only the time coordinate's ends.  The cache is keyed by file version,
+    so a rewritten output is inspected once.
+    """
+    if not source.paths:
+        return None
+    key = (source.kind, tuple((str(path), _mtime(path)) for path in source.paths), source.tbl)
+    if key in _BOUNDS_CACHE:
+        return _BOUNDS_CACHE[key]
+    try:
+        bounds = (
+            _tsv_time_bounds(source.paths)
+            if source.kind == "tsv"
+            else _nc_time_bounds(source.paths[0], source.tbl)
+        )
+    except OSError, ValueError, TypeError, KeyError:
+        bounds = None
+    if len(_BOUNDS_CACHE) >= _BOUNDS_MAX:
+        _BOUNDS_CACHE.pop(next(iter(_BOUNDS_CACHE)))
+    _BOUNDS_CACHE[key] = bounds
+    return bounds
 
 
 def _out_path(cfg: dict, entity: str) -> Path | None:
@@ -231,4 +349,4 @@ def discover_output_sources(
     return tuple(unique)
 
 
-__all__ = ["OutputSource", "discover_output_sources", "source_from_path"]
+__all__ = ["OutputSource", "TimeBounds", "discover_output_sources", "source_from_path", "source_time_bounds"]

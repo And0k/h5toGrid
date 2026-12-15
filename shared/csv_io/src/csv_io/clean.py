@@ -59,6 +59,7 @@ import logging
 import os
 import pathlib
 import re
+import tempfile
 import threading
 import time
 import typing
@@ -1235,10 +1236,15 @@ def _clean(
 
 
 def _parse_survivors(path: pathlib.Path, st: Lines, *, read: Callable) -> pd.DataFrame:
-    """Buffered fallback ⇒ stream the survivors to a temp file ⇒ parse that (lone CR, non-ASCII ``allowed``)."""
-    tmp = path.with_name(f"{path.name}.parse.tmp")
+    """Buffered fallback ⇒ stream the survivors to a temp file ⇒ parse that (lone CR, non-ASCII ``allowed``).
+
+    The staging file gets a unique name per call: concurrent loads of one file (plot page + pipeline)
+    must never share a temp path, or their writes and cleanups collide on Windows.
+    """
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".parse.tmp")
+    tmp = pathlib.Path(name)
     try:
-        with tmp.open(mode="wb") as f:
+        with os.fdopen(fd, "wb") as f:
             f.writelines(_splice(path, st, repl=lambda p: b""))
         return read(tmp)
     finally:
@@ -1290,9 +1296,20 @@ def _staged_stream(blocks: Iterable[bytes], dest: pathlib.Path) -> pathlib.Path:
 
 
 def _refilter(
-    clean: pathlib.Path, *, lines: Iterable[int], validate: Callable | None, fmt: Fmt, read_kwargs: dict
-) -> pd.DataFrame:
-    """Drop more clean-file lines ⇒ rewrite ``clean`` and merge the removals into its undo diff."""
+    clean: pathlib.Path,
+    *,
+    lines: Iterable[int],
+    validate: Callable | None,
+    fmt: Fmt,
+    read_kwargs: dict,
+    parse: bool = True,
+) -> pd.DataFrame | None:
+    """Drop more clean-file lines ⇒ rewrite ``clean`` and merge the removals into its undo diff.
+
+    ``parse=False`` (``validate`` must be None) skips the pandas read: the new drops are exactly
+    *lines* minus the rescan's flagged ones, so memory stays block-bounded.  Returns ``None`` then.
+    """
+    assert parse or validate is None, "validate needs the parsed frame"
     assert PREFIX in clean.name, f"{clean.name} is not a corrected {PREFIX}-file produced by clean_csv"
     diff = _undo_diff(clean)
     try:
@@ -1320,29 +1337,36 @@ def _refilter(
     # Rescan: a stricter fmt may flag more lines; refilter drops, it never trims.
     st = _collect(_source(clean, size=size, need_lf=fmt.n_head), fmt=fmt, size=size)
     st = st._replace(trim={}, why=st.why & _NOT_TRIM)
-    if st.n_lines <= fmt.n_head:  # header-only file ⇒ nothing to parse
-        try:
-            df = read(io.BytesIO(st.head))
-        except _PARSE_ERRORS:
-            df = pd.DataFrame()
-    else:
-        df, st = _read_survivors(clean, st, fmt=fmt, read=read, read_buf=read_buf, n_skip=n_skip)
-    keep = np.ones(df.shape[0], dtype=bool) if validate is None else np.asarray(validate(df), dtype=bool)
-    assert keep.size == df.shape[0], f"validate returned {keep.size} flags for {df.shape[0]} rows"
-    if (given := np.unique(np.fromiter(lines, dtype=np.int64))).size:
+    if parse:
+        if st.n_lines <= fmt.n_head:  # header-only file ⇒ nothing to parse
+            try:
+                df = read(io.BytesIO(st.head))
+            except _PARSE_ERRORS:
+                df = pd.DataFrame()
+        else:
+            df, st = _read_survivors(clean, st, fmt=fmt, read=read, read_buf=read_buf, n_skip=n_skip)
+        keep = np.ones(df.shape[0], dtype=bool) if validate is None else np.asarray(validate(df), dtype=bool)
+        assert keep.size == df.shape[0], f"validate returned {keep.size} flags for {df.shape[0]} rows"
+    given = np.unique(np.fromiter(lines, dtype=np.int64))
+    own = np.empty(0, dtype=np.int64)
+    if given.size:
         assert fmt.n_head <= given[0] and given[-1] < st.n_lines, (
             f"lines must be data lines {fmt.n_head}..{st.n_lines - 1}"
         )
         own = np.setdiff1d(given, st.line, assume_unique=True)  # already flagged ⇒ already dropped
-        keep[own - fmt.n_head - np.searchsorted(st.line, own)] = False
-    new = _nth_free(
-        st.line, np.flatnonzero(~keep) + fmt.n_head
-    )  # row r ↔ r-th line not flagged by the rescan
+    if parse:
+        if own.size:
+            keep[own - fmt.n_head - np.searchsorted(st.line, own)] = False
+        new = _nth_free(
+            st.line, np.flatnonzero(~keep) + fmt.n_head
+        )  # row r ↔ r-th line not flagged by the rescan
+    else:
+        new = own  # no frame: the rescan's flagged lines are already dropped
     if new.size:
         st = _flag_more(clean, st, new, Why.VALID.value)  # all clean-file lines to drop, with text/offsets
     if not st.line.size:
         lf.info("{}: nothing to drop", clean.name)
-        return df
+        return df[keep] if parse else None
 
     merged, head = _merge_hunks(_parse_diff(old), st)
     plain = _plain_name(clean)
@@ -1394,7 +1418,7 @@ def _refilter(
         st.line.size,
         "truncated" if in_place else "rewritten",
     )
-    return df[keep]
+    return df[keep] if parse else None
 
 
 def refilter_csv(
@@ -1403,8 +1427,9 @@ def refilter_csv(
     lines: Iterable[int] = (),
     validate: Callable | None = None,
     fmt: Fmt = _FMT,
+    parse: bool = True,
     **read_kwargs,
-) -> pd.DataFrame:
+) -> pd.DataFrame | None:
     """Drop MORE lines from an already cleaned ``@name`` ⇒ rewrite it and merge into its undo diff.
 
     Parameters
@@ -1412,6 +1437,9 @@ def refilter_csv(
         lines        0-based line numbers of the clean file to drop (head lines excluded).
         validate     ``DataFrame ⇒ bool mask`` (True ⇒ keep) on the rows of the clean file, as in `clean_csv`.
         fmt          layout and byte rules ⇒ the clean file is rescanned; a stricter ``fmt`` drops more lines.
+        parse        read the survivors into a DataFrame (needed by *validate* and for the return value).
+                     ``parse=False`` (``validate`` must be None) keeps memory block-bounded: the file and
+                     its diff are still rewritten, but ``None`` is returned instead of the kept rows.
         read_kwargs  forwarded to :func:`pandas.read_csv`; use the same as for `clean_csv`.
 
     The merged diff still maps ``@name`` ⇒ sanitised ORIGINAL (one patch, not a chain): ``patch -R`` and
@@ -1419,12 +1447,14 @@ def refilter_csv(
     verified block-wise, else `RuntimeError` and both files are left untouched. Dropping only the last lines
     truncates in place, otherwise ``@name`` is rewritten once. A diff whose ``clean_size`` does not match the
     file (hand-edited, or a crash between the two replacements) makes `restore_csv`/this function raise.
-    Returns the DataFrame of the rows kept.
+    Returns the DataFrame of the rows kept (``None`` with ``parse=False``).
     """
     clean = pathlib.Path(clean)
     with _dest_lock(clean):
         try:
-            return _refilter(clean, lines=lines, validate=validate, fmt=fmt, read_kwargs=read_kwargs)
+            return _refilter(
+                clean, lines=lines, validate=validate, fmt=fmt, read_kwargs=read_kwargs, parse=parse
+            )
         except Exception:
             lf.exception("{}: refiltering failed", clean)
             raise
@@ -1474,7 +1504,9 @@ def clean_chunks(
             # A concurrent worker may have committed while we waited ⇒ its ``@`` is authoritative.
             src = done if (not path.exists() and done.exists()) else path
             if mode is Mode.GUARDED:
-                df = _guarded(src, fmt=fmt, dest=done, validate=validate, read_kwargs=read_kwargs)
+                df = _guarded(
+                    src, fmt=fmt, dest=done, validate=validate, read_kwargs=read_kwargs, drop_at=drop_at
+                )
             else:
                 df = _clean(
                     src,
@@ -1519,6 +1551,7 @@ def _guarded(
     dest: pathlib.Path,
     validate: Callable | None,
     read_kwargs: dict,
+    drop_at: Callable[[pd.DataFrame], Sequence[tuple[int, int]]] | None = None,
 ) -> pd.DataFrame:
     """One caller-shaped read ⇒ on a parse failure clean the whole file once, then repeat the read on ``dest``."""
     header = read_kwargs.get("header", 0)
@@ -1545,8 +1578,8 @@ def _guarded(
         if k not in ("nrows", "skiprows", "skipfooter", "chunksize", "iterator")
     }
     if path.name.startswith(PREFIX) or path == dest:  # @ is read-only: rows are repaired in memory only
-        return _clean(path, fmt=fmt, validate=validate, read_kwargs=clean_kwargs, dest=dest)
-    _clean(path, fmt=fmt, validate=None, read_kwargs=clean_kwargs, dest=dest)
+        return _clean(path, fmt=fmt, validate=validate, read_kwargs=clean_kwargs, dest=dest, drop_at=drop_at)
+    _clean(path, fmt=fmt, validate=None, read_kwargs=clean_kwargs, dest=dest, drop_at=drop_at)
     return _validated(read(dest), validate)
 
 

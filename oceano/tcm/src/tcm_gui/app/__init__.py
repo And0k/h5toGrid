@@ -77,6 +77,21 @@ from .status import AppStatusMixin
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
+# Project packages whose DEBUG records must reach App._log: they stay in the
+# buffer (elided by default) and a saved log exports them completely.  The root
+# logger stays INFO so third-party libraries remain quiet.
+_DEBUG_PACKAGES = ("tcm", "tcm_gui", "csv_io", "meta_finder", "utils", "veusz_helpers", "hdf5_pandas")
+
+
+def enable_project_debug() -> None:
+    """Let every project logger emit DEBUG into the GUI queue (root stays INFO).
+
+    Without this the root's INFO level drops DEBUG at the source: ``App._log``
+    never sees it, so even a full log export cannot contain it.
+    """
+    for name in _DEBUG_PACKAGES:
+        logging.getLogger(name).setLevel(logging.DEBUG)
+
 
 def _stage_plan_text(
     plan: Sequence[str] | None = None,
@@ -252,6 +267,7 @@ class App(
         # B:\Cruises\BalticSea trigger) would be filtered before reaching the
         # queue. Allow INFO+ from startup so parent scan_list traces survive.
         logging.getLogger().setLevel(logging.INFO)
+        enable_project_debug()  # our DEBUG still reaches App._log (elided until shown)
         # Tkinter catches exceptions in callbacks itself and hands them to
         # ``report_callback_exception`` (default: stderr print only — sys.excepthook
         # never fires).  Route through logging so they reach ``_log``; frozen

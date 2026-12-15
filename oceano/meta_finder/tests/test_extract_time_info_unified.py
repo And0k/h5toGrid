@@ -189,6 +189,23 @@ def test_inverted_edges_repaired_to_parsed_span(tmp_path):
     )
 
 
+def test_full_span_false_reports_without_scanning(tmp_path, monkeypatch):
+    """The caller's durable repair replaces the data scan: the signal fires, no full scan runs."""
+    from meta_finder import data_proc_funcs as dpf
+
+    top = [f"{(BASE + dt.timedelta(hours=1, seconds=i)).isoformat()}\t{i}" for i in range(5)]
+    bottom = [f"{(BASE + dt.timedelta(seconds=i)).isoformat()}\t{i}" for i in range(5)]
+    _write(tmp_path / "wrap.tsv", ["Time\tAx", *top, *bottom])
+    stages, scans = [], []
+    monkeypatch.setattr(dpf, "_full_span_scan", lambda *a, **k: scans.append(1) or (BASE, BASE, 0, 0))
+    actual = extract_time_info_from_text_file(
+        tmp_path, PurePosixPath("wrap.tsv"), full_span=False, on_stage=lambda d, *a: stages.append(d)
+    )
+    assert actual is not None, "the parsed sample span still repairs the edges"
+    assert stages == ["stage.probe_metadata", "stage.file_repair"], f"repair must be signalled: {stages}"
+    assert not scans, "no data scan when the caller owns the repair"
+
+
 def test_full_scan_reports_interior_line_numbers(tmp_path):
     """Min/max line numbers pinpoint the wrap point (header=1, top rows 2-6, bottom 7-11)."""
     from meta_finder.data_proc_funcs import _full_span_time_minmax

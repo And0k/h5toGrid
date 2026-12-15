@@ -26,7 +26,9 @@ index: [GUI Internals](_index.md).
 ``vars(self)`` for all ``tk.Misc`` instances whose attribute name (minus the
 leading ``_``), after ``_CHROME_ALIAS`` resolution, has entries in ``STR``.
 
-**`_CHROME_ALIAS`** — chrome role → help source: ``{"path_lbl": "path_field"}``.
+### `_CHROME_ALIAS`
+
+Chrome role → help source: ``{"path_lbl": "path_field"}``.
 The search-path label shares the PathField's help — one source, no duplicated
 STR keys.  For aliased roles:
 
@@ -53,6 +55,7 @@ Dynamic tabs (created per config in ``_add_page``) don't have `self._*` names,
 so the auto-role loop can't find them.  ``_add_page`` calls
 ``set_widget_meta(frame, status=STR["tab.status"].format(path=yaml_path))`` directly
 using the STR template (``{path}`` = full yaml path, page ``stem`` when no file backs it).
+
 Tab hover is wired via ``TabRail._on_hover`` → ``App._on_rail_hover`` which reads
 ``get_widget_meta(frame, "status")`` and writes to ``_status_lbl``.  Because
 ``{path}`` is a filesystem path that may contain special characters,
@@ -126,7 +129,9 @@ Fallback chain in ``_publish_status`` (now in ``sheet.hover``):
 No ``set_widget_meta`` calls on config cells — the entire chain is read-only
 from the parsed doc.
 
-**Text cleaning** — ``_help._clean_text`` runs once at parse time over every
+### Text cleaning
+
+``_help._clean_text`` runs once at parse time over every
 assembled text (table-row cells, section lead-in, detail blocks, post-heading
 paragraphs, section subtitles) so all display paths benefit:
 
@@ -138,7 +143,9 @@ paragraphs, section subtitles) so all display paths benefit:
   status/tooltip text relevant to the no-h5 distribution without separate
   doc variants.
 
-**Tree column vs data cells**: the tree column renders on tksheet's RI (Row
+### Tree column vs data cells
+
+The tree column renders on tksheet's RI (Row
 Index) canvas, which is separate from the MT canvas.  ``_on_tree_motion``
 (bound to ``RI``) always resolves the section-level path as-is (e.g.
 ``help_for_path("input")`` → "Data source & parameters").  ``_publish_status``
@@ -163,7 +170,9 @@ context, one section per context, tagged with a **mode** — authoring rules
 and examples live in [doc_authoring.md](../doc_authoring.md#structure).  This
 section documents the parser and consumer internals.
 
-**Heading syntax**: ``### `dotted.field.path` `` optionally followed by
+### Heading syntax
+
+``### `dotted.field.path` `` optionally followed by
 ``<mode>value</mode>`` (``</>`` shorthand accepted) and an explicit ``{#id}``.
 Regex (mode group optional):
 ``^###\s+`([A-Za-z_]\w*(?:\.\w+)*)`(?:\s+<mode>([a-z_]+)</(?:mode)?>)?``
@@ -174,7 +183,8 @@ inherits the parent field path:
 Its child detail uses ``#####`` (one level deeper):
 ``^#####\s+(?P<tag>.+?)\s*$``
 
-**Parser behavior**:
+### Parser behavior
+
 - ``_FIELD_MODE_HEAD`` is checked **before** ``_ANY_HEADING`` — a ``###``
   field section (tagged or modeless) does not close the parent ``##`` section.
 - Each ``###`` subheader opens accumulation under ``HelpEntry.body[mode]``;
@@ -217,7 +227,9 @@ Its child detail uses ``#####`` (one level deeper):
   closes the previous accumulation.
 - Fields without ``###`` sections get ``body={}``.
 
-**Consumer API** — ``help_for_path(path, *, mode=None, detail=None)``:
+### Consumer API
+
+``help_for_path(path, *, mode=None, detail=None)``:
 
 | Call | Return |
 |------|--------|
@@ -228,7 +240,9 @@ Its child detail uses ``#####`` (one level deeper):
 | ``help_for_path("program.return_", mode=_NO_MODE, detail="Detailed")`` | ``HelpEntry(body="...")`` — a modeless section's Detailed block |
 | ``help_for_path("path_field", detail="Unknown")`` | ``HelpEntry(body="")`` — unknown detail → empty (caller no-ops) |
 
-**Non-Hydra sections**: ``path_field`` (GUI search path) is not a schema field
+### Non-Hydra sections
+
+``path_field`` (GUI search path) is not a schema field
 — it registers via the explicit ``{"metadata", "path_field"}`` membership of
 ``_FIELD_SECTIONS``.  No ``## `` heading or table row is required: the first
 ``### `path_field` `` heading auto-opens the section and creates the entry
@@ -240,7 +254,9 @@ the scan/run error hint shows the ``#### Important`` detail of the general
 section (via ``help_general_for_path``), while ``#### Detailed`` feeds the
 dwell tooltip.
 
-**New API** — ``help_general_for_path(path)`` returns the general (modeless)
+### New API
+
+``help_general_for_path(path)`` returns the general (modeless)
 description for a config path — the ``### `field` `` short body before any
 ``#### <mode>`` or ``### `field` <mode>mode</mode>`` section.  Used for
 field-associated error messages (e.g. ``FileNotFoundError`` on a failed
@@ -266,7 +282,9 @@ is associated with the **last field row** before the block (tracked via
 ``last_field_path``) and stored as ``ModeBody(short="", details={tag: body})``
 under the sentinel key ``_FIELD_DETAIL = "_"``.
 
-**Consumer** — ``_resolve_detail`` in ``sheet/hover.py`` scans every section of
+### Consumer
+
+``_resolve_detail`` in ``sheet/hover.py`` scans every section of
 the field (mode-tagged, modeless, field-level) and returns the first
 ``#### Detailed`` body, or the content of a bare ``### Detailed`` block:
 
@@ -318,13 +336,15 @@ When the mouse stays in a widget area for :attr:`App._DWELL_MS`,
 a detailed tooltip is shown in ``_status_lbl``.  Unlike error tooltips
 (``_tip_active``), dwell tooltips disappear when the mouse leaves the widget.
 
-**Trigger**: each hover-enter event (``<Motion>`` on a new chrome widget,
+### Trigger
+
+Each hover-enter event (``<Motion>`` on a new chrome widget,
 ``<Enter>`` on PathField, sheet cell change) calls :meth:`_arm_dwell` with
 the widget's tooltip text.  The method schedules a single ``after(_DWELL_MS, ...)``
 callback.  Subsequent motion within the same widget does NOT reset the timer
 — ``_dwell_widget`` tracks the arming widget and only re-arms on change.
 
-**Content**:
+### Content
 
 | Widget category | Dwell text source |
 |---|---|
@@ -333,30 +353,38 @@ callback.  Subsequent motion within the same widget does NOT reset the timer
 | ConfigSheet cells | :meth:`ConfigSheet._resolve_detail` — ``####/##### Detailed`` blocks only from ``config_reference.md`` (mode ``probe`` → mode ``search`` → field-level).  Mode short bodies and parent-group prose never arm the dwell — a tooltip exists ⟺ the field carries a ``Detailed`` block (otherwise every coef row would show the ``input.coefs`` group text) |
 | Log | ``STR["log.tooltip"]`` (if defined) |
 
-**Suppression**: while ``_dwell_active`` is True, the debounced
+### Suppression
+
+While ``_dwell_active`` is True, the debounced
 :meth:`_apply_status` (``_STATUS_SETTLE_MS`` = 0.3 s after the latest
 :meth:`_set_status`) clears it — motion within the same widget publishes no new
 status (dedup), so the tip persists; switching to another row/widget replaces
 it after 0.3 s.
 
-**Dismissal**: the tip stays while hovered; a dismissal trigger (``<Leave>``
+### Dismissal
+
+The tip stays while hovered; a dismissal trigger (``<Leave>``
 on the widget, hover-enter on a different widget, a debounced status switch —
 cursor moved to another sheet row) only **schedules** the clear after
 ``_DWELL_HIDE_MS`` (3 s linger — reading / clicking links); the debounced
 switch re-queues itself right after the clear, so the new status takes over
 exactly when the tip goes away.  A re-show (``_show_dwell_tip``) cancels the
-pending clear and takes the label.  Hard clears are immediate: ``<Escape>``
+pending clear and takes the label.
+
+Hard clears are immediate: ``<Escape>``
 (root binding), ``_hide_tip()`` (new scan/run/path change/edit begin) and
 ``_show_tip()`` (error precedence, via ``_clear_dwell_now``).  ``_hide_tip``
 /``_clear_dwell_now`` also release the ``_status_hovering`` pointer hold so a
 collapsed-label dismissal can't freeze normal status (see *Error tooltip*).
-The linger
-countdown **pauses while the pointer is on the status label itself**
+
+The linger countdown **pauses while the pointer is on the status label itself**
 (``_on_status_enter``/``_on_status_leave`` hold the tip; ``_apply_status``
 also yields while ``_status_hovering``).  The status label carries no
 ``status_lbl.*`` STR keys — hovering it must not replace the tip it renders.
 
-**Architecture** — anchor is forged at **display time**, not hover time, so it always
+### Architecture
+
+Anchor is forged at **display time**, not hover time, so it always
 matches what is currently shown in ``_status_lbl`` (short status vs dwell
 tooltip for different rows can otherwise diverge):
 

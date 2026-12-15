@@ -102,7 +102,7 @@ class PlotPage:
     time: np.ndarray
     raw: dict[str, np.ndarray]
     computed: dict[str, np.ndarray]
-    time_bounds: tuple[str | None, str | None]
+    time_bounds: tuple[str, str]  # ISO-8601 seconds (first, last); ("", "") = no valid samples
     decimated: bool
     has_prev: bool
     has_next: bool
@@ -152,13 +152,34 @@ class RowTimeMap:
     Anchors are ``(row, time)`` points sorted by row.  Navigation between known
     anchors interpolates; outside them the nearest segment is extrapolated.
     Non-linear time (bursts/gaps) is therefore tolerated: the map only needs to
-    get the next request closer, not exact.
+    get the next request closer, not exact.  An optional active-time transform
+    (burst mode) makes the interpolation follow data-active time instead of
+    wall time.
     """
 
-    __slots__ = ("_anchors",)
+    __slots__ = ("_active", "_anchors")
 
     def __init__(self) -> None:
         self._anchors: dict[int, np.datetime64] = {}
+        self._active = None  # optional Callable[[wall seconds], active seconds]
+
+    def set_active_time(self, active) -> None:
+        """Install a wall→active-seconds transform (burst mode) or clear it with ``None``.
+
+        Rows exist only while the record is active, so interpolating by active
+        seconds instead of wall seconds keeps a zoom inside a burst from being
+        estimated as a couple of rows.
+        """
+        self._active = active
+
+    def _active_s(self, seconds: float) -> float:
+        """Active seconds of a wall span (identity without a transform)."""
+        if self._active is None:
+            return seconds
+        try:
+            return float(self._active(seconds))
+        except Exception:  # noqa: BLE001 - a bad transform must not break navigation
+            return seconds
 
     @property
     def is_empty(self) -> bool:
@@ -212,8 +233,13 @@ class RowTimeMap:
             return int(rows[i])
         # Nanoseconds × row-count overflows int64; do the interpolation in
         # float64 so a far viewport cannot wrap the row estimate negative.
+        # Burst mode: rows live only in the active part, so both the segment
+        # and the delta are measured in active seconds (gaps subtracted).
         delta = float(t_i - ts_i[i])
-        row = float(rows[i]) + delta * (float(dr) / float(dt))
+        active_dt = self._active_s(float(dt) / 1e9)
+        if active_dt <= 0:
+            return int(rows[i])
+        row = float(rows[i]) + self._active_s(delta / 1e9) * (float(dr) / active_dt)
         return max(0, int(np.rint(row)))
 
     def rows_for_span(
@@ -769,7 +795,13 @@ def _load_csv(
             comps.append(comp)
             if on_partial is not None and not row_mode:
                 # One preview per chunk: accumulated so far, decimated to the display budget.
-                on_partial(_PageData(*_concat_bundles(times, raws, comps, window.max_points, orig_count)))
+                # Anchors let the owner plan the chunk progress of a time-streamed read.
+                on_partial(
+                    _PageData(
+                        *_concat_bundles(times, raws, comps, window.max_points, orig_count),
+                        anchors=tuple(anchors),
+                    )
+                )
         if row_mode:
             break  # the requested row slice is exactly one CSV chunk
 
@@ -1042,7 +1074,7 @@ _RUN_COMPUTED_MAP = (
 
 def _empty_plot_page() -> PlotPage:
     time, raw, computed, decimated = _empty_bundle()
-    return PlotPage(time, raw, computed, (None, None), decimated, False, False)
+    return PlotPage(time, raw, computed, ("", ""), decimated, False, False)
 
 
 def _processed_block_arrays(block: xr.Dataset) -> tuple[np.ndarray, dict, dict]:
@@ -1208,6 +1240,7 @@ def load_processed_tsv_page(
     max_points: int | None = None,
     use_cache: bool = True,
     cancel: threading.Event | None = None,
+    on_partial: Callable[[PlotPage], None] | None = None,
 ) -> PlotPage:
     """Load one bounded output-source page from processed TSV file(s).
 
@@ -1215,6 +1248,9 @@ def load_processed_tsv_page(
     concatenated from the files that contain the requested time span.  The
     data is already processed and rounded by ``ds_to_csv``; no coefficients,
     time correction or physical formulas are applied here.
+
+    *on_partial* receives a cumulative preview after every loaded chunk so a
+    long full-range read is visible while it runs (never called on a cache hit).
     """
     sources = tuple(Path(str(path)) for path in paths if path)
     if not sources:
@@ -1238,6 +1274,7 @@ def load_processed_tsv_page(
     raws: list[dict] = []
     comps: list[dict] = []
     orig_count = 0
+    seen_rows = 0
     chunk_rows = window.page_rows or 200_000
     for path in sorted(sources, key=lambda p: (p.name, _mtime(p))):
         if cancel is not None and cancel.is_set():
@@ -1253,6 +1290,7 @@ def load_processed_tsv_page(
                 break
             if frame.empty:
                 continue
+            seen_rows += len(frame)  # raw rows scanned: the GUI turns this into chunk progress
             time, raw, computed = _tsv_block_arrays(frame)
             valid = ~np.isnat(time)
             if start is not None or end is not None:
@@ -1277,6 +1315,21 @@ def load_processed_tsv_page(
                 times.append(time)
                 raws.append(raw)
                 comps.append(computed)
+                if on_partial is not None:
+                    t_p, raw_p, comp_p, _ = _concat_bundles(times, raws, comps, budget, orig_count)
+                    on_partial(
+                        PlotPage(
+                            time=t_p,
+                            raw=raw_p,
+                            computed=comp_p,
+                            time_bounds=_bounds(t_p),
+                            decimated=False,
+                            has_prev=window.time_start is not None,
+                            has_next=window.time_end is not None,
+                            row_offset=seen_rows,  # scanned rows so far (progress, not paging)
+                            row_count=chunk_rows,  # the read chunk size
+                        )
+                    )
             if past_end:
                 break
         if past_end:
@@ -1462,13 +1515,17 @@ def _page_from_data(data: _PageData, window: PlotWindow) -> PlotPage:
     )
 
 
-def _bounds(time: np.ndarray) -> tuple[str | None, str | None]:
-    if time.size == 0:
-        return None, None
-    t = time
-    if t.dtype.kind != "M":
-        t = pd.to_datetime(t, errors="coerce").to_numpy("datetime64[ns]")
+def _bounds(time: np.ndarray) -> tuple[str, str]:
+    """(min, max) sample time as ISO-8601 seconds; ``("", "")`` when no valid samples.
+
+    ISO text is the serialisation boundary of a page: plain ``str`` keeps logs and
+    comparisons readable, while ``datetime64``/NaT stay internal.  The input is
+    datetime64 here - loaders normalise non-datetime time at their parsing boundary
+    (see :func:`tcm._xr.physical.plot_bundle`).
+    """
+    t = time[~np.isnat(time)]  # nanmin/nanmax are not portable on datetime64
     try:
-        return np.datetime_as_string(t[0], unit="s"), np.datetime_as_string(t[-1], unit="s")
-    except Exception:  # noqa: BLE001
-        return None, None
+        lo, hi = np.datetime_as_string([t.min(), t.max()], unit="s").tolist()
+    except ValueError:  # zero-size reduction: empty page or all-NaT time
+        return "", ""
+    return lo, hi

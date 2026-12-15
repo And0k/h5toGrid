@@ -4,7 +4,7 @@ Companion pages: [GUI Widgets](widgets.md) · [GUI Architecture](architecture.md
 index: [GUI Internals](_index.md).
 
 `Ctrl+C` on the log `tk.Text` widget calls `copy_rich` from
-[`_rtf_clipboard.py`](`_rtf_clipboard.py`).  `segments` walks all tag
+[`_rtf_clipboard.py`](../../../src/tcm_gui/_rtf_clipboard.py).  `segments` walks all tag
 boundaries, skips spans hidden by an elided tag by default (a copy mirrors the
 visible log; the Markdown export reuses it with
 `use_selection=False, include_elided=True`), maps each tag's `foreground` to
@@ -29,14 +29,18 @@ well-formed (fonttbl+`\deff0`, `\cfN` runs, `\uN?` unicode escapes).
 
 When `pywin32` is unavailable, falls back to `widget.clipboard_append(plain)`.
 
-**Binding placement.** The binding is `self.root.bind("<<Copy>>", ...)`,
+## Binding placement
+
+The binding is `self.root.bind("<<Copy>>", ...)`,
 NOT `<Control-c>`.  Tk maps `<Control-Key-c>` → `<<Copy>>` via
 `event add` at the C level — a `<Control-c>` binding is dead code on real
 keypresses.  `_log` is `state='disabled'` → never gets keyboard focus →
 widget-scoped binding would never fire.  Root `<<Copy>>` fires for any
 focused widget.
 
-**Layout-independent shortcuts (`keyboard.py`).** Tk's `<<Copy>>` /
+## Layout-independent shortcuts (`keyboard.py`)
+
+Tk's `<<Copy>>` /
 `<<SelectAll>>` / … only fire for Latin keysyms.  On Cyrillic/Greek layouts
 the physical key produces a different character, so the shortcut is broken
 for `tksheet`, `_log` RTF, and the About dialog.  `LayoutIndependentShortcuts`
@@ -49,6 +53,8 @@ Ctrl+Y → `<<Redo>>`, Ctrl+F → `<<Find>>` (app-level hook, no default Tk
 target).  Latin layouts pass through (`keysym` already Latin) so Tk handles
 them unchanged — no double-fire; non-Latin returns `"break"` so the
 translated keysym leaks nowhere.
+
+## Copy event routing
 
 `tksheet` binds `<Control-c>` (not `<<Copy>>`) on its canvas, so its
 `ctrl_c` handler runs for `<Control-c>` dispatches but **not** for real
@@ -70,7 +76,9 @@ a stale log selection.  `_owns_copy` covers `tk.Text` (`tag_ranges("sel")`),
 `tk.Entry`/`ttk.Entry` (`selection_present()`) and tksheet canvases
 (`MT.selected`, delegated from RI/CH/TL).
 
-**Hardening.** `copy_rich` builds RTF + HTML payloads BEFORE touching the OS
+## Hardening
+
+`copy_rich` builds RTF + HTML payloads BEFORE touching the OS
 clipboard (a failed build leaves the prior clipboard contents intact rather
 than empty-but-nothing).  `win32clipboard.OpenClipboard` is retried with
 backoff — it can raise `pywintypes.error` ("Отказано в доступе"/Access denied)
@@ -80,10 +88,11 @@ drain Tk's pending clipboard writes).  On exhausted retries or `ImportError`
 (no `pywin32`), falls back to Tk's plain-text clipboard so the user still gets
 text — never an unhandled exception from Ctrl+C.
 
-**Tests.** The `TestRtfClipboard` tests that write the real OS clipboard carry
+## Tests
+
+The `TestRtfClipboard` tests that write the real OS clipboard carry
 `@pytest.mark.clipboard` and are deselected by default
 (`addopts -m "not clipboard"` in `pyproject.toml`) — each run would otherwise
 fill clipboard-manager history (CopyQ / Win+V) with test junk.  Run them
 explicitly with `pytest -m clipboard`.  Builder-level tests (`build_rtf` /
 `build_html`, incl. link preservation) are pure and always run.
-

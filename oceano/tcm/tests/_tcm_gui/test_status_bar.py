@@ -48,6 +48,25 @@ def test_stage_progress_fill_tracks_value():
     assert float(bar._fill.place_info()["relwidth"]) == 1.0
 
 
+def test_stage_progress_indeterminate_sweeps_and_restores():
+    """A load with no denominator sweeps a block; the determinate fill returns after."""
+    from tcm_gui._stage_progress import StageProgress
+
+    bar = StageProgress(_mod._root, length=100)
+    bar.config(maximum=10, value=40)
+    bar.start_indeterminate(period_ms=1_000)
+    assert bar._indet_job is not None
+    first = float(bar._fill.place_info()["relx"])
+    bar._indet_tick(1_000)
+    assert float(bar._fill.place_info()["relx"]) > first, "the sweep must move"
+    bar.config(value=0)  # stage value updates must not fight the sweep
+    assert float(bar._fill.place_info()["relwidth"]) == pytest.approx(0.25)
+    bar.stop_indeterminate()
+    assert bar._indet_job is None
+    assert float(bar._fill.place_info()["relwidth"]) == 0.0, "restored determinate fill"
+    assert float(bar._fill.place_info()["relx"]) == 0.0
+
+
 def _wait_settled(root, lbl, timeout_ms=300):
     """Wait for deferred _fit_width / _fit_height steps to complete."""
     deadline = time.monotonic() + timeout_ms / 1000

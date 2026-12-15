@@ -323,6 +323,19 @@ class AppPlotMixin:
             else:
                 bar.stop_indeterminate()
 
+    def _on_plot_progress(self, done: int, total: int) -> None:
+        """Replace the sweep with a real chunk fraction once a plan is known."""
+        if not self._plot_stage_owned or total <= 0:
+            return
+        stage = getattr(self.rt, "progress_stage", None)
+        if stage is None:
+            return
+        _cur, _tot, desc = stage.snapshot()
+        if desc != self._plot_stage_text:
+            return
+        self._animate_plot_stage(False)
+        stage.set(max(0, min(int(done), int(total) - 1 if total > 1 else 0)), total, self._plot_stage_text)
+
     def _plot_run_begin(self) -> None:
         """Freeze every sheet plot and clear the previous output meta."""
         with stage_ctx.section("Plot", "freeze sheet plots for the run"):

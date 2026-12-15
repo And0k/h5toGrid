@@ -537,6 +537,7 @@ def test_load_plot_page_csv_emits_partial_previews(tmp_path):
     sizes = [p.time.size for p in previews]
     assert len(sizes) >= 2, f"every chunk must preview: {sizes=}"
     assert sizes == sorted(sizes), f"previews are cumulative: {sizes=}"
+    assert previews[-1].anchors, f"previews carry row anchors for progress: {previews[-1].anchors=}"
     assert sizes[-1] <= page.time.size, f"a preview never exceeds the final page: {sizes=} {page.time.size=}"
 
 
@@ -651,6 +652,22 @@ def test_row_time_map_stays_monotonic_with_an_inverted_anchor():
     assert rows == sorted(rows), f"an inverted anchor must not reverse the row estimate: {rows=}"
 
 
+def test_row_time_map_active_time_compensates_bursts():
+    """Burst mode: rows exist only in burst_dt of every bursts_t ⇒ active-time interpolation."""
+    from meta_finder import data_proc_funcs as dpf
+
+    t0 = np.datetime64("2024-01-01T00:00:00", "ns")
+    row_map = RowTimeMap()
+    row_map.seed(t0, t0 + np.timedelta64(1000, "s"), 10_000)
+    probe = t0 + np.timedelta64(10, "s")
+    plain = row_map.time_to_row(probe)
+    row_map.set_active_time(lambda seconds: dpf.burst_active_seconds(seconds, 100, 10))
+    burst = row_map.time_to_row(probe)
+    assert plain == 100 and burst == 1000, (
+        f"a 10 s zoom in a 10/100 s burst is 10x denser than wall time: {plain=} {burst=}"
+    )
+
+
 def test_row_time_map_interpolation_does_not_overflow_int64():
     t0 = np.datetime64("2024-01-01T00:00:00", "ns")
     row_map = RowTimeMap()
@@ -700,6 +717,32 @@ def test_load_processed_tsv_page_reads_visible_window_and_channels(tmp_path):
     assert page.decimated is True
 
 
+def test_load_processed_tsv_page_previews_each_chunk(tmp_path):
+    """A long processed read previews cumulatively so the plot fills while it loads."""
+    clear_run_cache()
+    path = tmp_path / "probe_bin0s@i01.tsv"
+    _write_processed_tsv(path, "2024-01-01T00:00:00", 300)
+    previews = []
+    page = load_processed_tsv_page(
+        [path],
+        PlotWindow(
+            time_start="2024-01-01T00:00:00",
+            time_end="2024-01-01T00:04:59",
+            max_points=1000,
+            page_rows=100,
+        ),
+        use_cache=False,
+        on_partial=previews.append,
+    )
+    sizes = [p.time.size for p in previews]
+    assert len(sizes) == 3, f"one preview per loaded chunk: {sizes=}"
+    assert sizes == sorted(sizes) and sizes[-1] <= page.time.size, f"previews are cumulative: {sizes=}"
+    assert [p.row_offset for p in previews] == [100, 200, 300], (
+        f"previews carry scanned rows for the progress plan: {[p.row_offset for p in previews]=}"
+    )
+    assert {p.row_count for p in previews} == {100}, "the read chunk size is the progress denominator"
+
+
 def test_load_processed_tsv_page_concatenates_split_files(tmp_path):
     clear_run_cache()
     first = tmp_path / "probe_bin0s@i01_20240101.tsv"
@@ -718,3 +761,21 @@ def test_load_processed_tsv_page_concatenates_split_files(tmp_path):
     assert 20 <= page.time.size <= 40, f"split TSV window size mismatch: {page.time.size=}"
     assert page.time_bounds[0].startswith("2024-01-01T23:59:5"), f"{page.time_bounds=}"
     assert page.time_bounds[-1].startswith("2024-01-02T00:00:1"), f"{page.time_bounds=}"
+
+
+@pytest.mark.parametrize(
+    "time, expected",
+    [
+        (np.array([], dtype="datetime64[ns]"), ("", "")),
+        (np.array(["NaT", "NaT"], dtype="datetime64[ns]"), ("", "")),
+        (
+            np.array(["2024-01-01T00:00:30", "NaT", "2024-01-01T00:00:10"], dtype="datetime64[ns]"),
+            ("2024-01-01T00:00:10", "2024-01-01T00:00:30"),
+        ),
+    ],
+    ids=["empty", "all-nat", "nat-filtered-unordered"],
+)
+def test_bounds_iso_seconds_and_empty_sentinel(time, expected):
+    actual = xr_plot._bounds(time)
+    assert actual == expected, f"{time=}: {expected=!r}, {actual=!r}"
+    assert all(type(v) is str for v in actual), f"bounds must be plain str for logging: {actual!r}"

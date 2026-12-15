@@ -104,7 +104,7 @@ def test_probe_sections_hides_and_restores_overall(rt, monkeypatch, caplog):
     seen = []
     seen_probe = []
 
-    def _probe(_path, averaging_interval=None, on_stage=None):
+    def _probe(_path, averaging_interval=None, on_stage=None, **_kwargs):
         on_stage("stage.file_repair", 5, 10)
         seen.append(rt.progress_overall.snapshot())
         seen_probe.append(rt.probe_id)

@@ -8,6 +8,7 @@ import random
 import re
 import shutil
 import subprocess
+import threading
 import time
 
 import numpy as np
@@ -401,6 +402,31 @@ def test_non_ascii_allowed_keeps_strict_decoding(tmp_path):
     assert "parse" in undo(tmp_path / "t.csv").read_text(), "reason is pandas"
 
 
+def test_parse_survivors_stages_unique_files(tmp_path):
+    """Concurrent loads of one file must not share a staging name (Windows sharing violations)."""
+    raw = build([b"2024-01-01 00:00:01,1\r2.00,3", *(good(i) for i in range(2, 12))])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    st = cc.scan(np.frombuffer(raw, dtype=np.uint8), fmt=cc.Fmt())
+    staged: list[pathlib.Path] = []
+
+    def read(tmp: pathlib.Path) -> pd.DataFrame:
+        staged.append(tmp)
+        return pd.read_csv(tmp)
+
+    barrier = threading.Barrier(2, timeout=10)
+
+    def run() -> None:
+        barrier.wait()
+        cc._parse_survivors(src, st, read=read)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    assert len(staged) == 2, "both parses staged their survivors"
+    assert staged[0] != staged[1], f"each call needs its own staging file: {staged}"
+    assert not list(tmp_path.glob("*.parse.tmp")), "staging files are removed afterwards"
+
+
 # ---- trim (`Fmt.row`) ------------------------------------------------------------------------------------
 ROW = rb"\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d+,\d+\.\d+,\d+(?![\d.])"
 TRIM_FMT = cc.Fmt(row=ROW)
@@ -633,6 +659,23 @@ def test_guarded_damage_cleans_then_serves(tmp_path):
     assert sum(map(len, out)) >= 1, "corrected rows are served"
 
 
+def test_guarded_fallback_honours_drop_at(tmp_path):
+    """The GUARDED fallback commits with ``drop_at`` too: policy drops land in the undo diff."""
+    lines = [good(i) for i in range(1, 11)]
+    lines[4] = b"2024-01-01 00:00:04,bad,2.0,8"  # dtype rejection ⇒ the guarded read fails
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    seen: list[int] = []
+
+    def drop_at(df: pd.DataFrame) -> list[tuple[int, int]]:
+        seen.append(len(df))
+        return [(0, 1)]  # policy: the first data row is an edge
+
+    out = pd.concat(list(cc.clean_chunks(src, mode=cc.Mode.GUARDED, dtype=DTYPE, drop_at=drop_at)))
+    assert seen, "the fallback full clean must call drop_at"
+    assert out["a"].tolist() == [2, 3, 4, 6, 7, 8, 9, 10], "dropped edge + rejected row are gone"
+    assert cc.restore_csv(tmp_path / "@t.csv") == oracle(raw)[1], "both drops are in the one undo diff"
+
+
 def test_at_file_is_read_only(tmp_path):
     lines = [good(i) for i in range(1, 6)]
     lines[2] = b"2024-01-01 00:00:03,3,1.50"  # dtype/field-invalid row already in the @ file
@@ -779,6 +822,29 @@ def test_refilter_explicit_lines_and_twice(tmp_path):
     assert "refiltered=" in undo(src).read_text()
     check_refiltered(tmp_path, before=before, expect_clean=without(mid, {1, 2, 3, 11}), df=df)
     assert before == oracle(raw)[1]
+
+
+def test_refilter_lines_only_never_parses(tmp_path, monkeypatch):
+    """``parse=False``: rescan + old diff suffice ⇒ no pandas read, ``None`` returned, diff still merged."""
+    (src := tmp_path / "t.csv").write_bytes(raw := build([good(i) for i in range(1, 11)]))
+    clean(src)
+    before = (tmp_path / "@t.csv").read_bytes()
+    monkeypatch.setattr(pd, "read_csv", lambda *a, **k: pytest.fail("pandas must not run"))
+    assert cc.refilter_csv(tmp_path / "@t.csv", lines=[2, 5], parse=False) is None
+    assert (tmp_path / "@t.csv").read_bytes() == without(before, {2, 5}), "clean = old clean minus lines"
+    assert cc.restore_csv(tmp_path / "@t.csv") == raw, "undo still restores the original"
+    assert "refiltered=2" in undo(src).read_text(), "provenance counts the drops without a frame"
+    assert not list(tmp_path.glob("*.tmp")), "no temp files left"
+
+
+def test_refilter_parse_false_rejects_validate(tmp_path):
+    """A validate hook needs the frame ⇒ parse=False with validate is a programming error."""
+    (src := tmp_path / "t.csv").write_bytes(build([good(1), good(2)]))
+    clean(src)
+    with pytest.raises(AssertionError, match="validate needs"):
+        cc.refilter_csv(
+            tmp_path / "@t.csv", lines=[1], validate=lambda d: np.ones(len(d), bool), parse=False
+        )
 
 
 def test_refilter_nothing_to_do_changes_nothing(tmp_path):

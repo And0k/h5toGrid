@@ -27,7 +27,8 @@ other packages.
 `meta_finder.instruments.tcm` is the canonical TCM specification:
 
 - `parse_name` / `probe_from_name` — one parser for source names and globs.
-- `mod_name` — corrected filename normalization.
+- `mod_name` / `has_probe_number` — corrected filename normalization; a name
+  without a probe number is not a probe, so corrected-name helpers leave it alone.
 - `column_formats` — `ColumnFormats` used by `csv_io.formats`.
 - `loaded_tcm` / `loaded_corr` — TCM row loaders.
 

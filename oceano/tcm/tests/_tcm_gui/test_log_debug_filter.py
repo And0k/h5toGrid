@@ -55,6 +55,28 @@ def test_debug_is_elided_by_default(log_app):
     assert log_app._log_show_debug is False, "debug visibility must default to off"
 
 
+def test_project_debug_reaches_the_log_queue():
+    """App._log saves all our DEBUG: project loggers must not be filtered at the source."""
+    import logging
+
+    from tcm_gui.app import enable_project_debug
+
+    saved = {name: logging.getLogger(name).level for name in ("tcm_gui.sheet.plot", "csv_io.read")}
+    try:
+        logging.getLogger().setLevel(logging.INFO)
+        assert not logging.getLogger("tcm_gui.sheet.plot").isEnabledFor(logging.DEBUG), (
+            "root INFO must gate DEBUG before the fix"
+        )
+        enable_project_debug()
+        for name in saved:
+            assert logging.getLogger(name).isEnabledFor(logging.DEBUG), (
+                f"{name} DEBUG must reach App._log (it is elided, not dropped)"
+            )
+    finally:
+        for name, level in saved.items():
+            logging.getLogger(name).setLevel(level)
+
+
 def test_toggle_reveals_and_hides_debug(log_app):
     """The shared toggle flips elide on all debug spans, including restored rows."""
     log_app._toggle_log_debug()

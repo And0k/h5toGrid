@@ -11,11 +11,11 @@ from types import SimpleNamespace
 
 import pytest
 from csv_io import clean
-
-from tcm import config_yaml, csv_load
 from meta_finder.instruments import tcm as tcm_instrument
-import tcm.scan_probe
 from utils import errors
+
+import tcm.scan_probe
+from tcm import config_yaml, csv_load, repair
 
 HEADER = "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz,Battery,Temp"
 
@@ -155,6 +155,22 @@ def test_gui_path_validity_accepts_at_with_raw(tmp_path):
     assert not _path_exists(str(tmp_path / "@i_99.txt")), "no source at all stays invalid"
 
 
+def test_gui_path_validity_non_data_path_skips_probe_resolution(tmp_path, monkeypatch):
+    """Metadata/coefs paths are answered by a plain existence check, never parsed as probes."""
+    from tcm_gui.sheet.style import _path_exists
+
+    calls: list[str] = []
+    monkeypatch.setattr(config_yaml, "input_path_exists", lambda p: calls.append(p) or False)
+
+    info = tmp_path / "info_devices.yaml"
+    info.write_text("{}", encoding="utf-8")
+    assert _path_exists(str(info)), "an existing metadata file needs no probe resolution"
+    assert not _path_exists(str(tmp_path / "absent.yaml")), "an absent metadata file is just absent"
+    assert calls == [], "non-data extensions never reach the probe-aware resolver"
+    assert not _path_exists(str(tmp_path / "@i_99.txt"))
+    assert calls == [str(tmp_path / "@i_99.txt")], "data sources still use the probe-aware resolver"
+
+
 def _rows_from(t0: datetime, n: int) -> list[str]:
     """TCM rows, one per second from *t0*."""
     return [
@@ -262,7 +278,7 @@ def test_repair_source_replaces_auto_yaml_time_ranges(tmp_path):
     head, *rows = at.read_bytes().splitlines(keepends=True)
     at.write_bytes(b"".join([head, b"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n", *rows]))
 
-    new_at, span = tcm.scan_probe.repair_source(yp, at)
+    new_at, span = tcm.repair.repair_source(yp, at)
 
     assert span and span[0].startswith("2024-01-01"), f"repaired span from the data: {span}"
     new_yp = config_yaml.find_run_yaml(new_at)
@@ -284,7 +300,7 @@ def test_repair_source_keeps_user_crop(tmp_path):
     head, *rows = at.read_bytes().splitlines(keepends=True)
     at.write_bytes(b"".join([head, b"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n", *rows]))
 
-    _new_at, span = tcm.scan_probe.repair_source(yp, at)
+    _new_at, span = tcm.repair.repair_source(yp, at)
 
     assert span and span[0].startswith("2024-01-01"), f"repaired span from the data: {span}"
     assert yp.read_bytes() == before, "a user crop is never rewritten by the repair"
@@ -301,15 +317,15 @@ def test_repair_source_drops_inverted_edges_and_merges_diff(tmp_path):
     at.write_bytes(damaged)
     fmt = csv_load._clean_fmt(at, csv_load.config_text_params(None, at), sep=",")
 
-    new_at, span = tcm.scan_probe.repair_source(None, at, fmt=fmt)
+    new_at, span = tcm.repair.repair_source(None, at, fmt=fmt)
 
     assert span and span[0].startswith("2024-01-01"), f"span of the kept rows: {span}"
     assert new_at == at, "the first kept row keeps the existing prefix"
     assert at.read_bytes() != damaged, "the corrected file itself is repaired"
-    assert (lineage := csv_load.has_undo_diff(at)) is not None and lineage.is_file(), "undo diff updated"
+    assert (lineage := repair.has_undo_diff(at)) is not None and lineage.is_file(), "undo diff updated"
     assert clean.restore_csv(at) == damaged, "the undo diff restores the dropped edge row"
     repaired = at.read_bytes()
-    assert tcm.scan_probe.repair_source(None, at, fmt=fmt)[1] == span
+    assert tcm.repair.repair_source(None, at, fmt=fmt)[1] == span
     assert at.read_bytes() == repaired, "a second repair is a no-op"
 
 
@@ -360,11 +376,11 @@ def test_repair_source_keeps_a_long_edge_run(tmp_path, caplog):
     damaged = at.read_bytes()
     fmt = csv_load._clean_fmt(at, csv_load.config_text_params(None, at), sep=",")
 
-    _new_at, span = tcm.scan_probe.repair_source(None, at, fmt=fmt)
+    _new_at, span = tcm.repair.repair_source(None, at, fmt=fmt)
 
     assert span and span[0].startswith("2024"), f"span of the consensus rows: {span}"
     assert at.read_bytes() == damaged, "a long edge run is never silently dropped"
-    assert csv_load.has_undo_diff(at) is None, "no diff for a no-op repair"
+    assert repair.has_undo_diff(at) is None, "no diff for a no-op repair"
     assert "long edge run" in caplog.text
 
 
@@ -390,8 +406,33 @@ def test_repair_after_probe_without_header(tmp_path):
     assert new_at.name.startswith("240101_0000@i_b28"), f"unexpected name: {new_at.name}"
     assert not at.exists(), "the old @ name is gone, not copied"
     assert b"1905" not in new_at.read_bytes(), "the inverted tail is dropped from the corrected file"
-    assert (lineage := csv_load.has_undo_diff(new_at)) is not None and lineage.is_file(), "undo diff written"
+    assert (lineage := repair.has_undo_diff(new_at)) is not None and lineage.is_file(), "undo diff written"
     assert b"1905" in clean.restore_csv(new_at), "the undo diff restores the dropped row"
+
+
+def test_repair_after_probe_creates_corrected_from_raw(tmp_path):
+    """A blocked raw probe produces the corrected file once (edges dropped) instead of a span scan."""
+    raw = tmp_path / "i_b28.txt"
+    rows = [
+        b"preamble\n",
+        b"units\n",
+        b"more\n",
+        *(b"2024,01,01,00,00,0%d,1,2,3,4,5,6,12.5,25.0\n" % i for i in range(5)),
+        b"1905,07,14,00,00,00,1,2,3,4,5,6,12.5,25.0\n",
+    ]
+    raw.write_bytes(b"".join(rows))
+    probe = SimpleNamespace(
+        sep=",", skiprows=3, header_line=None, first_data_line="2024,01,01,00,00,00,1,2,3,4,5,6,12.5,25.0"
+    )
+
+    result = csv_load._repair_after_probe(raw, probe)
+
+    assert result is not None, "the corrected file is created for the probe to reread"
+    new_at = result[0]
+    assert tcm_instrument.is_corrected_name(new_at.name), f"not a corrected name: {new_at.name}"
+    assert new_at.is_file() and not raw.exists(), "the raw became the corrected file, no copy"
+    assert b"1905" not in new_at.read_bytes(), "the inverted edge is dropped at creation"
+    assert result[1] is None, "no span is computed without the full scan"
 
 
 def test_resolve_trusts_until_a_defect_and_resets_on_change(tmp_path):
@@ -413,11 +454,12 @@ def test_needs_repair_corrected_file_is_refiltered_into_same_diff(tmp_path):
     at = _corrected(src)
     head, *rows = at.read_bytes().splitlines(keepends=True)
     at.write_bytes(b"".join([head, b"1,2,3,4,5,6,7,8,9,10,11,12,13,14,15\n", *rows]))  # too many fields
-    assert csv_load.has_undo_diff(at) is None
+    assert repair.has_undo_diff(at) is None
     csv_load.set_verdict(at, csv_load.Verdict.NEEDS_REPAIR)
 
     chunks = _load(at)
     assert _rows(chunks) == 3, "the refiltered file serves all good rows"
     assert not list(tmp_path.glob("*@*-1*")), "no numbered @ copy"
-    assert (lineage := csv_load.has_undo_diff(at)) is not None and lineage.is_file(), "one merged lineage"
+    assert (lineage := repair.has_undo_diff(at)) is not None and lineage.is_file(), "one merged lineage"
     assert csv_load.verdict_for(at) is csv_load.Verdict.OK
+

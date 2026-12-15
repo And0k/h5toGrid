@@ -150,6 +150,21 @@ Anything else is not served — link only to these classes.
   metadata (marker, timing, owner, status) in that node's short description
   instead of a duplicate summary table. Headings are labels, not process
   arrows — prefer `Test suites` over `Workflow → test map`.
+- **Heading level follows the hierarchy, not a template.**  Derive it from the
+  parent chain: page topic `##`, module of that topic `###`, concern of that
+  module `####`, sub-concern `#####`; never skip a level.  A flat page (one H1,
+  no grouping) uses `##` for its topics.
+- **A bold lead-in is not a heading.**  Keep `**Lead.**` only for a short
+  subordinate note inside an open section (`Tests:`, `Caveat:`, a warning
+  qualifying the preceding text).  When a block is a self-contained theme, is
+  followed by a list/table/code block, or would be cross-linked, make it a
+  heading at its correct level and drop the bold: the heading names the theme,
+  the body must not repeat it.
+- **One theme per paragraph.**  Split at every change of subject (mechanism →
+  edge cases → lifecycle → tests); a paragraph covering a whole module is not a
+  paragraph.  Do not merge prose just to remove free-standing text: a short lead
+  under H1 is normal, and a paragraph may continue a heading's theme without its
+  own heading.
 
 ## Self-check
 

@@ -37,7 +37,7 @@ without `_notify`.
 Exception: an arrow-band click on a dropdown cell (`_is_dropdown_expand`)
 returns the cell text instead — yielding to tksheet's list, no Entry.
 
-### Why `ttk.Entry` instead of tksheet's `tk.Text` editor
+## Why `ttk.Entry` instead of tksheet's `tk.Text` editor
 
 tksheet's editor is a `tk.Text` widget that defaults to `wrap="char"`.
 There is no tksheet API to set `wrap="none"` on the editor.  Options
@@ -55,7 +55,7 @@ scroll, cursor always visible.  Vetoing the tksheet editor via
 `return None` from the `begin_edit_cell` callback is the documented
 tksheet mechanism for custom editor implementations.
 
-### Edit lifecycle
+## Edit lifecycle
 
 ```
 _double-click / keypress / Ctrl+V / Delete / Ctrl+X (single click)_.
@@ -104,7 +104,7 @@ _Escape_ → _commit_entry(cancel=True):
       no _notify (pre_edit == current)
 ```
 
-### `<Configure>` guard
+## `<Configure>` guard
 
 `_on_configure` skips during `_editing`.  When `_hovering`, re-places
 the tksheet at `width = max(frame − btn_w, 50)` (resize tracking) and
@@ -112,7 +112,7 @@ scrolls right.  When right-aligned but not hovering (floated field),
 calls `_scroll_to_right()`.  When left-aligned (default standalone),
 no-op.
 
-### Hover widget shrink
+## Hover widget shrink
 
 The overlay's `schedule_show` and `hide` are patched to call
 `_switch_to_hover_shrink()` / `_restore_default_layout()`.  On hover:
@@ -125,13 +125,13 @@ The hover button is parented to the `PathField` frame (not the sheet
 canvas), placed via `place(in_=self, relx=1.0, x=-2, anchor="ne")`.
 `relx=1.0` tracks every resize with zero bindings.
 
-### `cancel_edit()` public API
+## `cancel_edit()` public API
 
 Destroys the Entry if open (no-op otherwise).  Used by
 `ConfigSheet._hide_hover_field` and `_show_hover_field` to hand off
 between rows cleanly.
 
-### `set_error(flag)` — search path red on failed scan
+## `set_error(flag)` — search path red on failed scan
 
 `_on_scan_error` → `set_error(True)` (`INVALID_FG` on the 1×1 cell);
 `_on_scan_ok` / `_on_path_changed` → `set_error(False)` restores `FG_DEFAULT`.

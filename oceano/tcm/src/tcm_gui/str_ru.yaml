@@ -195,7 +195,7 @@ run_btn.disabled_invalid_path: "Запуск обработки (не актив
 
 # ── Status / progress text ────────────────────────────────────────────────
 status.default: "Что прикажете?"
-status.ready: "Загружены"
+status.ready: "Загрузился :)"
 status.starting: "Запуск\u2026"
 # Строка подсказки при наведении на подсказку об ошибке
 status.esc_close: "*`Esc` — убрать подсказку*"

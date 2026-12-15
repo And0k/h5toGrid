@@ -3,6 +3,8 @@
 Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.md) ·
 [Rail](rail.md).
 
+## Escalation to full mode
+
 When `Ctrl` is held at startup, `App._full_mode = True`; holding `Ctrl` while
 committing the search path (`_on_path_changed`), confirming any browse pick
 (`BrowseOverlay.on_pick`), or committing a typed coefs path
@@ -16,6 +18,8 @@ escalation.  The switch repaints the visible status without the suffix
 (`_refresh_status_after_mode_switch`), so a hint rendered just before the
 commit cannot linger in full mode.
 
+## Rail switch
+
 The **rail right-click menu** offers the same switch in both directions:
 `rail_ctx.full_mode` / `rail_ctx.simple_mode` labels call
 `_switch_to_full_mode` / `_switch_to_simple_mode`, both thin delegates to
@@ -26,11 +30,16 @@ sheet config first (generic patch, coefs/dates, path, metadata read-back), then
 `ensure_full_cfg` + generated `out` path fill exactly like `_add_page`; simple
 mode keeps the stored sections in `_cfg` so switching back restores them.
 
+## Tab switching and view state
+
 Tab switching keeps one shared view across pages: `_select_tab` captures the
 leaving sheet's expanded node **paths** + vertical scroll fraction
 (`ConfigSheet.capture_view_state`) and applies them to the entering sheet
 (`apply_view_state`), so expand/contract choices and scroll position follow
 the user across tabs instead of snapping back to each page's stored defaults.
+
+## Simple vs full build
+
 The switch to **full** differs in which rows are built:
 
 | Aspect | Simple mode (`full=False`) | Full mode (`full=True`) |
@@ -43,8 +52,11 @@ The switch to **full** differs in which rows are built:
 | Overlays before scan | Config hover overlays hidden; top search-field browse shown initially | Visible |
 | Overlays after scan | Visible | Visible |
 
-Both modes use identical type-aware cell rendering (see above).  The only
+Both modes use identical type-aware cell rendering
+([GUI `sheet/` package](sheet.md#type-aware-cell-rendering)).  The only
 difference is **which rows are built**, not how cells are rendered.
+
+## Persisting edits
 
 Full-mode edits to `out`/`filter`/`program` persist on Run — and since the
 generic reader (`tcm_gui/sheet./patch.py`) covers every non-skipped section,
@@ -66,6 +78,8 @@ seconds; a row with an unparseable cell is skipped with a warning, and
 dedicated write paths (`is_skipped`).  `update_coefs_in_run_yaml` keeps its flat
 `{coef: values}` contract and delegates to the same writer.
 
+## Containers and edit gates
+
 Containers are never editable: `_ins` defaults `max_col=0` ("no values on this
 row"), so every edit gate (`_on_edit`, `_on_begin_edit_cell`, `_on_cell_select`)
 rejects cells on section roots, dict parents (`input.calib`, `input.min`) and
@@ -81,6 +95,8 @@ expand/collapse (`_on_tree_col_click`, bound on the RI canvas after tksheet's
 own `b1_release` so the arrow keeps its native toggle and there is no double
 toggle); clicking a leaf's label is inert.
 
+## Readonly mode
+
 In readonly mode (`set_readonly(True)`), `_on_begin_edit_cell` vetoes
 editing and `_on_sheet_motion` suppresses hover overlays.  Calling
 `set_readonly(True)` also tears down any active overlays immediately.  The
@@ -89,5 +105,3 @@ centered `_overall_lbl` (fg `theme.CELL_DEFAULT_VAL_FG`) join the inert look unt
 new search (`_on_path_changed`) or a successful scan (`_on_scan_ok`) enables
 them; a failed scan re-dims only while `_yaml_paths` is empty (tabs from an
 earlier successful scan stay active).
-
-

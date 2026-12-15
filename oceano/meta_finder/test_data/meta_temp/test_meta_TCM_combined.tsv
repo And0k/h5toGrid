@@ -1,0 +1,4 @@
+setup_name	device_id	point	sea_depth	height_above_bottom	lat	lon	time_st	time_en	burst_dt	bursts_t	data_file_path	quality	comment	modification_symbol	coef_date	time_raw_st	time_raw_en
+ABP53	i5	Point1	100	5	?	?	2023-06-18 18:00:00	2023-06-18 19:0:00	-	-	C:/Users/User/AppData/Local/Temp/pytest-of-A/pytest-2778/test_full_pipeline_with_combin0/230507_ABP53_inclinometer/inclinometer_test/text_output/230618_1800bin10s_i5,i14.tsv	+		A	?	?	?
+ABP53	i14	Point1	100	5	?	?	2023-06-18 18:00:00	2023-06-18 19:00:00	-	-	C:/Users/User/AppData/Local/Temp/pytest-of-A/pytest-2778/test_full_pipeline_with_combin0/230507_ABP53_inclinometer/inclinometer_test/text_output/230618_1800bin10s_i5,i14.tsv	+		A	?	?	?
+ABP53	i3	?	?	?	?	?	2019-11-08 12:00:00	2019-11-08 12:00:01	-	-	C:/Users/User/AppData/Local/Temp/pytest-of-A/pytest-2778/test_full_pipeline_with_combin0/230507_ABP53_inclinometer/inclinometer_test/text_output/230508_1551bin2s@i03.tsv	+		?	?	?	?

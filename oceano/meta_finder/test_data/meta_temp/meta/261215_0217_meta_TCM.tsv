@@ -1,0 +1,3 @@
+setup_name	device_id	point	sea_depth	height_above_bottom	lat	lon	time_st	time_en	burst_dt	bursts_t	data_file_path	quality	comment	modification_symbol	coef_date	time_raw_st	time_raw_en
+ABP53	i3	p1	50.5	1.2	54.5	20.1	2019-11-08 12:00:00	2019-11-08 13:00:00	300	600	C:/Work/Python/AB_SIO_RAS/h5toGrid/oceano/meta_finder/test_data/test_common_setup/230507_ABP53_inclinometer@i3,4,15,19,37,38;ib27-30,ip6/text_output/230508_1551bin2s@i03.tsv	+		A	?	?	?
+ABP53	i4	p2	51.5	1.3	55.5	21.1	2019-11-08T12:00:0	2019-11-08 13:00:00	300	600	?	-		B	?	?	?

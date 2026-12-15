@@ -2,7 +2,7 @@
 
 Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.md).
 
-### Status bar layout (§2 + §6)
+## Status bar layout (§2 + §6)
 
 One gridded status row at row=1 plus one bottom-left overlay:
 
@@ -80,7 +80,7 @@ the i18n caption above the table.
 — avoids flashing for very short operations.  Cancelled if `tot` drops to 0
 before the delay fires.
 
-### Status bar text — one-shot clear signal
+## Status bar text — one-shot clear signal
 
 The status `StringVar` is **not** owned by `_poll_progress`.  Explicit setters
 control it:
@@ -105,7 +105,7 @@ aggressive clearing of "Ready", "Done …", and hover hints during idle
 and inter-probe gaps, while still wiping stale stage text from the
 previous probe.
 
-### Scan phase: clock cursor + search lock
+## Scan phase: clock cursor + search lock
 
 `AppEngineMixin._begin_scan` / `_end_scan` own a single scan-phase state
 (`_scan_active`).  Start (path commit, anchor pick, startup CLI path)
@@ -149,7 +149,7 @@ surfaced errors — `_any_hovering` only gates `_status_lbl` clearing.
 | `0` | `True` | `True` | preserve — flag deferred |
 | `0` | `False` | any | **preserve** — no-op |
 
-### Chrome widget hover bindings
+## Chrome widget hover bindings
 
 ``_bind_chrome_hover`` (called once at end of ``_build``) adds
 ``<Motion>``/``<Leave>`` bindings to every widget registered by
@@ -162,7 +162,7 @@ live callable) and writes to ``self._status``.  ``_on_chrome_leave`` clears
 search path is locked (scan/Run) the ``_path_lbl`` hover is skipped
 (``_path_hints_muted``) — its edit/browse hints are moot.
 
-### Hover-hide for the stage progress row
+## Hover-hide for the stage progress row
 
 Shown always while active; a surfaced **error** row (``_error_active``)
 collapses while the pointer is over the bar **or** the stage text, or the user
@@ -216,7 +216,7 @@ Used by the initial scan, ``_show_prog_stage``, ``_on_path_changed`` and
 withdrawn test roots); ``grid_info()`` (via the ``_stage_shown`` property) is
 used instead.
 
-### Log autoscroll
+## Log autoscroll
 
 `_log_autoscroll` is a persistent flag, initially `True`. Every user scroll
 event (`<MouseWheel>`, `<Button-4/5>`, scroll keys, scrollbar click/drag) pauses

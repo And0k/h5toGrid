@@ -80,6 +80,16 @@ def probe_from_name(name: str) -> tuple[str, int] | None:
     return model, int(parts["number"]) if parts.get("number") else 0
 
 
+def has_probe_number(name: str) -> bool:
+    """Whether *name* carries a probe number (a real probe, not a prefix-only match).
+
+    ``parse_name`` matches many non-probe names by their first type letter
+    (``info_devices`` ⇒ type ``i``, empty number); corrected-name helpers must
+    treat those as non-probes instead of normalizing them.
+    """
+    return bool((parts := parse_name(name.lower())) and parts.get("number"))
+
+
 def mod_name(file_in: str | PurePath, add_prefix: str = "", parse: bool = True) -> tuple[str | None, Path]:
     """Normalize a TCM filename to ``{add_prefix}{pcid}-{comment}.{ext}``.
 
@@ -140,6 +150,8 @@ def corrected_name(file_in: str | PurePath, date_prefix: str | None = None, part
     """
     p = PurePath(file_in)
     date_old, stem, part_old = split_corrected_stem(p.stem)
+    if not has_probe_number(stem):
+        return p  # not a probe file: nothing to correct
     date = date_prefix or date_old
     _, norm = mod_name(stem, parse=True, add_prefix="")
     n = part_old if part is None else part
@@ -181,7 +193,7 @@ def corrected_candidates(path: str | PurePath) -> list[Path]:
     files, so prefer :func:`corrected_for` when one specific file is meant.
     """
     p = Path(path)
-    if not p.parent.is_dir():
+    if not p.parent.is_dir() or not has_probe_number(p.stem):
         return []
     core = mod_name(p.name, parse=True, add_prefix="")[1]
     pat = re.compile(

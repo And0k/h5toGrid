@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -494,11 +495,61 @@ def test_output_worker_dispatches_tsv_source(tmp_path, mocker):
     sheet._plot_source = PlotSource.OUTPUT
     sheet._time_plot = _FakePlot((0.0, 100.0))
     loader = mocker.patch.object(sheet_plot, "load_processed_tsv_page", return_value=_page())
-    spawn = mocker.patch.object(
-        sheet_plot.gui_threads, "spawn", side_effect=lambda target: target()
-    )
+    spawn = mocker.patch.object(sheet_plot.gui_threads, "spawn", side_effect=lambda target: target())
     sheet._request_output_page()
     loader.assert_called_once()
     spawn.assert_called_once()
     sheet._poll_output_page()
     assert sheet._plot_output_data is not None, "TSV output page must become the displayed data"
+
+
+def _output_sheet(tmp_path, text):
+    """Sheet whose plot is owned by one TSV output source over the first test page."""
+    sheet = _FakeSheet(tmp_path / "@i01.txt", plot_cfg={"run_overlay": "on"})
+    source = OutputSource(kind="tsv", paths=(text,), tbl="i01", bin_s=0)
+    sheet._plot_output_source = source
+    sheet._plot_output_path = text
+    sheet._plot_output_sources = (source,)
+    sheet._plot_output_available = True
+    sheet._plot_source = PlotSource.OUTPUT
+    sheet._plot_active = True
+    sheet._time_plot = _FakePlot(
+        (np.datetime64(_T0, "ns").astype("int64") / 1e9, np.datetime64(_T1, "ns").astype("int64") / 1e9)
+    )
+    return sheet
+
+
+def test_settled_output_page_identical_to_its_preview_is_not_rendered(tmp_path, mocker):
+    """The preview already drew the settled page: a second full redraw is pure latency."""
+    text = tmp_path / "20240101_bin0s@i01.tsv"
+    text.write_text("Time\tv\tu\n2024-01-01T00:00:00\t1\t2\n", encoding="ascii")
+    sheet = _output_sheet(tmp_path, text)
+    render = mocker.patch.object(sheet, "_render_traces")
+    requested, page = sheet._output_window(), _page()
+    sheet._plot_output_token = 3
+    sheet._plot_output_loading = True
+    sheet._plot_output_queue.put((3, requested, page, True))
+    sheet._poll_output_page()
+    assert render.call_count == 1, f"the preview must render: {render.call_count=}"
+    sheet._plot_output_loading = True
+    sheet._plot_output_queue.put((3, requested, page, False))
+    sheet._poll_output_page()
+    assert render.call_count == 1, f"an identical settled page must not redraw: {render.call_count=}"
+
+
+def test_output_preview_reports_chunk_progress(tmp_path, mocker):
+    """A TSV preview carries scanned rows, so the stage bar gets a real fraction."""
+    text = tmp_path / "20240101_bin0s@i01.tsv"
+    rows = "\n".join(f"2024-01-01T00:{i // 60:02d}:{i % 60:02d}\t1\t2" for i in range(100))
+    text.write_text(f"Time\tv\tu\n{rows}\n", encoding="ascii")
+    sheet = _output_sheet(tmp_path, text)
+    seen: list[tuple[int, int]] = []
+    sheet.on_plot_progress = lambda done, total: seen.append((done, total))
+    mocker.patch.object(sheet, "_apply_partial")
+    mocker.patch.object(sheet, "_schedule_output_poll")
+    page = replace(_page(), row_offset=50, row_count=1)
+    sheet._plot_output_token = 4
+    sheet._plot_output_loading = True
+    sheet._plot_output_queue.put((4, sheet._output_window(), page, True))
+    sheet._poll_output_page()
+    assert seen and seen[0][0] == 50 and seen[0][1] >= 2, f"the chunk plan must reach the bar: {seen=}"

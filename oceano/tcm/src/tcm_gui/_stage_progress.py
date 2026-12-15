@@ -50,9 +50,9 @@ class StageProgress(tk.Frame):
         self._indet_phase = (self._indet_phase + 0.04) % 1.0
         try:
             self._fill.place_configure(relx=-0.25 + 1.25 * self._indet_phase, relwidth=0.25)
+            self._indet_job = self.after(period_ms, self._indet_tick, period_ms)
         except tk.TclError:
-            return  # widget is being torn down
-        self._indet_job = self.after(period_ms, self._indet_tick, period_ms)
+            self._indet_job = None  # widget is being torn down
 
     def stop_indeterminate(self) -> None:
         """Stop the sweep and restore the determinate fill."""

@@ -31,7 +31,7 @@ import numpy as np
 from tksheet import formatter
 
 import tcm_gui.theme
-from tcm import _meta_pairs
+from tcm import _constants, _meta_pairs
 
 from .._cell_spec import (
     DATE_DISPLAY_MINUTES_FMT,
@@ -55,11 +55,16 @@ def _path_exists(path_str: str) -> bool:
 
     A corrected ``@`` name is valid while only its raw counterpart exists (and
     vice versa): correction happens on read, so :func:`tcm.config_yaml.input_path_exists`
-    resolves the pair instead of a plain ``Path.exists``.
+    resolves the pair instead of a plain ``Path.exists``.  That probe-aware
+    resolution runs for data sources only: a non-data path (metadata YAML,
+    coefs file, …) is answered by the plain existence check above, so the TCM
+    name parser never reports it as a bad probe name.
     """
     p = Path(path_str).expanduser()
     if p.exists() or bool(_glob_mod.glob(path_str)):
         return True
+    if p.suffix.lower() not in _constants.EXT_DATA_AVAILABLE:
+        return False
     try:
         from tcm.config_yaml import input_path_exists
     except ImportError:

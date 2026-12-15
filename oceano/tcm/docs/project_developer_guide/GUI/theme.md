@@ -18,7 +18,7 @@ App.__init__
       → __init__: change_theme("dark") if THEME == "dark"
 ```
 
-### UI_SCALE / FONT_SCALE — independent settings
+## UI_SCALE / FONT_SCALE — independent settings
 
 `UI_SCALE` and `FONT_SCALE` are independent user-facing multipliers,
 both defaulting to `1.0` (no change from platform defaults).
@@ -47,7 +47,7 @@ are already in the scaled coordinate system — no multiplier needed.
 | **ttk.Style** | All `ttk.Frame`, `ttk.Label`, `ttk.Button`, `ttk.Entry`, `ttk.Notebook`, `ttk.Progressbar` | `theme._apply_ttk_dark(root)` → switches to ``clam`` theme (native themes ``vista``/``xpnative`` ignore ``Style().configure()`` for rendering), then ``ttk.Style().configure()`` with bg/fg from theme globals + ``style.map()`` for active/selected states; root window ``bg`` set directly |
 | **tksheet** | Sheet canvas (table, header, index, scrollbars, selection) | `ConfigSheet.__init__` calls `self.sh.change_theme("dark")` when `theme.THEME == "dark"` + `scrollbar_theme_inheritance="default"` so tksheet's canvas scrollbars inherit the same ttk theme as `App.Vertical.TScrollbar`; `PathField` uses explicit `table_bg`/`table_fg` from theme at construction (no `change_theme` needed — headers/index/scrollbars hidden) |
 
-### Widget-specific notes
+## Widget-specific notes
 
 | Widget | bg/fg source |
 |---|---|

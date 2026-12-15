@@ -12,8 +12,6 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePath
 from typing import Any
 
-import numpy as np
-import pandas as pd
 from csv_io import clean as csv_clean
 from csv_io import time_corr
 from data_layout import archive_paths as layout_ap
@@ -77,93 +75,10 @@ def corrected_source_path(
     return predicted if p.is_file() else p
 
 
-def _frame_time_ns(frame: pd.DataFrame) -> np.ndarray | None:
-    """Timestamp ns of a raw TCM frame ⇒ tolerant of corrupt text in the date cells.
-
-    The shared instrument parser requires integer-convertible components; a cleaned
-    file may still hold junk bytes in some rows.  Coercing those cells to NaN keeps
-    the good rows available to the edge analysis instead of disabling it.
-    """
-    if (t := tcm_instrument.frame_time_ns(frame)) is not None:
-        return t
-    cols = ("yyyy", "mm", "dd", "HH", "MM", "SS")
-    if not all(c in frame.columns for c in cols):
-        return None
-    parts = dict(
-        zip(
-            ("year", "month", "day", "hour", "minute", "second"),
-            (pd.to_numeric(frame[c], errors="coerce") for c in cols),
-        )
-    )
-    ok = (
-        parts["year"].between(1677, 2262)
-        & parts["month"].between(1, 12)
-        & parts["day"].between(1, 31)
-        & parts["hour"].between(0, 23)
-        & parts["minute"].between(0, 59)
-        & parts["second"].between(0, 59)
-    )
-    parts = {k: v.where(ok) for k, v in parts.items()}  # garbage rows become NaT, never overflow ns
-    return pd.DatetimeIndex(pd.to_datetime(parts, errors="coerce")).as_unit("ns").asi8
-
-
 def move_scan_probe(old: Path, new: Path) -> None:
     """Re-key the per-scan probe cache after a corrected file was renamed."""
     if old != new and (probe := _SCAN_PROBES.pop(Path(old), None)) is not None:
         _SCAN_PROBES[Path(new)] = probe
-
-
-def repair_source(
-    yp: Path | None,
-    src: Path,
-    *,
-    fmt: csv_clean.Fmt | None = None,
-    read_kwargs: Mapping[str, Any] | None = None,
-) -> tuple[Path, list[str] | None] | None:
-    """Refilter a corrected source into its lineage and commit its new data edges.
-
-    The edge hook drops short out-of-consensus runs at the file edges through the
-    same ``refilter_csv`` that merges them into the single undo diff.  The
-    remaining robust span is committed with :func:`tcm.csv_load.commit_data_edges`:
-    the ``@`` name and its undo diff follow the data, and a run YAML still holding
-    the auto default is retargeted to the new prefix (a user crop is kept).
-    Returns ``(data path after the repair, span)``, or None when *src* is not a
-    corrected file.  The span is None when nothing usable remained.
-    """
-    src = Path(src)
-    if not tcm_instrument.is_corrected_name(src.name):
-        return None
-    span: list[str] | None = None
-
-    def edge_hook(frame) -> np.ndarray:
-        nonlocal span
-        t = _frame_time_ns(frame)
-        if t is None:  # no date components ⇒ only the byte/field rescan can drop lines
-            return np.ones(len(frame), dtype=bool)
-        keep = np.ones(t.size, dtype=bool)
-        drops = time_corr.edge_drops(t)
-        for lo, hi in drops:
-            keep[max(0, lo) : min(t.size, hi)] = False
-        if not drops:  # longer runs are regime changes for split_sections, never silently dropped
-            if long_runs := time_corr.edge_drops(t, min_rows=t.size + 1):
-                lf.error(
-                    "{}: long edge run(s) {} kept outside the consensus span; "
-                    "split the file into parts or set time_ranges",
-                    src.name,
-                    long_runs,
-                )
-        good = t[t != np.iinfo(np.int64).min]
-        if good.size:
-            lo, hi = time_corr.robust_span(good)  # consensus span, not the raw edge
-            fmt_t = "%Y-%m-%dT%H:%M:%S"
-            span = [pd.Timestamp(int(lo)).strftime(fmt_t), pd.Timestamp(int(hi)).strftime(fmt_t)]
-        return keep
-
-    csv_clean.refilter_csv(src, fmt=fmt or csv_clean.Fmt(), validate=edge_hook, **(read_kwargs or {}))
-    new_src = csv_load.commit_data_edges(src, span or [], yp)
-    if new_src != src:
-        lf.info("{}: repair done (data renamed to {})", src.name, new_src.name)
-    return new_src, span
 
 
 def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: str) -> list[str] | None:

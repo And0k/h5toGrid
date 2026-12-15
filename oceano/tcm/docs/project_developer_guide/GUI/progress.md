@@ -10,7 +10,7 @@ wears the corresponding rail colour (`TabRail` run fill while busy, done fill
 for the terminal caption), with its tooltip reading `Overall progress` while
 it shows progress instead of the path-field edit hint.
 
-### Per-config fills — `ProgressBank` → `TabRail`
+## Per-config fills — `ProgressBank` → `TabRail`
 
 `ProgressBank` tracks each config's processing state (pending → running → done
 /error) with stage-weighted fractional progress.  Stage weights are defined in
@@ -53,7 +53,9 @@ it.  The path caption keeps the same global Scan state during the repair, but a
 repair clamps it below 100 so it can never paint the `done` marker; the stage
 bar carries the repair chunk counter.
 
-**Terminal states are final**: `stage_start` only acts on `pending`/`running`
+### Terminal states are final
+
+`stage_start` only acts on `pending`/`running`
 cells.  Post-loop phases (h5 `combine`) still carry the last config's
 attribution — without the guard their `stage_desc` would flip a `done` cell
 back to `running` (fill regresses ~1.0 → 0.8), stalling the last config's
@@ -62,7 +64,7 @@ bar below 100% (`finish` already ran per-config and never repeats).
 before combine (see [CLI Internals](../CLI.md) — Combine
 attribution detach).
 
-### Stage-level overlay — `progress_stage` + `GuiTqdm`
+## Stage-level overlay — `progress_stage` + `GuiTqdm`
 
 Per-item progress via `GuiTqdm` — a tqdm replacement that routes
 `(n, total, desc)` to `progress_stage` (read by `App._poll_progress`).  The
@@ -75,15 +77,21 @@ the file kind the source selector reads), and a blocking
 file repair shows its `Chunk {n}/{total}` block counter (2000-line granularity,
 `stage.file_repair_chunk`).  The text is cleared when the operation ends.
 
-**Plot activity** uses a non-probe section (`stage_ctx.section("Plot")`): records render
+### Plot activity
+
+Plot activity uses a non-probe section (`stage_ctx.section("Plot")`): records render
 `[# Plot]`, `[## Plot›Load]`, `[### Plot›Load›Chunk]`, but `journal.parse_prefix` ignores any
 prefix that does not start with `Probe `, so these never enter the probe tree.  A bare section
 publishes no stage-bar slot (`stage_ctx.set_sublevel` only publishes inside a pipeline stage),
-so a plot sublevel cannot overwrite the “Рисую…” caption.  While the plot owns the bar, chunk
-previews advance it through `AppPlotMixin._on_plot_progress` (monotonic, clamped below 100 %);
-previews are cumulative, so one poll applies only the newest queued one.  When paging
-ends, `AppPlotMixin._on_plot_loading(False)` releases the stage bar and clears
-`_prog_stage_text`; the caption must not persist until the next interaction.
+so a plot sublevel cannot overwrite the “Рисую…” caption.  A plot load starts with an
+indeterminate sweep (`StageProgress.start_indeterminate`) because a filtered read covers an
+unknown number of file chunks; once a partial page arrives, `_plot_chunk_progress` turns the
+same sampled-line estimate the stage tree uses (`estimate_n_chunks`/`planned_chunks_*` over
+`RowTimeMap`) into a `chunks done / chunks planned` fraction and `AppPlotMixin._on_plot_progress`
+replaces the sweep with it.  Chunk previews are cumulative, so one poll applies only the newest
+queued one.  When paging ends, `AppPlotMixin._on_plot_loading(False)` stops the sweep, releases
+the stage bar and clears `_prog_stage_text`; the caption must not persist until the next
+interaction.
 
 Two code paths activate `GuiTqdm`:
 - **Binning loop** (`physical.py`): `get_tqdm_class() or tqdm` — iterates bins,
@@ -94,22 +102,31 @@ Two code paths activate `GuiTqdm`:
 `physical.py` and `io.py` import `get_tqdm_class` with `try/except ImportError`
 fallback (same pattern as `processing.py`'s `progress_bridge` import).
 
-### Stage tree and log navigation
+## Stage tree and log navigation
 
-**Current plan is shared with the pipeline.** `tcm.plan.resolve(cfg)` derives
+### Shared plan resolver
+
+`tcm.plan.resolve(cfg)` derives
 `logical_stages` (load/coefs/proc/write), `write_subplan` (NC/TSV/combine),
 and `tick_stages` (one NC per `dt_bins` entry, one TSV per bin at/above
 `dt_bins_min_save_text`). `processing.py` drives ticks from the same resolver,
 so the tree and the progress bar cannot drift.
 
-**Header cycling.** Clicking the stage tree header (config name) cycles the
+### Header cycling
+
+Clicking the stage tree header (config name) cycles the
 visible tree to the next config tab in circular order via
 `App._cycle_stage_tree_config`; the active tab is left untouched. The tree
 width now keeps room for the header and the nested `Time correction` row.
-**Anchor and trigger.** `App._stage_tree_anchor()` resolves the active page's
+
+### Anchor and trigger
+
+`App._stage_tree_anchor()` resolves the active page's
 tksheet (`ConfigSheet.sh`); `_place_stage_tree` pins the tree to its top-left
 corner and lifts it above the sheet. When no page is resolvable it falls back
-to the log's top-left. `App._stage_tree_trigger_rects()` unions the rail's
+to the log's top-left.
+
+`App._stage_tree_trigger_rects()` unions the rail's
 **full-height** progress column with the Run/Pause button bbox. Motion over any
 trigger arms the same 600 ms delayed show; a visible tree stays while the
 pointer is on any trigger or anywhere on the tree widget itself, and hides
@@ -118,19 +135,25 @@ Motion over the plot canvas is forwarded through its pre-widget hover tag
 (`AppPlotMixin._bind_plot_hover`), because the canvas handler returns `"break"`;
 the tree therefore also hides when the pointer moves onto the graph.
 
-**Progress segments name their config.** `_rail_progress_tab_at_screen` maps
+### Progress segments name their config
+
+`_rail_progress_tab_at_screen` maps
 the pointer's y to the tab whose progress segment it is in. A progress hover
 therefore targets that config: a hidden tree waits for the usual 600 ms show,
 while a visible tree swaps to the hovered segment immediately. Moving off the
 bar to Run/Pause clears the target and restores the selected/running plan.
 
-**Tab click, not tab hover.** The tab column never triggers the tree on hover;
+### Tab click, not tab hover
+
+The tab column never triggers the tree on hover;
 only the progress column and Run/Pause do. Clicking a tab while the tree is
 visible remaps it to that tab's plan (outside Run/Scan) and restarts its
 auto-hide timer (`_arm_stage_tree_hide`). A hidden tree is left untouched; the
 next progress-column hover resolves the selected tab's plan from `_current`.
 
-**Log debug filter.** DEBUG records are always inserted, but every chunk of a
+### Log debug filter
+
+DEBUG records are always inserted, but every chunk of a
 debug row (timestamp, function, message/traceback) carries the `debug` tag and
 `elide=True` starts hidden. The **Debug** checkbox is a child of `LogText`
 placed at the log's top-right corner, shifted down with Run by
@@ -152,14 +175,18 @@ indices survive, but the consumers now differ: copy skips elided spans
 never reaches the clipboard in any format), while the file export keeps the
 complete buffer (`include_elided=True`).
 
-**Selection.** Live boundaries (`enter_stage` / `enter_sublevel`) select the
+### Selection
+
+Live boundaries (`enter_stage` / `enter_sublevel`) select the
 processing row without firing the click-navigation callback, so Run visibly
 tracks the current node. The `Stage.Treeview` style maps only the selected
 background to `STAGE_CURRENT_BG` (tksheet selected-header tint, themed dark
 too) and leaves the selected foreground unmapped, so warning/error/done tag
 colours stay visible while a row is selected.
 
-**Restore union.** `StageTree.apply_snap(ps, ended, plan, write_subs, active)`
+### Restore union
+
+`StageTree.apply_snap(ps, ended, plan, write_subs, active)`
 pre-creates the current plan (pending, normal foreground) and unions it with
 every stage/sublevel in the journal. History-only rows get the gray `disabled`
 tag and a reason (`nc`/`tsv`/`combine`/`write`/`stage`) but remain clickable;
@@ -168,7 +195,9 @@ the logical `Write` stage. `journal.Reader` opens the parent stage named by a
 sublevel mark even without a preceding `## Write` (NC/TSV ticks), so restored
 passes never surface as disabled `Proc.NC`/`Proc.TSV` rows.
 
-**Planned denominators.** `StageTree.reset(..., sub_totals=...)` receives
+### Planned denominators
+
+`StageTree.reset(..., sub_totals=...)` receives
 `Binning raw`/`Velocity`/`Pressure`/`NC`/`TSV` counts from `tcm.plan.OutputPlan`
 (the stage sequence they belong to is in
 [Processing Guide §Pipeline stages](../../user_guide/processing.md#pipeline-stages));
@@ -179,13 +208,17 @@ is omitted when no positive bin is at/below `input.dt_min_binning_proc`.
 `Combine` is omitted from the plan when a Run has one distinct probe (the
 run-level combine never fires).
 
-**Live counters.** `progress_chunk` is a stage-owned channel separate from
+### Live counters
+
+`progress_chunk` is a stage-owned channel separate from
 `progress_stage` (which tqdm/dask task bars overwrite).  Fast sublevel boundaries
 also carry `stage_chunk=(n, total)` on their log record, so a kernel that
 finishes before the 300 ms poll cannot lose its index. `StageTree.set_live_progress`
 matches the leaf to its current-stage row (falling back to the live row), so
 `Binning raw 3/5` counts only raw-binned bins; `Velocity`/`Pressure` own one
-pass per output dataset, and `NC`/`TSV` rows show their per-bin saving chunk. Counters are 1-based
+pass per output dataset, and `NC`/`TSV` rows show their per-bin saving chunk.
+
+Counters are 1-based
 pass numbers; the denominator is clamped to the index during Run and a
 finished complete pass renders the index only (`Binning raw 5`). A stage
 `done` marker is authoritative: `_complete_counts` sets every planned counted
@@ -193,11 +226,14 @@ child to its total even when the 300 ms poll missed passes or a probe was
 cached before its own marker; error/disabled rows stay untouched. `apply_snap`
 runs the same completion for every stage with a journal `done` marker, so a
 probe cached at `2/5` or `4/5` during Run follow restores as `5` instead of
-keeping the last polled index. Counts survive row completion and per-probe tab
+keeping the last polled index.
+
+Counts survive row completion and per-probe tab
 switches: `StageTree` caches them by pcid and `reset(..., preserve_counts=True)`
 reloads the active probe's cache. Only a fresh Run
-(`preserve_counts=False`) clears the live counters and the probe's cache. The
-`Read` hover string explains that the index counts merged CSV chunks; NC/HDF5
+(`preserve_counts=False`) clears the live counters and the probe's cache.
+
+The `Read` hover string explains that the index counts merged CSV chunks; NC/HDF5
 loads show no chunk counter because they load in one pass.  `stage_ctx.set_work`
 publishes `(0,total,"load")` on `progress_chunk`; `StageTree.set_live_progress`
 maps that owning-stage descriptor to the Load stage's initial `Read` sublevel
@@ -206,39 +242,49 @@ maps that owning-stage descriptor to the Load stage's initial `Read` sublevel
 counter appears on `Load›Read` immediately and never duplicates on `Load`.
 Journal replay keeps that seeded `0/N` even when the restored Load stage already
 has a `done` marker but no stored chunk count.
+
 `finalize_work()` republishes the clamped `N/N` even when the estimate already
 matched, and the Load `done` marker carries the same count so the last chunk is
 visible before the next stage replaces `progress_chunk`.
 
-**No reload on hide/show.** `_stage_tree_source` marks the widget as `live`
+### No reload on hide/show
+
+`_stage_tree_source` marks the widget as `live`
 (Run plan/follow) or `restore` (journal replay). `_show_stage_tree` and a
 non-Run tab pick keep the widget when its pcid and plan already match, so
 hiding and re-showing the tree after a Run preserves the finished colours and
 counters instead of replaying the journal. A different tab or a changed plan
 still restores.
 
-**Run follow.** Pressing Run replaces the tree with the current tab's plan
+### Run follow
+
+Pressing Run replaces the tree with the current tab's plan
 (`_point_stage_tree(fresh=True)`) and suppresses journal replay for the whole
 Run: hovering or switching tabs must not paint old done colours onto a config
 that is about to be reprocessed. Each queue record carries `rec.cfg` (frozen at
 emit time). `_follow_run_record` remaps the tree to that config with a fresh
 current plan.
+
 The active tab follows too unless a cell editor is open (`_user_editing`);
 editing remaps only the tree, and the tab catches up at the next config
 transition — never retroactively. Follow uses `_select_tab(..., lazy=False)`
 so a background switch never triggers YAML reads/writes mid-Run.
 
-**Click navigation.** `StageLogIndex` records item starts (`stage_fresh` 2/3)
+### Click navigation
+
+`StageLogIndex` records item starts (`stage_fresh` 2/3)
 and WARNING+ positions from live records; a restored section is indexed while
 its raw lines are inserted. Live items only scroll (the log is never
 replaced). The first click on an item jumps to its start (a missing sublevel
-falls back to the stage start); repeated clicks jump to the next WARNING/ERROR
-strictly below the current viewport top, then stay on the last one. Every jump
+falls back to the stage start); repeated clicks cycle WARNING/ERROR positions, then `stage_ctx.done(...)`
+messages, strictly below the current viewport top, then stay on the last one. Every jump
 sets `_log_autoscroll = False`; the bottom re-check restores it. Mouse picks
 are bound on `<ButtonPress-1>`/`<ButtonRelease-1>` because
 `<<TreeviewSelect>>` does not refire on an already-selected row.
 
-**Restored replacement.** An unindexed (journal-only) click replaces the log
+### Restored replacement
+
+An unindexed (journal-only) click replaces the log
 with a `Loaded {file}›{part} (Run #{latest})` header plus the current probe's whole
 level-1 span; `Combine` loads only its occurrences from every probe. One
 full-width rule precedes the header (no rule between header and lines); the
@@ -249,9 +295,13 @@ log` sits above the final rule so the block cannot be mistaken for live
 output. This replacement is the only historical mode; live Run mode never
 interrupts the log.
 
-**Restore visibility.** Scan restore logs journal availability and the outcome at INFO; plan/totals detail stays at DEBUG. Hover/tab restores use DEBUG.
+### Restore visibility
 
-**Journal file links.** `StageTree.set_files_from_log()` resolves relative names through
+Scan restore logs journal availability and the outcome at INFO; plan/totals detail stays at DEBUG. Hover/tab restores use DEBUG.
+
+### Journal file links
+
+`StageTree.set_files_from_log()` resolves relative names through
 `FileRoots`: Load names use the raw anchor, Coefficients binary names use the raw/input anchors,
 Write TSV names use `text_path`, and Write NC
 names use the proc/DB directories. Roots are built with `PathLayout`, so relative
@@ -259,7 +309,9 @@ names use the proc/DB directories. Roots are built with `PathLayout`, so relativ
 instead of the process cwd (which is often `_raw`); a missing file therefore warns under
 its real output directory, not under `_raw/`.
 
-**Icon provenance.** `App._planned_files_for()` prepares the tab cfg and delegates to
+### Icon provenance
+
+`App._planned_files_for()` prepares the tab cfg and delegates to
 `tcm_gui.planned_files.planned_files()`, which returns a typed `PlannedFiles`
 (`input` / `nc` / `raw_nc` / `tsv` / `vsz`; NC via `PathLayout`, raw NC split out because
 Phase 4 writes it under `Coefficients›Save`, TSV from
@@ -267,46 +319,53 @@ Phase 4 writes it under `Coefficients›Save`, TSV from
 `_install_planned_files()` installs `PlannedFiles.all` with
 `StageTree.set_planned_files()` and logs a changed plan once
 (`planned input=…, NC=…, raw NC=…, TSV=…, VSZ=…`); repeated tree hovers do not log.
+
 `PlannedFiles.by_stage` routes input to `Load›Read`, NC/TSV to their `Write` children, VSZ to `Write`,
 and `PlannedFiles.raw_nc` to `Coefficients›Save` (the only writer of the raw archive, never `Write›NC`).
 These attachments are made from the config alone, so the tree is populated without a journal; journal
 paths later merge by normalized path (`StageTree.set_files(merge=True)`) instead of replacing the row,
 which keeps every planned file and prevents a second search from duplicating it.
+
 `_visible_files()` then applies one matrix: planned+missing+journal → `💠`, planned+missing
 without journal → `◇`, existing planned → `📄`/`🧊`/`📈`, existing but unplanned → `▪`;
 unplanned+missing paths are hidden. For NC/HDF5 paths "existing" means the file is readable and
 contains a group holding this probe's data (`StageTree._table_in_file`): raw archives use
 `/{tbl}`, per-probe processed DBs `/{pcid}` / `/{pcid}bin{N}s`, combined DBs `/{type}` /
 `/{type}_bin{N}s`. A shared DB written only for other probes renders `◇`/`💠`, never `🧊`.
+
 Live records add their emitted paths to the planned set,
-so a just-saved output uses its type glyph. `apply_snap()` and `reset(preserve_planned=True)` preserve the planned
+so a just-saved output uses its type glyph.
+
+`apply_snap()` and `reset(preserve_planned=True)` preserve the planned
 set, typed groups, and raw-archive attachment across their internal rebuild. `file_status_suffix()` composes
 `stage_tree.file_status.*` parts
 (kind, existence, plan status, optional journal provenance) after `—` in the status bar.
 
-**Reader contract.** `Reader.probe_segment(pcid)` returns the latest
+### Reader contract
+
+`Reader.probe_segment(pcid)` returns the latest
 `(file, start, end)` level-1 span (closed at the next probe boundary, the
 terminal `[# Done]`, or EOF). `Reader.segments(pcid, num, sub)` exposes the
 concrete `StageSeg`/`SubSeg` boxes (file + line range) so headers can name the
 source file; `segment()` is the line-yielding wrapper. `ProbeState.stages` is
 last-occurrence-wins, which is why the probe-level span is stored separately.
 
-**Boundary updates.** `tick()` is per-probe (100-units math); scan-level updates
+### Boundary updates
+
+`tick()` is per-probe (100-units math); scan-level updates
 call `progress_overall.set()` directly, same as `progress_stage` updates in
 `processing.run()`. `process_loading_yaml` finishes each config's bank cell in a
 `finally` (`bank.finish(stem, ok)`) so rail cells transition independently during
 sequential processing; `set_cfg(None)` resets attribution in `_wrap.wrapped` at
 task start.
 
-**Combine restore.** `Combine` is planned only for multi-probe runs
+### Combine restore
+
+`Combine` is planned only for multi-probe runs
 (`_stage_plan_for` drops it when `_run_pcids()` yields one distinct probe), and
 the combine phase keeps/restores a probe identity so its `Write›Combine`
 boundary is journaled. On restore, an explicit run-level `Combine done` marker
 found anywhere in the journal is propagated to every probe's planned Combine
 row; without it (failed/old run) the row stays pending instead of being
 fabricated green.
-
-**Click cycling.** The first click on an item jumps to its start; repeats cycle
-WARNING/ERROR positions, then `stage_ctx.done(...)` messages, after the viewport
-top, then stay on the last one.
 

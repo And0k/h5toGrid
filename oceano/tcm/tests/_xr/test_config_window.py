@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from tcm import config_yaml, csv_load
+from tcm import config_yaml, repair
 
 HEADER = "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz,Battery,Temp"
 
@@ -82,7 +82,7 @@ def test_commit_renames_data_and_diff(tmp_path):
     at = _data(tmp_path, "@i_1.txt")
     diff = _diff(at)
 
-    new_at = csv_load.commit_data_edges(at, SPAN)
+    new_at = repair.commit_data_edges(at, SPAN)
 
     assert new_at.name == "240101_0000@i_1.txt", "prefix from the data's own first row"
     assert new_at.is_file() and not at.exists(), "same-directory rename, not a copy"
@@ -92,13 +92,13 @@ def test_commit_renames_data_and_diff(tmp_path):
 
 def test_commit_keeps_part_suffix(tmp_path):
     at = _data(tmp_path, "@i_1.part2.txt")
-    assert csv_load.commit_data_edges(at, SPAN).name == "240101_0000@i_1.part2.txt"
+    assert repair.commit_data_edges(at, SPAN).name == "240101_0000@i_1.part2.txt"
 
 
 def test_commit_is_a_noop_when_prefix_matches(tmp_path):
     at = _data(tmp_path, "240101_0000@i_1.txt")
     before = at.stat()
-    assert csv_load.commit_data_edges(at, SPAN) == at
+    assert repair.commit_data_edges(at, SPAN) == at
     after = at.stat()
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns), "no rewrite"
 
@@ -107,7 +107,7 @@ def test_commit_retargets_the_auto_yaml(tmp_path):
     at = _data(tmp_path, "230101_0000@i_1.txt")
     yp = _yaml(tmp_path, "230101_0000@i_1", at, ["2023-01-01T00:00:00", "2023-01-01T00:00:09"])
 
-    new_at = csv_load.commit_data_edges(at, SPAN, yp)
+    new_at = repair.commit_data_edges(at, SPAN, yp)
 
     new_yp = tmp_path / "cfg_proc" / "run" / "240101_0000@i_1.yaml"
     assert new_yp.is_file() and not yp.exists(), "auto YAML follows the new prefix"
@@ -120,7 +120,7 @@ def test_commit_keeps_a_user_crop_and_yaml_name(tmp_path):
     at = _data(tmp_path, "230101_0000@i_1.txt")
     yp = _yaml(tmp_path, "190507_1400@i_1", at, ["1905-07-14T00:00:00", "1905-07-15T00:00:00"])
 
-    new_at = csv_load.commit_data_edges(at, SPAN, yp)
+    new_at = repair.commit_data_edges(at, SPAN, yp)
 
     assert new_at.name == "240101_0000@i_1.txt", "data always follows its content"
     assert yp.is_file(), "user YAML keeps its name"
@@ -134,7 +134,7 @@ def test_commit_aborts_on_a_different_target(tmp_path):
     target = _data(tmp_path, "240101_0000@i_1.txt")
     target.write_text("different\n", encoding="utf-8")
 
-    assert csv_load.commit_data_edges(at, SPAN) == at, "collision keeps the old name"
+    assert repair.commit_data_edges(at, SPAN) == at, "collision keeps the old name"
     assert target.read_text(encoding="utf-8") == "different\n", "never overwritten"
 
 
@@ -142,7 +142,7 @@ def test_commit_drops_an_identical_target(tmp_path):
     at = _data(tmp_path, "@i_1.txt")
     target = _data(tmp_path, "240101_0000@i_1.txt")
 
-    assert csv_load.commit_data_edges(at, SPAN) == target, "identical target is already the same data"
+    assert repair.commit_data_edges(at, SPAN) == target, "identical target is already the same data"
     assert not at.exists(), "the old name is dropped, not duplicated"
 
 
@@ -151,5 +151,6 @@ def test_commit_aborts_the_data_rename_when_the_diff_cannot_move(tmp_path):
     diff = _diff(at)
     (tmp_path / f"INKL_1(240101_0000@i_1.txt).diff").mkdir()  # a directory blocks the rename
 
-    assert csv_load.commit_data_edges(at, SPAN) == at, "data rename aborted with its lineage"
+    assert repair.commit_data_edges(at, SPAN) == at, "data rename aborted with its lineage"
     assert at.is_file() and diff.is_file(), "both old names kept"
+
