@@ -9,6 +9,7 @@ from functools import wraps
 from pathlib import Path
 
 from data_layout.archive_paths import is_archive_composite, split_archive_path
+from meta_finder.utils_sys import is_archive
 from utils import errors, log_init
 from utils import paths as upaths
 
@@ -139,8 +140,10 @@ class Worker:
         raw_input = str(data_path)
         try:
             p = Path(raw_input).expanduser()
-            archive = is_archive_composite(p)
+            archive = is_archive_composite(p) or (p.is_file() and is_archive(p))
             if archive:
+                # Member path or whole archive file: discovery gets the concrete path
+                # and scopes itself to the archive content (any suffix, by content).
                 root, rel_pattern = p.parent, p.name
                 concrete = p
             else:

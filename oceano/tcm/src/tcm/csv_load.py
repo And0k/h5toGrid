@@ -84,10 +84,13 @@ def extract_csv_edges(path, mult=5, skiprows=0, chunksize=None, **read_csv_args)
 
 def csv_process(df, cfg_in, t_prev=None, *, first_last_row=False):
     """Apply TCM row loading, time correction and range filtering."""
-    # Plot/read-only callers set corr_time_mode=False: no snap and no diagnostic
-    # files (find_save_path would otherwise create cfg_proc/diagnostics even for
-    # a pure read).
-    save_path = None if cfg_in.get("corr_time_mode") is False else find_save_path(cfg_in)
+    # An empty ``path_save_diagnostics`` disables diagnostics (a pure plot read must
+    # not create cfg_proc/diagnostics); ``corr_time_mode=False`` is the historical
+    # mask-only mode and never saves either.
+    path_save = cfg_in.get("path_save_diagnostics", "diagnostics")
+    save_path = (
+        None if cfg_in.get("corr_time_mode") is False or not path_save else find_save_path(cfg_in, path_save)
+    )
     return csv_read.csv_process(
         df,
         cfg_in,
@@ -133,6 +136,12 @@ def _raw_sibling(at_path: Path) -> Path | None:
             ", ".join(sorted(p.name for p in candidates)),
         )
     return min(candidates, key=lambda p: (len(p.name), p.name)) if candidates else None
+
+
+def _prepared_dest(dest: Path) -> Path:
+    """Corrected destination with its directory ensured (flat archive subdirs may be new)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    return dest
 
 
 def corrected_name_for(path: Path) -> Path:
@@ -192,10 +201,11 @@ def resolve_csv_source(path: str | Path) -> tuple[Path, Path, bool]:
           the only file of the probe core) ⇒ ``(it, it, trusted)``;
       2. raw exists (or the requested corrected file is missing but a raw sibling exists)
           ⇒ ``(raw, canonical corrected name, False)``;
-      3. archive composite ⇒ the flat corrected member ``(flat, flat, trusted)``; a zero-size
-          ``diff_path(composite, flat)`` without the flat file ⇒ ``(composite, composite, True)``
-          (processed, unchanged); otherwise ``(composite, flat, False)`` (the read materialises the flat
-          member).
+      3. archive composite ⇒ the corrected member in the archive's flat directory
+          (``_raw/<archive name>-<inner dirs>/@i_60.txt``) as ``(flat, flat, trusted)``; a
+          zero-size ``diff_path(composite, flat)`` without the flat file ⇒
+          ``(composite, composite, True)`` (processed, unchanged); otherwise
+          ``(composite, flat, False)`` (the read materialises the flat member).
 
     ``trusted`` is ``False`` only after this session saw a defect in that exact file version;
     a healthy ``@`` is trusted by name, with or without an undo diff.
@@ -206,7 +216,11 @@ def resolve_csv_source(path: str | Path) -> tuple[Path, Path, bool]:
         if split is None:  # malformed composite ⇒ leave it to the reader
             return path, path, True
         archive, inner = split
-        flat = archive.parent / layout_ap.flat_member_name(archive, inner)
+        # Corrected member keeps its canonical probe name inside the flat archive dir.
+        corrected = tcm_instrument.corrected_name(inner.name)
+        flat = layout_ap.flat_member_dir(archive, inner) / (
+            corrected.name if tcm_instrument.is_corrected_name(corrected.name) else inner.name
+        )
         if flat.is_file():
             return flat, flat, verdict_for(flat) is not Verdict.NEEDS_REPAIR
         diff = csv_clean.diff_path(path, flat)
@@ -408,7 +422,7 @@ def _repair_after_probe(path: Path, probe=None) -> tuple[Path, list[str] | None]
             for _ in csv_clean.clean_chunks(
                 source,
                 fmt=fmt_cur,
-                dest=dest,
+                dest=_prepared_dest(dest),
                 chunksize=None,
                 mode=csv_clean.Mode.FULL,
                 split_at=split_at,
@@ -807,8 +821,11 @@ def csv_read_gen(
             is_corrected = tcm_instrument.is_corrected_name(path.name)
 
             def _plain() -> Iterator[pd.DataFrame]:
+                args = data_read_args  # a deep page offset is seeked past: pandas would expand it to a set
                 with _open_binary_stream(path) as _src:
-                    yield from pd.read_csv(_src, **data_read_args, index_col=False)
+                    if isinstance(skip := args.get("skiprows"), int) and csv_read.skip_lines(_src, skip):
+                        args = {k: v for k, v in args.items() if k != "skiprows"}
+                    yield from pd.read_csv(_src, **args, index_col=False)
 
             def _repair() -> None:
                 nonlocal path
@@ -866,7 +883,7 @@ def csv_read_gen(
                     yield from csv_clean.clean_chunks(
                         blocks,
                         fmt=fmt_cur,
-                        dest=dest_cur,
+                        dest=_prepared_dest(dest_cur),
                         chunksize=chunks,
                         mode=mode,
                         origin=path,
@@ -882,6 +899,8 @@ def csv_read_gen(
                     split_at=split_at,
                     name_for=name_for,
                     drop_at=drop_at,
+                    time_of=tcm_instrument.frame_time_ns,
+                    split_time=time_corr.split_sections,
                     **clean_args,
                 )
 

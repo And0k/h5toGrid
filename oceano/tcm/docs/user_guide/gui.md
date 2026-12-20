@@ -217,7 +217,10 @@ checkboxes; its field is exactly as wide as the picked entry, grows to the
 longest entry while the list is open, and narrows again after a pick or when the
 list closes.  Each
 source starts with its first two channels checked and remembers its own set;
-switching sources fits Y to the selected data.  `program.plot.run_overlay`
+switching sources fits Y to the selected data.  A source or channel change is
+also applied to every other open configuration that can show it without reading
+a file (the same loaded data); a tab that would have to read keeps its state.
+`program.plot.run_overlay`
 controls output entries: `off` never offers them, `auto` offers them when RAM
 allows, and `on` forces them.  If the RAM guard blocks `auto`, the reason appears
 next to the dropdown.  With `program.use_h5=off` (or no HDF5 support) NC results
@@ -234,7 +237,10 @@ the curves fill the plot vertically instead of keeping the old page-wide Y span;
 Ctrl zooms X only and Shift zooms Y only.  Dragging follows the modifiers live:
 Shift pressed mid-drag turns the drag into a zoom box and it stays one until
 the button is released (`Esc` cancels it), while Ctrl confines it to X; the
-cursor shows the axis the box will apply.
+cursor shows the axis the box will apply.  A drag that starts where the pan
+cannot move (the X view already ends at the data edge) becomes an X-only zoom
+box right away, with its rectangle drawn on the first motion; a pan that
+reaches the edge after it has moved simply stops there and stays a pan.
 `Esc` cancels a drag in progress even while the mouse button stays held, and
 restores the view it started from.
 A zoom box keeps exactly the frame you
@@ -247,20 +253,30 @@ click fits Y to the visible data; Shift-click keeps the current Y scale.
 Hovering the checkbox frame or any of its controls (after the dwell delay) shows a
 compact card with every plot gesture: mouse actions and keyboard shortcuts for
 zoom, pan, fit, history and marks. A channel checkbox or the source selector
-also publishes its own short hint in the status bar immediately.
+also publishes its own short hint in the status bar immediately; for a channel
+the status first shows that parameter's definition (raw input column or
+computed value) from the [parameter reference](../reference/parameters_reference.md),
+with the legend hint below it.
 Clicking the plot without selecting `input.time_ranges` writes a colored
 coordinate line to the log and leaves a dashed mark; the canvas right-click menu
 removes all marks and also offers zoom, fit-Y, reset and the **Combine all
 plots by time** switch: while it is checked, every tab shows the same time
 window and any zoom/pan/reset of the shown plot is copied to the others;
-unchecking it returns each tab to its own full bounds.  A reset shows the
+unchecking it returns each tab to its own full bounds.  The switch is shown only
+while several configurations are open.
+  A reset shows the
 whole source and keeps following the loaded pages until the full Y extent is
 known.  Pan/zoom never moves
 beyond the data, X never zooms below one minute, and Y follows the nearest sample
 if the visible interval would be empty (an off-data box keeps its span and reaches
 toward the data).  A small pan keeps the samples already drawn: an approximate
 page holding only a few points of the view is merged with the previous one
-instead of replacing it.  Switching tabs keeps each tab's own view; a tab at its initial
+instead of replacing it, and panning past the loaded data loads only the new
+side (with half a view of look-ahead), never the visible range again.  A
+zoom-in that needs finer data loads it in the background while the old samples
+stay drawn - they are replaced by the finer page, never mixed with it - and the
+plot does not repaint while you still hold the mouse button (a drag is applied
+on release).  Switching tabs keeps each tab's own view; a tab at its initial
 or reset view does not affect the tab you switch to.  Axis labels are thinned when
 they would touch: Y labels keep at least one line of vertical space, X labels
 keep half the shorter neighbour's width between them.  Wide
@@ -269,11 +285,15 @@ snapped and no diagnostics or corrected `@`-files are written.  When the raw NC
 already contains the current probe's data, it is read instead of the text source.
 
 While a page is read by chunks, the loaded part is drawn immediately and the
-not-yet-loaded remainder stays semi-transparently shaded (only when the current
-window is wider than the loaded data; otherwise the X limits simply grow with
-it).  The stage indicator shows **Рисую…** meanwhile, and hovering the plot
-hints that you can keep working without waiting for it.
-Developer contract: [GUI sheet plot](../project_developer_guide/GUI/sheet.md#sheetplotpy--interactive-raw-data-plot-lifecycle).
+not-yet-loaded remainder is filled with pale gray (the tint adapts to the light
+and dark theme) wherever the view leaves what is in memory - data still held is
+never grayed, and the plot loads the whole file, not only `input.time_ranges`
+(that window bounds Run).  A zoom-in reloads the view at finer resolution with
+the old samples kept and their background tinted until they are replaced, and
+the plot does not repaint while you still hold the mouse button.  The stage
+indicator shows **Рисую…** meanwhile, and hovering the plot hints that you can
+keep working without waiting for it.
+Developer contract: [Plot Canvas Core](../project_developer_guide/GUI/plot_core.md).
 
 The Run button is disabled while no enabled tab is left (all removed or
 disabled) and during an unsuccessful scan; it also stays action-gated on

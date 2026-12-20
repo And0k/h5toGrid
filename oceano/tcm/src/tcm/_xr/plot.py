@@ -10,8 +10,8 @@ Sources:
 
 * CSV/TXT — row-addressed through :func:`tcm._xr.dataset.open_csv_chunks` when
   ``row_offset``/``row_count`` are set (bursts never affect the seek), else
-  streamed with ``blocksize=page_rows`` and ``time_ranges`` pinned to the
-  window.  The loaded rows are shown at their own true time axis.
+  streamed with ``blocksize=page_rows``, bounded to the window and keeping
+  only its in-window rows.  The loaded rows are shown at their own true time axis.
 * NetCDF — :func:`tcm._xr.dataset.open_nc` stays lazy/chunked; the window is a
   ``.sel(time=slice(...))`` and each dask time chunk is decimated before
   concatenation.
@@ -20,6 +20,8 @@ Sources:
 
 Decimation: prefers ``tsdownsample`` (M4/min-max) when installed, else a
 min/max bucket reducer that preserves NaNs and extrema — never a plain stride.
+Bundles of channels share one index: each bucket keeps the global min/max over
+every channel, so the selection fits the budget whatever the channel count.
 """
 
 from __future__ import annotations
@@ -430,15 +432,24 @@ def estimate_total_rows(path: str | Path, skiprows: int = 0) -> int:
 
 
 def _bucket_index(values: np.ndarray, buckets: int) -> np.ndarray:
-    """Indices of per-bucket min/max (NaN-aware), sorted and unique."""
-    n = values.size
+    """Indices of per-bucket min/max (NaN-aware), sorted and unique.
+
+    The last axis is the sample axis: *values* is one series ``(n,)`` or a stack
+    ``(channels, n)``, and each bucket keeps the single lowest and highest
+    sample over every channel.  A per-channel pair per bucket would overflow
+    the budget with the channel count, and the cap that followed dropped the
+    very extrema it aimed to keep.
+    """
+    v = np.asarray(values)
+    n = v.shape[-1]
     if n == 0 or buckets <= 0:
         return np.arange(n)
+    flat = v.reshape(-1, n)
     edges = np.linspace(0, n, buckets + 1).astype(np.int64)
     picked: list[int] = []
     for b0, b1 in itertools.pairwise(edges):
-        seg = values[b0:b1]
-        if seg.size == 0:
+        seg = flat[:, b0:b1]
+        if seg.shape[1] == 0:
             continue
         valid = ~np.isnan(seg)
         if not valid.any():
@@ -446,8 +457,7 @@ def _bucket_index(values: np.ndarray, buckets: int) -> np.ndarray:
             continue
         lo = np.where(valid, seg, np.inf)
         hi = np.where(valid, seg, -np.inf)
-        picked.append(int(b0 + lo.argmin()))
-        picked.append(int(b0 + hi.argmax()))
+        picked += [int(b0 + lo.argmin() % seg.shape[1]), int(b0 + hi.argmax() % seg.shape[1])]
     return np.unique(picked) if picked else np.arange(n)
 
 
@@ -496,15 +506,12 @@ def decimate_arrays(
     n = time.size
     if max_points <= 0 or n <= max_points or not arrays:
         return time, dict(arrays), False
-    # One bucket per budgeted point; a bucket contributes at most two (min/max)
-    # and the union is capped below.  Dividing by the channel count here would
-    # starve correlated channels (their extrema share positions) to a few points.
-    buckets = max(1, max_points)
-    idx_parts = [_bucket_index(vals, buckets) for vals in arrays.values()]
-    idx = np.unique(np.concatenate(idx_parts)) if idx_parts else np.arange(n)
-    if idx.size > max_points:
+    # One bucket per two budgeted points, each keeping the global min/max over
+    # all channels: the shared envelope index fits the budget by construction.
+    buckets = max(1, max_points // 2)
+    idx = _bucket_index(np.stack([np.asarray(vals, dtype=float) for vals in arrays.values()]), buckets)
+    if idx.size > max_points:  # a one-point budget still yields a bucket's min and max
         idx = idx[np.linspace(0, idx.size - 1, max_points).astype(np.int64)]
-    idx = np.sort(np.unique(idx))
     return time[idx], {name: vals[idx] for name, vals in arrays.items()}, idx.size < n
 
 
@@ -730,7 +737,8 @@ def _load_csv(
     cfg = dict(cfg_in)
     # Plotting is read-only: never snap timestamps (which also disables the
     # diagnostic NPZ/plot) and never create corrected @-files in the raw dir.
-    cfg["corr_time_mode"] = False
+    cfg["corr_time_mode"] = "interpolate_dup_time"  # display keeps every row: equal stamps are spread apart
+    cfg["path_save_diagnostics"] = ""  # a pure read must not create cfg_proc/diagnostics
     cfg["b_correct_raw"] = False
     if row_mode:
         # The slice itself is the selection: never filter by time_ranges here.
@@ -743,7 +751,12 @@ def _load_csv(
         # give it its own allowance so a 100-row zoom is never M4-decimated.
         budget = window.max_points + preroll if window.max_points > 0 else 0
     else:
-        cfg["time_ranges"] = [window.time_start, window.time_end]
+        # The window is a view, not a configured range: feeding it to
+        # time_ranges made the loader mask edge samples, log a "fix
+        # time_ranges" hint for every skipped chunk and risk a YAML
+        # self-correction.  The loop below bounds the read instead.
+        for key in ("time_ranges", "min_date", "max_date"):
+            cfg.pop(key, None)
         cfg["blocksize"] = window.page_rows
         # Per chunk, not split by the whole-file chunk count: a narrow time window
         # touches only a few chunks and must not be starved to a handful of points.
@@ -766,6 +779,10 @@ def _load_csv(
     published = False
     rows_before = 0  # cumulative raw rows read before the current chunk
     anchors: list[tuple[int, np.datetime64]] = []
+    # Chunks come in file order: a read may start before the window and stop
+    # after it, but only the chunks it touches are kept (no range mask).
+    t_start = None if window.time_start is None else np.datetime64(str(window.time_start))
+    t_end = None if window.time_end is None else np.datetime64(str(window.time_end))
     for ds_chunk, _meta in dataset.open_csv_chunks(path, text_type=text_type, cfg_in=cfg):
         if cancel is not None and cancel.is_set():
             break
@@ -777,6 +794,11 @@ def _load_csv(
         )
         filled = max(filled, rows_after)
         t, raw, comp = _bundle_arrays(ds_chunk, preparer, cfg_filter)
+        if t.size and not row_mode:
+            if t_end is not None and t[0] > t_end:
+                break  # the rest of the file is past the window
+            if t_start is not None and t[-1] < t_start:
+                continue  # before the window: nothing to keep, no anchor
         if not published:  # first chunk ⇒ share its timestamps with burst detection (no second head read)
             published = True
             try:
@@ -787,6 +809,18 @@ def _load_csv(
             # Exact row positions of this chunk's in-range data refine RowTimeMap,
             # so the next zoom does not depend on a stale linear estimate.
             anchors += ((rows_before, t[0]), (rows_after, t[-1]))
+            # The chunk is read whole, but only its in-window rows are kept: decimating
+            # a 28 h chunk for a 10 min view would leave it a few dozen points.
+            if t_start is not None or t_end is not None:
+                inside = np.ones(t.size, dtype=bool)
+                if t_start is not None:
+                    inside &= t >= t_start
+                if t_end is not None:
+                    inside &= t <= t_end
+                if not inside.all():
+                    t = t[inside]
+                    raw = {k: v[inside] for k, v in raw.items()}
+                    comp = {k: v[inside] for k, v in comp.items()}
         orig_count += t.size
         t, raw, comp = _decimate_bundle(t, raw, comp, budget)
         if t.size:
@@ -929,7 +963,9 @@ def _concat_bundles(
         return _empty_bundle()
     time = np.concatenate(times)
     lens = [t.size for t in times]
-    order = np.argsort(time, kind="stable") if time.size > 1 else None
+    # A file read in order (or a preview extended by the next chunk) is already
+    # sorted: sorting it again is pure cost, and the check exits at the first gap.
+    order = np.argsort(time, kind="stable") if time.size > 1 and np.any(time[1:] < time[:-1]) else None
     if order is not None:
         time = time[order]
 
@@ -1233,6 +1269,83 @@ def _tsv_block_arrays(frame: pd.DataFrame) -> tuple[np.ndarray, dict, dict]:
     return time, raw, computed
 
 
+# Single-row probes that verify a RowTimeMap seek before the window is read.
+_SEEK_PROBES = 12
+
+
+# A window read never goes below this many rows: probe overhead would dominate.
+_MIN_READ_ROWS = 4_096
+
+
+def _read_chunk_rows(row_map: RowTimeMap, window: PlotWindow, page_rows: int) -> int:
+    """Rows per read chunk: bounded by the estimated size of the window, never a whole page.
+
+    A narrow window (a top-up sliver) otherwise reads and parses a full
+    ``page_rows`` chunk - seconds of work for a few hundred displayed points.
+    The estimate may be off; the read loop keeps going until the window end, so
+    a small chunk only means more iterations, never a lost window.
+    """
+    if not (window.time_start and window.time_end):
+        return page_rows
+    est = row_map.rows_for_span(window.time_start, window.time_end)
+    if est is None:
+        return page_rows
+    return min(page_rows, max(_MIN_READ_ROWS, 2 * (est[1] - est[0])))  # one span of margin
+
+
+def _probe_row_time(path: Path, skip: int) -> str | None:
+    """Time of the first data row at *skip* (one row parsed), or ``None``."""
+    try:
+        frame = pd.read_csv(
+            path,
+            sep="\t",
+            nrows=1,
+            skiprows=range(1, skip + 1) if skip else None,  # data rows only: keep the header
+            low_memory=False,
+        )
+    except OSError, ValueError, TypeError:
+        return None
+    if frame.empty:
+        return None
+    time = pd.to_datetime(frame["Time" if "Time" in frame.columns else frame.columns[0]], errors="coerce")
+    valid = time.dropna()
+    return str(valid.iloc[0]) if len(valid) else None
+
+
+def _seek_row(path: Path, row_map: RowTimeMap, start: str, chunk_rows: int) -> int:
+    """Row offset to start reading from so the window start is never skipped.
+
+    ``RowTimeMap`` only interpolates between anchors, so across bursts and gaps
+    its estimate can be hours off.  One-row probes at the estimate give exact
+    ``(row, time)`` anchors: the map re-interpolates from them - a measured
+    local density instead of a far segment's slope - and the bounds proven by
+    the probes bisect whatever error remains.  The result is always at or
+    before the first row of *start*: a rough guess must never lose the
+    beginning of the window.
+    """
+    target = _to_ns(start)
+    span = row_map.rows_for_span(start, start)
+    skip = max(0, (span[0] if span else 0) - chunk_rows)  # the estimate, one chunk of margin
+    lo, hi = 0, None  # proven row bounds around the target; lo is always safe to read from
+    for _ in range(_SEEK_PROBES):
+        t = _to_ns(_probe_row_time(path, skip))
+        if target is None or t is None:
+            return lo  # an unreadable probe: keep the last proven bound
+        row_map.anchor(skip, t)
+        if t == target:
+            return skip
+        if t < target:
+            lo = skip + 1
+        else:
+            hi = skip
+        if hi is not None and hi <= lo:
+            return lo
+        est = row_map.time_to_row(start)
+        nxt = max(lo if est is None else est, lo)
+        skip = nxt if hi is None or lo <= nxt < hi else (lo + hi) // 2  # bisect a stray estimate
+    return lo
+
+
 def load_processed_tsv_page(
     paths: Sequence[str | Path],
     window: PlotWindow | None = None,
@@ -1276,22 +1389,43 @@ def load_processed_tsv_page(
     orig_count = 0
     seen_rows = 0
     chunk_rows = window.page_rows or 200_000
+    pv_time = np.empty(0, dtype="datetime64[ns]")  # running preview, bounded by the budget
+    pv_raw: dict = {}
+    pv_comp: dict = {}
     for path in sorted(sources, key=lambda p: (p.name, _mtime(p))):
         if cancel is not None and cancel.is_set():
             break
+        # Seek by the file's row map when the window is known: without it every
+        # request re-reads the file from its first row.  Probe reads verify the
+        # estimate (and refine the map) before the window is read, so a bad
+        # estimate costs a few small reads instead of losing the window start.
+        row_map = get_row_time_map(path)
+        chunk_rows = _read_chunk_rows(row_map, window, window.page_rows or 200_000)
+        skip = _seek_row(path, row_map, window.time_start, chunk_rows) if window.time_start else 0
         try:
-            chunks = pd.read_csv(path, sep="\t", chunksize=chunk_rows, low_memory=False)
+            chunks = pd.read_csv(
+                path,
+                sep="\t",
+                chunksize=chunk_rows,
+                low_memory=False,
+                skiprows=range(1, skip + 1) if skip else None,  # data rows only: keep the header
+            )
         except OSError, ValueError, TypeError:
             lf.warning("TSV output unavailable: {}", path, exc_info=True)
             continue
+        seen_rows += skip
         past_end = False
         for frame in chunks:
             if cancel is not None and cancel.is_set():
                 break
             if frame.empty:
                 continue
+            frame_start = seen_rows
             seen_rows += len(frame)  # raw rows scanned: the GUI turns this into chunk progress
             time, raw, computed = _tsv_block_arrays(frame)
+            valid_t = time[~np.isnat(time)]
+            if valid_t.size:  # exact anchors refine the map for the next seek
+                row_map.update(frame_start, len(frame), str(valid_t.min()), str(valid_t.max()))
             valid = ~np.isnat(time)
             if start is not None or end is not None:
                 if start is not None:
@@ -1316,13 +1450,18 @@ def load_processed_tsv_page(
                 raws.append(raw)
                 comps.append(computed)
                 if on_partial is not None:
-                    t_p, raw_p, comp_p, _ = _concat_bundles(times, raws, comps, budget, orig_count)
+                    # Extend the previous preview (already decimated to the budget)
+                    # instead of rebuilding it from every loaded chunk: the GUI only
+                    # shows the newest one, so a long read must not go quadratic.
+                    pv_time, pv_raw, pv_comp, _ = _concat_bundles(
+                        [pv_time, time], [pv_raw, raw], [pv_comp, computed], budget, orig_count
+                    )
                     on_partial(
                         PlotPage(
-                            time=t_p,
-                            raw=raw_p,
-                            computed=comp_p,
-                            time_bounds=_bounds(t_p),
+                            time=pv_time,
+                            raw=pv_raw,
+                            computed=pv_comp,
+                            time_bounds=_bounds(pv_time),
                             decimated=False,
                             has_prev=window.time_start is not None,
                             has_next=window.time_end is not None,
@@ -1345,10 +1484,16 @@ def load_processed_tsv_page(
         has_prev=window.time_start is not None,
         has_next=window.time_end is not None,
     )
-    if use_cache:
+    cancelled = cancel is not None and cancel.is_set()
+    if use_cache and not cancelled:  # a cancelled partial read must not poison the cache
         _run_cache_put(key, page)
     lf.debug(
-        "TSV output {}: {} pts (decimated={}) bounds={}", len(sources), time.size, decimated, page.time_bounds
+        "TSV output {}: {} pts (decimated={}) bounds={} cancelled={}",
+        len(sources),
+        time.size,
+        decimated,
+        page.time_bounds,
+        cancelled,
     )
     return page
 

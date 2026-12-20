@@ -69,7 +69,7 @@ pcid/table the pipeline assigns without processing.
 <cruise root>/                 ← e.g. B:\Cruises\BalticSea
 └── YYMMDD_name/               ← cruise dir (dated prefix)
     └── <device dir>/          ← keyword (inclinometer/incl/tcm/…) or id suffix (@i…)
-        └── _raw/              ← raw files, _raw.zip/.7z, cfg_proc/run
+        └── _raw/              ← raw files, _raw archive (zip/7z/rar/…), cfg_proc/run
 ```
 
 A device dir is valid only with `_raw/` (or `text_output/`) or an archive;
@@ -93,7 +93,9 @@ dimension) → `*.proc.nc`. Non-averaged (`dt_bin=0`) data is never combined.
 
 Auxiliary channels ``Battery`` and pressure-sensor temperature-compensation ``TempP`` (
 legacy header: ``TP``/``TemprPress``) are loaded from raw CSV/TXT but **excluded from all
-processed/binned outputs and TSV exports** — they live in ``*.raw.nc`` only.  See
+processed/binned outputs and TSV exports** — they live in ``*.raw.nc`` only.  ``TempP`` is
+the temperature input of the ``P_t`` pressure polynomial when present (``Temp``
+otherwise).  See
 [Auxiliary columns handling](../reference/io_formats.md#auxiliary-columns-handling).
 
 ## Veusz entry-points (opt-in via `out.vsz_targets`)

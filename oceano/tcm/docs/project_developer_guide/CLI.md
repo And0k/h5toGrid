@@ -34,7 +34,7 @@ tcm/
                               pattern interpretation (_pattern_to_regex, _glob_to_regex),
                               chunked loading (load_from_csv_gen, open_csv_chunks)
     format.py               ← probe identity mapping (pcid, pcid_from_parts, parse_name, stem_to_pcid,
-                              to_pcid_from_name, probe_from_name, normalize_probes, pcid_key)
+                              to_pcid_from_name, probe_from_name, normalize_probes, pcid_key, ident_str)
     paths.py                ← PathLayout — declarative, lazy path resolver; find_dir_raw, _fallback_anchor,
                               find_dir_raw_absolute
     _constants.py           ← RAW_DIR_NAME, version info, optional-dependency flags
@@ -360,6 +360,7 @@ journal when the next setter overwrites the armed mark (`NaN out`,
 | `[### …›Sub]` | DEBUG | `set_sublevel` with details |
 | `[# Done]` | INFO | `stage_ctx.finish(summary)` — last record, after combine |
 | `[# … done]` | INFO | `stage_ctx.done(...)` — optional stage/substage close, counter optional |
+| `[# Section]` | INFO | `stage_ctx.section(...)` / `begin_section` — non-probe grouping (see below) |
 | `[prefix]` | WARNING+ | any record within a scope, no mark |
 
 ```
@@ -375,6 +376,18 @@ totals.  The GUI `_overall_lbl` is the only indexed surface:
 `N/T. Name` (e.g. `1/4. Load`), with `Chunk {k}/{N}` appended for chunked
 work; a single sibling collapses to just its name.  Probe identity lives in
 the search-path caption (`{pct}% Probe {id}`), never in the state line.
+
+**Non-probe sections** group records by *controlling decision*, not by probe:
+`stage_ctx.section(name, details, …)` opens a block (`Zoom`, `Pan`, …) and
+appends to the active probe prefix, so `[## User›Zoom] box 80x80 px:
+zoom X+Y` precedes the limits/page records it caused.  A page read is a
+consequence and stays a plain INFO line inside the section.
+`begin_section`/`end_section` span events longer than one call: the GUI opens
+`User` after a Scan and after a Run ends, and closes it when either
+starts, so plot gestures and tksheet edits nest under it as `[## …]`
+sub-sections.  Sections are per-thread context, so the span never reaches the
+Run worker; the journal's probe tree ignores them (the prefix never starts
+with `Probe `).
 
 | Scenario | Prefix |
 |----------|--------|
@@ -634,8 +647,9 @@ Implementation:
 The pattern string is never passed to `Path` — `re.escape` backslashes must
 survive on Windows. `search_csv_files` accepts either a path/glob/regex or the
 explicit `PathPattern` tuple `(root, rel_pattern)`; convert the root with
-`Path(root)` at filesystem boundaries. New GUI code displays full paths with
-`.as_posix()` (POSIX separators); `\` belongs to regex text only.
+`Path(root)` at filesystem boundaries. Display/log code renders paths with
+`utils.paths.path_str()` (POSIX separators; a `PathPattern` becomes `root/pattern`);
+`\` belongs to regex text only.
 
 ### `search_csv_files(path_in)` → `{(model, number): [paths]}`
 
@@ -710,8 +724,8 @@ are discoverable by Hydra.
 ### Config generation via `gen_metadata()`
 
 `config_yaml.gen_metadata(cfg, input_paths)`:
-1. Locate CSV files for each input path and merges results. Logs "Discovered N
-   file groups" summary. Raises `FileNotFoundError` when no files match
+1. Locate CSV files for each input path and merges results. Logs `Discovered N
+   probe(s) from {paths} (eager={bool})`. Raises `FileNotFoundError` when no files match
 2. Probes each loose text file once (`scan_probe.probe_loose_cfgs` →
    `csv_load.probe_text_file`), caching the sample; archive/binary branches
    use their own readers
@@ -1124,6 +1138,10 @@ Filtering is split into two distinct stages by namespace:
    sub-second data within that second), sub-second ends get +1 ns.  This
    prevents boundary data loss from CF float64 round-trip precision drift
    (~200 ns at current epoch) when re-reading NC files.
+   `input.time_ranges` is parsed once at the boundary by
+   `csv_io.time_corr.parse_time_ranges` into a flat `datetime64[ns]` array
+   (`NaT` = open bound); `make_range_mask` and config checks see only that type,
+   and `format_time_ranges` turns it back into ISO text for logs/YAML.
 
 2. **Process-stage** (`filter.min`/`filter.max`) — values → NaN, rows **preserved**. Applied in `_xr/physical.py::process()` via `filter_nan_out()`. `bad_p_at_bursts_starts_period` NaN-out in `calc_pressure()`. `g_minus_1`/`h_minus_1` NaN-out in `calc_velocity()`.
 
@@ -1145,7 +1163,7 @@ User-facing stage sequence and branch points:
 
 1. **NaN out** — NaN-out on raw columns where `cfg_filter.min`/`max` thresholds exceeded
 2. **velocity** — calibration (`fG`/`fInclination`), `g_minus_1` NaN-out on computed `GsumMinus1`, `v_abs_from_incl(kVabs, calc_version)`, `h_minus_1` NaN-out on computed `HsumMinus1`, `polar2dekart`
-3. **pressure** — `polyval2d` + `bad_p_at_bursts_starts_period` (first-2-per-burst NaN-out; the removed count is logged)
+3. **pressure** — `polyval2d` over `(u, t)`: `u` = `P`/`P_counts`, `t` = `Tp` (from `TempP`) else `T` (from `Temp`), both corrected by the `PTemp` linear triple in `temperature_channels()`; plus `bad_p_at_bursts_starts_period` (first-2-per-burst NaN-out; the removed count is logged)
 4. **binning** — `resample(time=dt_bin).mean()` with NaN threshold on valid-sample count.  Raw-side binning advances `binning_raw`; processed-side binning advances the current `pressure` pass.  When data is large (≥ 100 K rows), a persistent `TqdmCallback` is registered in `process()` and passed to each `binning()` call; the dataset is chunked along `time` (1 M rows) and `.compute()` materialises the dask graph so task-level progress is shown in a single bar shared across all bins (`_RESAMPLE_CHUNK_N`, `tqdm_cb` parameter).
 
 Coefficient application order (inside the velocity kernel, `calc_velocity()`):
@@ -1656,10 +1674,11 @@ Correction is a property of reading: `csv_load.resolve_csv_source(path) → (sou
 - otherwise the raw is the source and `dest` is the canonical `@` name
   (`mod_name(name, add_prefix="@")`): `(raw, @, False)`; a config may reference
   `@` before it exists — the raw sibling is found and used;
-- an archive composite resolves to its flat corrected member
-  (`_raw/<archive.name>-<inner with "-" >`, lower-case extension) when present; a zero-size
+- an archive composite resolves to its corrected member in the flat archive directory
+  (`_raw/<archive name>-<inner dirs>/@i_60.txt`) when present; a zero-size
   `diff_path(composite, flat)` marks the packed member as processed (read it as-is); otherwise the
-  composite is the source and the first read materialises the flat copy.
+  composite is the source and the first read materialises the flat copy.  Discovery treats every
+  `<archive name>-*` entry as a materialised output, never as a new source.
 
 The scan (`probe_text_file` → `read_csv_io`) cleans a loose raw during the same
 pass when it is no larger than the 1 MB density sample already read:
@@ -1670,9 +1689,12 @@ as-is and never cleaned again.
 
 `csv_read_gen` then:
 
-- `Mode.FULL` (Run): `csv_io.clean.clean_chunks(source, fmt=…, dest=dest, mode=FULL, **read_args)`.
+- `Mode.FULL` (Run): `csv_io.clean.clean_chunks(source, fmt=…, dest=dest, mode=FULL, time_of=…,
+  split_time=…, **read_args)`.
   The same parse produces the loaded chunks and the committed `@`; the raw is
-  removed.  `Fmt(n_head=skiprows, keep_head=min(3, n_head) or None, ncols=…,
+  removed.  The read is streamed: the frame is never held whole, `drop_at` sees only an edge
+  buffer and the part boundaries are decided at EOF from the time column (`time_of` +
+  `split_time` = `tcm_instrument.frame_time_ns` + `time_corr.split_sections`).  `Fmt(n_head=skiprows, keep_head=min(3, n_head) or None, ncols=…,
   allowed=numeric bytes, row=text_line_regex)` ⇒ a header/units line repeated in
   the data area is dropped by the byte rule and the `@` file keeps the standard
   3-row header.
@@ -1825,4 +1847,3 @@ configs when the same probe has differently-formatted filenames (`i_090` vs
 
 Suite layout, marker contract, and the workflow→test map live in
 [Testing the tcm Suites](testing.md).
-

@@ -86,7 +86,8 @@ def sort_data_paths(paths_meta: dict, devices_needed: set) -> list:
                 raise ValueError(
                     f"Empty rel_path is not allowed: dir_path={parent_path}, rel_path={rel_path}"
                 )
-            if container_suffix in {*config.extensions_archive, ".rar"}:
+            if container_suffix and container_suffix not in config.extensions_text:
+                # Any extensioned non-text container is an archive (backends decide by content)
                 priority = 9 if is_raw else 1  # raw archives lowest; text_output archives above binary
             else:
                 priority = 8 if is_raw else 0  # raw dirs low; text_output dirs highest

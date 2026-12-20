@@ -130,12 +130,31 @@ I64MAX = np.iinfo(np.int64).max
 
 # Input domain of to_utc: array-likes plus the bare scalars it wraps to 1-elem lists.
 TimeLike = str | bytes | datetime | pd.Timestamp | np.datetime64 | np.generic
+# Canonical computational form: flat [s1, e1, …] in datetime64[ns]; NaT = open bound.
+TimeRanges = NDArray[np.datetime64]
 
 
-def make_range_mask(
-    t_ns: NDArray[np.int64], time_ranges: Sequence[str | pd.Timestamp | None]
-) -> NDArray[np.bool_]:
-    """Vectorized inclusion mask: t_ns ∈ ∪[sᵢ, eᵢ). NaT/None ≡ open bound.
+def parse_time_ranges(time_ranges: Sequence[TimeLike] | None) -> TimeRanges:
+    """Flat ``[s1, e1, …]`` (mixed str/datetime/Timestamp/None) → ``datetime64[ns]``; NaT = open.
+
+    The single parsing boundary: pandas normalises every accepted spelling to UTC once,
+    so mask math and config checks below see one type.  ``ns`` (not ``s``) keeps
+    sub-second bounds the mask contract supports.
+    """
+    values = [] if time_ranges is None else list(time_ranges)
+    if not values:
+        return np.array([], dtype="datetime64[ns]")
+    return pd.to_datetime(values, utc=True).tz_convert(None).to_numpy("datetime64[ns]")
+
+
+def format_time_ranges(time_ranges: TimeRanges) -> list[str | None]:
+    """``datetime64`` → ISO-8601 seconds text (NaT → None): the log/YAML serialisation boundary."""
+    texts = np.datetime_as_string(time_ranges, unit="s").tolist()
+    return [None if nat else text for nat, text in zip(np.isnat(time_ranges), texts)]
+
+
+def make_range_mask(t_ns: NDArray[np.int64], time_ranges: TimeRanges) -> NDArray[np.bool_]:
+    """Vectorized inclusion mask: t_ns ∈ ∪[sᵢ, eᵢ). NaT ≡ open bound.
 
     End bounds are **inclusive** in user config but stored as **exclusive**
     internally: whole-second end values (e.g. ``"2026-07-20T09:55:05"``) get
@@ -147,21 +166,18 @@ def make_range_mask(
     t_ns
         Input time as int64 nanoseconds.
     time_ranges
-        Flat alternating limits ``[start1, end1, start2, end2, …]``.
-        ``None`` / ``NaT`` → open bound.
+        Flat alternating limits in ``datetime64`` (see :func:`parse_time_ranges`).
+        ``NaT`` → open bound.
 
     Broadcasting: ``(N, 1) >= (1, M)`` / ``(N, 1) < (1, M)`` → ``(N, M)``.
     """
-    if not time_ranges:
+    if not time_ranges.size:
         return np.ones(t_ns.size, dtype=bool)
 
-    # Parse to UTC; handles mixed strings/Timestamps/None
-    dti = pd.to_datetime(time_ranges, utc=True)
-    if len(dti) & 1:
-        dti = dti.insert(len(dti), pd.NaT)  # C-level odd-length padding
-
-    # Int64 view (NaT -> iNaT = I64MIN)
-    iv = dti.as_unit("ns").view(np.int64)
+    # Int64 ns view (NaT → iNaT = I64MIN); any datetime64 unit → ns is exact
+    iv = time_ranges.astype("datetime64[ns]").view(np.int64).copy()
+    if iv.size & 1:
+        iv = np.append(iv, I64MIN)  # C-level odd-length padding
 
     # Split & branchless bound expansion
     s = iv[::2]  # s=I64MIN is naturally <= any valid t_ns
@@ -211,7 +227,7 @@ def drop_inverted_pairs(
     for s_raw, e_raw in zip(flat[::2], flat[1::2]):
         try:
             dti = pd.to_datetime([s_raw, e_raw], utc=True)
-        except (ValueError, TypeError):
+        except ValueError, TypeError:
             valid.extend([s_raw, e_raw])
             continue
         s_nat, e_nat = pd.isna(dti[0]), pd.isna(dti[1])
@@ -771,7 +787,7 @@ def _hwm_check(
 
 def _iso_ns(t: int) -> str:
     """ISO label of an epoch-ns value (OS-independent: no ``datetime.fromtimestamp`` range limits)."""
-    return np.datetime_as_string(np.datetime64(int(t), "ns"), unit="s")
+    return np.datetime_as_string(np.datetime64(int(t), "ns"), unit="s").tolist()  # np.str_ → str
 
 
 def _remove_outliers_combined(
@@ -1287,7 +1303,8 @@ def time_corr(
 
     cfg_in keys:
         dt_from_utc           timedelta    UTC offset to subtract
-        time_ranges           Sequence     flat [s1,e1,s2,e2,…] of Timestamp/None (NaT=open)
+        time_ranges           Sequence     flat [s1,e1,s2,e2,…], any time-like/None (NaT=open);
+                                           parsed once by parse_time_ranges → datetime64[ns]
         fs                    float        locked frequency (Hz); overrides the estimate
         fs_last               float        last-file raw estimate (fallback)
         fs_rounding           float        allowed freq precision: >1 decimals, 0<x≤1 Hz step, 0/None exact;
@@ -1337,7 +1354,7 @@ def time_corr(
 
     # Build range mask BEFORE correction — prevents out-of-range data from entering HWM
     t_ns = t_use.view(np.int64).copy()
-    b_in_range = make_range_mask(t_ns, cfg_in.get("time_ranges") or [])
+    b_in_range = make_range_mask(t_ns, parse_time_ranges(cfg_in.get("time_ranges")))
     if n_out := (~b_in_range).sum().item():
         lf.info("{}/{} pts outside time_ranges (excluded from correction)", n_out, t_ns.size)
 
@@ -1346,25 +1363,30 @@ def time_corr(
     else:
         t_c = t_ns
         b_mono = (np.ediff1d(t_c, to_begin=1) > 0) & b_in_range
-        # The adjacent check misses a duplicate when a dropped backward row sits between two
-        # equal values (a forward spike equal to a later good row).  Keep the occurrence that
-        # fits its raw neighbours best: the spike is isolated by huge gaps, the good row is not.
-        idx_kept = np.flatnonzero(b_mono)
-        if idx_kept.size:
-            _, inv, counts = np.unique(t_c[idx_kept], return_inverse=True, return_counts=True)
-            b_unique = np.ones(idx_kept.size, bool)
-            for grp in np.flatnonzero(counts > 1):
-                members = np.flatnonzero(inv == grp)  # positions in idx_kept
-                dup_pos = idx_kept[members]
+        if cfg_in.get("corr_time_mode") == "interpolate_dup_time":
+            # Display keeps every row: rows sharing one recorded second are real
+            # samples, spread apart later instead of resolved to a single winner.
+            b_mono = (np.ediff1d(t_c, to_begin=1) >= 0) & b_in_range
+        else:
+            # The adjacent check misses a duplicate when a dropped backward row sits between two
+            # equal values (a forward spike equal to a later good row).  Keep the occurrence that
+            # fits its raw neighbours best: the spike is isolated by huge gaps, the good row is not.
+            idx_kept = np.flatnonzero(b_mono)
+            if idx_kept.size:
+                _, inv, counts = np.unique(t_c[idx_kept], return_inverse=True, return_counts=True)
+                b_unique = np.ones(idx_kept.size, bool)
+                for grp in np.flatnonzero(counts > 1):
+                    members = np.flatnonzero(inv == grp)  # positions in idx_kept
+                    dup_pos = idx_kept[members]
 
-                def neighbour_gap(i: int) -> int:
-                    prev = t_c[i - 1] if i else t_c[i]
-                    nxt = t_c[i + 1] if i + 1 < t_c.size else t_c[i]
-                    return int(abs(int(t_c[i]) - int(prev)) + abs(int(nxt) - int(t_c[i])))
+                    def neighbour_gap(i: int) -> int:
+                        prev = t_c[i - 1] if i else t_c[i]
+                        nxt = t_c[i + 1] if i + 1 < t_c.size else t_c[i]
+                        return int(abs(int(t_c[i]) - int(prev)) + abs(int(nxt) - int(t_c[i])))
 
-                best = min(dup_pos.tolist(), key=neighbour_gap)
-                b_unique[members[dup_pos != best]] = False
-            b_mono[idx_kept[~b_unique]] = False
+                    best = min(dup_pos.tolist(), key=neighbour_gap)
+                    b_unique[members[dup_pos != best]] = False
+                b_mono[idx_kept[~b_unique]] = False
         action = np.zeros(t_ns.size, np.uint8)
         action[~b_in_range] |= DiagBit.OUT_OF_RANGE.value
         stats = {"n_total": 0, "rms_max": 0.0, "alarm": False, "freq": 0.0, "rms_theory": 0.0, "seg_rms": []}
@@ -1399,7 +1421,11 @@ def time_corr(
 
     t_out = t_out_ns.view("datetime64[ns]")
     t_good = t_out[b_out]
-    if t_good.size and (n_dup := t_good.size - np.unique(t_good).size):
+    if (
+        cfg_in.get("corr_time_mode") != "interpolate_dup_time"
+        and t_good.size
+        and (n_dup := t_good.size - np.unique(t_good).size)
+    ):
         # Find first duplicate via sorted adjacent comparison
         sorted_idx = np.argsort(t_good.view(np.int64))
         t_sorted = t_good[sorted_idx]

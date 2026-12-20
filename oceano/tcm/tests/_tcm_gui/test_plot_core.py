@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -23,6 +24,27 @@ def _bare_plot(**attrs) -> SheetTimePlot:
     for name, value in attrs.items():
         setattr(plot, name, value)
     return plot
+
+
+def test_fill_columns_follow_the_data_not_the_extent():
+    """Only columns without a sample are filled: holes inside the extent included."""
+    covered = np.zeros(10, dtype=bool)
+    covered[3] = covered[7] = True
+    assert plot_core._unfilled_columns(covered, 2, 9).tolist() == [2, 4, 5, 6, 8], (
+        "sampled columns stay clear, the holes between them are filled"
+    )
+    assert plot_core._unfilled_columns(np.zeros(10, dtype=bool), 0, 4).tolist() == [0, 1, 2, 3], (
+        "no traces: all filled"
+    )
+
+
+def test_the_fill_is_independent_of_y():
+    """A sample outside the Y view still covers its column: coverage is X only."""
+    line = SimpleNamespace(xf=np.array([1.0, 3.0]))
+    covered = plot_core._x_coverage([line], x0=0.0, sx=1.0, w=5)
+    assert covered.tolist() == [False, True, True, True, False], (
+        "the samples and the segment between them cover the columns, whatever Y"
+    )
 
 
 def test_config_sheet_resolves_plot_edge_window():
@@ -52,6 +74,31 @@ def test_axis_pan_moves_view_and_notifies_page_owner():
     assert events and events[-1] == plot.xlim, f"pan must request a matching page: {events=}"
 
 
+def test_a_lost_release_is_cleared_by_the_next_plain_motion():
+    """A drag whose release went elsewhere must not keep the plot 'interacting' forever.
+
+    While it does, the sheet holds every settled page back and the busy indicator
+    never clears.
+    """
+    plot = _bare_plot(
+        xlim=(0.0, 10.0),
+        ylim=(-1.0, 1.0),
+        _geom=(0, 0, 100, 100),
+        _drag=_Drag("pan", (50, 50), ((0.0, 10.0), (-1.0, 1.0)), axes="x"),
+        blocked=False,
+        _rubber_id=None,
+        _cursor="",
+        _lines=(),
+        _vpx=(),
+        on_hover=None,
+        hover_var=SimpleNamespace(set=lambda _text: None),
+        _set_cursor=lambda _name: None,
+    )
+    assert plot.interacting is True
+    plot._hover(SimpleNamespace(x=50, y=50, state=0))  # a plain Motion: no button is held
+    assert plot.interacting is False, "the lost release must be recovered from the plain motion"
+
+
 class _Canvas:
     """Minimal canvas recorder for rubber-band geometry."""
 
@@ -73,7 +120,8 @@ class _Canvas:
         self.box = None
 
 
-def test_pan_refused_at_x_edge_switches_to_x_zoom():
+def test_pan_impossible_at_x_edge_starts_an_x_zoom_box():
+    """A drag that starts where X cannot pan is a zoom from its first motion: the box is drawn."""
     cv = _Canvas()
     plot = _bare_plot(
         xlim=(2000.0, 3000.0),
@@ -93,7 +141,84 @@ def test_pan_refused_at_x_edge_switches_to_x_zoom():
     )
     plot._motion(SimpleNamespace(x=40, y=50, state=0))
     assert (plot._drag.kind, plot._drag.axes) == ("zoom", "x"), f"{plot._drag.kind=} {plot._drag.axes=}"
-    assert cv.box[-4:] == (50, 50, 40, 50), f"rubber band must follow the drag: {cv.box=}"
+    # X-only ⇒ the box spans the full axes height (2 px border), not the pointer span.
+    assert cv.box[-4:] == (50, 1, 40, 98), f"X-only box must be full height: {cv.box=}"
+
+
+def test_pan_reaching_the_x_edge_mid_drag_stays_pan():
+    """Once the pan has moved, the edge clamps it: no late switch to a zoom box."""
+    cv = _Canvas()
+    plot = _bare_plot(
+        xlim=(1000.0, 2000.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 3000.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _geom=(0, 0, 100, 100),
+        _drag=_Drag("pan", (50, 50), ((1000.0, 2000.0), (0.0, 10.0))),
+        _rubber_id=None,
+        _colors=SimpleNamespace(rubber="#000000"),
+        cv=cv,
+        blocked=False,
+        on_view_changed=None,
+        _request=lambda: None,
+        _set_cursor=lambda _name: None,
+    )
+    plot._motion(SimpleNamespace(x=60, y=50, state=0))  # pans left: allowed
+    assert plot._drag.kind == "pan" and plot._drag.panned, f"{plot._drag.kind=} {plot._drag.panned=}"
+    plot._motion(SimpleNamespace(x=150, y=50, state=0))  # now past the left edge
+    assert plot._drag.kind == "pan", f"a moved pan must not switch: {plot._drag.kind=}"
+    assert plot.xlim == (0.0, 1000.0), f"the pan must stop at the boundary: {plot.xlim=}"
+    assert cv.box is None, f"no zoom box may appear: {cv.box=}"
+
+
+def test_shift_press_starts_the_box_on_the_first_motion():
+    """A Shift press makes the drag a zoom, and the very first motion draws the rectangle."""
+    cv = _Canvas()
+    plot = _bare_plot(
+        xlim=(0.0, 10.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 10.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _geom=(0, 0, 300, 300),
+        _lines=[],
+        blocked=False,
+        _mods=0,
+        _pointer=None,
+        _reset_y=False,
+        _focus=lambda: None,
+        _rubber_id=None,
+        _colors=SimpleNamespace(rubber="#000000"),
+        cv=cv,
+        _set_cursor=lambda _name: None,
+        _request=lambda: None,
+    )
+    plot._press_left(SimpleNamespace(x=50, y=50, state=0x0001))
+    assert plot._drag.kind == "zoom", f"Shift at press must start a box: {plot._drag.kind=}"
+    assert cv.box is None, f"no rectangle before any motion: {cv.box=}"
+    plot._motion(SimpleNamespace(x=150, y=120, state=0x0001))
+    assert cv.box is not None, "the first motion must draw the rectangle immediately"
+
+
+def test_y_only_zoom_box_spans_the_full_width():
+    cv = _Canvas()
+    plot = _bare_plot(
+        xlim=(0.0, 10.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 10.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _geom=(0, 0, 100, 100),
+        _drag=_Drag("zoom", (50, 50), ((0.0, 10.0), (0.0, 10.0))),
+        _rubber_id=None,
+        _colors=SimpleNamespace(rubber="#000000"),
+        cv=cv,
+        blocked=False,
+        _set_cursor=lambda _name: None,
+    )
+    plot._show_box(plot._drag, 58, 90)  # 8 px wide: a slab ⇒ Y only
+    assert cv.box[-4:] == (1, 50, 98, 90), f"Y-only box must be full width: {cv.box=}"
 
 
 def test_pan_inside_x_extent_stays_pan():
@@ -136,6 +261,63 @@ def test_zoom_box_narrows_view_and_notifies_page_owner():
     plot._end_zoom(drag, SimpleNamespace(x=90, y=90, state=0))
     assert plot.xlim[1] - plot.xlim[0] < 1000.0, f"zoom box must narrow X: {plot.xlim=}"
     assert events and events[-1] == plot.xlim, f"zoom must request a matching page: {events=}"
+
+
+def test_zoom_box_logs_the_controlling_decision(caplog):
+    """The box decision (px sides, axes, modifiers, applied axes) is one Zoom section."""
+    plot = _bare_plot(
+        xlim=(1000.0, 2000.0),
+        ylim=(-1.0, 1.0),
+        _xfull=(0.0, 3000.0),
+        _yfull=(-2.0, 2.0),
+        _is_time=True,
+        _geom=(0, 0, 100, 100),
+        _rubber_id=None,
+        _back=[],
+        _fwd=[],
+        blocked=False,
+        on_view_changed=None,
+        _request=lambda: None,
+        _set_cursor=lambda _name: None,
+    )
+    with caplog.at_level(logging.INFO):
+        plot._end_zoom(
+            _Drag("zoom", (10, 10), ((1000.0, 2000.0), (-1.0, 1.0))), SimpleNamespace(x=90, y=90, state=0)
+        )
+    assert "box 80x80 px: zoom X+Y" in caplog.text
+
+
+def test_zoom_box_names_why_a_side_is_spared(caplog):
+    """A thin Y side is reported as the slab rule, not as a bare y=False."""
+    plot = _bare_plot(
+        xlim=(1000.0, 2000.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 3000.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _lines=[],
+        _geom=(0, 0, 100, 100),
+        _rubber_id=None,
+        _back=[],
+        _fwd=[],
+        blocked=False,
+        on_view_changed=None,
+        _request=lambda: None,
+        _set_cursor=lambda _name: None,
+    )
+    with caplog.at_level(logging.INFO):
+        plot._end_zoom(
+            _Drag("zoom", (10, 10), ((1000.0, 2000.0), (0.0, 10.0))), SimpleNamespace(x=90, y=18, state=0)
+        )
+    assert "box 80x8 px: zoom X only (Y side 8 px is a slab)" in caplog.text
+
+
+def test_zoom_factor_logs_its_axes(caplog):
+    """The wheel/menu/key zoom logs its factor, axes and anchor as a Zoom section."""
+    plot = _wheel_plot()
+    with caplog.at_level(logging.INFO):
+        plot._zoom(0.8, "y", (2.0, 50.0), note="zoom in")
+    assert "zoom in Y ×0.80 about (2, 50)" in caplog.text
 
 
 def test_x_only_zoom_ignores_vertical_box_side():
@@ -265,6 +447,25 @@ def test_source_extent_replaces_a_stale_home():
     assert plot.xlim == pytest.approx((5.0, 15.0)), f"reset must use the source extent: {plot.xlim=}"
 
 
+def test_source_extent_widens_the_untouched_initial_view():
+    """The first page is not the source: the automatic load must reach the whole extent."""
+    plot = _series_plot()
+    plot.set_series([Trace(np.arange(11.0), np.linspace(0.0, 1.0, 11), "u")])
+    assert plot.xlim == pytest.approx((0.0, 10.0)), f"premise: the first page sets the view: {plot.xlim=}"
+    plot.set_data_extent(xlim=(0.0, 100.0))
+    assert plot.xlim == pytest.approx((0.0, 100.0)), (
+        f"the untouched initial view must follow the source extent: {plot.xlim=}"
+    )
+
+
+def test_source_extent_never_moves_a_user_view():
+    plot = _series_plot()
+    plot.set_series([Trace(np.arange(11.0), np.linspace(0.0, 1.0, 11), "u")])
+    plot.set_limits(xlim=(2.0, 8.0))  # a user zoom
+    plot.set_data_extent(xlim=(0.0, 100.0))
+    assert plot.xlim == pytest.approx((2.0, 8.0)), f"a chosen view must stay: {plot.xlim=}"
+
+
 def test_reset_keeps_following_pages_for_the_full_y_extent():
     """A reset only knows loaded pages: later pages must still settle its Y."""
     plot = _series_plot()
@@ -310,6 +511,7 @@ def test_wheel_zoom_out_works_over_a_short_page_with_a_wide_source_extent():
     )
     plot.set_series([Trace(x, np.linspace(0.0, 1.0, x.size), "u")])
     plot.set_data_extent(xlim=(t0, t0 + 1260.0))  # scan edges: the source is 21 minutes long
+    plot.set_limits(xlim=(t0 + 100.0, t0 + 200.0))  # a user view inside the source
     _wheel(plot, delta=-120)  # zoom out
     span = plot.xlim[1] - plot.xlim[0]
     assert _MIN_X_SPAN_S <= span < 1260.0, (
@@ -330,6 +532,44 @@ def test_time_zoom_never_narrows_below_one_minute():
     )
     plot._apply_limits((1000.0, 1010.0), None)
     assert plot.xlim[1] - plot.xlim[0] >= 60.0, f"minute floor violated: {plot.xlim=}"
+
+
+def test_y_zoom_snaps_the_leading_edge_to_the_nearest_sample(caplog):
+    """A Y zoom toward the data never keeps an empty margin beyond the outermost sample."""
+    line = prepare(Trace(np.arange(3.0), np.array([0.0, 5.0, 9.0]), "test"))
+    plot = _bare_plot(
+        xlim=(0.0, 2.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 2.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _lines=[line],
+        _request=lambda: None,
+        on_view_changed=None,
+    )
+    with caplog.at_level(logging.INFO):
+        plot._zoom(0.5, "y", (1.0, 8.0))  # new Y (4, 9), centre moves up ⇒ the lower edge leads
+    assert plot.ylim[0] == pytest.approx(0.0), f"lower edge must snap to the nearest sample: {plot.ylim=}"
+    assert plot.ylim[1] == pytest.approx(9.0), f"upper edge must be held: {plot.ylim=}"
+    assert "[4, 9] to [0, 9]" in caplog.text, "the snap is a dependent header explaining the drawn Y"
+
+
+def test_y_snap_keeps_a_minimal_span_next_to_the_held_edge():
+    """A sample right beside the held edge must not collapse the Y scale."""
+    line = prepare(Trace(np.arange(2.0), np.array([5.0, 5.0]), "test"))
+    plot = _bare_plot(
+        xlim=(0.0, 1.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 1.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _lines=[line],
+        _request=lambda: None,
+        on_view_changed=None,
+    )
+    lo, hi = plot._snap_y((0.0, 10.0), (5.0, 5.05))  # snap alone would give (5.0, 5.05)
+    assert hi - lo == pytest.approx(0.2), f"2 % of the full Y extent must stay: {(lo, hi)=}"
+    assert lo <= 5.0 <= hi, f"the sample must stay inside: {(lo, hi)=}"
 
 
 def test_y_view_recentres_on_nearest_sample_when_empty():
@@ -555,7 +795,7 @@ def test_ctrl_pressed_mid_drag_limits_zoom_to_x():
 
 
 def test_shift_mid_drag_widens_an_automatic_x_box_to_both_axes():
-    """A pan refused at the X edge starts an X-only box; Shift must add Y before release."""
+    """A pan impossible at the X edge starts an X-only box; Shift must add Y before release."""
     plot = _drag_plot(
         xlim=(2000.0, 3000.0),
         _xfull=(0.0, 3000.0),
@@ -631,8 +871,20 @@ class _Menu:
         pass
 
 
-def test_plot_menu_offers_one_link_checkbutton(monkeypatch):
-    """The combine-by-time switch is a checkbutton with one label, not two menu entries."""
+@pytest.mark.parametrize(
+    "available",
+    [
+        pytest.param(None, id="no-availability-hook"),
+        pytest.param(True, id="several-configs"),
+        pytest.param(False, id="one-config"),
+    ],
+)
+def test_plot_menu_offers_one_link_checkbutton(monkeypatch, available):
+    """The combine-by-time switch is a checkbutton with one label, not two menu entries.
+
+    It is hidden while only one configuration exists (``link_available`` False):
+    there is nothing to combine, and the menu is rebuilt on every right click.
+    """
     monkeypatch.setattr(
         plot_core.tk,
         "BooleanVar",
@@ -640,7 +892,7 @@ def test_plot_menu_offers_one_link_checkbutton(monkeypatch):
     )
     toggled: list = []
     menu = _Menu()
-    plot = _bare_plot(
+    attrs = dict(
         xlim=(0.0, 10.0),
         ylim=(0.0, 10.0),
         _is_time=True,
@@ -654,8 +906,14 @@ def test_plot_menu_offers_one_link_checkbutton(monkeypatch):
         on_link=toggled.append,
         link_state=lambda: True,
     )
+    if available is not None:
+        attrs["link_available"] = lambda: available
+    plot = _bare_plot(**attrs)
     plot._right_click(SimpleNamespace(x=50, y=50, x_root=0, y_root=0))
     checks = [kw for kind, kw in menu.items if kind == "checkbutton"]
+    if available is False:
+        assert not checks, f"one configuration must hide the switch: {menu.items=}"
+        return
     assert len(checks) == 1, f"exactly one switch entry: {menu.items=}"
     assert checks[0]["label"] == str(_S["plot.menu.link_plots"]), f"{checks[0]['label']=}"
     assert checks[0]["variable"].get() is True, "the check mark must show the current state"
@@ -669,6 +927,7 @@ def test_unselected_click_retains_marker_until_cleared():
         _markers=[],
         _n_marks=0,
         _dark=False,
+        _is_time=True,
         _lines=[prepare(Trace(x, np.arange(10), "sin"))],
         _ranges_row=lambda: (None, []),
         _selection=lambda _d: (None, None),

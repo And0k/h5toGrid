@@ -152,7 +152,7 @@ The priority system determines which file is used to extract time data (`time_st
 |----------|-------|-------------|
 | **1st** | Processed vs raw | Processed data (`text_output`, `.proc.h5`) takes priority over raw (`_raw/`, raw `.h5`/`.mat`). |
 | **2nd** | Averaging interval | Optimal value is 2 s. Priority decreases as the interval moves away from 2 s in either direction (up to 300 s or down). For HDF5 files, averaging ≤ 2 s is treated as 2 s. Files without specified averaging get default 2.0001 s (slightly lower priority than 2 s). |
-| **3rd** | Source type | Among files of the same level: directories > archives (.zip/.7z) > `proc_noAvg.h5` > `proc_Avg.h5` > `proc.h5` > raw `.h5` > `.mat`. |
+| **3rd** | Source type | Among files of the same level: directories > archives (any readable format) > `proc_noAvg.h5` > `proc_Avg.h5` > `proc.h5` > raw `.h5` > `.mat`. |
 
 **Additional tie-breaking criteria:**
 

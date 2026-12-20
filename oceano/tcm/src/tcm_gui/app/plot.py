@@ -17,6 +17,8 @@ from ._pending import _cancel_pending, _schedule_pending
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
+_PLOT_STAGE_WATCH_MS = 2000  # a plot-owned stage bar with no load behind it must self-release
+
 
 class AppPlotMixin:
     """Owns the single wrapping legend over the log and plot log/status callbacks."""
@@ -24,8 +26,10 @@ class AppPlotMixin:
     # Class defaults: test hosts instantiate fragments via App.__new__ without __init__.
     _plot_stage_count: int = 0
     _plot_stage_owned: bool = False
-    _plot_stage_text: str = ""
+    _plot_stage_text: str = ""  # caption of the newest claim (what a claim would show)
+    _plot_stage_shown: str = ""  # caption actually on the bar/label (the first claim's)
     _plot_stage_job = None
+    _plot_stage_watch = None
 
     def _init_plot_ui(self) -> None:
         """Create the hidden legend frame over the log and bind hover timing."""
@@ -37,7 +41,7 @@ class AppPlotMixin:
             source_status=_S.get("plot.legend.source.status", ""),
             on_help=self._on_plot_legend_help,
             on_help_leave=self._cancel_dwell,
-            on_status=lambda text: self._set_status(text, raw=True),
+            on_status=self._set_status,  # Markdown: channel hints append reference text
         )
         self._plot_legend.place_forget()
         self._plot_legend_show_job = None
@@ -45,7 +49,9 @@ class AppPlotMixin:
         self._plot_stage_count = 0
         self._plot_stage_owned = False
         self._plot_stage_text = ""
+        self._plot_stage_shown = ""
         self._plot_stage_job = None
+        self._plot_stage_watch = None
         self._plot_hover_tag_ready = False
         self._plot_link_x = False  # combine all plots by time (shared X window)
         self._log.bind("<Motion>", self._on_plot_legend_motion, add="+")
@@ -235,6 +241,14 @@ class AppPlotMixin:
             with suppress(Exception):
                 self.root.after_idle(self._place_run_button)  # after the canvas _sync places it
 
+    def _on_plot_source(self, source, selected) -> None:
+        """Copy a legend source/channel change to every tab that can show it without a read."""
+        for stem, cs in getattr(self, "_pages", {}).items():
+            if stem == getattr(self, "_current", None):
+                continue
+            with suppress(Exception):
+                cs._adopt_plot_state(source, selected)
+
     def _stage_processed_files(self, stem: str) -> tuple[str, ...]:
         """Existing NC/TSV files attached to the active tab's Write rows.
 
@@ -273,24 +287,30 @@ class AppPlotMixin:
         if active:
             self._plot_stage_count += 1
             self._plot_stage_text = text or _S.get("plot.drawing_by", "Drawing {kind}…").format(kind="TXT")
+            _lf.debug("plot stage claim {} (count={})", self._plot_stage_text, self._plot_stage_count)
             self._claim_plot_stage()
             return
         self._plot_stage_count = max(0, self._plot_stage_count - 1)
+        _lf.debug("plot stage release (count={})", self._plot_stage_count)
         if self._plot_stage_job is not None:
             with suppress(Exception):
                 self.root.after_cancel(self._plot_stage_job)
             self._plot_stage_job = None
         if self._plot_stage_count:
             return
+        # Last claim gone: clear whatever still shows OUR caption, owned or not.
+        # A claim that lost the bar to the pipeline (owned stays False) used to
+        # leave its caption and sweep behind forever.
         if self._plot_stage_owned:
             self._plot_stage_owned = False
-            self._animate_plot_stage(False)
-            _cur, _total, desc = stage.snapshot()
-            if desc in ("", self._plot_stage_text):
-                stage.set(0, 0, "")
+        self._animate_plot_stage(False)
+        _cur, total, desc = stage.snapshot()
+        if desc in ("", self._plot_stage_shown):  # ours (sweep or fraction), never the pipeline's
+            stage.set(0, 0, "")
         with suppress(Exception):
-            if self._prog_stage_text.cget("text") == self._plot_stage_text:
+            if self._prog_stage_text.cget("text") == self._plot_stage_shown:
                 self._prog_stage_text.config(text="")
+        self._plot_stage_shown = ""
 
     def _claim_plot_stage(self) -> None:
         """Show plot activity in the stage bar; retry while the pipeline owns it."""
@@ -308,12 +328,21 @@ class AppPlotMixin:
             return
         self._plot_stage_owned = True
         stage.set(0, 1, self._plot_stage_text)
+        self._plot_stage_shown = self._plot_stage_text  # what a later release must clear
         self._animate_plot_stage(True)
         with suppress(Exception):
             self._prog_stage_text.config(text=self._plot_stage_text)
 
     def _animate_plot_stage(self, active: bool) -> None:
-        """Sweep the bar while a load has no meaningful denominator, restore it after."""
+        """Sweep the bar while a load has no meaningful denominator, restore it after.
+
+        While sweeping, a watchdog re-checks that some sheet is really loading:
+        a lost release must not leave the caption and the sweep on forever.
+        """
+        if (job := self._plot_stage_watch) is not None:
+            self._plot_stage_watch = None
+            with suppress(Exception):
+                self.root.after_cancel(job)
         bar = getattr(self, "_prog_stage", None)
         if bar is None:
             return
@@ -322,6 +351,33 @@ class AppPlotMixin:
                 bar.start_indeterminate()
             else:
                 bar.stop_indeterminate()
+        if active and (root := getattr(self, "root", None)) is not None:
+            with suppress(Exception):
+                self._plot_stage_watch = root.after(_PLOT_STAGE_WATCH_MS, self._watch_plot_stage)
+
+    def _watch_plot_stage(self) -> None:
+        """Release a plot-owned stage bar that no sheet is loading behind (a lost release)."""
+        self._plot_stage_watch = None
+        if not self._plot_stage_owned:
+            return
+        if any(
+            getattr(cs, "_plot_loading", False) or getattr(cs, "_plot_output_loading", False)
+            for cs in getattr(self, "_pages", {}).values()
+        ):
+            self._animate_plot_stage(True)  # still loading: check again later
+            return
+        _lf.warning("plot stage: releasing a bar with no load behind it")
+        self._plot_stage_count = 0
+        self._plot_stage_owned = False
+        self._animate_plot_stage(False)
+        if (stage := getattr(self.rt, "progress_stage", None)) is not None:
+            _cur, _total, desc = stage.snapshot()
+            if desc in ("", self._plot_stage_shown):
+                stage.set(0, 0, "")
+        with suppress(Exception):
+            if self._prog_stage_text.cget("text") == self._plot_stage_shown:
+                self._prog_stage_text.config(text="")
+        self._plot_stage_shown = ""
 
     def _on_plot_progress(self, done: int, total: int) -> None:
         """Replace the sweep with a real chunk fraction once a plan is known."""
@@ -331,10 +387,10 @@ class AppPlotMixin:
         if stage is None:
             return
         _cur, _tot, desc = stage.snapshot()
-        if desc != self._plot_stage_text:
+        if desc != self._plot_stage_shown:  # a newer claim's caption never owns this bar
             return
         self._animate_plot_stage(False)
-        stage.set(max(0, min(int(done), int(total) - 1 if total > 1 else 0)), total, self._plot_stage_text)
+        stage.set(max(0, min(int(done), int(total) - 1 if total > 1 else 0)), total, self._plot_stage_shown)
 
     def _plot_run_begin(self) -> None:
         """Freeze every sheet plot and clear the previous output meta."""

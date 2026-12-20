@@ -16,6 +16,7 @@ from tcm_gui.app.plot import AppPlotMixin
 from tcm_gui.app.run import AppRunMixin
 from tcm_gui.plot.data import (
     PlotData,
+    add_res_span,
     channel_names,
     default_selection,
     merge_pages,
@@ -23,6 +24,7 @@ from tcm_gui.plot.data import (
     plot_data_from_dataset,
     plot_data_from_page,
     traces_for,
+    unresolved_parts,
 )
 from tcm_gui.plot.model import inside_columns, place_value, windows_from_values
 from tcm_gui.plot.raster import nice_ticks, place_labels, thin_pairs
@@ -69,18 +71,20 @@ def test_merge_pages_keeps_samples_of_an_overlapping_sparse_page():
     assert merged.computed["u"][merged.time.tolist().index(4.0)] == 40.0, "the newer page wins on duplicate X"
 
 
-def test_merge_pages_replaces_on_a_disjoint_window():
+def test_merge_pages_keeps_a_disjoint_page_as_a_background():
     merged = merge_pages(_data(np.arange(10.0), np.arange(10.0)), _data([100.0], [1.0]), keep=(100.0, 101.0))
-    assert merged.time.tolist() == [100.0], f"a page far from the old window is a real move: {merged.time=}"
+    assert merged.time.tolist() == [*range(10), 100.0], (
+        f"the old page must stay as a background: {merged.time=}"
+    )
 
 
 def test_merge_pages_prunes_around_the_view_and_caps():
     merged = merge_pages(
         _data(np.arange(1000.0), np.arange(1000.0)), _data([500.0], [0.0]), keep=(500.0, 501.0), cap=3
     )
-    assert merged.time.size == 3, f"cap must bound the merged page: {merged.time=}"
-    assert merged.time[0] == 499.0 and merged.time[-1] == 502.0, (
-        f"the cap must keep the whole span, not only the samples nearest the view: {merged.time=}"
+    assert merged.time.size <= 3, f"cap must bound the merged page: {merged.time=}"
+    assert merged.time[0] == 0.0 and merged.time[-1] == 999.0, (
+        f"the background keeps the whole span, not only the samples nearest the view: {merged.time=}"
     )
 
 
@@ -369,3 +373,22 @@ def test_run_overlay_drop_starts_below_plot_area():
     host._current = "p"
     assert host._run_overlay_top() == -9, "Run's top must sit 1 px below the plot area"
     assert host._run_overlay_drop() == 10, "both overlays shift by the same drop"
+
+
+def test_res_spans_keep_the_best_resolution():
+    """A later page never downgrades a region: on overlap the finer seconds-per-sample wins."""
+    spans = add_res_span([], (0.0, 100.0), 10.0)
+    spans = add_res_span(spans, (50.0, 150.0), 1.0)
+    assert spans == [(0.0, 50.0, 10.0), (50.0, 150.0, 1.0)], f"{spans=}"
+
+
+def test_a_coarse_page_never_downgrades_a_detailed_region():
+    spans = add_res_span([], (50.0, 60.0), 0.1)  # a detailed page first
+    spans = add_res_span(spans, (0.0, 100.0), 10.0)  # then a wide overview
+    assert unresolved_parts(spans, (0.0, 100.0), needed=1.0) == ((0.0, 50.0), (60.0, 100.0)), f"{spans=}"
+
+
+def test_res_spans_boundaries_are_exact():
+    """Only the recorded bounds resolve: no margin at either edge."""
+    spans = add_res_span([], (10.0, 20.0), 1.0)
+    assert unresolved_parts(spans, (0.0, 30.0), needed=1.0) == ((0.0, 10.0), (20.0, 30.0)), f"{spans=}"

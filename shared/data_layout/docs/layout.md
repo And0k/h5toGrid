@@ -51,7 +51,8 @@ Canonical extension sets and TCM database suffix names live in
 | `hdf5_exts` | `.h5`, `.hdf5`, `.mat` |
 | `nc_exts` | `.nc` |
 | `binary_exts` | HDF5/MAT plus NC |
-| `archive_exts` | `.zip`, `.7z` |
+| `output_exts` | `.xlsx`, `.npz`, `.vsz` — our own outputs, never archive sources |
+| `archive_exts` | Suffix hints advertised by the stdlib unpackers (`zip`/`tar` family), derived at import — other formats (7z, rar, …) are recognized by content via `meta_finder.utils_sys` |
 
 | TCM suffix name | Filename fragment |
 |-----------------|-------------------|

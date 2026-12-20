@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import io
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 from csv_io.formats import ColumnFormats
-from csv_io.read import extract_csv_io, read_csv_io
+from csv_io.read import extract_csv_io, read_csv_io, skip_lines
 
 _VALUE_COLUMNS = [f"A{i:02d}" for i in range(7)]
 _COLUMNS_KEY = "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)," + ",".join(_VALUE_COLUMNS)
@@ -62,3 +64,48 @@ def test_read_csv_io_loads_loose_edges_with_instrument(tmp_path: Path):
         pd.Timestamp("2024-01-01 00:00:00"),
         pd.Timestamp("2024-01-01 00:00:02"),
     ], f"instrument Time normalization mismatch: {list(df['Time'])!r}"
+
+
+def _frame(data: bytes, n: int, blockbytes: int = 1 << 20) -> pd.DataFrame:
+    """Read ``data`` after ``skip_lines(n)`` - must equal a plain pandas ``skiprows=n`` read."""
+    with io.BytesIO(data) as f:
+        assert skip_lines(f, n, blockbytes=blockbytes), f"skip_lines({n}) refused a plain LF/CRLF stream"
+        return pd.read_csv(f, header=None)
+
+
+@pytest.mark.parametrize("sep", [b"\n", b"\r\n"])
+@pytest.mark.parametrize("n", [0, 1, 5, 50, 99])
+def test_skip_lines_matches_pandas_skiprows(sep: bytes, n: int):
+    data = sep.join(f"r{i},{i}".encode() for i in range(100)) + sep
+    expected = pd.read_csv(io.BytesIO(data), header=None, skiprows=n)
+    pd.testing.assert_frame_equal(_frame(data, n, blockbytes=7), expected)
+
+
+def test_skip_lines_counts_lone_cr_as_a_row_break():
+    data = b"a\rb\nc\rd\r\ne\nf"
+    for n in range(1, 6):
+        with io.BytesIO(data) as f:
+            assert skip_lines(f, n)
+            got = pd.read_csv(f, header=None)
+        pd.testing.assert_frame_equal(got, pd.read_csv(io.BytesIO(data), header=None, skiprows=n))
+
+
+def test_skip_lines_crlf_split_at_block_boundary():
+    with io.BytesIO(b"a\r\nb\n") as f:
+        assert skip_lines(f, 1, blockbytes=2), "the target CRLF is split across two blocks"
+        assert f.read() == b"b\n"
+
+
+def test_skip_lines_refuses_unseekable():
+    class _NoSeek(io.BytesIO):
+        def seekable(self) -> bool:
+            return False
+
+    assert not skip_lines(_NoSeek(b"a\nb\n"), 1), "an archive-member stream cannot be positioned"
+
+
+def test_skip_lines_past_eof_reads_nothing():
+    with io.BytesIO(b"a\nb\n") as f:
+        assert skip_lines(f, 10)
+        with pytest.raises(pd.errors.EmptyDataError):  # same as pandas skiprows past the end
+            pd.read_csv(f, header=None)

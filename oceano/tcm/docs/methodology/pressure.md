@@ -13,13 +13,18 @@ $$
 where
 
 - $u$ — raw pressure counts (`P` / `P_counts` channel);
-- $t$ — temperature (`Temp` channel);
+- $t$ — temperature (`TempP` channel; `Temp` when it is absent), corrected by
+  the `PTemp` linear triple;
 - each `P_t[i][j]` multiplies $`u^{i}\, t^{j}`$; only the six coefficients of
   total degree $\le 2$ are used — the remaining cells of the 3×3 matrix are
   zero.
 
 The computed pressure is as calibrated — referenced to standard atmospheric
 pressure $`P_{0} = 10.1325`$ dbar.
+
+An unset `P_t` counts as an all-zero matrix: the pressure channel is present
+(zero values) whenever the source has a pressure column, and disappears only
+without one.  With no temperature column the polynomial runs at $t = 0$.
 
 ## Provenance
 

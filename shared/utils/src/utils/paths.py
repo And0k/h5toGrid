@@ -171,6 +171,22 @@ def format_to_glob(pattern: str) -> str:
 
 PathPattern = tuple[PurePosixPath, str]
 
+
+def path_str(p: str | PurePath | PathPattern) -> str:
+    """One POSIX-spelled string for a path or ``(root, pattern)`` selection.
+
+    Pattern text keeps its backslashes (regex escapes, not separators), so a
+    selection reads like the user entered it: ``B:/data/2023_12_08/@i_p6\\.txt``.
+
+    :param p: filesystem path or :data:`PathPattern` ``(root, rel_pattern)``.
+    :return: ``root`` alone for a directory selection, else ``root/pattern``.
+    """
+    if isinstance(p, tuple):
+        root, pattern = p
+        return f"{root.as_posix()}/{pattern}" if pattern else root.as_posix()
+    return PurePath(p).as_posix()
+
+
 #: Characters a backslash escapes inside a regex/glob text pattern.  ``*``/``?``
 #: are excluded: they cannot occur in a Windows file name, so ``dir\*i*.txt`` is
 #: a separator followed by a wildcard, not an escaped literal.

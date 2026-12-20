@@ -9,6 +9,7 @@ from tkinter import font as tkfont
 from tkinter import ttk
 
 from .. import theme as _th
+from .._help import channel_help
 from .data import CHANNEL_COLORS, PlotSource, channel_label, channel_names
 
 # Tk sizes the indicator-to-text gap as 3 hDLUs (tkWinButton.c), an hDLU being a
@@ -330,12 +331,25 @@ class PlotLegend(CheckBoxFlow):
                 bd=0,
                 command=self._toggled,
                 track_shift=True,
-                status=self._channel_status,
+                status=self._channel_hint(name, raw=raw),
             )
             var.set(name in self._selected)
             self._vars[name] = var
             self._checks[name] = self.items[-1]
         self._apply_collapsed()
+
+    def _channel_hint(self, name: str, *, raw: bool) -> str:
+        """This channel's definition with the shared legend hint below it.
+
+        The definition comes from ``parameters_reference`` keyed by the
+        displayed label (raw and computed sources name the same key
+        differently), so an undocumented channel keeps only the shared hint.
+        Joined by a blank line: the status renders as Markdown, where a single
+        newline is a soft break collapsed to a space - the paragraph break is
+        the visible line break.
+        """
+        definition = channel_help(channel_label(name, raw=raw))
+        return "\n\n".join(part for part in (definition, self._channel_status) if part)
 
     def set_collapsed(self, collapsed: bool) -> None:
         """Hide unchecked boxes while collapsed; hover expands the frame again."""

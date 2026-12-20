@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from data_layout import archive_paths as layout_ap
@@ -53,6 +53,21 @@ def test_load_raw_reads_zip_member(zip_member: Path) -> None:
     assert ds is not None, "load_raw returned no Dataset for archive member"
     assert ds.sizes["time"] == _N_ROWS, f"expected {_N_ROWS} rows, got {ds.sizes['time']}"
     assert {"Ax", "Ay", "Az", "Mx", "My", "Mz"} <= set(ds.data_vars), "sensor columns missing"
+
+
+def test_load_raw_cleans_raw_member_into_flat_dir(tmp_path: Path) -> None:
+    """Cleaning a raw archive member writes the corrected file into the flat archive dir."""
+    archive = tmp_path / "data.zip"
+    body = "\n".join([_HEADER, *map(_row, range(_N_ROWS))]) + "\n"
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("inner/I_05.TXT", body)
+    member = Path(archive.as_posix() + "/inner/I_05.TXT")
+
+    ds, _coefs = xr_io.load_raw(member, text_type="i", cfg_in={})
+    assert ds is not None and ds.sizes["time"] == _N_ROWS
+
+    flat = layout_ap.flat_member_dir(archive, PurePosixPath("inner/I_05.TXT")) / "@i_5.txt"
+    assert flat.is_file(), f"corrected member must materialise in the flat archive dir: {flat}"
 
 
 @pytest.mark.skipif(not utils_sys.HAS_LIBARCHIVE, reason="libarchive-c unavailable")
@@ -106,15 +121,16 @@ def test_estimate_n_chunks_composite_returns_one(zip_member: Path) -> None:
 
 
 def test_resolve_csv_source_materialises_composite(zip_member: Path) -> None:
-    """An unprocessed member resolves to the composite with its flat destination; a flat file wins."""
+    """An unprocessed member resolves to the composite with its corrected flat destination."""
     archive, inner = layout_ap.split_archive_path(zip_member)
-    flat = archive.parent / layout_ap.flat_member_name(archive, inner)
+    flat = layout_ap.flat_member_dir(archive, inner) / "@i_1.txt"
 
     source, dest, read_as_is = csv_load.resolve_csv_source(zip_member)
     assert (source, dest, read_as_is) == (zip_member, flat, False), (
         "first read must materialise the flat member"
     )
 
+    flat.parent.mkdir(parents=True, exist_ok=True)
     flat.write_bytes(b"data")
     assert csv_load.resolve_csv_source(zip_member) == (flat, flat, True), "existing flat copy wins"
 

@@ -56,6 +56,8 @@ from itertools import zip_longest
 import numpy as np
 from utils import log_init
 
+from tcm import stage_ctx
+
 from .._i18n import STRINGS as _S
 from ..keyboard import latin_key
 from . import model, raster
@@ -66,6 +68,12 @@ except ImportError:
     Image = ImageTk = None
 
 lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _fill_text(spans) -> str:
+    """Compact interval list for the fill logs (epoch seconds)."""
+    return " ".join(f"[{a:.1f}..{b:.1f}]" for a, b in spans or ()) or "-"
+
 
 _MIN_PX = 4  # free height below which the plot is hidden
 _MIN_X_SPAN_S = 60.0  # time plots never zoom below one minute
@@ -78,6 +86,7 @@ _KEYS_IN, _KEYS_OUT = (
 )  # keysym name | char (Tk 9)
 _KEY_PAGE = {"Prior": -1, "Next": 1}  # PgUp = one screen earlier, PgDn = later
 _MOD_KEYS = {"Shift_L": _SHIFT, "Shift_R": _SHIFT, "Control_L": _CTRL, "Control_R": _CTRL}  # live drag modes
+_UNLOADED_MIX = 0.12  # not-yet-loaded fill: this share of fg over bg (pale gray in both themes)
 
 
 class _Drag:
@@ -87,14 +96,28 @@ class _Drag:
     the limits or resize the axes, and the zoom box must map onto the view the
     user actually selected (see :meth:`SheetTimePlot._end_zoom`).  ``base_axes``
     is the press zone (plot/band); ``axes`` follows the live Shift/Ctrl.
+    ``panned`` records that the pan already moved: the automatic pan→zoom at a
+    data edge is decided only before that, ``auto_zoom_x`` marks its box.
     """
 
-    __slots__ = ("auto_zoom_x", "axes", "base_axes", "button", "geom", "kind", "moved", "slot", "view", "xy")
+    __slots__ = (
+        "auto_zoom_x",
+        "axes",
+        "base_axes",
+        "button",
+        "geom",
+        "kind",
+        "moved",
+        "panned",
+        "slot",
+        "view",
+        "xy",
+    )
 
     def __init__(self, kind, xy, view, *, axes="xy", slot=None, button=1, geom=None):
         self.kind, self.xy, self.view = kind, xy, view
         self.axes = self.base_axes = axes
-        self.auto_zoom_x = False
+        self.auto_zoom_x = self.panned = False
         self.slot, self.button, self.moved, self.geom = slot, button, False, geom
 
 
@@ -110,6 +133,37 @@ def _fit(lo, hi, full):
 def _merge(a, b):
     """Union of two intervals."""
     return min(a[0], b[0]), max(a[1], b[1])
+
+
+def _x_coverage(lines, x0: float, sx: float, w: int) -> np.ndarray:
+    """Columns any sample or connecting segment reaches: X only, never Y.
+
+    A Y pan moves samples out of the vertical view; their columns stay covered,
+    so the not-loaded fill must not appear for them.
+    """
+    covered = np.zeros(w, dtype=bool)
+    for line in lines:
+        if not line.xf.size:
+            continue
+        c = np.clip(np.rint((line.xf - x0) * sx).astype(np.intp), 0, w - 1)
+        covered[c] = True
+        lo, hi = np.minimum(c[:-1], c[1:]), np.maximum(c[:-1], c[1:])
+        delta = np.zeros(w + 1, dtype=np.int64)  # every column between two samples is drawn
+        np.add.at(delta, lo, 1)
+        np.add.at(delta, hi + 1, -1)
+        covered |= np.cumsum(delta)[:w] > 0
+    return covered
+
+
+def _unfilled_columns(covered: np.ndarray, c0: int, c1: int) -> np.ndarray:
+    """Columns in ``[c0, c1)`` no trace reaches in X: the honest not-loaded fill.
+
+    The fill follows the samples, not just the outer extent: a hole between two
+    dense clusters is as empty as the range past the last sample.
+    """
+    if c1 <= c0:
+        return np.empty(0, dtype=np.intp)
+    return np.flatnonzero(~covered[c0:c1]) + c0
 
 
 class SheetTimePlot:
@@ -138,6 +192,7 @@ class SheetTimePlot:
         on_action=None,
         on_link=None,
         link_state=None,
+        link_available=None,
     ):
         self.sheet, self.mt = sheet, sheet.MT
         self.ranges_iid = ranges_iid
@@ -146,6 +201,7 @@ class SheetTimePlot:
         self.on_hover, self.log_line = on_hover, log_line
         self.on_view_changed, self.on_action = on_view_changed, on_action
         self.on_link, self.link_state = on_link, link_state  # combine-by-time menu switch
+        self.link_available = link_available  # optional () → bool: hide with one configuration
         self.cv = tk.Canvas(sheet, highlightthickness=0, bd=0, takefocus=True)  # overlay, placed by ``_sync``
         self._ws = self.cv.tk.call("tk", "windowingsystem")  # layout-independent key lookup
         self.hover_var = tk.StringVar(master=self.cv)
@@ -165,7 +221,8 @@ class SheetTimePlot:
         self._reset_y = False  # a reset is waiting for the full-source page to settle Y
         self._user_x_moved = False  # a real X gesture since the last reset (owner: follow-data)
         self._link_x = None  # shared X window while plots are combined by time
-        self._partial_x = None  # last loaded time of an in-flight page; the rest is shaded
+        self._stale_x = None  # span being reloaded at a finer resolution; filled until then
+        self._expect_x = None  # where data can load from; outside is never drawn as pending
         self._mods, self._pointer = 0, None  # live Shift/Ctrl bits | last pointer px
         self._masks, self._stats, self._mask_key = [], [], None  # per-view raster cache
         self._dark, self._colors = False, model.LIGHT
@@ -272,15 +329,30 @@ class SheetTimePlot:
                 ensure=False,
             )
 
-    def set_partial(self, x_done=None):
-        """Mark the loaded edge of an in-flight page: the view right of it is shaded.
+    def set_stale(self, spans=None):
+        """Fill *spans* as not-loaded until finer pages replace them; ``None`` clears.
 
-        ``x_done`` is a data-space X value; ``None`` clears the shading when the
-        page settles.  A cheap state change: the raster is rebuilt on render.
+        Used while a zoom-in reloads a region whose in-memory samples are only a
+        decimated overview: the fill tints the background under the old samples
+        and recedes as the finer page covers more of it.
         """
-        if x_done == self._partial_x:
+        norm = tuple(tuple(float(v) for v in sorted(s)) for s in (spans or ()))
+        if (norm or None) == self._stale_x:
             return
-        self._partial_x = x_done
+        lf.debug("stale fill {} -> {}", _fill_text(self._stale_x), _fill_text(norm))
+        self._stale_x = norm or None
+        self._request()
+
+    def set_expected_x(self, xlim=None):
+        """Limit the not-loaded fill to the extent data can load from; ``None``: the source extent.
+
+        A configured time range or an output's own bounds usually end before the
+        file does: the area past them never loads, so it must not look pending.
+        """
+        span = None if xlim is None else tuple(float(v) for v in sorted(xlim))
+        if span == self._expect_x:
+            return
+        self._expect_x = span
         self._request()
 
     def set_data_extent(self, *, xlim=None, ylim=None):
@@ -298,6 +370,11 @@ class SheetTimePlot:
             self._home_x = self._xfull
             if self._initial_x == old:
                 self._initial_x = self._xfull
+                if self.xlim == old:
+                    # The untouched first-page view: the source extent supersedes it,
+                    # or the automatic load would stop at the first page (a reset
+                    # was the only way to draw the whole file).
+                    self.xlim = self._xfull
         if ylim is not None:
             self._yfull = model.widen(*ylim)
             if getattr(self, "_reset_y", False) and self.ylim is not None:
@@ -330,12 +407,19 @@ class SheetTimePlot:
         if (ylim := self._visible_ylim()) is not None:
             self._goto(ylim=ylim, note="fit Y")
 
+    def _line_ys(self, *, within_x: bool = True):
+        """Finite Y samples of every line, limited to the current X window by default."""
+        x0, x1 = (getattr(self, "xlim", None) or (None, None)) if within_x else (None, None)
+        for ln in getattr(self, "_lines", ()):
+            y = ln.y
+            if x0 is not None:
+                y = y[np.searchsorted(ln.xf, x0) : np.searchsorted(ln.xf, x1, side="right")]
+            if (y := y[np.isfinite(y)]).size:
+                yield y
+
     def _visible_ylim(self):
         """Y extent (+4 %) of the samples inside the current X window | ``None``."""
-        x0, x1 = self.xlim
-        ys = [
-            ln.y[np.searchsorted(ln.xf, x0) : np.searchsorted(ln.xf, x1, side="right")] for ln in self._lines
-        ]
+        ys = list(self._line_ys())
         lo = np.fmin.reduce([np.fmin.reduce(y, initial=np.nan) for y in ys], initial=np.nan)
         hi = np.fmax.reduce([np.fmax.reduce(y, initial=np.nan) for y in ys], initial=np.nan)
         return (
@@ -377,6 +461,38 @@ class SheetTimePlot:
             model.widen(ya, yb, floor=1.0 if ya == yb else 0.0, frac=0.04),
         )
 
+    def _snap_y(self, old, new):
+        """Pull the leading Y edge onto the nearest sample of the current X window.
+
+        The edge in the direction the window moves is snapped; the opposite edge
+        stays exactly where the gesture put it, so a zoom never spends plot
+        space on the empty margin beyond the outermost data point.  A window
+        with no sample at all is left alone: :meth:`_ensure_y_visible` anchors
+        the nearest sample there keeping the span.  A minimum span of 2 % of the
+        full Y extent keeps the scale readable when a sample sits right next to
+        the held edge.
+        """
+        if old is None or new is None:
+            return new
+        (o0, o1), (n0, n1) = old, new
+        if (n0 + n1) == (o0 + o1):
+            return new
+        up = n0 + n1 > o0 + o1  # centre moves up ⇒ the lower edge leads
+        edge, best, inside = (n0 if up else n1), None, False
+        for y in self._line_ys():
+            inside = inside or bool(((y >= n0) & (y <= n1)).any())
+            cand = y[y <= edge] if up else y[y >= edge]
+            if cand.size:
+                v = float(cand.max() if up else cand.min())
+                best = v if best is None else (max if up else min)(best, v)
+        if best is None or not inside:
+            return new
+        lo, hi = (best, n1) if up else (n0, best)
+        if self._yfull is not None and (floor := 0.02 * (self._yfull[1] - self._yfull[0])) > hi - lo:
+            mid = (lo + hi) / 2
+            lo, hi = mid - floor / 2, mid + floor / 2
+        return _fit(lo, hi, self._yfull) if self._yfull is not None else (lo, hi)
+
     def _ensure_y_visible(self) -> None:
         """Shift Y when the viewport contains no sample from any line.
 
@@ -384,23 +500,14 @@ class SheetTimePlot:
         farthest from the empty window, so the window reaches into the data
         instead of centring on one point (a pan/zoom never leaves a blank plot).
         """
-        if self.ylim is None or not (lines := getattr(self, "_lines", ())):
+        if self.ylim is None or not getattr(self, "_lines", ()):
             return
         ymin, ymax = sorted(float(v) for v in self.ylim)
         half = (ymax - ymin) / 2
         if half <= 0:
             return
-        x0, x1 = self.xlim if self.xlim is not None else (None, None)
         nearest, best = None, np.inf
-        for ln in lines:
-            y = ln.y
-            if x0 is not None:
-                y = y[np.searchsorted(ln.xf, x0) : np.searchsorted(ln.xf, x1, side="right")]
-            if not y.size:
-                continue
-            y = y[np.isfinite(y)]
-            if not y.size:
-                continue
+        for y in self._line_ys():
             lo, hi = float(np.min(y)), float(np.max(y))
             if hi >= ymin and lo <= ymax:  # at least one sample already visible
                 return
@@ -408,8 +515,8 @@ class SheetTimePlot:
             idx = int(np.argmin(dist))
             if float(dist[idx]) < best:
                 best, nearest = float(dist[idx]), float(y[idx])
-        if nearest is None and x0 is not None:  # no sample in X
-            all_y = [y for ln in lines if (y := ln.y[np.isfinite(ln.y)]).size]
+        if nearest is None and self.xlim is not None:  # no sample in X
+            all_y = list(self._line_ys(within_x=False))
             if any(float(np.max(y)) >= ymin and float(np.min(y)) <= ymax for y in all_y):
                 return  # Y is valid for the data; only X is empty
             for y in all_y:
@@ -429,11 +536,16 @@ class SheetTimePlot:
             return np.datetime_as_string(np.datetime64(int(v * 1e9), "ns"), unit="auto").replace("T", " ")
         return f"{v:.9g}"
 
-    def _apply_limits(self, xlim=None, ylim=None, *, clamp=True, notify=True, note="", ensure=True):
+    def _apply_limits(
+        self, xlim=None, ylim=None, *, clamp=True, notify=True, note="", ensure=True, snap=False
+    ):
         """Limits as floats (time: s since epoch); clamped to the data unless ``clamp=False``.
 
         ``ensure=False`` keeps an explicit view (reset, tab restore, corrective
         clamp) exactly as given instead of re-anchoring Y onto a sample.
+        ``snap`` (zoom gestures only) pulls the leading Y edge onto the nearest
+        sample of the resulting X window; a pan stays unsnapped so it never
+        jumps between samples while the pointer moves.
         """
         before = (self.xlim, self.ylim)
         if xlim is not None:
@@ -447,9 +559,18 @@ class SheetTimePlot:
         if ylim is not None:
             self.ylim = model.widen(*ylim)
             self.ylim = _fit(*self.ylim, self._yfull) if clamp else self.ylim
+        if snap and self.ylim is not None:  # after X: the leading edge follows the new window
+            if (snapped := self._snap_y(before[1], self.ylim)) != tuple(self.ylim):
+                # A dependent header with its own child records: the snap is
+                # why the drawn Y differs from the requested one.
+                with stage_ctx.section(
+                    "Snap Y", "[{:.6g}, {:.6g}] to [{:.6g}, {:.6g}]", *self.ylim, *snapped
+                ):
+                    self.ylim = snapped
         if ensure:
             self._ensure_y_visible()
-        self._request()
+        if (self.xlim, self.ylim) != before:  # a clamped no-op pan must not repaint
+            self._request()
         if note:
             lf.info(
                 "{} x=[{}, {}] y=[{:.6g}, {:.6g}]",
@@ -478,8 +599,8 @@ class SheetTimePlot:
         self._fwd.clear()
 
     def _goto(self, xlim=None, ylim=None, *, note="", ensure=True):
-        """Undoable, clamped view change."""
-        with self._undoable():
+        """Undoable, clamped view change under a section named by its intent."""
+        with self._undoable(), stage_ctx.section(note or "View"):
             self._apply_limits(xlim, ylim, note=note, ensure=ensure)
 
     def _history(self, *, forward):
@@ -487,7 +608,8 @@ class SheetTimePlot:
         src, dst = (self._fwd, self._back) if forward else (self._back, self._fwd)
         if src:
             dst.append((self.xlim, self.ylim))
-            self._apply_limits(*src.pop(), note="history")
+            with stage_ctx.section("History", "{}", "forward" if forward else "back"):
+                self._apply_limits(*src.pop(), note="history")
 
     def set_themes(self, themes):
         """Replace ``{"light": Colors, "dark": Colors}``."""
@@ -614,9 +736,9 @@ class SheetTimePlot:
             lf.exception("render failed: bounds={} xlim={} ylim={}", self._bounds, self.xlim, self.ylim)
             return
         lf.debug(
-            "render overlay={} mode={} axes={} x=[{}, {}] y=[{:.6g}, {:.6g}] lines={} total={:.1f} ms",
-            self._bounds,
+            "{} overlay={} axes={} x=[{}, {}] y=[{:.6g}, {:.6g}] lines={} total={:.1f}ms",
             self._mode,
+            self._bounds,
             self._geom,
             self._fmt_x(self.xlim[0]),
             self._fmt_x(self.xlim[1]),
@@ -663,14 +785,17 @@ class SheetTimePlot:
         if wins := model.windows_from_values(vals, lo=self._xmin, hi=self._xmax):
             shade = (bg * (1 - col.shade_alpha) + self._rgb(col.shade) * col.shade_alpha).astype(np.uint8)
             inner[:, ~model.inside_columns(wins, w=w, x0=x0, sx=sx)] = shade
-        rows = np.rint((h - 1) - (ypos - y0) * sy).astype(np.intp)
-        cols = np.rint((xpos - x0) * sx).astype(np.intp)
-        ylabels = raster.thin_pairs(rows, ylab, min_gap=ls)  # never stack two Y labels on one line
-        inner[rows[(rows >= 0) & (rows < h)]] = grid
-        inner[:, cols[(cols >= 0) & (cols < w)]] = grid
-        inner[-1] = inner[:, 0] = (
-            self._rgb(col.axis) if col.axis else ((bg.astype(np.int16) + fg) // 2).astype(np.uint8)
+        # not loaded yet: outside the drawn data extent but inside what can still load
+        # (a zoom-out or pan past the loaded window) - a pale gray in both themes
+        unmixed = (bg * (1 - _UNLOADED_MIX) + fg * _UNLOADED_MIX).astype(np.uint8)
+        exp = (
+            self._xfull
+            if self._expect_x is None
+            else (max(self._xfull[0], self._expect_x[0]), min(self._xfull[1], self._expect_x[1]))
         )
+
+        def column(v: float) -> int:
+            return int(np.clip(np.rint((v - x0) * sx), 0, w))
 
         # traces: raster cached per view (a window-line drag changes nothing here)
         colors = [ln.color or col.traces[i % len(col.traces)] for i, ln in enumerate(self._lines)]
@@ -684,17 +809,29 @@ class SheetTimePlot:
             stats = self._stats
         else:
             stats = [("cached", n, k, 0.0) for _, n, k, _ in self._stats]
+        if self._lines:
+            # not loaded: every column without a sample, inside what can still load
+            covered = _x_coverage(self._lines, x0, sx, w)
+            inner[:, _unfilled_columns(covered, column(exp[0]), column(exp[1]))] = unmixed
+        for st in self._stale_x or ():
+            # stale region: a coarser page is being reloaded - tint its background only,
+            # so the old samples stay visible and the fill recedes as finer data arrives
+            a, b = column(max(st[0], exp[0])), column(min(st[1], exp[1]))
+            if a < b:
+                inner[:, a:b] = unmixed
+        if self._stale_x and (drawn := (self._stale_x, self.xlim)) != getattr(self, "_stale_logged", None):
+            self._stale_logged = drawn
+            lf.debug("stale draw {} over view {}", _fill_text(self._stale_x), _fill_text([self.xlim]))
+        rows = np.rint((h - 1) - (ypos - y0) * sy).astype(np.intp)
+        cols = np.rint((xpos - x0) * sx).astype(np.intp)
+        ylabels = raster.thin_pairs(rows, ylab, min_gap=ls)  # never stack two Y labels on one line
+        inner[rows[(rows >= 0) & (rows < h)]] = grid
+        inner[:, cols[(cols >= 0) & (cols < w)]] = grid
+        inner[-1] = inner[:, 0] = (
+            self._rgb(col.axis) if col.axis else ((bg.astype(np.int16) + fg) // 2).astype(np.uint8)
+        )
         for mask, color in zip(self._masks, colors, strict=True):
             inner[mask] = self._rgb(color)
-
-        # in-flight page: shade the part right of the loaded edge (no data there yet)
-        if (px := self._partial_x) is not None and x0 < px < x1:
-            c = int(np.rint((px - x0) * sx))
-            if 0 < c < w:
-                shade_rgb = self._rgb(col.shade)
-                inner[:, c:] = (inner[:, c:] * (1 - col.shade_alpha) + shade_rgb * col.shade_alpha).astype(
-                    np.uint8
-                )
 
         # processing window lines + retained dashed click markers
         pxs = [(i, int(np.rint((v - x0) * sx))) for i, v in enumerate(vals) if v is not None]
@@ -833,9 +970,15 @@ class SheetTimePlot:
             return "break"
         self._sync_kind(d, event.x, event.y, event.state)
         dx, dy = event.x - d.xy[0], event.y - d.xy[1]  # a mode switch rebases the origin
-        if d.kind == "pan" and "x" in d.axes and abs(dx) >= _CLICK_PX and self._x_pan_refused(d.view, dx):
-            # Panning into a data edge would be clamped to a no-op: turn the gesture
-            # into an X-only zoom box so the drag still does something useful.
+        if (
+            d.kind == "pan"
+            and "x" in d.axes
+            and not d.panned  # decided at the start: a pan already in motion keeps its kind
+            and abs(dx) >= _CLICK_PX
+            and self._x_pan_refused(d.view, dx)
+        ):
+            # No pan is possible into the edge: start an X-only zoom box instead,
+            # drawn below in this same event, so the rectangle appears immediately.
             d.kind, d.axes, d.auto_zoom_x = "zoom", "x", True
         match d.kind:
             case "pan":
@@ -847,6 +990,7 @@ class SheetTimePlot:
                     (xa - dx / sx, xb - dx / sx) if "x" in d.axes else None,
                     (ya + dy / sy, yb + dy / sy) if "y" in d.axes else None,  # rows grow downwards
                 )
+                d.panned = d.panned or (self.xlim, self.ylim) != d.view
             case "vline":
                 self._move_line(d.slot, event)
             case "zoom":
@@ -879,13 +1023,16 @@ class SheetTimePlot:
                 self._request()
         elif d.moved:  # pan finished ⇒ one history entry
             if (self.xlim, self.ylim) != d.view:
-                self._remember(d.view)
-                lf.info(
-                    "pan x=[{}, {}] y=[{:.6g}, {:.6g}]",
-                    self._fmt_x(self.xlim[0]),
-                    self._fmt_x(self.xlim[1]),
-                    *self.ylim,
-                )
+                with stage_ctx.section(
+                    "Pan", "drag dx={} dy={} axes={}", event.x - d.xy[0], event.y - d.xy[1], d.axes
+                ):
+                    self._remember(d.view)
+                    lf.info(
+                        "pan x=[{}, {}] y=[{:.6g}, {:.6g}]",
+                        self._fmt_x(self.xlim[0]),
+                        self._fmt_x(self.xlim[1]),
+                        *self.ylim,
+                    )
         elif d.button == 1 and d.axes == "xy" and self._geom is not None:  # press+release without moving
             self._click(self._to_data(*self._axes_xy(*d.xy))[0])
         # Deferred to release: collapsing the metadata tree at press would move
@@ -900,9 +1047,9 @@ class SheetTimePlot:
         pan).  Once Shift starts a box it stays one until the button is released
         or Esc cancels it: a modifier released mid-drag must not cancel the zoom
         the user already framed.  Ctrl keeps narrowing the box to X, while Shift
-        on an automatic X-only box (refused pan) widens it back to both axes.  A
-        switch to the box rebases the gesture on the current point so the
-        previous pan movement does not skew it.
+        on an automatic X-only box (a pan impossible at the edge) widens it back
+        to both axes.  A switch to the box rebases the gesture on the current
+        point so the previous pan movement does not skew it.
         """
         if d.kind == "vline" or d.button != 1:
             return
@@ -916,9 +1063,15 @@ class SheetTimePlot:
             d.axes = "x" if ctrl else d.base_axes
         if d.kind != was:  # pan → box rebases; an axis constraint keeps the frame
             d.xy, d.view = (x, y), (self.xlim, self.ylim)
+            lf.debug("drag {}→{} axes={} shift={} ctrl={}", was, d.kind, d.axes, shift, ctrl)
 
     def _show_box(self, d, x, y):
-        """Draw the zoom box to (x, y) and set the cursor to the axis it will apply."""
+        """Draw the zoom box to (x, y) and set the cursor to the axis it will apply.
+
+        A one-axis box spans the whole other axis (minus a 2 px border) so the
+        rectangle shows exactly what will be applied: a full-height slab for an
+        X-only zoom, a full-width one for a Y-only zoom.
+        """
         (ax, ay), (px, py) = self._axes_xy(*d.xy), self._axes_xy(x, y)
         use_x, use_y = self._box_axes(d, abs(px - ax), abs(py - ay))
         self._set_cursor(
@@ -928,11 +1081,18 @@ class SheetTimePlot:
             if use_y and not use_x
             else "crosshair"
         )
+        x0, y0, x1, y1 = d.xy[0], d.xy[1], x, y
+        if (geom := d.geom or self._geom) is not None:
+            left, top, w, h = geom
+            if use_x and not use_y:
+                y0, y1 = top + 1, top + h - 2
+            elif use_y and not use_x:
+                x0, x1 = left + 1, left + w - 2
         if self._rubber_id is None:
             self._rubber_id = self.cv.create_rectangle(
-                *d.xy, *d.xy, outline=self._colors.rubber, dash=(3, 2), tags=("rubber",)
+                x0, y0, x1, y1, outline=self._colors.rubber, dash=(3, 2), tags=("rubber",)
             )
-        self.cv.coords(self._rubber_id, *d.xy, x, y)
+        self.cv.coords(self._rubber_id, x0, y0, x1, y1)
 
     def _sync_drag_feedback(self):
         """Re-decide the active drag after a modifier key (no motion event is generated)."""
@@ -966,11 +1126,28 @@ class SheetTimePlot:
     def _box_axes(self, d, dx, dy):
         """Axes a zoom box of ``dx``×``dy`` px applies (shared by the live cursor and the release)."""
         use_x, use_y = dx >= _CLICK_PX, dy >= _CLICK_PX
-        if d.axes == "x":  # auto-zoom from a refused horizontal pan
+        if d.axes == "x":  # Ctrl, a band drag, or an automatic box from an impossible pan
             use_y = False
         elif use_x and use_y:  # slab zoom: thin box ⇒ only its long axis
             use_x, use_y = not (dx < _SLAB_PX <= dy), not (dy < _SLAB_PX <= dx)
         return use_x, use_y
+
+    @staticmethod
+    def _box_verb(d, dx, dy, use_x, use_y, state):
+        """Header verb of a zoom box: what it applies, and why a side is spared."""
+        if use_x and use_y:
+            return "zoom X+Y"
+
+        def why(px, other):
+            if state & _CTRL:
+                return "ctrl"
+            if px < _CLICK_PX:
+                return f"{other} side {px} px is a click"
+            if px < _SLAB_PX:
+                return f"{other} side {px} px is a slab"
+            return "auto, pan impossible at the edge" if d.auto_zoom_x else f"{other} band"
+
+        return f"zoom X only ({why(dy, 'Y')})" if use_x else f"zoom Y only ({why(dx, 'X')})"
 
     def _end_zoom(self, d, event):
         """Shift+drag box → zoom in; side < ``_SLAB_PX`` spares that axis, < ``_CLICK_PX`` ignored.
@@ -992,9 +1169,20 @@ class SheetTimePlot:
                 self._to_data(ax, ay, geom=geom, view=d.view),
                 self._to_data(px, py, geom=geom, view=d.view),
             )
-            self._apply_limits((xa, xb) if use_x else None, (ya, yb) if use_y else None, note="zoom in")
-            if (self.xlim, self.ylim) != d.view:
-                self._remember(d.view)
+            # The controlling decision is the section; the applied limits
+            # (_apply_limits) and the page read it triggers are its details.
+            with stage_ctx.section(
+                "Zoom",
+                "box {}x{} px: {}",
+                abs(px - ax),
+                abs(py - ay),
+                self._box_verb(d, abs(px - ax), abs(py - ay), use_x, use_y, event.state),
+            ):
+                self._apply_limits(
+                    (xa, xb) if use_x else None, (ya, yb) if use_y else None, note="zoom in", snap=True
+                )
+                if (self.xlim, self.ylim) != d.view:
+                    self._remember(d.view)
 
     def _double(self, event):
         """Double click: Y band → fit Y; X band → full X; in the plot two ordinary clicks."""
@@ -1019,13 +1207,23 @@ class SheetTimePlot:
         """
         (xa, xb), (ya, yb) = self.xlim, self.ylim
         xd, yd = anchor
-        self._apply_limits(
-            (xd + (xa - xd) * f, xd + (xb - xd) * f) if "x" in axes else None,
-            (yd + (ya - yd) * f, yd + (yb - yd) * f) if "y" in axes else None,
-            note=note,
-        )
-        if "x" in axes and "y" in axes and (ylim := self._visible_ylim()) is not None:
-            self._apply_limits(ylim=ylim)
+        with stage_ctx.section(
+            "Zoom",
+            "{} {} ×{:.2f} about ({}, {:.6g})",
+            note or ("in" if f < 1 else "out"),
+            "X+Y" if axes == "xy" else axes.upper(),
+            f,
+            self._fmt_x(xd),
+            yd,
+        ):
+            self._apply_limits(
+                (xd + (xa - xd) * f, xd + (xb - xd) * f) if "x" in axes else None,
+                (yd + (ya - yd) * f, yd + (yb - yd) * f) if "y" in axes else None,
+                note=note,
+                snap=True,
+            )
+            if "x" in axes and "y" in axes and (ylim := self._visible_ylim()) is not None:
+                self._apply_limits(ylim=ylim)
 
     def _wheel(self, event):
         if self.blocked:
@@ -1069,7 +1267,10 @@ class SheetTimePlot:
         self._menu.add_command(label="Zoom out ×2", command=partial(self._menu_zoom, 2.0))
         self._menu.add_command(label="Fit Y to visible data", command=self.fit_y)
         self._menu.add_command(label="Reset view", command=self.reset_view)
-        if self.on_link is not None and self.link_state is not None:  # app-provided switch
+        # App-provided combine switch, hidden when there is nothing to combine
+        # (one configuration): availability is checked at menu time, not at wiring.
+        available = getattr(self, "link_available", None)
+        if self.on_link is not None and self.link_state is not None and (available is None or available()):
             self._menu.add_separator()
             # One label, a check mark for the state (no separate "split" wording).
             self._link_var = tk.BooleanVar(master=self.cv, value=bool(self.link_state()))
@@ -1110,23 +1311,25 @@ class SheetTimePlot:
         match event.keysym:
             case "Home" | "End" if ctrl:  # X to the start | end of data, zoom kept
                 self._goto(
-                    xlim=(xhi - sx, xhi) if event.keysym == "End" else (xlo, xlo + sx), note="keyboard"
+                    xlim=(xhi - sx, xhi) if event.keysym == "End" else (xlo, xlo + sx),
+                    note="X to end" if event.keysym == "End" else "X to start",
                 )
             case "Home" | "End" if shift:  # Y to the bottom | top of data, zoom kept
                 self._goto(
-                    ylim=(yhi - sy, yhi) if event.keysym == "End" else (ylo, ylo + sy), note="keyboard"
+                    ylim=(yhi - sy, yhi) if event.keysym == "End" else (ylo, ylo + sy),
+                    note="Y to top" if event.keysym == "End" else "Y to bottom",
                 )
             case "Home":
                 self.reset_view()
             case "Prior" | "Next":  # screens: 1 | Ctrl 10 | Shift 100 | Ctrl+Shift 1000
                 n = 10 ** (ctrl + 2 * shift) * _KEY_PAGE[event.keysym]
-                self._goto(xlim=(xa + n * sx, xb + n * sx), note="keyboard")
+                self._goto(xlim=(xa + n * sx, xb + n * sx), note="page forward" if n > 0 else "page back")
             case "Left" | "Right":
                 d = sign * (0.5 if shift else 0.1) * sx
-                self._goto(xlim=(xa + d, xb + d), note="keyboard")
+                self._goto(xlim=(xa + d, xb + d), note="pan X")
             case "Up" | "Down":
                 d = sign * (0.5 if shift else 0.1) * sy
-                self._goto(ylim=(ya + d, yb + d), note="keyboard")
+                self._goto(ylim=(ya + d, yb + d), note="pan Y")
             case k if k in _KEYS_IN or k in _KEYS_OUT:
                 f = 0.8 if k in _KEYS_IN else 1.25
                 with self._undoable():
@@ -1204,7 +1407,12 @@ class SheetTimePlot:
         """Click at data X ``xd``: snap, then write into the ranges row | only log + retain a mark."""
         if (snap := self._snap(xd)) is None:
             return
-        (xf, xo), (d, cells) = snap, self._ranges_row()
+        with stage_ctx.section("Pick", "{}", self._fmt_x(snap[0])):
+            self._pick(*snap)
+
+    def _pick(self, xf, xo):
+        """Apply a click already snapped to sample ``(xf, xo)``."""
+        (d, cells) = self._ranges_row()
         mode, slots = self._selection(d)
         if mode is None:  # row not selected ⇒ no cell is touched
             color, idx = model.window_color(self._n_marks, dark=self._dark), self._n_marks
@@ -1275,6 +1483,13 @@ class SheetTimePlot:
         """Pointer over the axes ⇒ :meth:`describe`; resize cursors on bands | window lines."""
         if self.blocked:
             return None
+        if self._drag is not None:
+            # A plain Motion (no button held) means the release was lost - outside the
+            # window, over a popup or another app.  Keeping the drag would mark the plot
+            # "interacting" forever and a settled page would be held back forever.
+            self._drop_rubber()
+            self._drag = None
+            self._set_cursor("")
         zone = self._zone(event)
         near = zone == "plot" and self._vline_at(self._axes_xy(event.x, event.y)[0]) is not None
         self._set_cursor(

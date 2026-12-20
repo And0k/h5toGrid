@@ -178,7 +178,7 @@ def build_html(widget: tk.Text) -> bytes:
 def copy_rich(widget: tk.Text) -> None:
     """Plain text + RTF + HTML onto the clipboard; falls back to plain text.
 
-    Hardened against two real-world clipboard failures observed in the field:
+    Hardened against three real-world clipboard failures observed in the field:
 
     1. ``build_rtf`` raising *before* any clipboard op would otherwise empty
        the OS clipboard but place nothing → user loses the prior clipboard
@@ -189,6 +189,12 @@ def copy_rich(widget: tk.Text) -> None:
        clipboard momentarily.  Retry ``OpenClipboard`` briefly, then fall back
        to ``widget.clipboard_clear()`` + ``widget.clipboard_append`` so the
        user still gets plain text — never an unhandled exception from Ctrl+C.
+    3. ``SetClipboardData`` parses a payload that ``int()`` accepts as a memory
+       handle (pywin32 bug: digit-only text like a copied number raised
+       ``(6, 'SetClipboardData', 'Неверный дескриптор.')`` or crashed).  Plain
+       text goes through ``SetClipboardText``, which never takes the handle
+       path; RTF/HTML payloads start with markup, so they cannot parse as ints.
+       Any other write error degrades to the Tk plain-text clipboard.
     """
     # Plain text comes from the same visible spans as RTF/HTML, so hidden
     # (elided) log lines never leak into the clipboard through the fallback.
@@ -231,10 +237,17 @@ def copy_rich(widget: tk.Text) -> None:
         widget.clipboard_append(plain)
         return
 
+    written = False
     try:
         wcb.EmptyClipboard()
-        wcb.SetClipboardData(wcb.CF_UNICODETEXT, plain)  # fallback target
+        wcb.SetClipboardText(plain, wcb.CF_UNICODETEXT)  # fallback target; never a handle
         wcb.SetClipboardData(CF_RTF, rtf_bytes)
         wcb.SetClipboardData(CF_HTML, html_bytes)
+        written = True
+    except Exception:  # noqa: BLE001 — never crash Ctrl+C; fall back.
+        _lf.warning("Clipboard write failed; copying plain text only", exc_info=True)
     finally:
         wcb.CloseClipboard()
+    if not written:
+        widget.clipboard_clear()
+        widget.clipboard_append(plain)

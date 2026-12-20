@@ -58,6 +58,22 @@ class TestSplitPathPattern:
         assert paths.path_root(raw) == PurePosixPath(tmp_path.as_posix()), "group is not a directory"
 
 
+class TestPathStr:
+    """A selection renders as one readable string: no tuple/class repr in logs."""
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            (PurePosixPath("B:/data"), "B:/data"),
+            ((PurePosixPath("B:/data"), ""), "B:/data"),
+            ((PurePosixPath("B:/data"), r"@i_p6\.txt"), r"B:/data/@i_p6\.txt"),
+        ],
+        ids=["path", "dir-selection", "pattern"],
+    )
+    def test_path_str(self, value, expected):
+        assert paths.path_str(value) == expected
+
+
 class TestNormalizeUserPath:
     """Original user input: Windows separators become ``/`` unless they escape regex text."""
 

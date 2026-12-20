@@ -228,7 +228,8 @@ class AppPagesMixin:
 
         No events, no guards — the rail is the sole selection owner;
         tkraise() is the entire mechanism.  All pages stay mapped, so
-        ConfigSheets keep their state across switches.
+        ConfigSheets keep their state across switches.  Clicking the shown
+        tab is a no-op: a "switch" would destroy and reload its plot page.
 
         *point* remaps the stage tree to this tab and replays its journal
         snapshot; Run follow passes ``point=False`` to install a fresh plan
@@ -238,6 +239,11 @@ class AppPagesMixin:
         keeping visible over Run/Pause or the progress rail.
         """
         if (frame := self._tab_of.get(stem)) is None:
+            return
+        if stem == self._current:
+            # Clicking the shown tab is a no-op: a switch would destroy and
+            # reload the same plot page for nothing.
+            frame.tkraise()
             return
         # A click owns the target; a stale progress-column hover must not win.
         self._stage_tree_hover_stem = None
@@ -535,6 +541,8 @@ class AppPagesMixin:
         self._pages.pop(stem, None)
         self._yaml_paths.pop(stem, None)
         self._disabled_tabs.discard(stem)
+        if len(self._pages) <= 1 and getattr(self, "_plot_link_x", False):
+            self._set_plot_link(False)  # the switch is gone from the menu: never stay linked invisibly
         _lf.info("Tab removed (session-only, yaml kept on disk): {}", stem)
         if nxt := self._rail.remove_tab(stem):
             self._select_tab(nxt)
@@ -1030,9 +1038,11 @@ class AppPagesMixin:
         cs.on_plot_loading = self._on_plot_loading
         cs.on_plot_progress = self._on_plot_progress
         cs.on_plot_ready = lambda stem=stem: self._on_plot_ready(stem)
+        cs.on_plot_source = self._on_plot_source
         cs.on_plot_view = lambda xlim, stem=stem: self._on_plot_view_changed(stem, xlim)
         cs.on_plot_link = self._set_plot_link
         cs.plot_link_state = lambda: getattr(self, "_plot_link_x", False)
+        cs.plot_link_available = lambda: len(self._pages) > 1  # one tab: nothing to combine
         cs._plot_linked = getattr(self, "_plot_link_x", False)  # a tab added mid-link joins it
         cs.plot_extra_files = lambda stem=stem: self._stage_processed_files(stem)
         cs.on_hover_dwell = lambda msg: self._arm_dwell(msg, None)
@@ -1519,6 +1529,7 @@ class AppPagesMixin:
                     pass
         finally:
             self._set_search_locked(False)
+            self._user_act_span(True)  # the screen is the user's again
             # A Run just finished: if the pointer still rests on the Run button
             # (or another trigger) the stage tree should arm itself without
             # waiting for a physical <Motion> event.

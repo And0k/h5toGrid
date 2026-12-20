@@ -2,7 +2,8 @@
 
 Cost ∝ bytes *scanned*, writes ∝ bytes *damaged* wherever the filesystem allows ⇒ typical damage (a few
 lines at the start and/or end of an otherwise intact file) never costs a second pass over the middle.
-Memory ≈ 3.6·`_BLOCK_BYTES` + bytes of flagged lines + the DataFrame ⇒ independent of file size.
+Memory ≈ 3.6·`_BLOCK_BYTES` + bytes of flagged lines + one chunk (the frame is never held whole) ⇒
+independent of file size.
 
 Pipeline
     1. `scan`      numpy on LF-aligned raw blocks (``np.fromfile`` offset/count ⇒ no open handle, Windows-safe);
@@ -69,7 +70,7 @@ import numpy as np
 import pandas as pd
 from utils import log_init
 
-from . import correct
+from . import correct, read
 
 __all__ = [
     "Fmt",
@@ -94,6 +95,8 @@ _SAN = bytes.maketrans(bytes(sorted(set(range(256)) - set(_ASCII_OK))), b"?" * (
 _NO_EOL = b"\\ No newline at end of file\n"
 _BLOCK_BYTES = 1 << 25  # file block ⇒ transient scan memory ≈ 3.6× this; read as a global at call ⇒ patchable
 _BLOCK = 1 << 14  # rows per bisection block ⇒ ≈ 3·block row-parses per bad row
+_STREAM_CHUNK = 1 << 16  # rows per yielded frame when the caller names no chunk size
+_STREAM_EDGE_ROWS = 1000  # rows held at each file edge for `drop_at` ⇒ same default as `time_corr.edge_drops`
 _PARSE_ERRORS = (ValueError, OverflowError, TypeError)  # UnicodeDecodeError, ParserError ⊂ ValueError
 _LINES = re.compile(rb"[^\n]*\n|[^\n]+")  # split on LF only (bytes.splitlines also splits on lone CR)
 _HUNK = re.compile(
@@ -439,6 +442,50 @@ def _label(flags: int) -> str:
     return "+".join(m.name.lower() for m in Why(flags))
 
 
+class _DiffWriter:
+    """Incremental unified ``-U0`` diff orig→clean ⇒ hunks appended in file order.
+
+    Header arithmetic is the one of `_unidiff`: ``first`` is the 0-based original line of the
+    hunk's first removed line, ``K`` = clean lines before the hunk (+1 when it replaces lines)
+    ⇒ ``first - gone + bool(plus)``, ``gone`` = net lines removed by earlier hunks. Keeping the
+    running count here is what lets a streaming producer append hunks without the whole file.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        meta: dict[str, object],
+        line_offset: int = 0,
+        head_added: Sequence[bytes] = (),
+    ):
+        self._line_offset = line_offset
+        self._gone = 0
+        self._meta_head = [f"# {k}={v}\n".encode() for k, v in meta.items()]
+        self._names = [f"--- {name}\n".encode(), f"+++ {PREFIX}{name}\n".encode()]
+        self._out: list[bytes] = []
+        if head_added:  # part file: its own head is not part of the original segment
+            self._out.append(f"@@ -0,0 +1,{len(head_added)} @@ head\n".encode())
+            self._out += [b"+" + ln for ln in head_added]
+
+    def hunk(
+        self, first: int, why: int, minus: Sequence[tuple[bytes, bool]], plus: Sequence[bytes] = ()
+    ) -> None:
+        """Append one hunk ⇒ ``minus`` = (original line, unterminated), ``plus`` = clean replacements."""
+        first -= self._line_offset
+        new = first - self._gone + bool(plus)  # 1-based start of the replacements, else lines before
+        self._out.append(f"@@ -{first + 1},{len(minus)} +{new},{len(plus)} @@ {_label(why)}\n".encode())
+        self._gone += len(minus) - len(plus)
+        for t, open_ in minus:
+            self._out += [b"-", t, *([b"\n", _NO_EOL] if open_ else [])]
+        self._out += [b"+" + line for line in plus]
+
+    def bytes(self, meta: dict[str, object] | None = None) -> bytes:
+        """The diff as written so far ⇒ *meta*, when given, replaces the header provenance."""
+        head = self._meta_head if meta is None else [f"# {k}={v}\n".encode() for k, v in meta.items()]
+        return b"".join([*head, *self._names, *self._out])
+
+
 def _unidiff(
     st: Lines,
     *,
@@ -456,23 +503,18 @@ def _unidiff(
     Leading ``#`` lines are skipped by patch(1) as garbage/comments ⇒ carry provenance. CRLF terminators
     are kept verbatim, unterminated last line ⇒ ``\\ No newline at end of file``.
     """
+    out = _DiffWriter(name=name, meta=meta, line_offset=line_offset, head_added=head_added)
     san, open_ = _sanitised(st), (st.stops == st.ce).tolist()
-    out = [f"# {k}={v}\n".encode() for k, v in meta.items()]
-    out += [f"--- {name}\n".encode(), f"+++ {PREFIX}{name}\n".encode()]
-    if head_added:  # part file: its own head is not part of the original segment
-        out.append(f"@@ -0,0 +1,{len(head_added)} @@ head\n".encode())
-        out += [b"+" + ln for ln in head_added]
-    gone = 0  # net lines removed by earlier hunks ⇒ old→new line-number shift
-    for run in np.split(np.arange(st.line.size), np.flatnonzero(np.ediff1d(st.line) > 1) + 1):
-        first, why = st.line[run[0]].item() - line_offset, np.bitwise_or.reduce(st.why[run]).item()
-        added = [st.trim[ln] for ln in st.line[run].tolist() if ln in st.trim]
-        new = first - gone + bool(added)  # 1-based start of the replacements, else lines before the hunk
-        out.append(f"@@ -{first + 1},{run.size} +{new},{len(added)} @@ {_label(why)}\n".encode())
-        gone += run.size - len(added)
-        for p in run.tolist():
-            out += [b"-", san[p], *([b"\n", _NO_EOL] if open_[p] else [])]
-        out += [b"+" + line for line in added]
-    return b"".join(out)
+    runs = np.split(np.arange(st.line.size), np.flatnonzero(np.ediff1d(st.line) > 1) + 1)
+    for run in runs:
+        lines = st.line[run].tolist()
+        out.hunk(
+            lines[0],
+            np.bitwise_or.reduce(st.why[run]).item(),
+            [(san[p], open_[p]) for p in run.tolist()],
+            [st.trim[ln] for ln in lines if ln in st.trim],
+        )
+    return out.bytes()
 
 
 class Hunk(typing.NamedTuple):
@@ -686,10 +728,16 @@ def _nth_free(flagged: np.ndarray, k: np.ndarray) -> np.ndarray:
     return k + np.searchsorted(flagged - np.arange(flagged.size), k, side="right")
 
 
-def _locate(path: pathlib.Path, st: Lines, *, read: Callable, n_head: int) -> np.ndarray:
-    """Line numbers of the surviving rows pandas rejects ⇒ survivors are joined and bisected block by block."""
+def _locate(path: pathlib.Path, st: Lines, *, read: Callable, n_head: int, line_lo: int = 0) -> np.ndarray:
+    """Line numbers of the surviving rows pandas rejects ⇒ survivors are joined and bisected block by block.
+
+    Blocks entirely below *line_lo* are skipped ⇒ a streaming reader restricts the search to the
+    failed chunk, so lines it already handed out are never re-flagged.
+    """
     hits = []
     for k, chunks in enumerate(_splice_blocks(path, st, repl=lambda p: b"")):
+        if st.first[k + 1] <= line_lo:
+            continue
         body = b"".join(chunks)[len(st.head) if not k else 0 :]  # head lines are never flagged
         free = np.setdiff1d(
             np.arange(st.first[k] + (n_head if not k else 0), st.first[k + 1]), st.line, assume_unique=True
@@ -700,7 +748,8 @@ def _locate(path: pathlib.Path, st: Lines, *, read: Callable, n_head: int) -> np
         )
         probe = _block_probe(read, head=st.head, body=body, off=off)
         hits.append(free[_bisect(probe, n=free.size)])
-    return np.concatenate([np.empty(0, dtype=np.int64), *hits])
+    hit = np.concatenate([np.empty(0, dtype=np.int64), *hits])
+    return hit[hit >= line_lo]  # a partly skipped block may re-report earlier lines
 
 
 def _extract(path: pathlib.Path, st: Lines, lines: np.ndarray) -> tuple[np.ndarray, ...]:
@@ -754,71 +803,6 @@ def _flag_more(path: pathlib.Path, st: Lines, lines: np.ndarray, bits: int) -> L
         why=merge(st.why, np.full(new.size, bits, dtype=np.uint8)),
         text=[all_text[i] for i in order.tolist()],
     )
-
-
-def _publish(path: pathlib.Path, *, st: Lines, done: pathlib.Path, diff: pathlib.Path) -> tuple[int, str]:
-    """Produce ``done`` + ``diff`` ⇒ verify the round trip ⇒ only then touch the original.
-
-    Survivors = one file prefix ⇒ ``truncate`` in place (no data written). Otherwise survivors (+ trimmed
-    lines) are streamed to a temp file. The diff is always written to a temp file and read back; restoring
-    ``kept`` (the temp file, or the prefix of the original) with it must reproduce the sanitised original
-    (`_same_bytes`, streamed block-wise). Mismatch ⇒ original and temp files go to ``quarantine/`` and
-    `RuntimeError` is raised. Returns (bytes replaced by ``?`` in the diff, "truncated" | "rewritten").
-    """
-    tmp_clean, tmp_diff = (p.with_name(f"{p.name}.tmp") for p in (done, diff))
-    lines = st.line.tolist()
-    first, last = lines[0], lines[-1]
-    # survivors form a file prefix ⇔ flagged lines are exactly the last ones
-    in_place = not st.trim and first > 0 and last == st.n_lines - 1 and len(lines) == last - first + 1
-    cut = st.starts[0].item()  # first flagged byte ⇒ length of the surviving prefix
-    replaced = _replaced(st)
-
-    meta = {
-        "tool": "csv_io.clean",
-        "restore": f'patch -R --binary -o "{path.name}" "{done.name}" -i "{diff.name}"',
-        "orig_size": st.size,
-        "clean_size": st.size - sum(map(len, st.text)) + sum(map(len, st.trim.values())),
-        "lines": st.n_lines,
-        "removed": len(lines) - len(st.trim),
-        "trimmed": len(st.trim),
-        "bytes_replaced": replaced,
-    }
-    tmp_diff.write_bytes(_unidiff(st, name=path.name, meta=meta))
-    if not in_place:
-        with tmp_clean.open(mode="wb") as f:
-            f.writelines(_splice(path, st, repl=lambda p: st.trim.get(lines[p], b"")))
-
-    # `kept` = clean file read back from disk (the comparison also proves the write), or the original's prefix
-    kept = _prefix(_read_blocks(path, st.bounds), cut) if in_place else _file_blocks(tmp_clean)
-    try:
-        verified = _same_bytes(
-            _restore_stream(kept, tmp_diff.read_bytes()), _splice(path, st, repl=_sanitised(st).__getitem__)
-        )
-    except (
-        IndexError,
-        ValueError,
-        RuntimeError,
-    ):  # malformed diff (hunk beyond EOF, short hunk) ⇒ same verdict
-        verified = False
-    if not verified:
-        qdir = path.parent / "quarantine"
-        qdir.mkdir(exist_ok=True)
-        # Verification failed, so the original is not proven bad ⇒ never move it
-        # (the next read must still find the source); keep the temp outputs only.
-        for p in (tmp_clean, tmp_diff):
-            with contextlib.suppress(FileNotFoundError):  # tmp_clean does not exist on the in-place path
-                os.replace(p, dst=qdir / p.name)
-        raise RuntimeError(f"round-trip mismatch ⇒ kept {path.name}, temp outputs moved to {qdir}")
-
-    # diff first ⇒ a crash in between leaves the original ⇒ rerun is idempotent
-    os.replace(tmp_diff, dst=diff)
-    if in_place:
-        os.truncate(path, length=cut)
-        os.replace(path, dst=done)
-    else:
-        os.replace(tmp_clean, dst=done)
-        path.unlink()
-    return replaced, "truncated" if in_place else "rewritten"
 
 
 def _slice_lines(st: Lines, line_lo: int, line_hi: int) -> Lines:
@@ -881,7 +865,7 @@ def _commit_parts(
     path: pathlib.Path,
     *,
     st: Lines,
-    df: pd.DataFrame,
+    frame_for: Callable[[int, int], pd.DataFrame],
     row_line: np.ndarray,
     bounds: Sequence[int],
     n_head: int,
@@ -889,13 +873,14 @@ def _commit_parts(
     dest: pathlib.Path,
     diff: pathlib.Path,
 ) -> list[pathlib.Path]:
-    """Write one clean file + undo patch per row range of *df* (one original file).
+    """Write one clean file + undo patch per row range of the frame (one original file).
 
-    Each part file is a standalone CSV (same head, its own rows) and each diff
-    restores that part's original segment (head + line range), so restoring all
-    parts in order reproduces the original.  Part 1 is *dest*; later parts come
-    from ``name_for(part_no, frame)`` or a ``.partN`` suffix of *dest*.  The
-    original is removed only after every part verified.
+    ``frame_for(row_lo, row_hi)`` returns the rows of that range (whole part, or just its first
+    row when only the naming needs a frame).  Each part file is a standalone CSV (same head, its
+    own rows) and each diff restores that part's original segment (head + line range), so
+    restoring all parts in order reproduces the original.  Part 1 is *dest*; later parts come
+    from ``name_for(part_no, frame)`` or a ``.partN`` suffix of *dest*.  The original is removed
+    only after every part verified.
     """
     n_head_off = _line_offset(path, st, n_head)
     head_clean = b"".join(
@@ -915,8 +900,10 @@ def _commit_parts(
         row_lo, row_hi = bounds[i], bounds[i + 1]
         line_lo, line_hi = int(line_bounds[i]), int(line_bounds[i + 1])
         byte_lo, byte_hi = _line_offset(path, st, line_lo), _line_offset(path, st, line_hi)
-        dest_p = lower_ext(name_for(i + 1, df.iloc[row_lo:row_hi])) if name_for else (
-            dest if i == 0 else dest.with_name(f"{dest.stem}.part{i + 1}{dest.suffix}")
+        dest_p = (
+            lower_ext(name_for(i + 1, frame_for(row_lo, row_hi)))
+            if name_for
+            else (dest if i == 0 else dest.with_name(f"{dest.stem}.part{i + 1}{dest.suffix}"))
         )
         diff_p = dest_p.with_name(f"{orig_stem}({dest_p.name}).diff")
         tmp_clean, tmp_diff = (p.with_name(f"{p.name}.tmp") for p in (dest_p, diff_p))
@@ -972,7 +959,7 @@ def _commit_parts(
                     _splice_range(path, st, byte_lo=byte_lo, byte_hi=byte_hi, repl=san),
                 ),
             )
-        except (IndexError, ValueError, RuntimeError):
+        except IndexError, ValueError, RuntimeError:
             verified = False
         if not verified:
             qdir = path.parent / "quarantine"
@@ -993,40 +980,6 @@ def _commit_parts(
         ", ".join(d.name for d in dests),
     )
     return dests
-
-
-def _commit(
-    path: pathlib.Path,
-    *,
-    st: Lines,
-    dest: pathlib.Path,
-    diff: pathlib.Path,
-    zero_diff: bool = False,
-) -> str:
-    """Rename/truncate/rewrite ⇒ ``dest`` (+ ``diff`` iff lines changed) ⇒ the commit mode.
-
-    :param zero_diff: write an empty undo patch when the file was only renamed (archive flat members need
-        a marker even when unchanged; loose files rely on the rename itself).
-    """
-    n_bad = int(st.line.size)
-    if n_bad:
-        _, mode = _publish(path, st=st, done=dest, diff=diff)
-    else:
-        diff.unlink(missing_ok=True)  # stale undo-patch would mislead
-        os.replace(path, dst=dest)
-        if zero_diff:
-            diff.write_bytes(b"")
-        mode = "renamed"
-    lf.log(
-        logging.WARNING if n_bad else logging.INFO,
-        "{}: {} lines={} dropped={} trimmed={}",
-        path.name,
-        mode,
-        int(st.n_lines) - n_bad + len(st.trim),
-        n_bad - len(st.trim),
-        len(st.trim),
-    )
-    return mode
 
 
 def _drop_ranges(
@@ -1066,27 +1019,224 @@ def _validated(df: pd.DataFrame, validate: Callable | None) -> pd.DataFrame:
     return df
 
 
-def _clean(
+def _survivors(st: Lines, n_head: int) -> np.ndarray:
+    """Parseable data lines of *st* ⇒ ascending: not flagged, head excluded."""
+    kept = np.setdiff1d(np.arange(st.n_lines, dtype=np.int64), st.line, assume_unique=True)
+    return kept[kept >= n_head]
+
+
+def _skip_rows(st: Lines, *, n_skip: int, header: int | None, n_head: int, upto: int) -> list[int]:
+    """`skiprows` to (re)start the parse at line *upto* ⇒ head area + every earlier line but the header."""
+    header_line = n_head - 1 if header is not None else None
+    early = [*range(n_skip)] + [ln for ln in range(n_skip, upto) if ln != header_line]
+    return [*early, *st.line[st.line >= upto].tolist()]
+
+
+class _Stage:
+    """Lazy commit staging of one clean file + undo diff ⇒ nothing written before the first hunk.
+
+    The clean file is a function of the final `Lines`: source bytes are spliced as the parse
+    frontier advances (flagged lines replaced by their trim or dropped) and hunks are appended in
+    file order (`_DiffWriter`).  A run touching the frontier is held back ⇒ a later flag may
+    still extend it ⇒ the staged diff stays byte-identical to `_unidiff`.  `finish` applies the
+    `_commit`/`_publish` contracts: no hunk ⇒ rename only; a flagged suffix with nothing written
+    ⇒ truncate + rename (0 bytes of data); otherwise the verified rewrite.
+    """
+
+    def __init__(self, path: pathlib.Path, *, dest: pathlib.Path, diff: pathlib.Path, zero_diff: bool):
+        self.path, self.dest, self.diff, self.zero_diff = path, dest, diff, zero_diff
+        self._writer: _DiffWriter | None = None
+        self._clean_f: typing.BinaryIO | None = None
+        self._clean_p: pathlib.Path | None = None
+        self._written = 0  # source line staged up to
+        self._block: tuple[int, np.ndarray] | None = None  # (scan block index, its LF offsets)
+
+    def _offset(self, st: Lines, line: int) -> int:
+        """Byte offset of *line* ⇒ `_line_offset` with the last block cached (the frontier moves in order)."""
+        if line >= st.n_lines:
+            return st.size
+        b = int(np.searchsorted(st.first, line, side="right")) - 1
+        if self._block is None or self._block[0] != b:
+            buf = np.fromfile(
+                self.path,
+                dtype=np.uint8,
+                count=int(st.bounds[b + 1] - st.bounds[b]),
+                offset=int(st.bounds[b]),
+            )
+            self._block = (b, np.flatnonzero(buf == _LF))
+        j = line - int(st.first[b])
+        return int(st.bounds[b]) + (int(self._block[1][j - 1]) + 1 if j else 0)
+
+    def advance(self, st: Lines, line_hi: int, *, final: bool = False) -> None:
+        """Stage source lines and hunks below *line_hi* ⇒ a run touching it waits unless *final*."""
+        if not (st.line.size and st.line[0] < line_hi):
+            return
+        up_to = line_hi
+        if not final:
+            p = int(np.searchsorted(st.line, line_hi)) - 1
+            if p >= 0 and st.line[p] == line_hi - 1:  # run touching the frontier ⇒ hold it whole
+                while p and st.line[p - 1] == st.line[p] - 1:
+                    p -= 1
+                up_to = int(st.line[p])
+        if self._writer is None:
+            if not np.searchsorted(st.line, up_to):
+                return  # no complete hunk yet ⇒ rename/truncate stays possible
+            self._open()
+        self._write(st, up_to)
+
+    def _open(self) -> None:
+        fd, clean = tempfile.mkstemp(dir=self.path.parent, prefix=f"{self.dest.name}.", suffix=".clean.tmp")
+        self._clean_f, self._clean_p = os.fdopen(fd, "wb"), pathlib.Path(clean)
+        self._writer = _DiffWriter(name=self.path.name, meta={})
+
+    def _write(self, st: Lines, up_to: int) -> None:
+        """Splice source ``[written, up_to)`` into the clean temp and append its hunks."""
+        p0, p1 = np.searchsorted(st.line, [self._written, up_to]).tolist()
+        byte_lo, byte_hi = (self._offset(st, ln) for ln in (self._written, up_to))
+        self._clean_f.writelines(
+            _splice_range(
+                self.path,
+                st,
+                byte_lo=byte_lo,
+                byte_hi=byte_hi,
+                repl=lambda p: st.trim.get(st.line[p].item(), b""),
+            )
+        )
+        if p1 > p0:
+            for run in np.split(np.arange(p0, p1), np.flatnonzero(np.ediff1d(st.line[p0:p1]) > 1) + 1):
+                ln = st.line[run].tolist()
+                self._writer.hunk(
+                    ln[0],
+                    int(np.bitwise_or.reduce(st.why[run])),
+                    [(_sanitised_line(st, p), bool(st.stops[p] == st.ce[p])) for p in run.tolist()],
+                    [st.trim[x] for x in ln if x in st.trim],
+                )
+        self._written = up_to
+
+    def _meta(self, st: Lines) -> dict[str, object]:
+        """Provenance of the diff ⇒ final totals (stream mode learns VALID lines late)."""
+        return {
+            "tool": "csv_io.clean",
+            "restore": f'patch -R --binary -o "{self.path.name}" "{self.dest.name}" -i "{self.diff.name}"',
+            "orig_size": st.size,
+            "clean_size": st.size - sum(map(len, st.text)) + sum(map(len, st.trim.values())),
+            "lines": st.n_lines,
+            "removed": int(st.line.size) - len(st.trim),
+            "trimmed": len(st.trim),
+            "bytes_replaced": _replaced(st),
+        }
+
+    def _verified(self, kept: Iterable[np.ndarray], diff: bytes, st: Lines) -> bool:
+        """Round trip ⇒ restore(kept, diff) must reproduce the sanitised original (block-wise)."""
+        try:
+            return _same_bytes(
+                _restore_stream(kept, diff), _splice(self.path, st, repl=_sanitised(st).__getitem__)
+            )
+        except IndexError, ValueError, RuntimeError:  # malformed diff (hunk beyond EOF, short hunk)
+            return False
+
+    def _quarantine(self, diff: bytes | None = None) -> None:
+        qdir = self.path.parent / "quarantine"
+        qdir.mkdir(exist_ok=True)
+        if self._clean_p is not None and self._clean_p.exists():
+            os.replace(self._clean_p, dst=qdir / self._clean_p.name)
+        if diff is not None:
+            (qdir / f"{self.diff.name}.tmp").write_bytes(diff)
+        raise RuntimeError(f"round-trip mismatch ⇒ kept {self.path.name}, temp outputs moved to {qdir}")
+
+    def finish(self, st: Lines) -> str:
+        """Publish the commit ⇒ "renamed" | "truncated" | "rewritten"."""
+        with _dest_lock(self.dest):
+            if not self.path.exists() and self.dest.exists():  # a concurrent worker committed first
+                lf.debug("{}: committed concurrently ⇒ staging dropped", self.path.name)
+                self.abort()
+                return "renamed"
+            return self._finish(st)
+
+    def _finish(self, st: Lines) -> str:
+        lines = st.line.tolist()
+        in_place = (
+            bool(lines)
+            and not st.trim
+            and lines[0] > 0
+            and lines[-1] == st.n_lines - 1
+            and (len(lines) == lines[-1] - lines[0] + 1)
+        )
+        if lines and self._writer is None and in_place:  # survivors = prefix ⇒ no data written
+            return self._truncate(st)
+        self.advance(st, st.n_lines, final=True)
+        if self._writer is not None:
+            return self._rewrite(st)
+        self.diff.unlink(missing_ok=True)  # stale undo-patch would mislead
+        os.replace(self.path, dst=self.dest)
+        if self.zero_diff:  # archive flat members need a marker even when unchanged
+            self.diff.write_bytes(b"")
+        return "renamed"
+
+    def _truncate(self, st: Lines) -> str:
+        """Tail damage only ⇒ cut the file in place + rename ⇒ 0 bytes of data written."""
+        cut = int(st.starts[0])
+        diff = _unidiff(st, name=self.path.name, meta=self._meta(st))
+        if not self._verified(_prefix(_read_blocks(self.path, st.bounds), cut), diff, st):
+            self._quarantine(diff)
+        self.diff.write_bytes(diff)  # before the truncate ⇒ a crash leaves the original ⇒ rerun idempotent
+        os.truncate(self.path, length=cut)
+        os.replace(self.path, dst=self.dest)
+        return "truncated"
+
+    def _rewrite(self, st: Lines) -> str:
+        """The staged clean file ⇒ verify the round trip ⇒ replace the pair."""
+        self._clean_f.close()
+        diff = self._writer.bytes(self._meta(st))
+        if not self._verified(_file_blocks(self._clean_p), diff, st):
+            self._quarantine(diff)
+        self.diff.write_bytes(diff)  # diff first ⇒ a crash in between leaves the original
+        os.replace(self._clean_p, dst=self.dest)
+        self.path.unlink()
+        return "rewritten"
+
+    def abort(self) -> None:
+        """Drop the staging ⇒ the original stays (idempotent rerun)."""
+        if self._clean_f is not None and not self._clean_f.closed:
+            self._clean_f.close()
+        if self._clean_p is not None:
+            self._clean_p.unlink(missing_ok=True)
+
+
+def _clean_stream(
     path: pathlib.Path,
     *,
     fmt: Fmt,
-    validate: Callable | None,
     read_kwargs: dict,
     dest: pathlib.Path,
+    drop_at: Callable[[pd.DataFrame], Sequence[tuple[int, int]]] | None,
+    chunksize: int,
+    validate: Callable | None = None,
     diff: pathlib.Path | None = None,
     zero_diff: bool = False,
     split_at: Callable[[pd.DataFrame], Sequence[int]] | None = None,
     name_for: Callable[[int, pd.DataFrame], pathlib.Path] | None = None,
-    drop_at: Callable[[pd.DataFrame], Sequence[tuple[int, int]]] | None = None,
-) -> pd.DataFrame:
-    """Validate ``path`` ⇒ parsed DataFrame ⇒ commit ``dest`` unless the source is already a corrected ``@``.
+    time_of: Callable[[pd.DataFrame], np.ndarray | None] | None = None,
+    split_time: Callable[[np.ndarray], Sequence[int]] | None = None,
+) -> Iterator[pd.DataFrame]:
+    """Chunked twin of `_clean` ⇒ parsed chunks, committed once.
 
-    ``split_at`` (frame ⇒ ascending row boundaries) splits the commit into parts, named by
-    ``name_for(part_no, frame)`` (see :func:`_commit_parts`).  ``drop_at`` (frame ⇒ row ranges)
-    flags rows as removed before splitting ⇒ their lines go into the undo diff.
+    The frame is never held whole ⇒ memory is bounded by ``chunksize`` (plus the time column when
+    parts are decided).  `drop_at` sees only a ``_STREAM_EDGE_ROWS`` buffer at each edge: ranges
+    must touch the frame edge (the `time_corr.edge_drops` policy) and are anchored to the file edge
+    they touch ⇒ the head decision is made once the buffer is full, the tail one at EOF.
+    ``validate`` runs per chunk (row-wise masks only).  Trimmed rows are interleaved by line
+    position; a pandas rejection restarts the read at the failed chunk ⇒ already yielded rows stay
+    valid.  ``split_at``/``name_for`` need ``time_of`` (frame ⇒ time column) and ``split_time``
+    (time column ⇒ part boundaries): boundaries are decided at EOF and the parts are then written
+    from the source (`_commit_parts`).  The commit is finished when the generator is exhausted;
+    closing it early commits from the scan instead.
     """
+    assert drop_at is None or chunksize, "streaming needs a chunk size"
+    assert split_time is None or time_of is not None, "streamed parts need time_of with split_time"
     header = read_kwargs.get("header", 0)
     n_skip = fmt.n_head if header is None else max(fmt.n_head - 1, 0)
+    read_kwargs = {k: v for k, v in read_kwargs.items() if k not in ("chunksize", "iterator")}
     defaults = {"header": header, "skiprows": n_skip, "quoting": csv.QUOTE_NONE}
     if "delimiter" not in read_kwargs:  # pandas refuses sep + delimiter together
         defaults["sep"] = fmt.sep
@@ -1100,27 +1250,24 @@ def _clean(
         ),
     )
     read_only = path.name.startswith(PREFIX) or path == dest  # an existing @ is never rewritten
-
     if read_only:  # fast path: no scan, no write
         try:
-            return _validated(read(path), validate)
+            yield from read(path, chunksize=chunksize)
+            return
         except _PARSE_ERRORS:
             lf.warning(
                 "{}: corrected file has rejected rows ⇒ dropping them in memory (file untouched)", path.name
             )
-
-    marks = [time.perf_counter()]
     try:
         size = os.path.getsize(path)
     except FileNotFoundError:  # EAFP ⇒ original gone ⇒ already cleaned ⇒ trust the @-copy
         lf.info("{}: no original ⇒ reading {}", path.name, dest.name)
-        return read(dest)
-
+        yield from read(dest, chunksize=chunksize)
+        return
     st = _collect(_source(path, size=size, need_lf=fmt.n_head), fmt=fmt, size=size)
     if fmt.row is not None:  # junk after a valid row ⇒ keep the row, cut the junk
         st.trim.update(_salvage(st, fmt=fmt))
         st.why[np.searchsorted(st.line, np.fromiter(st.trim, dtype=np.int64))] |= Why.TRIM.value
-    marks.append(time.perf_counter())
     census = lambda: {m.name.lower(): n.item() for m in Why if (n := np.count_nonzero(st.why & m.value))}
     lf.debug(
         "{}: size={} lines={} blocks={} ncols={} lone_cr={} flagged={}",
@@ -1132,25 +1279,18 @@ def _clean(
         st.lone_cr,
         census(),
     )
-
     if st.n_lines <= fmt.n_head:  # empty or header-only file ⇒ nothing to parse
         try:
             df = read(io.BytesIO(st.head))  # keep the header's column names
-        except _PARSE_ERRORS:
+        except (*_PARSE_ERRORS, NotImplementedError):  # pandas internals on odd headers
             df = pd.DataFrame()
-    else:
-        df, st = _read_survivors(path, st, fmt=fmt, read=read, read_buf=read_buf, n_skip=n_skip)
-        n_main = st.n_lines - fmt.n_head - np.count_nonzero(st.line >= fmt.n_head)  # unflagged data lines
-        assert df.shape[0] == n_main, (
-            f"pandas rows {df.shape[0]} ≠ data lines {n_main} ⇒ skip_blank_lines/comment/nrows in kwargs?"
-        )
+        _Stage(path, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff).finish(st)
+        yield df
+        return
+    if st.lone_cr or not fmt.ascii_only:
+        lf.debug("{}: lone CR or non-ASCII allowed ⇒ parsing survivor text", path.name)
 
-    # Row ↔ original line map of the final df (parts split along it): surviving
-    # non-trim data lines in file order, then trimmed replacements interleaved.
-    kept_lines = np.setdiff1d(np.arange(st.n_lines, dtype=np.int64), st.line, assume_unique=True)
-    row_line = kept_lines[kept_lines >= fmt.n_head]
-
-    # trimmed lines ⇒ second, small parse (same head and kwargs); rejected ones fall back to a plain drop
+    # trimmed lines ⇒ second, small parse (as in `_clean`); rejected ones fall back to a plain drop
     idx, df_t = np.empty(0, dtype=np.int64), None
     while st.trim:
         idx = np.fromiter(sorted(st.trim), dtype=np.int64)
@@ -1171,81 +1311,272 @@ def _clean(
             break
     if df_t is not None:
         assert df_t.shape[0] == idx.size, f"pandas rows {df_t.shape[0]} ≠ trimmed lines {idx.size}"
-        dropped = st.line[((st.why & Why.TRIM.value) == 0) & (st.line >= fmt.n_head)]
-        at = idx - fmt.n_head - np.searchsorted(dropped, idx)  # output row of each trimmed line
-        df, row_line = pd.concat([df, df_t]), np.r_[row_line, idx]
-        if (at != n_main + np.arange(idx.size)).any():  # trimmed rows sit before the end ⇒ interleave
-            is_trim = np.zeros(n_main + idx.size, dtype=bool)
-            is_trim[at] = True
-            order = np.empty(is_trim.size, dtype=np.int64)
-            order[~is_trim], order[is_trim] = np.arange(n_main), n_main + np.arange(idx.size)
-            df, row_line = df.iloc[order], row_line[order]
-        if (ic := read_kwargs.get("index_col")) is None or ic is False:  # `0 == False` ⇒ not in (None, False)
-            df = df.reset_index(drop=True)
+        if (ic := read_kwargs.get("index_col")) is None or ic is False:  # `0 == False` ⇒ identity checks
+            df_t = df_t.reset_index(drop=True)
+    if not st.trim:  # every trim was rejected ⇒ plain drops, nothing to interleave
+        idx, df_t = np.empty(0, dtype=np.int64), None
+    positional = (ic := read_kwargs.get("index_col")) is None or ic is False  # `0 == False` ⇒ identity checks
+    reset = (lambda d: d.reset_index(drop=True)) if positional else (lambda d: d)
+    marks = [time.perf_counter()]
 
-    if drop_at is not None:
-        st, df, row_line = _drop_ranges(path, st, df, row_line, drop_at(df), n_head=fmt.n_head)
+    basis, pos = _survivors(st, fmt.n_head), 0
+    dropped: np.ndarray | None = None  # non-TRIM flagged data lines ⇒ trim slots, cached per `st` version
 
-    if validate is not None:
-        good = np.asarray(validate(df), dtype=bool)
-        assert good.size == df.shape[0], f"validate returned {good.size} flags for {df.shape[0]} rows"
-        if not good.all():
-            dropped = st.line[
-                ((st.why & Why.TRIM.value) == 0) & (st.line >= fmt.n_head)
-            ]  # r ↔ r-th kept line
-            bad = _nth_free(dropped, np.flatnonzero(~good) + fmt.n_head)
-            st = _flag_more(path, st, bad, Why.VALID.value)  # a trimmed row failing validation is dropped
-            df, row_line = df[good], row_line[good]
-    marks.append(time.perf_counter())
+    def _merged() -> Iterator[tuple[pd.DataFrame, np.ndarray, int]]:
+        """Merged rows in file order ⇒ (chunk, line of each row, frontier line)."""
+        nonlocal st, basis, pos, dropped
+        row0 = 0  # merged rows emitted
+        staged: pathlib.Path | None = None  # survivor text for the buffered read modes
+        try:
+            while True:  # one reader per attempt; a rejection flags rows and retries the unread part
+                retry, reader = True, None
+                try:
+                    if st.lone_cr or not fmt.ascii_only:  # pandas counts lines differently / strict decode
+                        staged = staged or _staged_survivors(path, st)
+                        skip = [*range(n_skip), *range(fmt.n_head, fmt.n_head + pos)]
+                        reader = read(staged, skiprows=skip, chunksize=chunksize)
+                    else:
+                        upto = int(basis[pos]) if pos < basis.size else st.n_lines
+                        skip = _skip_rows(st, n_skip=n_skip, header=header, n_head=fmt.n_head, upto=upto)
+                        reader = read_buf(path, skiprows=skip, chunksize=chunksize)
+                    for df in reader:
+                        k = len(df)
+                        lines = basis[pos : pos + k]
+                        pos += k
+                        hi = int(basis[pos]) if pos < basis.size else st.n_lines
+                        if dropped is None:
+                            dropped = st.line[((st.why & Why.TRIM.value) == 0) & (st.line >= fmt.n_head)]
+                        at = idx - fmt.n_head - np.searchsorted(dropped, idx)  # merged slot of each trim
+                        s, e = np.searchsorted(at, [row0, row0 + k]).tolist()
+                        while (e2 := int(np.searchsorted(at, row0 + k + (e - s)))) > e:
+                            e = e2  # trims inside the merged span extend it ⇒ fixed point
+                        m = e - s
+                        if m:  # interleave this chunk's trimmed replacements (same order as `_clean`)
+                            local = at[s:e] - row0
+                            order = np.empty(k + m, dtype=np.int64)
+                            is_trim = np.zeros(k + m, dtype=bool)
+                            order[local], is_trim[local] = k + np.arange(m), True
+                            order[~is_trim] = np.arange(k)
+                            mlines = np.empty(k + m, dtype=np.int64)
+                            mlines[local], mlines[~is_trim] = idx[s:e], lines
+                            part = pd.concat([df, df_t.iloc[s:e]])
+                            yield part.iloc[order], mlines, hi
+                        else:
+                            yield df, lines, hi
+                        row0 += k + m
+                except _PARSE_ERRORS:
+                    lo = int(basis[pos]) if pos < basis.size else st.n_lines
+                    if not (hit := _locate(path, st, read=read_buf, n_head=fmt.n_head, line_lo=lo)).size:
+                        raise  # not attributable to rows (header, kwargs) ⇒ surface pandas' own message
+                    st = _flag_more(path, st, hit, Why.PARSE.value)
+                    lf.warning(
+                        "{}: pandas rejected {} row(s), first at line {}", path.name, hit.size, hit[0] + 1
+                    )
+                    basis, dropped = _survivors(st, fmt.n_head), None
+                    pos = int(np.searchsorted(basis, lo))
+                    if staged is not None:  # survivor text changed ⇒ rebuild
+                        staged.unlink(missing_ok=True)
+                        staged = None
+                else:
+                    retry = False  # the reader was exhausted ⇒ the unread part parsed
+                finally:
+                    if reader is not None:
+                        reader.close()
+                if not retry:
+                    break
+            if idx.size:  # trimmed rows after the last survivor
+                dropped = dropped if dropped is not None else np.empty(0, dtype=np.int64)
+                at = idx - fmt.n_head - np.searchsorted(dropped, idx)
+                if (rest := np.flatnonzero(at >= row0)).size:
+                    yield df_t.iloc[rest], idx[rest], st.n_lines
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
 
-    if read_only:
-        if st.line.size:
+    stage = _Stage(path, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff)
+    edge = _STREAM_EDGE_ROWS
+    hold = edge if drop_at is not None else 0  # rows kept back for the edge decisions
+    held: list[tuple[pd.DataFrame, np.ndarray]] = []
+    held_rows = 0
+    head_done = drop_at is None
+    n_rows = 0
+    times: list[np.ndarray] = []  # time column of every yielded row ⇒ parts decided at EOF
+    no_time = False
+
+    def _track(chunk: pd.DataFrame) -> pd.DataFrame:
+        """Count a chunk and remember its time column for the parts decision."""
+        nonlocal n_rows, no_time
+        n_rows += len(chunk)
+        if split_time is not None:
+            if (t := time_of(chunk)) is None:
+                no_time = True
+            else:
+                times.append(np.asarray(t, dtype=np.int64))
+        return chunk
+
+    def _decide(
+        frame: pd.DataFrame, lines: np.ndarray, *, head: bool, tail: bool
+    ) -> tuple[pd.DataFrame, np.ndarray]:
+        """Apply `drop_at` to an edge buffer ⇒ kept (frame, lines); every dropped row is flagged."""
+        nonlocal st, idx, df_t, dropped
+        keep = np.ones(len(frame), dtype=bool)
+        for lo, hi in drop_at(frame) if drop_at is not None else ():
+            lo, hi = max(0, int(lo)), min(len(frame), int(hi))
+            if head and lo <= 0:
+                keep[:hi] = False
+            elif tail and hi >= len(frame):
+                keep[lo:] = False
+            else:
+                lf.warning("{}: stream drop_at range {} touches no file edge ⇒ ignored", path.name, (lo, hi))
+        if not keep.all():
+            gone = lines[~keep]
+            st, dropped = _flag_more(path, st, gone, Why.VALID.value), None
+            if idx.size and (hit := np.isin(idx, gone)).any():  # a dropped line was a trim
+                idx, df_t = idx[~hit], df_t[~hit] if df_t is not None else df_t
+        return frame[keep], lines[keep]
+
+    def _pop_rows(n: int) -> tuple[pd.DataFrame, np.ndarray]:
+        """Take the first *n* held rows ⇒ (frame, lines); the rest stays held."""
+        nonlocal held_rows
+        parts: list[tuple[pd.DataFrame, np.ndarray]] = []
+        left = n
+        while left:
+            d, ln = held[0]
+            if len(d) <= left:
+                parts.append(held.pop(0))
+                left -= len(d)
+                continue
+            parts.append((d.iloc[:left], ln[:left]))
+            held[0] = (d.iloc[left:], ln[left:])
+            left = 0
+        held_rows -= n
+        return (
+            pd.concat([d for d, _ in parts], ignore_index=positional),
+            np.concatenate([ln for _, ln in parts]),
+        )
+
+    def _row_line() -> np.ndarray:
+        """Original line of every final row ⇒ survivor lines with the trimmed rows in their slots."""
+        kept = np.setdiff1d(np.arange(st.n_lines, dtype=np.int64), st.line, assume_unique=True)
+        base = kept[kept >= fmt.n_head]
+        if not idx.size:
+            return base
+        dropped_now = st.line[((st.why & Why.TRIM.value) == 0) & (st.line >= fmt.n_head)]
+        at = idx - fmt.n_head - np.searchsorted(dropped_now, idx)  # merged slot of each trim
+        order = np.empty(base.size + idx.size, dtype=np.int64)
+        is_trim = np.zeros(order.size, dtype=bool)
+        order[at], is_trim[at] = base.size + np.arange(idx.size), True
+        order[~is_trim] = np.arange(base.size)
+        return np.r_[base, idx][order]
+
+    def _first_row(line: int) -> pd.DataFrame:
+        """One-row frame of the original line *line* ⇒ what `name_for` reads the part name from."""
+        text = st.trim.get(line)
+        if text is None:
+            text = _extract(path, st, np.array([line], dtype=np.int64))[3][0]
+        return read(io.BytesIO(st.head + text))
+
+    try:
+        for df, lines, hi in _merged():
+            if validate is not None:  # per chunk: row-wise masks keep their meaning, frame-wide checks do not
+                good = np.asarray(validate(df), dtype=bool)
+                assert good.size == len(df), f"validate returned {good.size} flags for {len(df)} rows"
+                if not good.all():
+                    lf.warning("validate rejected {} row(s) ⇒ dropped", int((~good).sum()))
+                    st = _flag_more(path, st, lines[~good], Why.VALID.value)
+                    df, lines = df[good], lines[good]
+            held.append((df, lines))
+            held_rows += len(df)
+            if not head_done and held_rows > edge:  # head buffer full ⇒ decide before staging anything
+                head_done = True
+                frame, all_lines = _pop_rows(edge)
+                kept, kept_lines = _decide(frame, all_lines, head=True, tail=False)
+                if len(kept):  # still held ⇒ the tail decision sees the file end
+                    held.insert(0, (kept, kept_lines))
+                    held_rows += len(kept)
+            while held and held_rows - len(held[0][0]) >= hold:  # release all but the tail hold
+                d, _ = held.pop(0)
+                held_rows -= len(d)
+                yield _track(reset(d))
+            if head_done:
+                stage.advance(st, min(hi, held[0][1][0]) if held else hi)
+        if held:  # EOF: the tail hold (and the head too when the file is smaller than one buffer)
+            frame = pd.concat([d for d, _ in held], ignore_index=positional)
+            all_lines = np.concatenate([ln for _, ln in held])
+            yield _track(reset(_decide(frame, all_lines, head=not head_done, tail=True)[0]))
+        t_all = np.concatenate([np.empty(0, dtype=np.int64), *times])
+        bounds = [0]
+        if split_time is not None and not no_time and t_all.size:
+            bounds += [*filter(None, sorted(split_time(t_all))), t_all.size]
+        if len(bounds) > 2:  # parts: the staged single file is useless, each part is written from the source
+            stage.abort()
+            row_line = _row_line()
+            with _dest_lock(dest):
+                _commit_parts(
+                    path,
+                    st=st,
+                    frame_for=lambda lo, hi: _first_row(int(row_line[lo])),
+                    row_line=row_line,
+                    bounds=bounds,
+                    n_head=fmt.n_head,
+                    name_for=name_for,
+                    dest=dest,
+                    diff=diff or diff_path(path, dest),
+                )
+            mode = "parts"
+        elif read_only:  # an existing @ is never rewritten ⇒ repairs stay in memory
             lf.warning(
                 "{}: {} invalid row(s) dropped in memory; file left untouched (delete it to re-clean)",
                 path.name,
                 int(st.line.size),
             )
-    elif split_at is not None and len(bounds := [0, *filter(None, sorted(split_at(df))), len(df)]) > 2:
-        _commit_parts(
-            path,
-            st=st,
-            df=df,
-            row_line=row_line,
-            bounds=bounds,
-            n_head=fmt.n_head,
-            name_for=name_for,
-            dest=dest,
-            diff=diff,
-        )
-    else:
-        _commit(path, st=st, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff)
-    marks.append(time.perf_counter())
+            return
+        else:
+            mode = stage.finish(st)
+    except GeneratorExit:  # consumer stopped early (past_end, cancel) ⇒ commit what the scan proves
+        try:
+            stage.finish(st)  # no parse of the remainder: unparsed rejections surface on later reads
+        except Exception:  # noqa: BLE001 - a failed commit must not mask the close
+            lf.exception("{}: commit on early close failed", path.name)
+        raise
+    finally:
+        stage.abort()  # after a successful finish a no-op; after a crash the staging is dropped
 
+    marks.append(time.perf_counter())
     lf.log(
-        __import__("logging").WARNING if st.line.size else __import__("logging").INFO,
-        "{}: {} rows={} dropped={} trimmed={} why={} t[scan, parse, commit]={:.3f}/{:.3f}/{:.3f} s",
+        logging.WARNING if st.line.size else logging.INFO,
+        "{}: {} rows={} dropped={} trimmed={} why={} t={:.3f} s",
         path.name,
-        "read-only" if read_only else "committed",
-        df.shape[0],
+        mode,
+        n_rows,
         int(st.line.size) - len(st.trim),
         len(st.trim),
         census(),
-        *np.ediff1d(marks),
+        marks[-1] - marks[0],
     )
-    return df
 
 
-def _parse_survivors(path: pathlib.Path, st: Lines, *, read: Callable) -> pd.DataFrame:
-    """Buffered fallback ⇒ stream the survivors to a temp file ⇒ parse that (lone CR, non-ASCII ``allowed``).
+def _staged_survivors(path: pathlib.Path, st: Lines) -> pathlib.Path:
+    """Survivor text of *st* in a uniquely named temp file beside it ⇒ the caller deletes it.
 
-    The staging file gets a unique name per call: concurrent loads of one file (plot page + pipeline)
-    must never share a temp path, or their writes and cleanups collide on Windows.
+    The unique name matters: concurrent loads of one file (plot page + pipeline) must never
+    share a temp path, or their writes and cleanups collide on Windows.
     """
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".parse.tmp")
     tmp = pathlib.Path(name)
     try:
         with os.fdopen(fd, "wb") as f:
             f.writelines(_splice(path, st, repl=lambda p: b""))
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return tmp
+
+
+def _parse_survivors(path: pathlib.Path, st: Lines, *, read: Callable) -> pd.DataFrame:
+    """Buffered fallback ⇒ stream the survivors to a temp file ⇒ parse that (lone CR, non-ASCII ``allowed``)."""
+    tmp = _staged_survivors(path, st)
+    try:
         return read(tmp)
     finally:
         tmp.unlink(missing_ok=True)
@@ -1277,21 +1608,23 @@ def _read_survivors(
             return df, st
 
 
-def _slices(df: pd.DataFrame, chunksize: int | None) -> Iterator[pd.DataFrame]:
-    """Yield ``df`` in ``chunksize``-row slices (whole frame when unset)."""
-    if not chunksize or chunksize <= 0 or len(df) <= chunksize:
-        yield df
-        return
-    for start in range(0, len(df), chunksize):
-        yield df.iloc[start : start + chunksize]
-
-
 def _staged_stream(blocks: Iterable[bytes], dest: pathlib.Path) -> pathlib.Path:
-    """Write a binary block stream once to a staging file beside ``dest`` ⇒ its path (deleted by the caller)."""
-    tmp = dest.with_name(f"{dest.name}.stream.tmp")
-    with tmp.open(mode="wb") as f:
-        for block in blocks:
-            f.write(block)
+    """Write a binary block stream once to a staging file beside ``dest`` ⇒ its path (deleted by the caller).
+
+    The unique name matters: concurrent loads of one file (plot page + pipeline) must never
+    share a temp path, or their writes and cleanups collide on Windows.
+    """
+    # ``stream-`` keeps the staging name from starting with ``@`` (a corrected dest
+    # name would otherwise make _clean_stream take it for an already-corrected file).
+    fd, name = tempfile.mkstemp(dir=dest.parent, prefix=f"stream-{dest.name}.", suffix=".stream.tmp")
+    tmp = pathlib.Path(name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            for block in blocks:
+                f.write(block)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return tmp
 
 
@@ -1341,7 +1674,7 @@ def _refilter(
         if st.n_lines <= fmt.n_head:  # header-only file ⇒ nothing to parse
             try:
                 df = read(io.BytesIO(st.head))
-            except _PARSE_ERRORS:
+            except (*_PARSE_ERRORS, NotImplementedError):  # pandas internals on odd headers
                 df = pd.DataFrame()
         else:
             df, st = _read_survivors(clean, st, fmt=fmt, read=read, read_buf=read_buf, n_skip=n_skip)
@@ -1389,7 +1722,9 @@ def _refilter(
     tmp_clean, tmp_diff = clean.with_name(f"{clean.name}.tmp"), diff.with_name(f"{diff.name}.tmp")
     positions, cut = st.line.tolist(), int(st.starts[0])
     in_place = (
-        not st.trim and positions[0] > 0 and positions[-1] == st.n_lines - 1
+        not st.trim
+        and positions[0] > 0
+        and positions[-1] == st.n_lines - 1
         and len(positions) == positions[-1] - positions[0] + 1
     )  # survivors form a file prefix
     tmp_diff.write_bytes(new_diff)
@@ -1399,7 +1734,7 @@ def _refilter(
     kept = _prefix(_read_blocks(clean, st.bounds), cut) if in_place else _file_blocks(tmp_clean)
     try:
         verified = _same_bytes(_restore_stream(kept, new_diff), _restore_stream(_file_blocks(clean), old))
-    except (IndexError, ValueError, RuntimeError):  # malformed diff ⇒ same verdict
+    except IndexError, ValueError, RuntimeError:  # malformed diff ⇒ same verdict
         verified = False
     if not verified:
         for p in (tmp_clean, tmp_diff):
@@ -1472,6 +1807,8 @@ def clean_chunks(
     split_at: Callable[[pd.DataFrame], Sequence[int]] | None = None,
     name_for: Callable[[int, pd.DataFrame], pathlib.Path] | None = None,
     drop_at: Callable[[pd.DataFrame], Sequence[tuple[int, int]]] | None = None,
+    time_of: Callable[[pd.DataFrame], np.ndarray | None] | None = None,
+    split_time: Callable[[np.ndarray], Sequence[int]] | None = None,
     **read_kwargs,
 ) -> Iterator[pd.DataFrame]:
     """Read ``source`` (correcting it first when needed) ⇒ DataFrame chunks of at most ``chunksize`` rows.
@@ -1479,15 +1816,21 @@ def clean_chunks(
     :param source: instrument file, or a binary block stream (an archive member: consumed once).
     :param fmt: table layout and validity rules (see `Fmt`).
     :param dest: corrected file to produce from a raw source (default ``@`` + name).
-    :param chunksize: maximum rows per yielded frame (``None`` ⇒ one frame).
-    :param mode: `Mode.FULL` corrects and commits; `Mode.GUARDED` reads once and only repairs on damage.
-    :param validate: ``DataFrame ⇒ bool mask`` (True ⇒ keep), positional over the surviving rows.
+    :param chunksize: maximum rows per yielded frame (``None`` ⇒ `_STREAM_CHUNK`).
+    :param mode: `Mode.FULL` corrects and commits (streamed, see `_clean_stream`); `Mode.GUARDED` reads once
+        and only repairs on damage.
+    :param validate: ``DataFrame ⇒ bool mask`` (True ⇒ keep), positional over the surviving rows; the stream
+        applies it per chunk ⇒ row-wise masks only.
     :param origin: name of the original file for the undo patch when ``source`` is a stream.
     :param split_at: optional ``DataFrame ⇒ ascending row boundaries``; a non-empty result commits
         the corrected output as several parts instead of one file (see `_commit_parts`).
     :param name_for: optional ``(part_no, frame) ⇒ Path`` naming each part (default: ``dest`` + ``.partN``).
     :param drop_at: optional ``DataFrame ⇒ [(row_lo, row_hi)]``; flagged as removed before splitting, so the
-        lines are written to the undo diff instead of the clean file.
+        lines are written to the undo diff instead of the clean file.  The stream calls it on an edge buffer
+        of ``_STREAM_EDGE_ROWS`` rows ⇒ ranges must touch the frame edge (the `time_corr.edge_drops` policy).
+    :param time_of: optional ``DataFrame ⇒ time column in ns`` (``None`` ⇒ no time data); with ``split_time``
+        it lets the stream decide parts from the rows it already handed out.
+    :param split_time: optional ``time column ⇒ ascending part boundaries`` (stream twin of ``split_at``).
     :param read_kwargs: forwarded to :func:`pandas.read_csv` (``dtype``, ``names``, ``usecols``, ...). The
         cleaner owns ``skiprows`` (header area); a conflicting value raises ``AssertionError``.
     """
@@ -1500,48 +1843,59 @@ def clean_chunks(
     if isinstance(source, (str, os.PathLike)):
         path = pathlib.Path(source)
         done = lower_ext(dest) if dest is not None else lower_ext(path.with_name(f"{PREFIX}{path.name}"))
-        with _dest_lock(done):
-            # A concurrent worker may have committed while we waited ⇒ its ``@`` is authoritative.
-            src = done if (not path.exists() and done.exists()) else path
-            if mode is Mode.GUARDED:
-                df = _guarded(
-                    src, fmt=fmt, dest=done, validate=validate, read_kwargs=read_kwargs, drop_at=drop_at
-                )
-            else:
-                df = _clean(
-                    src,
-                    fmt=fmt,
-                    validate=validate,
-                    read_kwargs=read_kwargs,
-                    dest=done,
-                    split_at=split_at,
-                    name_for=name_for,
-                    drop_at=drop_at,
-                )
-        yield from _slices(df, chunksize)
+        # A concurrent worker may have committed while we waited ⇒ its ``@`` is authoritative.
+        src = done if (not path.exists() and done.exists()) else path
+        if mode is Mode.GUARDED:
+            yield from _guarded(
+                src,
+                fmt=fmt,
+                dest=done,
+                validate=validate,
+                read_kwargs=read_kwargs,
+                drop_at=drop_at,
+                chunksize=chunksize,
+            )
+            return
+        yield from _clean_stream(
+            src,
+            fmt=fmt,
+            read_kwargs=read_kwargs,
+            dest=done,
+            drop_at=drop_at,
+            chunksize=chunksize or _STREAM_CHUNK,
+            validate=validate,
+            split_at=split_at,
+            name_for=name_for,
+            time_of=time_of,
+            split_time=split_time,
+        )
         return
     if dest is None:
         raise ValueError("dest is required when cleaning a stream source")
     done = lower_ext(dest)
-    with _dest_lock(done):
-        tmp = _staged_stream(source, done)
+    tmp = _staged_stream(source, done)
+    try:
+        # The stream is consumed once into the flat staging file; every later pass reads that file.
+        yield from _clean_stream(
+            tmp,
+            fmt=fmt,
+            read_kwargs=read_kwargs,
+            dest=done,
+            drop_at=drop_at,
+            chunksize=chunksize or _STREAM_CHUNK,
+            validate=validate,
+            diff=diff_path(origin, done),
+            zero_diff=True,
+            split_at=split_at,
+            name_for=name_for,
+            time_of=time_of,
+            split_time=split_time,
+        )
+    finally:
         try:
-            # The stream is consumed once into the flat staging file; every later pass reads that file.
-            df = _clean(
-                tmp,
-                fmt=fmt,
-                validate=validate,
-                read_kwargs=read_kwargs,
-                dest=done,
-                diff=diff_path(origin, done),
-                zero_diff=True,
-                split_at=split_at,
-                name_for=name_for,
-                drop_at=drop_at,
-            )
-        finally:
             tmp.unlink(missing_ok=True)
-    yield from _slices(df, chunksize)
+        except OSError:  # another reader still holds it ⇒ never mask the real error
+            lf.debug("Staging file {} is busy; left for the next load to overwrite", tmp)
 
 
 def _guarded(
@@ -1552,35 +1906,52 @@ def _guarded(
     validate: Callable | None,
     read_kwargs: dict,
     drop_at: Callable[[pd.DataFrame], Sequence[tuple[int, int]]] | None = None,
-) -> pd.DataFrame:
+    chunksize: int | None = None,
+) -> Iterator[pd.DataFrame]:
     """One caller-shaped read ⇒ on a parse failure clean the whole file once, then repeat the read on ``dest``."""
     header = read_kwargs.get("header", 0)
     n_skip = read_kwargs.pop("skiprows", None)  # a paged read passes head + row offset
     if n_skip is None:
         n_skip = fmt.n_head if header is None else max(fmt.n_head - 1, 0)
-    read = functools.partial(
-        pd.read_csv,
-        **(
-            {"header": header, "skiprows": n_skip}
-            | ({} if "delimiter" in read_kwargs else {"sep": fmt.sep})
-            | read_kwargs
-        ),
-    )
+    base = {"header": header} | ({} if "delimiter" in read_kwargs else {"sep": fmt.sep}) | read_kwargs
+
+    def read_at(where: pathlib.Path) -> Iterator[pd.DataFrame]:
+        """Caller-shaped read of ``where``: a deep row offset is seeked past, not expanded by pandas."""
+        with where.open("rb") as f:
+            skip = {} if read.skip_lines(f, n_skip) else {"skiprows": n_skip}
+            chunks = pd.read_csv(f, **base, **skip, chunksize=chunksize or None)
+            yield from (chunks if chunksize else [chunks])
+
+    n = 0
     try:
-        df = read(path)
-        lf.debug("{}: guarded read rows={}", path.name, len(df))
-        return _validated(df, validate)
+        for chunk in read_at(path):
+            yield _validated(chunk, validate)
+            n += len(chunk)
+        return
     except _PARSE_ERRORS:
+        if n:  # rows already handed out ⇒ a repaired reread could not be replayed consistently
+            raise
         lf.warning("{}: guarded read failed ⇒ cleaning the whole file once", path.name)
     clean_kwargs = {
         k: v
         for k, v in read_kwargs.items()
         if k not in ("nrows", "skiprows", "skipfooter", "chunksize", "iterator")
     }
+    common = {
+        "fmt": fmt,
+        "read_kwargs": clean_kwargs,
+        "dest": dest,
+        "drop_at": drop_at,
+        "chunksize": _STREAM_CHUNK,
+    }
     if path.name.startswith(PREFIX) or path == dest:  # @ is read-only: rows are repaired in memory only
-        return _clean(path, fmt=fmt, validate=validate, read_kwargs=clean_kwargs, dest=dest, drop_at=drop_at)
-    _clean(path, fmt=fmt, validate=None, read_kwargs=clean_kwargs, dest=dest, drop_at=drop_at)
-    return _validated(read(dest), validate)
+        for chunk in _clean_stream(path, **common):
+            yield _validated(chunk, validate)
+        return
+    for _ in _clean_stream(path, **common):  # only the commit matters ⇒ the dest read below serves rows
+        pass
+    for chunk in read_at(dest):
+        yield _validated(chunk, validate)
 
 
 def clean_csv(
@@ -1601,4 +1972,7 @@ def clean_csv(
             path, fmt=fmt, dest=dest, mode=Mode.FULL, validate=validate, drop_at=drop_at, **read_kwargs
         )
     )
-    return frames[0] if len(frames) == 1 else pd.concat(frames)
+    if len(frames) == 1:
+        return frames[0]
+    ic = read_kwargs.get("index_col")
+    return pd.concat(frames, ignore_index=ic is None or ic is False)  # positional chunks restart their index

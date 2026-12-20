@@ -39,15 +39,10 @@ def _data_exts() -> set[str]:
     return _policy.effective_data_exts()
 
 
-def _all_data_exts() -> set[str]:
-    return _data_exts() | {".yaml"}
-
-
 # Import-time snapshot for backward compat; dialogs built at import use this,
 # but callers that need live policy should call ``_data_exts()`` at dialog open.
 _DATA_EXTS: set[str] = _data_exts()
 _DATA_GLOB = " ".join(f"*{e}" for e in sorted(_DATA_EXTS))
-_ALL_DATA_GLOB = " ".join(f"*{e}" for e in sorted(_DATA_EXTS | {".yaml"}))
 
 
 def get_data_exts() -> set[str]:
@@ -55,13 +50,10 @@ def get_data_exts() -> set[str]:
     return _data_exts()
 
 
-def get_all_data_exts() -> set[str]:
-    return _all_data_exts()
-
-
 COEF_FILETYPES = [(_S["dialog.filter_coefs"], "*.h5 *.nc *.yaml"), (_S["dialog.filter_all"], "*.*")]
-# Top PathField: data files + YAML configs (configs loadable into tabs directly).
-SEARCH_FILETYPES = [(_S["dialog.filter_search"], _ALL_DATA_GLOB), (_S["dialog.filter_all"], "*.*")]
+# Top PathField: no type restriction - any file is accepted and the pipeline decides
+# by content (data, archive of it, or a YAML config pointing to it).
+SEARCH_FILETYPES = None
 # ConfigSheet input.path: data files only — no YAML configs.
 DATA_FILETYPES = [(_S["dialog.filter_data"], _DATA_GLOB), (_S["dialog.filter_all"], "*.*")]
 
@@ -77,7 +69,7 @@ def _is_shift_pressed() -> bool:
     """Return True when either Shift key is currently held."""
     try:
         return bool(ctypes.windll.user32.GetAsyncKeyState(0x10) & 0x8000)
-    except (AttributeError, OSError):
+    except AttributeError, OSError:
         return False
 
 
@@ -85,7 +77,7 @@ def _is_ctrl_pressed() -> bool:
     """Return True when either Ctrl key is currently held."""
     try:
         return bool(ctypes.windll.user32.GetAsyncKeyState(0x11) & 0x8000)
-    except (AttributeError, OSError):
+    except AttributeError, OSError:
         return False
 
 
@@ -395,20 +387,21 @@ class BrowseOverlay:
                 else _is_shift_pressed()
             )
         )
+        # Empty filetypes ⇒ omit the option entirely: Tk's _fixoptions iterates it
+        # unconditionally (`TypeError: 'NoneType' object is not iterable`).
+        opts = {"filetypes": self._filetypes} if self._filetypes else {}
         try:
             if getattr(self, "_save_mode", False):
                 result = filedialog.asksaveasfilename(
                     title=self._files_title,
-                    filetypes=self._filetypes,
                     initialdir=start,
                     defaultextension=getattr(self, "_save_ext", "") or None,
                     initialfile=os.path.basename(first) if first else None,
                     confirmoverwrite=False,
+                    **opts,
                 )
             elif files_mode:
-                paths = filedialog.askopenfilenames(
-                    title=self._files_title, filetypes=self._filetypes, initialdir=start
-                )
+                paths = filedialog.askopenfilenames(title=self._files_title, initialdir=start, **opts)
                 result = ",".join(paths) if paths else ""
             else:
                 result = filedialog.askdirectory(title=self._dir_title, initialdir=start)
@@ -533,7 +526,7 @@ class BrowseButtonManager:
         row, _col = self._target
         try:
             return self._sheet.get_cell_data(row, 0) or ""
-        except (TclError, IndexError):
+        except TclError, IndexError:
             return ""
 
     def _write_cell(self, text: str) -> None:

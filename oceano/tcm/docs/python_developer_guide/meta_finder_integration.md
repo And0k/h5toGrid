@@ -8,7 +8,7 @@ User-facing summary: [Organizing TCM data and metadata per setup](../user_guide/
 | `meta_finder` function | Module | Purpose in `tcm` | Called from |
 |---|---|---|---|
 | `find_device_dirs(root)` | `file_finder.py` | Filtered 1-level device-dir enumeration (`ptn_dir_exclude` + `ptn_device_dir_search` + `is_valid_device_dir`) | `tcm/anchors.py`, `meta_finder.discovery` |
-| `is_valid_device_dir(dir)` | `file_finder.py` | Validity gate: `_raw/`/`text_output/` subdir or `*_raw.zip`/`.7z` present | `tcm/anchors.py`, `meta_finder.discovery` |
+| `is_valid_device_dir(dir)` | `file_finder.py` | Validity gate: `_raw/`/`text_output/` subdir or `*_raw.*` archive readable by a backend (content check) | `tcm/anchors.py`, `meta_finder.discovery` |
 | `find_raw_files_recursive(raw, ptn)` | `file_finder.py` | Per-anchor file enumeration incl. archives via `utils_sys.gen_from_archive` | `meta_finder.discovery` |
 | `extract_time_info_from_path(path, averaging_interval, …)` | `data_proc_funcs.py` | Single loose/archive time-range + burst source for `input.time_ranges` and burst overlay; loose TCM edges use shared `csv_io.read_csv_io`, archive/generic files keep the line parser | `tcm/scan_probe.py`, `tcm/bursts.py`, `tcm_gui` |
 | `read_file_lines_universal(dir, rel, …)` | `data_proc_funcs.py` | Head/tail line sampling (lines 1 & 20 for interval estimate); optional `encoding`/`sep`/`skip_header` hints | via `extract_time_info_…` |
@@ -19,7 +19,7 @@ User-facing summary: [Organizing TCM data and metadata per setup](../user_guide/
 | `read_metadata_file` / `write_metadata_file` | `io_info_files.py` | `info_devices.yaml`/`.json` I/O | `tcm/bursts.py` |
 | `_merge_device_metadata` | `create_info_files.py` | Non-destructive merge of burst autofill into existing metadata | `tcm/bursts.py` |
 | `gen_from_archive` | `utils_sys.py` | Archive member listing without extraction | via `find_raw_files_recursive` |
-| `config.extensions_*`, `ptn_*` | `config.py` | Extension sets (`.zip`/`.7z`, text, HDF5/MAT, NC) and device patterns — imported, never copied | `meta_finder.discovery`, `tcm/anchors.py` |
+| `config.extensions_*`, `ptn_*` | `config.py` | Extension sets (archive suffix hints, text, HDF5/MAT, NC) and device patterns — imported, never copied | `meta_finder.discovery`, `tcm/anchors.py` |
 | `binary_processor.list_root_groups` | `binary_processor/reader.py` | Shared binary root-group listing for table discovery | `tcm/config_yaml.py` |
 | `binary_processor.extract_time_range_from_binary_table` | `binary_processor/time_ranges.py` | Shared binary time edges for generated `input.time_ranges` | `tcm/scan_probe.py` |
 | `discovery.search_csv_files` / `search_csv_files_recursive` | `discovery.py` | Shallow-first + recursive grouped discovery, corrected-over-raw suppression, `allowed_exts` policy gate | `tcm/config_yaml.py`, `tcm/csv_load.py` |
@@ -64,7 +64,9 @@ input.path (cruise root | device dir | _raw | file)
 
 ## Contracts reused verbatim
 
-- Archive extensions `.zip`/`.7z` (`config.extensions_archive` ↔ `tcm._constants.ARCHIVE_EXTS`).
+- Archive suffix hints from the stdlib unpackers (`config.extensions_archive` ↔
+  `tcm._constants.ARCHIVE_EXTS`); archives of any other readable format (7z, rar, tar, …)
+  are recognized by content in `meta_finder.utils_sys`, and text files are never unpacked.
 - Directory exclusion `.*-(?:\.|$)`, `^bad$`, `^test[^.]*$`.
 - Device keywords `inclinometers?|incl|tcm|wave_?gau?ges?|pressure|pres|@i[0-9]?`
   plus device-id suffix grammars (complex `i3,5,9,w1-6`, ranges, parentheses).

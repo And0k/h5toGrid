@@ -122,6 +122,62 @@ class TestRtfClipboard:
         _tk_text.tag_configure("debug", elide=False)
         assert "hidden" in build_rtf(_tk_text), "revealed spans must be copied again"
 
+    def test_copy_rich_numeric_text_is_not_a_handle(self, _tk_text, monkeypatch):
+        """Digit-only copies take the buffer path (pywin32 #2132), not a memory handle."""
+        import sys
+        from types import SimpleNamespace
+
+        from tcm_gui import _rtf_clipboard
+
+        calls = []
+        fake = SimpleNamespace(
+            CF_UNICODETEXT=13,
+            RegisterClipboardFormat=lambda name: {"Rich Text Format": 1001, "HTML Format": 1002}[name],
+            OpenClipboard=lambda: None,
+            EmptyClipboard=lambda: None,
+            CloseClipboard=lambda: None,
+            SetClipboardText=lambda text, fmt: calls.append(("text", text, fmt)),
+            SetClipboardData=lambda fmt, data: calls.append(("data", fmt, data)),
+        )
+        monkeypatch.setitem(sys.modules, "win32clipboard", fake)
+        _tk_text.insert("1.0", "n 18 m")
+        _tk_text.tag_add("sel", "1.2", "1.4")  # the number alone
+
+        _rtf_clipboard.copy_rich(_tk_text)
+
+        assert calls[0] == ("text", "18", 13), "plain text must use SetClipboardText, never SetClipboardData"
+        assert [c[1] for c in calls[1:]] == [1001, 1002], "RTF and HTML still go through SetClipboardData"
+
+    def test_copy_rich_clipboard_error_falls_back_to_tk(self, _tk_text, monkeypatch):
+        """A failed native write must still leave the plain text on the clipboard."""
+        import sys
+        from types import SimpleNamespace
+
+        from tcm_gui import _rtf_clipboard
+
+        def boom(*_a):
+            raise OSError("clipboard write failed")
+
+        fake = SimpleNamespace(
+            CF_UNICODETEXT=13,
+            RegisterClipboardFormat=lambda _name: 1001,
+            OpenClipboard=lambda: None,
+            EmptyClipboard=lambda: None,
+            CloseClipboard=lambda: None,
+            SetClipboardText=boom,
+            SetClipboardData=lambda *a: None,
+        )
+        monkeypatch.setitem(sys.modules, "win32clipboard", fake)
+        appended: list[str] = []
+        cleared: list[bool] = []
+        monkeypatch.setattr(_tk_text, "clipboard_clear", lambda: cleared.append(True))
+        monkeypatch.setattr(_tk_text, "clipboard_append", appended.append)
+        _tk_text.insert("1.0", "hello")
+
+        _rtf_clipboard.copy_rich(_tk_text)
+
+        assert cleared and appended == ["hello"], "Tk plain-text fallback must still deliver the text"
+
     def test_build_rtf_with_colors(self, _tk_text, capsys):
         """Colored text → colortbl + \\cf references + \\fonttbl for Word."""
         from tcm_gui._rtf_clipboard import build_rtf

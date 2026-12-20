@@ -146,7 +146,7 @@ class ConfigIn_InclProc:
     dt_from_utc: int | None = 0  # timezone offset in seconds
     date_to_from: list[Any] | None = None  # sugar → dt_from_utc
     corr_time_mode: bool | str | None = (
-        True  # moved from filter: True/'increase'=snap; 'delete_inversions'=cleanup, keep stamps; None/False=mask-only (no snap)
+        True  # moved from filter: True/'increase'=snap; 'delete_inversions'=cleanup, keep stamps; None/False=mask-only (no snap); 'interpolate_dup_time'=display: keep every row, spread equal stamps
     )
     corr_time_outlier_threshold_s: float | None = 0.6  # moved from filter; _s = seconds convention
     dt_interp_between: float | None = 1.5  # gap threshold for interpolation between bursts
@@ -159,6 +159,7 @@ class ConfigIn_InclProc:
 
     # ── process-stage calibration correction ──
     calib: ConfigInCalib_InclProc | None = field(default_factory=ConfigInCalib_InclProc)
+
 
 @dataclass
 class ConfigFilter_InclProc:

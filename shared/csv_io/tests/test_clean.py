@@ -16,6 +16,7 @@ import pandas as pd
 import pytest
 
 from csv_io import clean as cc
+from csv_io import time_corr
 
 DTYPE = {"a": "int64", "b": "float64", "c": "int64"}
 HEAD = b"time,a,b,c"
@@ -105,9 +106,9 @@ def test_created_names_use_lowercase_extension():
 
 
 def test_concurrent_clean_of_same_dest_is_serialised(tmp_path, monkeypatch):
-    """Two workers on one file must not clean it at the same time (they raced on the temp diff)."""
+    """Two workers on one file: parsing overlaps (private temps), the locked commit does not."""
     (src := tmp_path / "t.csv").write_bytes(build([good(1), b"junk", good(2)]))
-    real, active, overlaps = cc._clean, 0, []
+    real, active, overlaps = cc._Stage._finish, 0, []
 
     def slow(*args, **kwargs):
         nonlocal active
@@ -119,12 +120,13 @@ def test_concurrent_clean_of_same_dest_is_serialised(tmp_path, monkeypatch):
         finally:
             active -= 1
 
-    monkeypatch.setattr(cc, "_clean", slow)
+    monkeypatch.setattr(cc._Stage, "_finish", slow)
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         frames = [f.result() for f in [pool.submit(clean, src) for _ in range(2)]]
-    assert max(overlaps) == 1, f"same destination cleaned concurrently: {overlaps}"
+    assert max(overlaps) == 1, f"same destination committed concurrently: {overlaps}"
     pd.testing.assert_frame_equal(frames[0], frames[1])
     assert (tmp_path / "@t.csv").is_file() and undo(src).is_file(), "one corrected file and one diff"
+    assert not list(tmp_path.glob("*.tmp")), "no staging leftovers"
 
 
 def test_clean_file_is_only_renamed(tmp_path):
@@ -180,6 +182,31 @@ def test_diff_header_arithmetic(tmp_path):
     clean(tmp_path / "t.csv")
     hunks = [ln for ln in undo(tmp_path / "t.csv").read_text().splitlines() if ln.startswith("@@")]
     assert [h.split(" @@")[0] for h in hunks] == ["@@ -2,1 +1,0", "@@ -4,2 +2,0", "@@ -7,1 +3,0"], hunks
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_diff_writer_appends_like_unidiff(seed):
+    """Incremental hunks (one per flagged run, trims included) ⇒ byte-identical to `_unidiff`."""
+    rng = random.Random(seed)
+    defects = [b"", b"junk", b"1,2", b"a,b,c,d,e", b"\x00,\xff,\x80,\x01"]
+    lines = [rng.choice(defects) if rng.random() < 0.4 else good(i) for i in range(rng.randint(0, 30))]
+    raw = build(lines, eol=rng.choice([b"\n", b"\r\n"]), tail=rng.choice([b"", good(7)]))
+    fmt = cc.Fmt(row=re.compile(rb"\d+,\d+,\d+\.\d+,\d+"))  # trims some junk lines ⇒ `plus` hunks
+    st = cc.scan(np.frombuffer(raw, dtype=np.uint8), fmt=fmt)
+    st.trim.update(cc._salvage(st, fmt=fmt))
+    st.why[np.searchsorted(st.line, np.fromiter(st.trim, dtype=np.int64))] |= cc.Why.TRIM.value
+    meta = {"tool": "test", "lines": st.n_lines}
+    w = cc._DiffWriter(name="t.csv", meta=meta)
+    san, open_ = cc._sanitised(st), (st.stops == st.ce).tolist()
+    for run in np.split(np.arange(st.line.size), np.flatnonzero(np.ediff1d(st.line) > 1) + 1):
+        ln = st.line[run].tolist()
+        w.hunk(
+            ln[0],
+            np.bitwise_or.reduce(st.why[run]).item(),
+            [(san[p], open_[p]) for p in run.tolist()],
+            [st.trim[x] for x in ln if x in st.trim],
+        )
+    assert w.bytes() == cc._unidiff(st, name="t.csv", meta=meta), f"seed={seed}"
 
 
 @pytest.mark.parametrize("seed", range(40))
@@ -286,9 +313,7 @@ def test_roundtrip_mismatch_keeps_original(tmp_path, monkeypatch):
         clean(src)
     assert src.exists(), "verification failed, not the source ⇒ the original must stay readable"
     qdir = tmp_path / "quarantine"
-    assert (qdir / "@t.csv.tmp").exists() and (qdir / f"{undo(tmp_path / 't.csv').name}.tmp").exists(), (
-        "temp outputs kept"
-    )
+    assert list(qdir.glob("@t.csv.*.clean.tmp")), "staged clean output kept"
     assert not (tmp_path / "@t.csv").exists() and not undo(tmp_path / "t.csv").exists(), "nothing published"
 
 
@@ -311,14 +336,14 @@ def test_same_bytes_compares_streams_not_chunking():
 
 @pytest.mark.parametrize("where", ["tail", "head"])
 def test_verification_catches_wrong_hunk_offset(tmp_path, monkeypatch, where):
-    """Mutation: shift every hunk's K by one ⇒ shared-memory shortcut must not hide it (in-place and rewrite)."""
-    real = cc._unidiff
+    """Mutation: shift every hunk's K by one ⇒ verification must not hide it (in-place and rewrite)."""
+    real = cc._DiffWriter.bytes
 
-    def shifted(*args, **kwargs):
-        text = real(*args, **kwargs).decode()
+    def shifted(self, meta=None):
+        text = real(self, meta).decode()
         return re.sub(r"\+(\d+),0 @@", lambda m: f"+{int(m[1]) + 1},0 @@", text).encode()
 
-    monkeypatch.setattr(cc, "_unidiff", shifted)
+    monkeypatch.setattr(cc._DiffWriter, "bytes", shifted)
     raw = damaged(**{where: [JUNK, b"x"]})
     (src := tmp_path / "t.csv").write_bytes(raw)
     with pytest.raises(RuntimeError, match="round-trip mismatch"):
@@ -633,6 +658,82 @@ def test_clean_chunks_matches_clean_csv(tmp_path):
     pd.testing.assert_frame_equal(pd.concat(chunks, ignore_index=True), clean(tmp_path / "@t.csv"))
 
 
+def stream_pair(tmp_path: pathlib.Path, raw: bytes) -> tuple[pathlib.Path, pathlib.Path]:
+    """Same raw file twice ⇒ (whole-file dir, streaming dir), both named ``t.csv``."""
+    whole, streamed = tmp_path / "w", tmp_path / "s"
+    whole.mkdir(), streamed.mkdir()
+    (whole / "t.csv").write_bytes(raw), (streamed / "t.csv").write_bytes(raw)
+    return whole, streamed
+
+
+def assert_stream_matches(whole: pathlib.Path, streamed: pathlib.Path, ref, chunks, **kwargs) -> None:
+    """Streaming output = whole-file output ⇒ rows, clean bytes and undo diff (if any)."""
+    got = pd.concat(chunks, ignore_index=True) if chunks else ref.iloc[:0]
+    pd.testing.assert_frame_equal(got, ref.reset_index(drop=True), **kwargs)
+    assert (streamed / "@t.csv").read_bytes() == (whole / "@t.csv").read_bytes(), "clean bytes"
+    d_whole, d_stream = (cc.diff_path(d / "t.csv", d / "@t.csv") for d in (whole, streamed))
+    assert d_stream.exists() == d_whole.exists(), "undo diff exists iff the whole-file path writes one"
+    if d_whole.exists():
+        assert d_stream.read_bytes() == d_whole.read_bytes(), "undo diff"
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_stream_matches_whole_file(tmp_path, seed):
+    """``stream=True`` never holds the frame ⇒ same result as the whole-file path on fuzzed damage."""
+    rng = random.Random(seed)
+    defects = [b"", b"junk", b"1,2", b"a,b,c,d,e", b"\x00,\xff,\x80,\x01", b"2024,1,0.5,2\r3"]
+    lines = [rng.choice(defects) if rng.random() < 0.35 else good(i) for i in range(rng.randint(0, 80))]
+    raw = build(lines, eol=rng.choice([b"\n", b"\r\n"]), tail=rng.choice([b"", b"", good(7), b"7,7"]))
+    whole, streamed = stream_pair(tmp_path, raw)
+    ref = cc.clean_csv(whole / "t.csv", dtype=DTYPE)
+    chunks = list(cc.clean_chunks(streamed / "t.csv", chunksize=rng.choice([1, 5, 17]), dtype=DTYPE))
+    assert_stream_matches(whole, streamed, ref, chunks, obj=f"seed={seed}")
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_stream_trim_matches_whole_file(tmp_path, seed):
+    """Trimmed rows are interleaved in the stream exactly like `_clean` does it."""
+    rng = random.Random(seed)
+    lines = [good(i) for i in range(1, rng.randint(2, 60))]
+    for _ in range(rng.randint(0, 5)):
+        lines[rng.randrange(len(lines))] += rng.choice(GLUED)
+    whole, streamed = stream_pair(tmp_path, build(lines))
+    ref = cc.clean_csv(whole / "t.csv", fmt=TRIM_FMT, dtype=DTYPE)
+    chunks = list(
+        cc.clean_chunks(streamed / "t.csv", fmt=TRIM_FMT, chunksize=rng.choice([1, 3, 8]), dtype=DTYPE)
+    )
+    assert_stream_matches(whole, streamed, ref, chunks, obj=f"seed={seed}")
+
+
+def test_stream_drop_at_flags_edges(tmp_path):
+    """Edge ranges are decided on the head buffer and at EOF ⇒ same @, diff and rows as `_clean`."""
+    stamp = lambda i, year=2024: (
+        f"{year}-01-01 {i // 60:02d}:{i % 60:02d}:00,{i},{i * 0.5:.2f},{i * 2}"
+    ).encode()  # noqa: E731
+    lines = [stamp(i) for i in range(1200)]
+    lines[:3] = [stamp(i, year=2013) for i in range(3)]  # short out-of-consensus head run
+    lines[-2:] = [stamp(i, year=2033) for i in range(2)]  # and a tail one
+    raw = build(lines)
+    drop_at = lambda frame: time_corr.edge_drops(pd.to_datetime(frame["time"]).astype("int64").to_numpy())  # noqa: E731
+    whole, streamed = stream_pair(tmp_path, raw)
+    ref = cc.clean_csv(whole / "t.csv", dtype=DTYPE, drop_at=drop_at)
+    chunks = list(cc.clean_chunks(streamed / "t.csv", chunksize=64, dtype=DTYPE, drop_at=drop_at))
+    assert_stream_matches(whole, streamed, ref, chunks)
+    assert ref["a"].tolist() == list(range(3, len(lines) - 2)), "exactly the edge runs are dropped"
+
+
+def test_stream_early_close_still_commits(tmp_path):
+    """A consumer that stops early (past_end) closes the generator ⇒ the commit finishes from the scan."""
+    lines = [good(i) for i in range(1, 30)]
+    lines[20] = b"junk"  # scan-flagged after the first chunks were handed out
+    (src := tmp_path / "t.csv").write_bytes(raw := build(lines))
+    gen = cc.clean_chunks(src, chunksize=5)
+    assert next(gen).shape[0] == 5
+    gen.close()
+    assert (tmp_path / "@t.csv").is_file(), "commit finished on early close"
+    assert cc.restore_csv(tmp_path / "@t.csv") == raw, "pair complete and restorable"
+
+
 def test_keep_head_drops_old_head_rows(tmp_path):
     raw = b"old vendor\ndevice x\n" + build([good(1), good(2)])
     (src := tmp_path / "t.csv").write_bytes(raw)
@@ -709,8 +810,19 @@ def test_stream_source_is_consumed_once(tmp_path):
     assert not list(tmp_path.glob("*.stream.tmp")), "staging file removed"
 
 
+def test_stream_staging_names_are_unique(tmp_path):
+    """Concurrent loads of one file get distinct staging paths ⇒ no truncation/unlink collision."""
+    dest = tmp_path / "flat.txt"
+    a = cc._staged_stream([b"one"], dest)
+    b = cc._staged_stream([b"two"], dest)
+    assert a != b, "staging paths must not be shared"
+    assert (a.read_bytes(), b.read_bytes()) == (b"one", b"two"), "writes must not interleave"
+    a.unlink()
+    b.unlink()
+
+
 def test_split_commit_writes_restorable_parts(tmp_path):
-    """Split commit ⇒ one file + diff per part; restoring all parts gives the original."""
+    """Split commit ⇒ one file + diff per part, boundaries from the time column; restoring gives the original."""
     lines = [good(i) for i in range(1, 41)]
     lines[5] = b"2024-01-01 00:00:05,5,1.50"  # damage in part 1
     lines[25] = b"2024-01-01 00:00:25,25"  # damage in part 2
@@ -718,7 +830,8 @@ def test_split_commit_writes_restorable_parts(tmp_path):
     (src := tmp_path / "t.csv").write_bytes(raw)
     parts = []
 
-    def name_for(part: int, _frame: pd.DataFrame) -> pathlib.Path:
+    def name_for(part: int, frame: pd.DataFrame) -> pathlib.Path:
+        assert len(frame) >= 1 and "time" in frame.columns, "naming reads real rows"
         parts.append(tmp_path / f"p{part}.csv")
         return parts[-1]
 
@@ -726,8 +839,10 @@ def test_split_commit_writes_restorable_parts(tmp_path):
         cc.clean_chunks(
             src,
             dest=tmp_path / "p1.csv",
+            chunksize=7,
             dtype=DTYPE,
-            split_at=lambda df: [20] if len(df) == 38 else [],
+            time_of=lambda frame: pd.to_datetime(frame["time"]).astype("int64").to_numpy(),
+            split_time=lambda t: [20],
             name_for=name_for,
         )
     )
@@ -842,9 +957,7 @@ def test_refilter_parse_false_rejects_validate(tmp_path):
     (src := tmp_path / "t.csv").write_bytes(build([good(1), good(2)]))
     clean(src)
     with pytest.raises(AssertionError, match="validate needs"):
-        cc.refilter_csv(
-            tmp_path / "@t.csv", lines=[1], validate=lambda d: np.ones(len(d), bool), parse=False
-        )
+        cc.refilter_csv(tmp_path / "@t.csv", lines=[1], validate=lambda d: np.ones(len(d), bool), parse=False)
 
 
 def test_refilter_nothing_to_do_changes_nothing(tmp_path):

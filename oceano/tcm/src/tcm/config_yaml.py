@@ -616,7 +616,9 @@ def _gen_metadata(
             for table in _discover_tables(path, pattern)
         ]
         if not discovered:
-            raise FileNotFoundError(f"No table groups matching {table_patterns} in {input_paths}")
+            raise FileNotFoundError(
+                f"No table groups matching {table_patterns} in {', '.join(map(upaths.path_str, input_paths))}"
+            )
         lf.info("Discovered {} table groups: {}", len(discovered), [table for _, table in discovered])
         for path, tbl in discovered:
             try:
@@ -682,17 +684,10 @@ def _gen_metadata(
             continue
         for key, files in found.items():
             merged.setdefault(key, []).extend(files)
+    input_paths_str = ", ".join(map(upaths.path_str, input_paths)) or "?"
     if not merged:
-        raise FileNotFoundError(
-            f"No input files found from {input_paths} (trigger={input_paths[0] if input_paths else '?'})"
-        )
-    lf.info(
-        "Discovered {} probes (from {} data files, trigger={}, eager={})",
-        len(merged),
-        ",".join(str(s) for s in input_paths),
-        input_paths[0] if input_paths else "?",
-        eager,
-    )
+        raise FileNotFoundError(f"No input files found from {input_paths_str}")
+    lf.info("Discovered {} probe(s) from {} (eager={})", len(merged), input_paths_str, eager)
 
     # Partition by storage type: loose text, archive text (composite), loose h5
     try:
@@ -1026,7 +1021,11 @@ def save_config_to_yaml(
     out_dicts: dict[str, dict[str, Any]] = {}
     # Single-anchor: dir_cfg_proc derived from trigger (processing.run enforces one _raw)
     in_path, _ = upaths.split_user_path_pattern(cfg["input"]["path"])
-    lf.debug("save_config_to_yaml trigger={} input_paths={}", in_path, input_paths)
+    lf.debug(
+        "save_config_to_yaml trigger={} input_paths={}",
+        in_path,
+        ", ".join(map(upaths.path_str, input_paths)),
+    )
     dir_cfg_proc = paths.find_dir_raw_absolute(Path(in_path)) / _constants.CFG_PROC_DIR_NAME / "run"
 
     # Read-only round-trip loader for existing configs; writes go through
@@ -1133,9 +1132,7 @@ def save_config_to_yaml(
     # only (ConfigSheet.load(newly_generated=True)), never the generated YAML.
     for identity, group in candidates.items():
         if identity in valid_idents:
-            lf.debug(
-                "{}: config generation skipped — valid config exists for identity {}", identity[0], identity
-            )
+            lf.debug("{}: config generation skipped — valid config exists", format.ident_str(identity))
             continue
         group.sort(key=lambda item: item[0])
         _rank, cfg1, pcid, comment = group[0]
@@ -1145,7 +1142,7 @@ def save_config_to_yaml(
                 "to keep more than one source per probe",
                 pcid,
                 len(group) - 1,
-                identity,
+                format.ident_str(identity),
                 ", ".join(str(item[1]["input"]["path"]) for item in group[1:]),
             )
         _stem = f"{pcid}{'-' + comment if comment else ''}"
@@ -1447,7 +1444,7 @@ def update_run_yaml(
         if yaml_path.exists() and not _retry_permission(functools.partial(yaml_path.unlink), attempts=20):
             lf.warning("Could not remove retargeted source {}", yaml_path.name)
     if written:
-        lf.info("Updated {} in {}", sorted(patch), target_path.name)
+        lf.info("Updated coefs {} in {}", ", ".join(sorted(patch)), target_path.name)
     return written
 
 
@@ -1610,5 +1607,5 @@ def update_coefs_in_run_yaml(
     if consumed:
         lf.info("Consumed input.calib in {}", yaml_path.name)
     if written:
-        lf.info("Updated {} in {}", ["input"], yaml_path.name)
+        lf.info("Updated input in {}", yaml_path.name)
     return written

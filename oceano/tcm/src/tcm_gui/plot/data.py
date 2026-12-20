@@ -13,12 +13,20 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from utils import log_init
 
 from tcm._xr import physical
 from tcm._xr.plot import decimate as _decimate
 from tcm._xr.plot import decimate_arrays as _decimate_arrays
 
 from .model import Trace
+
+_lf = log_init.LoggingStyleAdapter(__name__)
+
+
+def _span_text(a: float, b: float) -> str:
+    """Epoch span for logs as ISO time (matches the sheet's gesture lines)."""
+    return "..".join(str(np.datetime64(int(v * 1e9), "ns"))[:19] for v in (a, b))
 
 
 class PlotSource(StrEnum):
@@ -56,11 +64,13 @@ COMPUTED_CHANNEL_ORDER: tuple[str, ...] = (
     "My",
     "Mz",
     "Pressure",
-    "P_counts",
-    "Temp",
-    "TempP",
-    "Battery",
+    "T",
+    "Tp",
 )
+# View spans kept around the view when merging pages: memory is bounded by the
+# extrema-preserving cap anyway, and one span lost the drawn side on a longer pan.
+_KEEP_SPANS = 4
+
 # Math-notation labels for computed channels (raw sensor names stay verbatim).
 CHANNEL_LABELS: dict[str, str] = {
     "Vn": "v",
@@ -77,6 +87,7 @@ CHANNEL_LABELS: dict[str, str] = {
     "Mz": "Hz",
     "Ax - Az": "Gx-Gz",
     "Mx - My": "Hx-Hy",
+    "Pressure": "P",  # the physical pressure, not the raw P_counts column
 }
 CHANNEL_COLORS: dict[str, str] = {
     "Ve": "#1f77b4",
@@ -95,7 +106,9 @@ CHANNEL_COLORS: dict[str, str] = {
     "P_counts": "#e377c2",
     "Pressure": "#e377c2",
     "Temp": "#7f7f7f",
+    "T": "#7f7f7f",
     "TempP": "#bcbd22",
+    "Tp": "#bcbd22",
     "Battery": "#17becf",
 }
 
@@ -198,12 +211,63 @@ def _merge_channels(parts, lens, idx):
     }
 
 
-def _epoch_pair(time: np.ndarray) -> tuple[float, float]:
+def epoch_pair(time: np.ndarray) -> tuple[float, float]:
     """First/last sample as epoch seconds (datetime64 or numeric X)."""
     if time.dtype.kind == "M":
         ns = time.astype("datetime64[ns]").astype(np.int64)
         return float(ns[0]) / 1e9, float(ns[-1]) / 1e9
     return float(time[0]), float(time[-1])
+
+
+def _epochs(time: np.ndarray) -> np.ndarray:
+    """Epoch seconds of every sample (datetime64 or numeric X)."""
+    if time.dtype.kind == "M":
+        return time.astype("datetime64[ns]").astype(np.int64) / 1e9
+    return time.astype(float)
+
+
+def _subset(data: PlotData, keep: np.ndarray) -> PlotData:
+    """*data* restricted to *keep* samples (every channel sliced alike)."""
+    return PlotData(
+        path=data.path,
+        time=data.time[keep],
+        raw={k: v[keep] for k, v in data.raw.items()},
+        computed={k: v[keep] for k, v in data.computed.items()},
+        row_offset=data.row_offset,
+        row_count=int(keep.sum()),
+    )
+
+
+def _background_budget(cap) -> int:
+    """Samples kept for data outside the view: a share of the memory budget."""
+    return max(2, (cap or 2000) // 8)
+
+
+def _thin(data: PlotData, budget: int) -> PlotData:
+    """*data* kept within *budget* samples: evenly spaced, endpoints kept."""
+    if data.time.size <= budget:
+        return data
+    idx = np.unique(np.linspace(0, data.time.size - 1, budget).round().astype(int))
+    _lf.debug("thin: {} -> {} samples of {}", data.time.size, idx.size, _span_text(*epoch_pair(data.time)))
+    return _subset(data, idx)
+
+
+def _union(old: PlotData, new: PlotData) -> PlotData:
+    """Time-sorted union of two pages, *new* winning equal stamps."""
+    time = np.concatenate([old.time, new.time])
+    order = np.argsort(time, kind="stable")  # equal stamps: old sorts before new
+    time = time[order]
+    last = np.flatnonzero(np.append(time[1:] != time[:-1], True))  # keep the later duplicate (new)
+    idx = order[last]
+    sizes = (old.time.size, new.time.size)
+    return PlotData(
+        path=new.path,
+        time=time[last],
+        raw=_merge_channels((old.raw, new.raw), sizes, idx),
+        computed=_merge_channels((old.computed, new.computed), sizes, idx),
+        row_offset=new.row_offset,
+        row_count=last.size,
+    )
 
 
 def merge_pages(old: PlotData | None, new: PlotData, *, keep=None, cap=None) -> PlotData:
@@ -212,63 +276,159 @@ def merge_pages(old: PlotData | None, new: PlotData, *, keep=None, cap=None) -> 
     Paging is approximate, so a small pan can land on a chunk holding only a few
     samples of the view; showing it alone makes the trace collapse or vanish.
     Only overlapping pages merge (a page far from the old window is a genuine
-    move and replaces it) - unless that far page misses the view while the old
-    data still hits it: a wrong row estimate must never blank the plot.
-    Samples are deduplicated by time with *new* winning, pruned to one extra
-    view span around *keep*, and bounded to *cap* samples by extrema-preserving
-    decimation so the whole span stays covered, not just its edges.
+    move: the old one is kept as a background) - unless both pages still cover
+    the view: panning past a page edge must not drop the side that is still
+    drawn - and if the far page misses the view while the old data still hits
+    it, the old data is kept: a wrong row estimate must never blank the plot.
+    Samples are deduplicated by time with *new* winning; data around *keep*
+    stays at full resolution while the rest is kept but thinned to a background
+    share of *cap*, and the result is bounded to *cap* by extrema-preserving
+    decimation - memory is bounded, coverage is never lost.
     """
     if old is None or not old.time.size or not new.time.size:
+        _lf.debug(
+            "merge: one side empty (old={} new={}) -> new",
+            0 if old is None else old.time.size,
+            new.time.size,
+        )
         return new
     if max(old.time[0], new.time[0]) > min(old.time[-1], new.time[-1]):  # disjoint windows
-        if keep is not None:
-            k0, k1 = sorted(float(v) for v in keep)
-            old0, old1 = _epoch_pair(old.time)
-            new0, new1 = _epoch_pair(new.time)
-            if old0 <= k1 and old1 >= k0 and not (new0 <= k1 and new1 >= k0):
-                return old  # the new page is out of view: keep what is drawn
-        return new
-    time = np.concatenate([old.time, new.time])
-    order = np.argsort(time, kind="stable")  # equal stamps: old sorts before new
-    time = time[order]
-    last = np.flatnonzero(np.append(time[1:] != time[:-1], True))  # keep the later duplicate (new)
-    idx, time = order[last], time[last]
-    raw = _merge_channels((old.raw, new.raw), (old.time.size, new.time.size), idx)
-    computed = _merge_channels((old.computed, new.computed), (old.time.size, new.time.size), idx)
-    t = time.astype("datetime64[ns]").astype(np.int64) / 1e9 if time.dtype.kind == "M" else time.astype(float)
-    sel = np.arange(time.size)
+        if keep is None:
+            _lf.debug("merge: disjoint, no view -> new only")
+            return new
+        k0, k1 = sorted(float(v) for v in keep)
+        old0, old1 = epoch_pair(old.time)
+        new0, new1 = epoch_pair(new.time)
+        h0, h1 = k0 - (k1 - k0), k1 + (k1 - k0)  # the same halo the overlap branch keeps
+        old_hits, new_hits = old0 <= h1 and old1 >= h0, new0 <= h1 and new1 >= h0
+        _lf.debug(
+            "merge: disjoint old={} {} new={} {} halo={} hits=({},{})",
+            old.time.size,
+            _span_text(old0, old1),
+            new.time.size,
+            _span_text(new0, new1),
+            _span_text(h0, h1),
+            old_hits,
+            new_hits,
+        )
+        if old_hits and not new_hits:
+            return old  # the new page is out of view: keep what is drawn
+        if not (old_hits and new_hits):
+            # a genuine move: the old page is not discarded, it stays as a background
+            return _union(_thin(old, _background_budget(cap)), new)
+    union = _union(old, new)
+    t = _epochs(union.time)
+    sel = np.arange(union.time.size)
     if keep is not None:
         x0, x1 = sorted(float(v) for v in keep)
         span = x1 - x0
-        sel = np.flatnonzero((t >= x0 - span) & (t <= x1 + span))
-    if cap and sel.size > cap:
+        # The view keeps several spans at full detail: one span lost the drawn side
+        # on a single longer pan - the next pan back then showed gray where data had been.
+        near = np.flatnonzero((t >= x0 - _KEEP_SPANS * span) & (t <= x1 + _KEEP_SPANS * span))
+        far = np.flatnonzero((t < x0 - _KEEP_SPANS * span) | (t > x1 + _KEEP_SPANS * span))
+        if far.size:
+            budget = min(far.size, _background_budget(cap))
+            far = far[np.unique(np.linspace(0, far.size - 1, budget).round().astype(int))]  # kept, thinned
+        sel = np.sort(np.concatenate([near, far]))
+        _lf.debug(
+            "merge: union kept={} of {} ({} near, {} background) around {}",
+            sel.size,
+            union.time.size,
+            near.size,
+            far.size,
+            _span_text(x0, x1),
+        )
+    part = _subset(union, sel)
+    if cap and part.time.size > cap:
         # Bound memory without losing coverage: extrema-preserving decimation over
         # the kept span (nearest-to-view pruning blanked the middle between two
         # dense edge clusters).
+        _lf.debug("merge: union kept={} -> capped to {}", part.time.size, cap)
         time_c, merged, _ = _decimate_arrays(
-            time[sel],
-            {
-                **{k: v[sel] for k, v in raw.items()},
-                **{f"__c__{k}": v[sel] for k, v in computed.items()},
-            },
+            part.time,
+            {**part.raw, **{f"__c__{k}": v for k, v in part.computed.items()}},
             cap,
         )
         return PlotData(
-            path=new.path,
+            path=part.path,
             time=time_c,
             raw={k: v for k, v in merged.items() if not k.startswith("__c__")},
             computed={k[len("__c__") :]: v for k, v in merged.items() if k.startswith("__c__")},
-            row_offset=new.row_offset,
+            row_offset=part.row_offset,
             row_count=time_c.size,
         )
-    return PlotData(
-        path=new.path,
-        time=time[sel],
-        raw={k: v[sel] for k, v in raw.items()},
-        computed={k: v[sel] for k, v in computed.items()},
-        row_offset=new.row_offset,
-        row_count=int(sel.size),
-    )
+    return part
+
+
+def replace_span(old: PlotData | None, new: PlotData) -> PlotData | None:
+    """*old* without its samples inside *new*'s time span, when *new* is denser there.
+
+    A finer page supersedes the coarse overview under it - mixing two
+    resolutions in one view reads as a broken trace.  A sparse page (an
+    approximate row estimate) is never allowed to erase drawn samples, so it
+    keeps *old* whole and lets :func:`merge_pages` protect the view instead.
+    """
+    if old is None or not old.time.size or not new.time.size:
+        return old
+    n0, n1 = epoch_pair(new.time)
+    t = _epochs(old.time)
+    inside = (t >= n0) & (t <= n1)
+    if inside.sum() >= new.time.size:  # not denser than what is drawn: keep everything
+        _lf.debug("replace: kept all {} (new {} is not denser)", old.time.size, new.time.size)
+        return old
+    _lf.debug("replace: dropped {} of {} inside {}", int(inside.sum()), old.time.size, _span_text(n0, n1))
+    return _subset(old, ~inside)
+
+
+def add_res_span(spans: list[tuple[float, float, float]], span, resolution: float) -> list:
+    """*spans* with *span* recorded at *resolution* (s per sample); the better detail wins.
+
+    A later wide overview page must not downgrade a region a detailed page
+    already loaded: on overlap the smaller seconds-per-sample survives, so the
+    result is one non-overlapping interval per elementary piece.
+    """
+    all_spans = [*spans, (*sorted(float(v) for v in span), float(resolution))]
+    edges = sorted({e for s0, s1, _ in all_spans for e in (s0, s1)})
+    out: list[tuple[float, float, float]] = []
+    for x0, x1 in zip(edges[:-1], edges[1:]):
+        cover = [r for s0, s1, r in all_spans if s0 <= x0 and s1 >= x1]
+        if not cover:
+            continue
+        if out and out[-1][1] == x0 and out[-1][2] == (r := min(cover)):
+            out[-1] = (out[-1][0], x1, r)  # coalesce: adjacent pieces of one resolution stay one span
+        else:
+            out.append((x0, x1, min(cover)))
+    return out
+
+
+def unresolved_parts(spans, view, needed: float) -> tuple[tuple[float, float], ...]:
+    """Parts of *view* not covered by a span at *needed* (s per sample) resolution or better."""
+    x0, x1 = sorted(float(v) for v in view)
+    gaps, cursor = [], x0
+    for s0, s1, r in sorted(spans):
+        if s1 <= cursor or s0 >= x1 or r > needed:  # out of view or too coarse: no help
+            continue
+        if s0 > cursor:
+            gaps.append((cursor, min(s0, x1)))
+        cursor = max(cursor, s1)
+        if cursor >= x1:
+            break
+    if cursor < x1:
+        gaps.append((cursor, x1))
+    return tuple((a, b) for a, b in gaps if a < b)
+
+
+def count_within(data: PlotData | None, xlim) -> int:
+    """Samples of *data* inside *xlim* (epoch seconds): a preview that adds none is a no-op."""
+    if data is None or not data.time.size:
+        return 0
+    x0, x1 = sorted(float(v) for v in xlim)
+    if data.time.dtype.kind == "M":
+        t = data.time.astype("datetime64[ns]")
+        lo, hi = (np.datetime64(int(v * 1e9), "ns") for v in (x0, x1))
+    else:
+        t, lo, hi = data.time.astype(float), x0, x1
+    return int(np.searchsorted(t, hi, "right") - np.searchsorted(t, lo, "left"))
 
 
 def channel_names(data: PlotData | None, *, raw: bool = False) -> tuple[str, ...]:

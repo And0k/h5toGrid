@@ -199,10 +199,9 @@ def parse_filename_for_metadata(filename: str) -> dict[str, Any]:
     """
     # Pattern building blocks for filename parsing
     # Each block is a reusable component that can be combined in different ways
-    # Build extension pattern from config for text and archive files
-    ext_ptn = "|".join(
-        re.escape(ext.lstrip(".")) for ext in (config.extensions_text | config.extensions_archive)
-    )
+    # Any alphanumeric extension anchors the name; archives are recognized by content
+    # elsewhere, so no fixed extension list is needed here (".txt", ".rar", ".zip", …)
+    ext_ptn = r"[A-Za-z0-9]{1,10}"
 
     # Pattern for date and optional time range: YYMMDD[_hhmm][-dd][_hhmm]
     datetime_ptn = "^(?P<datetime>(?:{ptn_dated_prefix})?(?:{ptn_time_range})?)".format_map(config.__dict__)

@@ -208,9 +208,9 @@ class App(
     _LOG_DEBUG_HOT_H = 30
     _LOG_DEBUG_PAD = 5
 
-    _DWELL_MS = 6000  # dwell tooltip delay — show detailed help after hover
+    _DWELL_MS = 10000  # dwell tooltip delay — show detailed help after hover | 6000
 
-    _DWELL_HIDE_MS = 1500  # dwell tooltip auto-close delay after show
+    _DWELL_HIDE_MS = 500  # dwell tooltip auto-close delay after show | 1500
 
     _STATUS_SETTLE_MS = 300  # status message switch/close debounce
 
@@ -481,6 +481,7 @@ class App(
             on_browse_end=self._unfreeze_status,
             on_browse_pick=self._maybe_switch_to_full_mode,
             filetypes=SEARCH_FILETYPES,
+            files_title=_S["dialog.search_files"],
             shift_selects_dir=True,
             on_status=self._on_browse_status,
             status_hint=_S["browse_btn.status_dirs"],
@@ -558,6 +559,7 @@ class App(
         )
         self._overall_lbl.grid(row=0, column=0, sticky="ew")
         self._set_overall_text(self._default_stage_text())
+        tcm_gui.theme.apply_selection(self._overall_lbl)  # tags are created lazily above → sel last
         # §2b Stage progress — never gridded at build; only active stages grid
         # them (see _show_stage_progress), so the row starts collapsed.
         self._prog_stage = StageProgress(f1, length=73)
@@ -703,6 +705,7 @@ class App(
         # sections stay intact), but Tk elides every span carrying this tag.
         # The checkbox below flips ``elide`` instantly.
         self._log.tag_configure("debug", elide=not self._log_show_debug)
+        tcm_gui.theme.apply_selection(self._log)  # sel must outrank every tag above
         self._log_debug_var = tk.BooleanVar(self.root, value=self._log_show_debug)
         self._log_debug_cb = ttk.Checkbutton(
             self._log,
@@ -727,7 +730,7 @@ class App(
         # selection first; if present it serialises colored RTF via
         # :func:`copy_rich` and returns ``'break'`` to suppress further
         # propagation.  Otherwise it falls through so the focused widget
-        # (e.g. ``_path_field`` ttk.Entry) keeps normal copy behaviour.
+        # (e.g. ``_path_field`` tk.Entry) keeps normal copy behaviour.
         # Non-Latin layouts are covered by ``LayoutIndependentShortcuts``
         # (installed in ``__init__``): it re-emits ``<<Copy>>`` from the
         # physical C key, which lands here the same way.

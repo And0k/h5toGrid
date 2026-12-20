@@ -268,7 +268,7 @@ but absent from a particular output are silently skipped.
 | `Vabs` | ✓ | — | On-the-fly from `v`/`u`; requires `kVabs ≠ None` |
 | `Vdir` | ✓ | — | On-the-fly from `v`/`u`; requires `kVabs ≠ None` |
 | `inclination` | ✓ | — | Sensor tilt angle (degrees) |
-| `Pressure` | ✓ | ✓ | When `P_t` coefficients provided |
+| `Pressure` | ✓ | ✓ | When the source has a pressure column (zero without `P_t`) |
 | `Temp` | ✓ | ✓ | Temperature (if present in raw data) |
 
 Example: `text_columns: [v, u, Vabs, Vdir]` — produces four columns in

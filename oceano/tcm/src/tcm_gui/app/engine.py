@@ -481,10 +481,25 @@ class AppEngineMixin:
         if (pf := getattr(self, "_path_field", None)) is not None:
             pf.set_busy(on)
 
+    def _user_act_span(self, on: bool) -> None:
+        """Open/close the ``User`` journal span around idle user activity.
+
+        While no Scan or Run owns the screen, plot gestures and tksheet edits
+        nest under it as ``[## Zoom]`` / ``[## Pan]``; the span lives in this
+        thread's context, so a run worker started later never inherits it.
+        """
+        token = getattr(self, "_user_act_token", None)
+        if on and token is None:
+            self._user_act_token = stage_ctx.begin_section("User", "edit configs and plots")
+        elif not on and token is not None:
+            self._user_act_token = None
+            stage_ctx.end_section(token)
+
     def _begin_scan(self) -> None:
         """Enter the scan phase: lock search actions + show the clock cursor."""
         if getattr(self, "_scan_active", False):
             return
+        self._user_act_span(False)  # the scan owns the journal now
         self._scan_active = True
         self._last_section = "scan"  # default log-save file name suffix
         # A hint captured just before the commit must not hang over the
@@ -505,6 +520,7 @@ class AppEngineMixin:
         if not getattr(self, "_scan_active", False):
             return
         self._scan_active = False
+        self._user_act_span(True)  # group the user's edits until Run starts
         self._set_search_locked(False)
         # Show the browse button before releasing the clock cursor — the cursor
         # stays ``watch`` until the button is actually on screen.

@@ -11,8 +11,10 @@ live in :mod:`tcm_gui.const`.
 """
 
 import ctypes
+import operator
 import sys
 import tkinter as tk
+from collections.abc import Mapping
 from contextlib import suppress
 from tkinter import ttk
 
@@ -123,6 +125,12 @@ _LIGHT: dict[str, str] = {
 # Global keys = uppercase palette entries (TAG_COLORS are lowercase) — DRY.
 _GLOBAL_KEYS = tuple(k for k in _LIGHT if k.isupper() and k != "STAGE_COLORS")
 
+
+def palette(mode: str | None = None) -> Mapping[str, str]:
+    """tcm_gui colour palette for *mode* (default :data:`THEME`) — the source globals copy."""
+    return _DARK if (mode or THEME) == "dark" else _LIGHT
+
+
 # ── theme detection ─────────────────────────────────────────────────────────
 
 
@@ -143,7 +151,7 @@ def _detect_windows_theme() -> str:
         ) as key:
             val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
             return "light" if val else "dark"
-    except (OSError, FileNotFoundError):
+    except OSError, FileNotFoundError:
         return "light"
 
 
@@ -279,16 +287,16 @@ def apply_theme_defaults(root: tk.Tk) -> str:
     :returns: ``"dark"`` or ``"light"``.
     """
     theme = _detect_windows_theme() if COLOR_MODE == "auto" else COLOR_MODE
-    palette = _DARK if theme == "dark" else _LIGHT
+    colors = palette(theme)
     # Update module-level globals.
     import sys as _sys
 
     _self = _sys.modules[__name__]
     for key in _GLOBAL_KEYS:
-        setattr(_self, key, palette[key])
+        setattr(_self, key, colors[key])
     # Update TAG_COLORS dict.
-    TAG_COLORS.update((k, palette[k]) for k in ("debug", "info", "warning", "error", "critical"))
-    STAGE_COLORS.update((int(k), v) for k, v in palette["STAGE_COLORS"].items())
+    TAG_COLORS.update((k, colors[k]) for k in ("debug", "info", "warning", "error", "critical"))
+    STAGE_COLORS.update((int(k), v) for k, v in colors["STAGE_COLORS"].items())
     if theme == "dark":
         _apply_ttk_dark(root)
     # Opt into dark title bar unconditionally — DWMWA_USE_IMMERSIVE_DARK_MODE
@@ -339,6 +347,75 @@ def resolved_entry_bg(widget) -> str:
         or style.lookup("TEntry", "background")
         or ENTRY_BG_FALLBACK,
     )
+
+
+# ── text selection (mirrors the active tksheet theme) ──────────────────────
+
+_LUMA = (0.2126, 0.7152, 0.0722)  # Rec. 709 R, G, B weights of WCAG 2.x relative luminance
+_MIN_SELECT_CONTRAST: float = 4.5  # WCAG AA body-text ratio; below it selected text drowns
+
+
+def _luminance(widget: tk.Misc, color: str) -> float:
+    """WCAG 2.x relative luminance of any Tk colour spec; ``winfo_rgb`` resolves names."""
+    linear = [
+        (c / 12.92 if (c := v / 0xFFFF) <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+        for v in widget.winfo_rgb(color)
+    ]  # sRGB → linear light
+    return sum(map(operator.mul, _LUMA, linear))
+
+
+def contrast(widget: tk.Misc, fg: str, bg: str) -> float:
+    """WCAG contrast ratio ∈ [1, 21]; ≥ 3 large text / UI, ≥ 4.5 body text."""
+    hi, lo = sorted((_luminance(widget, fg), _luminance(widget, bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def sheet_theme(mode: str | None = None) -> Mapping[str, str]:
+    """tksheet palette for *mode* (default :data:`THEME`) — what ``Sheet.change_theme`` applies.
+
+    Imported lazily because :mod:`tcm_gui.theme` also serves the Panel-based
+    ``mult`` app, whose environment carries no tksheet.
+    """
+    from tksheet.themes import theme_dark, theme_light_blue
+
+    return theme_dark if (mode or THEME) == "dark" else theme_light_blue
+
+
+def selection_colors(widget: tk.Misc, *, mode: str | None = None) -> tuple[str, str]:
+    """``(background, foreground)`` for text selection, taken from the sheet palette.
+
+    The pair is tksheet's own in-cell editor selection — the direct analogue of
+    a ``Text`` ``sel``.  When its foreground drops below
+    :data:`_MIN_SELECT_CONTRAST`, the most contrasting colour already present in
+    the same palette replaces it (never an invented hex value): colours of the
+    selected content must not drown in the selection.  *mode* overrides
+    :data:`THEME` for surfaces that are dark regardless of the app theme.
+    """
+    colors = sheet_theme(mode)
+    bg, fg = colors["table_editor_select_bg"], colors["table_editor_select_fg"]
+    if contrast(widget, fg, bg) < _MIN_SELECT_CONTRAST:
+        fg = max(colors.values(), key=lambda color: contrast(widget, color, bg))
+    return bg, fg
+
+
+def apply_selection(widget: tk.Text | tk.Entry, *, mode: str | None = None) -> tk.Text | tk.Entry:
+    """Paint *widget*'s selection like the sheet editor and keep it legible.
+
+    ``inactiveselectbackground`` mirrors the active colour where the widget has
+    it (``Text``): read-only text surfaces never hold focus, and Tk hides an
+    unfocused selection otherwise.  For ``Text`` the ``sel`` tag is raised above
+    every content tag so ``selectforeground`` wins over level/link colours; call
+    again after configuring new tags.  *mode* selects a fixed palette for a
+    surface whose background does not follow :data:`THEME`.
+    """
+    bg, fg = selection_colors(widget, mode=mode)
+    options = {"selectbackground": bg, "selectforeground": fg}
+    if "inactiveselectbackground" in widget.keys():
+        options["inactiveselectbackground"] = bg
+    widget.configure(**options)
+    if isinstance(widget, tk.Text):
+        widget.tag_raise("sel")
+    return widget
 
 
 # ── mixing / scaling helpers ────────────────────────────────────────────────

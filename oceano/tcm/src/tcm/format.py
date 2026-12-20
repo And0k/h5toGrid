@@ -226,6 +226,16 @@ def pcid_key(core: str) -> tuple[str, str]:
     )
 
 
+def ident_str(ident: tuple[str, str]) -> str:
+    """Human-readable ``pcid[-comment]`` for a :func:`pcid_key` identity pair.
+
+    :param ident: ``(pcid, comment)`` from :func:`pcid_key`.
+    :return: ``i_p06`` for an empty comment, else ``i_p06-маг``.
+    """
+    pcid, comment = ident
+    return f"{pcid}-{comment}" if comment else pcid
+
+
 _EXPLICIT_ONLY_RE = re.compile(
     r"(?:^\s*|[-_]\s*)(?P<marker>calib|backup|original)(?:[\s_-]*\d[\d\s_-]*)?$",
     re.IGNORECASE,

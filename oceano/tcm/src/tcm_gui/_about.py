@@ -83,8 +83,8 @@ _W, _H = 560, 720
 # Vertical padding px (see _build): header-top (inside the header row), head
 # bottom, meta bottom, tree top.  The sibling gaps exclude the first item —
 # it is already part of _head's requested height when the text is taller than
-# the logo.
-_PADS = (16, 2, 2, 4)
+# the logo.  Head bottom is 0: the header and metadata bands are one black block.
+_PADS = (16, 0, 2, 4)
 _GAPS = sum(_PADS[1:])
 
 # Px reserved before a row's text: disclosure indicator + icon, plus one
@@ -417,33 +417,61 @@ class AboutDialog(tk.Toplevel):
         full window.  autoheight=False: _fit_height uses place which conflicts
         with pack; wrap="word": long text wraps instead of overflowing.
         """
-        self._head = tk.Frame(self, background=bg)
-        # Right/top padding removed so the logo can sit flush to those edges;
-        # the header keeps its own top margin below.
-        self._head.pack(fill="x", padx=(16, 0), pady=(0, 2))
+        # Header + metadata are a dark island inside the dialog: their colours
+        # come from the dark palettes regardless of the app theme, because the
+        # text sits on tksheet-dark table background.
+        dark = theme.palette("dark")
+        head_bg = theme.sheet_theme("dark")["table_bg"]
+        self._head = tk.Frame(self, background=head_bg)
+        # Full-width black band: the Text keeps its text inset via ``padx``, so
+        # the empty space around the text is black too, not the dialog surface.
+        self._head.pack(fill="x")
         self._logo = None  # kept for tests; absent → text full-width
         if _LOGO_FILE.is_file():
             self._logo_img = tk.PhotoImage(file=_LOGO_FILE)
             self._logo = tk.Label(
-                self._head, image=self._logo_img, background=bg, highlightthickness=0, borderwidth=0
+                self._head, image=self._logo_img, background=head_bg, highlightthickness=0, borderwidth=0
             )
-            self._logo.pack(side="right", anchor="n", padx=(12, 0), pady=0)
+            self._logo.pack(side="right", anchor="n", pady=0)
         self._header = MarkdownLabel(
             self._head,
             font=self._ui.font(size_diff=1),
-            background=bg,
-            foreground=theme.FG_DEFAULT,
+            background=head_bg,
+            foreground=dark["error"],
             colors=theme.TAG_COLORS,
             autoheight=False,
             wrap="word",
+            padx=16,
             on_link=open_md_link,
         )
         self._header.pack(fill="both", expand=True, pady=(16, 0))
         # Title + description text centered inside the shrunken widget
         self._header.tag_configure("heading", justify="center")
         self._header.tag_configure("normal", justify="center")
+        theme.apply_selection(self._header, mode="dark")
 
-        # Metadata list — full width below the logo row (never squeezed)
+        # Version line — the only metadata on the black band.  The inset is
+        # internal (Text ``padx``), so the black background also covers the
+        # leading/trailing empty space of the line, not just the text.
+        self._version_lbl = MarkdownLabel(
+            self,
+            font=self._ui.font(size_diff=1),
+            background=head_bg,
+            foreground=dark["FG_DEFAULT"],
+            colors=theme.TAG_COLORS,
+            autoheight=False,
+            wrap="word",
+            padx=16,
+            on_link=open_md_link,
+        )
+        self._version_lbl.pack(fill="x")
+        self._version_lbl.tag_configure("normal", justify="center")
+        self._version_lbl.tag_configure("link", foreground=dark["LINK_FG"])
+        self._version_lbl.tag_configure("code", foreground=dark["CODE_FG"], background=dark["CODE_BG"])
+        theme.apply_selection(self._version_lbl, mode="dark")
+
+        # Remaining metadata (organisation, ©, repository, documentation) stays
+        # on the dialog surface with the app-theme colours, as before.
         self._meta_lbl = MarkdownLabel(
             self,
             font=self._ui.font(size_diff=1),
@@ -511,11 +539,16 @@ class AboutDialog(tk.Toplevel):
         # Translated meta value takes precedence over build meta (the JSON
         # stays EN — source of truth for the exe version info)
         if desc := _S.get("about.meta.description") or meta.get("description"):
-            lines += [desc, ""]
+            # Only the identifying lead (before its `:`/`.` separator) is bold;
+            # the action that follows keeps the normal weight.
+            lead, *tail = re.split(r"(?<=[:.])\s+", desc, maxsplit=1)
+            lines += [" ".join((f"**{lead}**", *tail)), ""]
         self._header.set_text("\n".join(lines))
 
-        # metadata list — full width below the logo row
-        items = [f"**{_S['about.version']}**: `{version}`"]
+        # Version alone rides the black band; the rest keeps the dialog surface.
+        self._version_lbl.set_text(f"**{_S['about.version']}**: `{version}`\n")
+
+        items = []
         if company := _S.get("about.meta.company") or meta.get("company_name"):
             items.append(f"**{_S['about.company']}:** {_company_label(company, meta.get('company_url'))}")
         if cp := meta.get("legal_copyright"):
@@ -567,7 +600,7 @@ class AboutDialog(tk.Toplevel):
         hdr_px = self._content_px(self._header)
         if self._logo is not None:
             hdr_px = max(hdr_px, self._logo.winfo_reqheight())
-        hdr_px += self._content_px(self._meta_lbl)
+        hdr_px += self._content_px(self._version_lbl) + self._content_px(self._meta_lbl)
 
         # row px calibrated from two row counts (DPI-safe), × display lines
         tree.configure(height=2)
@@ -603,6 +636,7 @@ class AboutDialog(tk.Toplevel):
         tree.update()
 
         self._fit_label_height(self._header, bottom=bottom)
+        self._fit_label_height(self._version_lbl, bottom=bottom)
         self._fit_label_height(self._meta_lbl, bottom=bottom)
         if self._vbar_shown:  # header growth may have shifted geometry
             self._place_vbar()
@@ -612,7 +646,11 @@ class AboutDialog(tk.Toplevel):
         # after the labels are un-squeezed; shrink to the real content bottom.
         self.update_idletasks()
         fitted_h = min(
-            self._head.winfo_reqheight() + self._meta_lbl.winfo_reqheight() + tree.winfo_reqheight() + _GAPS,
+            self._head.winfo_reqheight()
+            + self._version_lbl.winfo_reqheight()
+            + self._meta_lbl.winfo_reqheight()
+            + tree.winfo_reqheight()
+            + _GAPS,
             bottom - top - t - b,
         )
         x, yy = self._pos()
@@ -623,7 +661,14 @@ class AboutDialog(tk.Toplevel):
         # wm maxsize is CLIENT area: pin it to the content height so dragging
         # cannot create a bottom margin, while shrinking (to minsize) is free.
         self.maxsize(0, fitted_h)
-        min_h = min(self._head.winfo_reqheight() + self._meta_lbl.winfo_reqheight() + px2 + _GAPS, fitted_h)
+        min_h = min(
+            self._head.winfo_reqheight()
+            + self._version_lbl.winfo_reqheight()
+            + self._meta_lbl.winfo_reqheight()
+            + px2
+            + _GAPS,
+            fitted_h,
+        )
         self.minsize(440, min_h)
 
     def _pos(self) -> tuple[int, int]:
@@ -737,10 +782,11 @@ class AboutDialog(tk.Toplevel):
     def _on_copy_rich(self, _event: tk.Event) -> str | None:
         """``<<Copy>>``: rich copy of the selected label, else plain combined
         overview (title+description+metadata)."""
-        if sel := next((w for w in (self._header, self._meta_lbl) if w.tag_ranges("sel")), None):
+        surfaces = (self._header, self._version_lbl, self._meta_lbl)
+        if sel := next((w for w in surfaces if w.tag_ranges("sel")), None):
             copy_rich(sel)
             return "break"
-        text = "\n".join(w.get("1.0", "end-1c") for w in (self._header, self._meta_lbl)).strip()
+        text = "\n".join(w.get("1.0", "end-1c") for w in surfaces).strip()
         if text:
             self.clipboard_clear()
             self.clipboard_append(text)

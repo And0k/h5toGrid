@@ -17,6 +17,7 @@ Key integration points tested:
 from __future__ import annotations
 
 import sys
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -158,6 +159,36 @@ class TestGuiScan:
         assert len(result) == 4
         collected = result[3]
         assert len(collected) >= 1
+
+    def test_scan_archive_file_by_content(self, gui_project, monkeypatch, mocker):
+        """A rar/zip/… input is scanned as an archive by content, not by its name.
+
+        Regression: the archive file was split into ``(root, escaped name)`` and the
+        inner-name prefilter dropped every member, so config generation failed with
+        ``FileNotFoundError`` even though discovery had listed the members.
+        """
+        _, raw_dir, _csv_file, _run_dir = gui_project
+        monkeypatch.chdir(raw_dir)
+        archive = raw_dir / "251201-time_range=10days.rar"  # suffix lies: content is zip
+        with zipfile.ZipFile(archive, "w") as zf:
+            zf.writestr(
+                "Инклинометры/I_058.TXT",
+                "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz\n2024,06,13,12,00,00,1,2,3,4,5,6\n",
+            )
+        monkeypatch.setattr(sys, "argv", ["prog"])
+        mocker.patch.object(processing, "run_processing")
+
+        result = cli.call_in_raw_dir(
+            processing.run,
+            overrides={
+                "input": {"path": str(archive)},
+                "program": {"return_": Return.CFG_FROM_ARGS},
+            },
+            exit_on_error=False,
+        )
+
+        stems = [stem for stem, _, _ in result[3]]
+        assert stems and all("@i58" in s for s in stems), f"archive members produced no configs: {stems}"
 
     def test_scan_yaml_trigger_skips_data_discovery(self, gui_project, monkeypatch, mocker):
         """YAML config selection is resolved by ``processing.run``, not CSV discovery.

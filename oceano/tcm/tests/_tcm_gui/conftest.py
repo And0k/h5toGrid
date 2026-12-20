@@ -148,6 +148,16 @@ def _auto_use_h5_set():
 # that pin light-mode colors fail after such a test runs first — restore the
 # light palette snapshot after each test.
 @pytest.fixture(autouse=True)
+def _isolate_stage_sections():
+    """A GUI action may open a journal span (``User``): never leak it into the next test."""
+    from tcm import stage_ctx
+
+    before = stage_ctx._cv_section.get()
+    yield
+    stage_ctx._cv_section.set(before)
+
+
+@pytest.fixture(autouse=True)
 def _restore_theme_globals():
     """Snapshot light-palette globals around each test; restore them after."""
     import tcm_gui.theme as _theme

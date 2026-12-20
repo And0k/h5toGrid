@@ -194,13 +194,17 @@ def apply_load_time_ranges(
     ds: xr.Dataset,
     time_ranges: Sequence[str | None] | None = None,
 ) -> xr.Dataset:
-    """Filter dataset rows via unified mask logic"""
+    """Filter dataset rows via unified mask logic.
+
+    *time_ranges* is config text (any time-like bound or ``None``) parsed once by
+    :func:`csv_io.time_corr.parse_time_ranges`; the mask itself is datetime64-only.
+    """
     if not time_ranges:
         return ds
 
     t_ns = _time_values_to_int64(ds["time"])  # tz-aware safe; int64 ns for make_range_mask
 
-    if (mask := time_corr.make_range_mask(t_ns, time_ranges)).all():
+    if (mask := time_corr.make_range_mask(t_ns, time_corr.parse_time_ranges(time_ranges))).all():
         lf.debug("subset already valid -> no-op")
         return ds
 

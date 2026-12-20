@@ -17,6 +17,7 @@ from data_layout import constants as dlc
 from utils import log_init
 from utils import paths as upaths
 
+from . import utils_sys
 from .file_finder import find_device_dirs, find_raw_files_recursive, is_valid_device_dir
 from .instruments import tcm as tcm_instrument
 
@@ -82,7 +83,9 @@ def _entry_rel_to_root(dir_archive: Path, rel: PurePosixPath, root: Path) -> Pur
         base = Path(dir_archive).resolve()
         if base.is_dir():
             return PurePosixPath((base / rel).relative_to(root).as_posix())
-        return PurePosixPath(base.relative_to(root).as_posix() + "/" + rel.as_posix())
+        rel_base = base.relative_to(root)
+        # The archive itself may be the root (directory-like scan): inner path only.
+        return rel if not rel_base.parts else PurePosixPath(rel_base.as_posix() + "/" + rel.as_posix())
     except (OSError, ValueError):
         return None
 
@@ -153,7 +156,13 @@ def search_csv_files_recursive(
 
     entries: list[tuple[Path, PurePosixPath]] = []
     raw_anc = dla.find_raw_dir(parent) if parent.is_dir() else None
-    if raw_anc is not None and raw_anc.resolve() != parent.resolve():
+    if parent.is_file():
+        # Archive file as a directory-like root: members are the entries, filtered
+        # by the same name pattern as loose files in a directory.
+        entries = [
+            (parent, item["rel_path"]) for item in utils_sys.gen_from_archive(parent) if not item["is_folder"]
+        ]
+    elif raw_anc is not None and raw_anc.resolve() != parent.resolve():
         scoped = parent.resolve().relative_to(raw_anc.resolve())
         _scoped_parts = scoped.parts
         _raw_resolved = raw_anc.resolve()
@@ -257,7 +266,13 @@ def search_csv_files(
             raise FileNotFoundError(
                 f"No input files found matching {path_in} (no probe identity) (trigger={trigger})"
             )
-        root, rel_pattern = upaths.split_user_path_pattern(path_in)
+        if raw_in.is_file() and utils_sys.is_archive(raw_in):
+            # Concrete archive file is a directory-like root: its members are scanned
+            # with the default data pattern, whatever the archive suffix.
+            lf.info("Archive input {} → directory-like root", raw_in)
+            root, rel_pattern = raw_in, ""
+        else:
+            root, rel_pattern = upaths.split_user_path_pattern(path_in)
 
     parent = Path(root).expanduser().resolve()
     regex_str = _pattern_to_regex(rel_pattern) if rel_pattern else _DIR_DEFAULT_REGEX
@@ -275,6 +290,11 @@ def search_csv_files(
         raise FileNotFoundError(f"No input files found matching {path_in} (trigger={trigger})")
 
     allowed = set(allowed_exts) if allowed_exts is not None else _DEFAULT_EXTS
+    if parent.is_file():
+        # Concrete archive root: no shallow level, its members are the entries
+        return search_csv_files_recursive(
+            parent, ptn, trigger=trigger, allowed_exts=allowed_exts, instrument=instrument
+        )
     raw_files: list[tuple[tuple[str, int], Path, bool]] = []
     try:
         shallow_entries = sorted(parent.iterdir())

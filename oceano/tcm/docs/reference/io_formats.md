@@ -24,9 +24,13 @@ All downstream processing is format-agnostic — `load_raw()` returns
 `(ds_raw, coefs_from_file)` regardless of source.
 
 Archive members can be addressed directly as composite paths
-`…/archive.zip/inner/@i_058.TXT` (or `.7z`). They are read through
-`meta_finder.utils_sys.open_archive_member` without unpacking the archive;
-raw members are processed as-is (no correction) and binary members are rejected.
+`…/archive.zip/inner/@i_058.TXT`. Any archive suffix works (zip, 7z, rar, tar, …):
+archives are recognized by content through the available backends
+(`meta_finder.utils_sys`, libarchive first), not by a fixed extension list.
+They are read through `meta_finder.utils_sys.open_archive_member` without
+unpacking the archive; raw members are processed as-is (no correction) and
+binary members are rejected. Passing the archive file itself (`…/data.rar`)
+scans its whole content like a directory; a composite path selects one inner file.
 
 For metadata-discovery binary layouts (root groups, time datasets, and TCM
 categories), see
@@ -136,6 +140,13 @@ several prefixes without an exact/prefix hit are ambiguous and never guessed
 `corrected_name()` returns them unchanged and `corrected_for()` finds nothing
 (`has_probe_number()`), so a directory bookkeeping file like `info_devices.yaml`
 is never normalized or parsed as a probe.
+
+Archive members are materialised under the flat archive directory
+`_raw/{archive name}-{inner dirs}/` (root members: `_raw/{archive name}-/`), the
+corrected file keeping its canonical probe name (e.g.
+`_raw/251201-time_range=10days.rar-Инклинометры/@i_60.txt`); its undo diff lives
+beside it. Discovery maps every `{archive name}-*` entry back to its archive, so
+a materialised tree is never a new source.
 
 When a large later block of the file has its clock moved back, the corrected
 output is split: `221103_0752@i_b28.txt` + `221003_0752@i_b28.part2.txt`, each part
@@ -425,7 +436,7 @@ writes **all available** columns for the given output type.
 | `Vabs` | yes | — | On-the-fly from `v`/`u`; requires `kVabs != None` |
 | `Vdir` | yes | — | On-the-fly from `v`/`u`; requires `kVabs != None` |
 | `inclination` | yes | — | Sensor tilt angle (degrees) |
-| `Pressure` | yes | yes | When `P_t` coefficients provided |
+| `Pressure` | yes | yes | When the source has a pressure column (zero without `P_t`) |
 | `Temp` | yes | yes | Temperature (if present in raw data) |
 
 For combined multi-probe TSV, each probe's columns are interleaved per-probe:

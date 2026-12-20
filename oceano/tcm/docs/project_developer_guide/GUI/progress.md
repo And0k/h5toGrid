@@ -91,7 +91,10 @@ same sampled-line estimate the stage tree uses (`estimate_n_chunks`/`planned_chu
 replaces the sweep with it.  Chunk previews are cumulative, so one poll applies only the newest
 queued one.  When paging ends, `AppPlotMixin._on_plot_loading(False)` stops the sweep, releases
 the stage bar and clears `_prog_stage_text`; the caption must not persist until the next
-interaction.
+interaction.  The claim also self-heals: while the bar sweeps, `_watch_plot_stage` re-checks every
+2 s that some sheet is really loading (`_plot_loading`/`_plot_output_loading`) and drops a
+plot-owned bar with no load behind it (a lost release used to keep the caption and the sweep on
+forever across tab switches); destroying the canvas cancels in-flight base/output loads first.  Several sheets may claim at once: the bar keeps the FIRST claim's caption (_plot_stage_shown) while _plot_stage_text tracks the newest, and the final release clears by what is shown - comparing against the newest claim's text orphaned the visible caption.
 
 Two code paths activate `GuiTqdm`:
 - **Binning loop** (`physical.py`): `get_tqdm_class() or tqdm` — iterates bins,

@@ -24,8 +24,10 @@ from tcm.stage_ctx import (
     _cv_work_total,
     _lf,
     advance,
+    begin_section,
     clear,
     done,
+    end_section,
     finalize_work,
     finish,
     note,
@@ -262,6 +264,21 @@ class TestBuildPrefix:
         with section("Burst"):
             assert _build_prefix() == f"Probe i90{HIER}Burst", "a section appends to an active probe"
         assert snapshot()[6] == "", "note must not change the stage context"
+
+    def test_section_span_outlives_the_block(self, stage_logger, caplog):
+        """begin_section/end_section group an event span (Scan → Run) on one thread."""
+        caplog.clear()
+        token = begin_section("User", "edit configs and plots")
+        assert _build_prefix() == "User"
+        with section("Zoom", "factor 0.5 axes=y"):
+            assert _build_prefix() == f"User{HIER}Zoom", "a block section nests inside the span"
+        assert _build_prefix() == "User", "the span must stay open after a nested block"
+        end_section(token)
+        assert _build_prefix() == "", "end_section must pop the span"
+        assert "[# User] edit configs and plots" in caplog.text
+        assert f"[## User{HIER}Zoom] factor 0.5 axes=y" in caplog.text, (
+            "a gesture under the span is its sub-section"
+        )
 
     def test_done_emits_optional_counter_marker(self, stage_logger, caplog):
         """Stage/substage done marks carry an optional done/total counter."""

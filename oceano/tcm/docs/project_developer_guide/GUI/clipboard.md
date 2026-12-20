@@ -67,7 +67,7 @@ Tests use Tcl-level dispatch to match reality.
 `App._on_copy_rich` resolves the copy target in priority order: the event
 widget itself when it is a surface (`_log`, `_status_lbl`) is rich-copied and
 returns `"break"`; a focused widget with a live selection of its own
-(tksheet Text editor, PathField `ttk.Entry`, sheet canvas via `_owns_copy`)
+(tksheet Text editor, PathField `tk.Entry`, sheet canvas via `_owns_copy`)
 returns `None` so its class binding's plain copy stands; only otherwise is
 the first surface with a `sel` tag served via `copy_rich` (RTF + HTML + plain
 overwrite the plain copy).  The fallback keeps the disabled log copyable (it
@@ -84,9 +84,15 @@ than empty-but-nothing).  `win32clipboard.OpenClipboard` is retried with
 backoff — it can raise `pywintypes.error` ("Отказано в доступе"/Access denied)
 briefly while another viewer holds the clipboard or while Tk's own idle-time
 clipboard propagation is in flight (`widget.update()` is called each retry to
-drain Tk's pending clipboard writes).  On exhausted retries or `ImportError`
-(no `pywin32`), falls back to Tk's plain-text clipboard so the user still gets
-text — never an unhandled exception from Ctrl+C.
+drain Tk's pending clipboard writes).  Plain text is written with
+`SetClipboardText`, never `SetClipboardData`: pywin32 first parses the payload
+as an integer memory handle ([pywin32#2132](https://github.com/mhammond/pywin32/issues/2132)),
+so a digit-only selection such as `18` raised
+`(6, 'SetClipboardData', 'Неверный дескриптор.')` or even crashed the process;
+RTF/HTML payloads start with markup and cannot parse as ints.  On exhausted
+retries, `ImportError` (no `pywin32`) or any failed native write, falls back
+to Tk's plain-text clipboard so the user still gets text — never an
+unhandled exception from Ctrl+C.
 
 ## Tests
 

@@ -191,7 +191,8 @@ temperature into physical pressure.
 
 #### Detailed
 2-D polynomial `polyval2d(u, t, P_t)` in raw pressure counts `u`
-(`P`/`P_counts`) and temperature `t` (`Temp`); `P_t[i][j]` multiplies
+(`P`/`P_counts`) and temperature `t` (`TempP`, or `Temp` when `TempP` is absent;
+corrected by `PTemp`); `P_t[i][j]` multiplies
 `u^i·t^j` (six coefficients of total degree ≤ 2). Computed pressure is as
 calibrated — referenced to standard atmospheric pressure P0 = 10.1325 dbar.
 Formula and provenance: [§Pressure computation](../methodology/pressure.md).

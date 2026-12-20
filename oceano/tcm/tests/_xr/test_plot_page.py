@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 import warnings
@@ -21,10 +22,12 @@ from tcm._xr import plot as xr_plot
 from tcm._xr.plot import (
     PlotWindow,
     RowTimeMap,
+    _read_chunk_rows,
     clear_cache,
     clear_run_cache,
     decimate,
     decimate_arrays,
+    get_row_time_map,
     load_plot_page,
     load_processed_tsv_page,
     prepare_plot_coefs,
@@ -89,6 +92,24 @@ def test_decimate_arrays_shared_bounded_index():
     assert out["a"].size == out["b"].size == t.size
 
 
+def test_decimate_arrays_keeps_each_bucket_envelope_across_channels():
+    """Every bucket keeps its global min and max over all channels, within the budget."""
+    n, budget = 4000, 100
+    time = np.arange(n)
+    rng = np.random.default_rng(0)
+    arrays = {f"c{k}": rng.normal(size=n) for k in range(6)}
+    t, out, decimated = decimate_arrays(time, arrays, budget)
+    assert decimated and t.size <= budget, f"{t.size=} must fit {budget=}"
+    kept, stack = set(np.searchsorted(time, t)), np.stack(list(arrays.values()))
+    edges = np.linspace(0, n, budget // 2 + 1).astype(int)
+    for b0, b1 in zip(edges[:-1], edges[1:]):
+        seg = stack[:, b0:b1]
+        assert {b0 + int(i) % seg.shape[1] for i in (np.nanargmin(seg), np.nanargmax(seg))} <= kept, (
+            f"bucket {b0}:{b1} lost an envelope point"
+        )
+    assert out["c0"].size == t.size, "one shared index for every channel"
+
+
 def test_plot_bundle_channels_and_no_mutation():
     ds = _sensor_ds(200)
     before = {k: ds[k].values.copy() for k in ds.data_vars}
@@ -98,6 +119,8 @@ def test_plot_bundle_channels_and_no_mutation():
         bundle["computed"]
     )
     assert {"Ax", "Ay", "Az", "Mx", "My", "Mz"} <= set(bundle["raw"])
+    assert "T" in bundle["computed"], "the physical temperature channel is computed"
+    assert "P_counts" not in bundle["computed"], "computed channels are never copies of raw columns"
     # no mutation of the input dataset
     for k, v in before.items():
         np.testing.assert_array_equal(ds[k].values, v)
@@ -407,7 +430,7 @@ def test_csv_row_mode_forwards_slice_and_keeps_true_time(tmp_path, mocker):
     page = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS, use_cache=False)
     assert "time_ranges" not in seen, f"row mode must not filter by time: {seen=}"
     assert seen.get("row_offset") == 3 and seen.get("blocksize") == 5, f"row slice not forwarded: {seen=}"
-    assert seen.get("corr_time_mode") is False, "plot loads must not snap timestamps"
+    assert seen.get("corr_time_mode") == "interpolate_dup_time", "plot loads must not snap timestamps"
     assert seen.get("b_correct_raw") is False, "plot loads must not write corrected raw files"
     assert page.row_offset == 3 and page.row_count == 5 and page.filled_rows == 5, (
         f"page row metadata mismatch: {page.row_offset=} {page.row_count=} {page.filled_rows=}"
@@ -541,9 +564,12 @@ def test_load_plot_page_csv_emits_partial_previews(tmp_path):
     assert sizes[-1] <= page.time.size, f"a preview never exceeds the final page: {sizes=} {page.time.size=}"
 
 
-def _write_tcm_csv(path, times) -> None:
+def _write_tcm_csv(path, times, *, ax=None) -> None:
+    """Write a TCM text source; *ax* varies one channel per row when given."""
     rows = "\n".join(
-        f"{t.year},{t.month},{t.day},{t.hour},{t.minute},{t.second},1,2,3,4,5,6,1000,20.0,3.7" for t in times
+        f"{t.year},{t.month},{t.day},{t.hour},{t.minute},{t.second},{1 if ax is None else ax(i)},"
+        "2,3,4,5,6,1000,20.0,3.7"
+        for i, t in enumerate(times)
     )
     path.write_text(
         "# tcm sample\nY,M,D,H,M,S,Ax,Ay,Az,Mx,My,Mz,ADC,Tempr,Bat\n" + rows + "\n",
@@ -564,10 +590,12 @@ def test_load_plot_page_csv_streamed_anchors_refine_row_map(tmp_path):
         coefs=_COEFS,
         use_cache=False,
     )
-    assert page.row_offset is None and page.time.size == 4, f"time window loaded: {page.time.size=}"
+    assert page.row_offset is None and page.time.size == 4, (
+        f"only the in-window rows are kept: {page.time.size=}"
+    )
     assert page.anchors == (
-        (0, np.datetime64(ts[3], "ns")),
-        (10, np.datetime64(ts[6], "ns")),
+        (0, np.datetime64(ts[0], "ns")),
+        (10, np.datetime64(ts[9], "ns")),
     ), f"streamed anchors must carry exact row positions: {page.anchors=}"
 
 
@@ -576,7 +604,7 @@ def test_load_plot_page_csv_chunk_budget_not_split_across_file(tmp_path):
     clear_cache()
     path = tmp_path / "budget.txt"
     ts = pd.date_range("2026-01-01", periods=2000, freq="s")
-    _write_tcm_csv(path, ts)
+    _write_tcm_csv(path, ts, ax=lambda i: i % 11)  # a varying channel: every bucket has a distinct min/max
     page = load_plot_page(
         path,
         {"coefs": _COEFS},
@@ -586,7 +614,69 @@ def test_load_plot_page_csv_chunk_budget_not_split_across_file(tmp_path):
         use_cache=False,
     )
     # 20 file chunks, 10 of them in range: the old whole-file split gave ~5 pts/chunk.
-    assert 50 < page.time.size <= 100, f"in-range chunks must keep the full budget: {page.time.size=}"
+    # A 100-point budget holds 50 buckets of two envelope points; a bucket whose
+    # min and max fall on the same row (constant channels) yields one.
+    assert 25 < page.time.size <= 100, f"in-range chunks must keep the full budget: {page.time.size=}"
+
+
+def test_load_plot_page_window_is_a_view_not_a_time_ranges_filter(tmp_path, caplog):
+    """The view window bounds the read; it must not mask data like ``input.time_ranges``."""
+    clear_cache()
+    path = tmp_path / "window.txt"
+    ts = pd.date_range("2026-01-01", periods=1000, freq="s")
+    _write_tcm_csv(path, ts)
+    with caplog.at_level(logging.INFO):
+        page = load_plot_page(
+            path,
+            {"coefs": _COEFS},
+            PlotWindow(time_start=str(ts[300]), time_end=str(ts[320]), max_points=100, page_rows=100),
+            pcid="i_01",
+            coefs=_COEFS,
+            use_cache=False,
+        )
+    assert page.time.min() >= np.datetime64(ts[300], "ns") and page.time.max() <= np.datetime64(
+        ts[320], "ns"
+    ), f"the view bounds the kept rows: {page.time=}"
+    assert "outside time range" not in caplog.text, "the window is not a configured time_ranges"
+    assert "Fix time_ranges" not in caplog.text, "a plot window must never hint at a YAML problem"
+
+
+def test_load_plot_page_narrow_window_spends_its_budget_inside_the_window(tmp_path):
+    """The user's case: a 1 min view of a wide chunk must not get a few dozen points."""
+    clear_cache()
+    path = tmp_path / "narrow.txt"
+    ts = pd.date_range("2026-01-01", periods=2000, freq="s")
+    _write_tcm_csv(path, ts, ax=lambda i: i % 7)
+    page = load_plot_page(
+        path,
+        {"coefs": _COEFS},
+        PlotWindow(time_start=str(ts[900]), time_end=str(ts[960]), max_points=100, page_rows=2000),
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
+    assert page.time.min() >= np.datetime64(ts[900], "ns"), f"nothing before the view: {page.time=}"
+    assert page.time.max() <= np.datetime64(ts[960], "ns"), f"nothing after the view: {page.time=}"
+    assert page.time.size > 40, f"the display budget must serve the window: {page.time.size=}"
+
+
+def test_load_plot_page_keeps_rows_sharing_one_recorded_second(tmp_path):
+    """Read-only loads skip time correction: its duplicate resolution must not drop rows."""
+    clear_cache()
+    path = tmp_path / "dup.txt"
+    ts = pd.date_range("2026-01-01", periods=200, freq="s").repeat(5)  # 5 rows per recorded second
+    _write_tcm_csv(path, ts, ax=lambda i: i % 7)
+    page = load_plot_page(
+        path,
+        {"coefs": _COEFS},
+        PlotWindow(row_offset=0, row_count=1000, page_rows=2000),
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
+    assert page.time.size == 1000, f"every row must survive, not one per second: {page.time.size=}"
+    ns = page.time.astype("datetime64[ns]").astype(np.int64)
+    assert np.all(np.diff(ns) > 0), "equal stamps are spread apart, the axis stays unique"
 
 
 def test_empty_plot_page_is_not_cached(tmp_path, mocker):
@@ -626,6 +716,17 @@ def test_load_plot_page_resolves_directory_source(tmp_path):
         use_cache=False,
     )
     assert page.time.size == 3, f"directory source must resolve to its CSV file: {page.time.size=}"
+
+
+def test_a_narrow_window_reads_a_bounded_chunk():
+    """A top-up sliver must not read a whole page: the chunk follows the window estimate."""
+    t0 = np.datetime64("2024-01-01T00:00:00", "ns")
+    row_map = RowTimeMap()
+    row_map.seed(t0, t0 + np.timedelta64(100_000, "s"), 1_000_000)  # 10 rows per second
+    narrow = PlotWindow(time_start="2024-01-01T00:10:00", time_end="2024-01-01T00:11:00")
+    wide = PlotWindow(time_start="2024-01-01T00:00:00", time_end="2024-01-02T00:00:00")
+    assert _read_chunk_rows(row_map, narrow, 500_000) == 4_096, "a 60 s window needs ~600 rows, not a page"
+    assert _read_chunk_rows(row_map, wide, 500_000) == 500_000, "a wide window keeps the page size"
 
 
 def test_row_time_map_refines_burst_anchor():
@@ -679,8 +780,12 @@ def test_row_time_map_interpolation_does_not_overflow_int64():
     assert row is not None and 0 < row < 10**12, f"overflowed/nonsense row estimate: {row=}"
 
 
-def _write_processed_tsv(path, start: str, n: int) -> None:
+def _write_processed_tsv(path, start: str, n: int, *, gap: tuple[int, int] | None = None) -> None:
+    """Write *n* one-second rows; *gap* = (row, seconds) shifts every later row."""
     time = pd.date_range(start, periods=n, freq="s")
+    if gap is not None:
+        after, seconds = gap
+        time = time[:after].append(time[after:] + pd.Timedelta(seconds=seconds))
     frame = pd.DataFrame(
         {
             "v": np.linspace(1.0, 2.0, n),
@@ -741,6 +846,66 @@ def test_load_processed_tsv_page_previews_each_chunk(tmp_path):
         f"previews carry scanned rows for the progress plan: {[p.row_offset for p in previews]=}"
     )
     assert {p.row_count for p in previews} == {100}, "the read chunk size is the progress denominator"
+
+
+def test_load_processed_tsv_page_seeks_by_the_row_map(tmp_path):
+    """A late window must not re-read the whole TSV from its first row."""
+    clear_run_cache()
+    path = tmp_path / "probe_bin0s@i01.tsv"
+    _write_processed_tsv(path, "2024-01-01T00:00:00", 1000)
+    get_row_time_map(path).seed("2024-01-01T00:00:00", "2024-01-01T00:16:39", 1000)
+    previews = []
+    page = load_processed_tsv_page(
+        [path],
+        PlotWindow(
+            time_start="2024-01-01T00:10:00",
+            time_end="2024-01-01T00:12:00",
+            max_points=100,
+            page_rows=100,
+        ),
+        use_cache=False,
+        on_partial=previews.append,
+    )
+    assert previews and previews[0].row_offset >= 500, (
+        f"the read must start near the window, not at row 0: {[p.row_offset for p in previews]=}"
+    )
+    assert page.time_bounds[0].startswith("2024-01-01T00:10:0"), f"the window is still exact: {page=}"
+
+
+def test_load_processed_tsv_page_never_skips_the_window_start(tmp_path):
+    """A bad row-map estimate is corrected by probe reads before the window read."""
+    clear_run_cache()
+    path = tmp_path / "probe_bin0s@i01.tsv"
+    _write_processed_tsv(path, "2024-01-01T00:00:00", 2000, gap=(1000, 86_400))  # a day without rows
+    # A purely linear map over the gapped file puts the first post-gap row ~1000 rows late.
+    get_row_time_map(path).seed("2024-01-01T00:00:00", "2024-01-02T00:33:19", 2000)
+    page = load_processed_tsv_page(
+        [path],
+        PlotWindow(
+            time_start="2024-01-02T00:16:40",
+            time_end="2024-01-02T00:33:19",
+            max_points=10_000,
+            page_rows=500,
+        ),
+        use_cache=False,
+    )
+    assert page.time_bounds[0] == "2024-01-02T00:16:40", (
+        f"the window start was skipped by a bad estimate: {page.time_bounds=}"
+    )
+
+
+def test_cancelled_tsv_read_is_not_cached(tmp_path):
+    """An aborted read must not leave its partial page in the cache."""
+    clear_run_cache()
+    path = tmp_path / "probe_bin0s@i01.tsv"
+    _write_processed_tsv(path, "2024-01-01T00:00:00", 120)
+    window = PlotWindow(time_start="2024-01-01T00:00:00", time_end="2024-01-01T00:01:59", max_points=100)
+    cancel = threading.Event()
+    cancel.set()
+    aborted = load_processed_tsv_page([path], window, cancel=cancel)
+    assert not aborted.time.size
+    page = load_processed_tsv_page([path], window)  # the same key: must read for real
+    assert page.time.size, "the cancelled read poisoned the cache"
 
 
 def test_load_processed_tsv_page_concatenates_split_files(tmp_path):

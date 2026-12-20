@@ -72,8 +72,8 @@ One per probe at INFO level:
 | `Coefs prepared: with new rotation to direction averaged on configured time_ranges_zeroing interval` | Zeroing rotation computed from data interval |
 | `Coefs prepared: with new rotation to user defined zero point (g0xyz)` | Zeroing rotation from `g0xyz` reference vector |
 | `Coefs unchanged for i_p05 — skipping write` | No coef changes detected; nothing written to disk |
-| `Overwrote coefs [Rz] in 260624.raw.nc` | Changed coefs written back to NC source file |
-| `Updated coefs [Rz] in @i_p05.yaml` | Tilt zeroing rotation written to run YAML |
+| `Overwrote coefs Rz in 260624.raw.nc` | Changed coefs written back to NC source file |
+| `Updated coefs Rz in @i_p05.yaml` | Tilt zeroing rotation written to run YAML |
 | `Coefs saved to ...//incl_p05: 12 datasets` | Full coefs written to raw NC file |
 | `Zeroing data -> no-op: time_ranges_zeroing ... not in current data range` | **Warning**: zeroing interval has no data — check your time ranges |
 | `Zeroing azimuth in interval ... (N points): azimuth shift=X°` | Azimuth computed from data interval |
@@ -88,7 +88,7 @@ At INFO level:
 | `Scan list: N anchors for {path} (first={path})` | Parent directory resolved to N `_raw` anchors; first anchor selected for tab-fill |
 | `Processing trigger={path} dir_raw={path}` | Single-anchor run entry (run handles one `_raw` only) |
 | `Config generation: regenerating N stale configs` | Source files changed; configs regenerated |
-| `Discovered N file groups from {path}` | Source files found during discovery |
+| `Discovered N probe(s) from {paths} (eager={bool})` | Source files found during discovery; `paths` are the input selections, `eager` marks that file edges were read while generating (vs deferred stubs filled on row-select) |
 | `{pcid}: info_devices [{start}, {end}]` | Time range from metadata for this probe |
 | `  written to {stem}.yaml` | Time range written from metadata to config |
 | `  already configured but broader than metadata: {stem}.yaml [...]` | **Warning**: config has wider range than metadata |
@@ -160,7 +160,7 @@ At WARNING level only when anomalies exceed thresholds:
 | `leaving N out-of-range timestamp(s) empty (dropped by input.time_ranges)` | **Warning**: values outside `datetime64[ns]` (year < 1677 or > 2262) stay `NaT` instead of being forward-filled, so the range/NaN handling drops those rows | Normally none: the rows are junk |
 | `replacing N unparseable timestamp(s) with previous` | **Warning**: a row's date could not be parsed; it takes the previous good timestamp | Check the source rows |
 | `Inverted extracted time_ranges [...] — keeping pair ...` | **Error**: inverted pair with no readable file (metadata sync, unreadable file) — kept so `main_init` strips it at Run into a full load | Fix the run YAML `time_ranges` or the source; full file is loaded instead |
-| `Inverted time_ranges {...} ignored for {...} — full-file load to determine min/max` | **Warning**: inverted pair reached load (e.g. hand-edited YAML) — filter dropped | Fix the run YAML `time_ranges`; full file is loaded instead and its range logged |
+| `Inverted time_ranges {start → end; …} ignored for {path} — full-file load to determine min/max` | **Warning**: inverted pair reached load (e.g. hand-edited YAML) — filter dropped, all pairs listed as `start → end` | Fix the run YAML `time_ranges`; full file is loaded instead and its range logged |
 | `No data loaded for {pcid} — processing aborted` | **Error**: all rows filtered out (or file empty) — the probe is marked **failed**, never `ok` | Inspect `time_ranges` vs file range, `min`/`max` DROP bounds, and diagnostics |
 | `No time selected: all N points outside input.time_ranges[...] while file times start YYYY-MM-DD HH:MM:SS (UTC)` | **Error**: the window excludes **every row of the whole input** (e.g. a wrongly extracted/degenerate range) — data work is **refused**, `Fix time_ranges in cfg_proc/run YAML or metadata`. A single chunk fully outside the window is only skipped (see `Skipping empty chunk` below) | Fix `time_ranges` in the run YAML (or metadata step) so it overlaps the file times |
 | `Skipping empty chunk (all outside time range): No time selected: ...` | **Info**: with `input.blocksize` chunking, this chunk contains no in-range rows — it is skipped and later chunks continue; the `No time selected` error above appears only when **no** chunk yields data | Usually no action; if all chunks are skipped, fix `time_ranges` |

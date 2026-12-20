@@ -24,10 +24,10 @@ i90: INKL_090.TXT
 `meta_finder.discovery.search_csv_files()` нашёл файлы для трёх датчиков. «1 raw suppressed» — для одного датчика существовал файл без префикса `@`, но обнаружен его `@`-вариант (уже обработанный), поэтому «сырой» скрыт. Список показывает, какие файлы будут использованы. Нормализация имени в pcid описана в [Ввод/Вывод § Probe identity](input_output.md#probe-identity-pcid).
 
 ```
-14:49:48|gen_metadata|Discovered 3 probes (from 3 data files)
+14:49:48|gen_metadata|Discovered 3 probe(s) from B:/data/2023_12_08 (eager=True)
 ```
 
-`config_yaml.gen_metadata()` сгруппировал найденные файлы по нормализованному имени `(model, number)`
+`config_yaml.gen_metadata()` сгруппировал найденные файлы по нормализованному имени `(model, number)`; `eager=True` — диапазоны времени и burst прочитаны из файлов сразу (иначе пишутся заготовки конфигов, заполняемые при выборе строки).
 
 При генерации конфигураций (edge-row режим) каждый путь разрешается через `resolve_csv_source()`: если `@`-файл уже есть, читается он (сырой игнорируется); иначе сырой файл корректируется при первом чтении. Здесь все файлы уже `@`-префиксированы, поэтому запись не выполняется. См. [§CSV correction](../project_developer_guide/CLI.md#csv-correction).
 

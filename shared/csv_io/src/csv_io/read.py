@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import io
+import re
 from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -103,7 +104,7 @@ def _compress_times(times: Iterable[Any], limit: int = 20, fmt: str = "%Y-%m-%d 
     else:
         total = f"(total {i} distinct)"
     rle = ", ".join(parts)
-    return f"{rle} [{tz}] {total}" if (tz := first.tzinfo) else f"{rle} {total}"
+    return f"{rle} {tz} {total}" if (tz := first.tzinfo) else f"{rle} {total}"
 
 
 def range_message(range_source, n_ok_time: int, n_all_rows: int) -> None:
@@ -119,6 +120,48 @@ def range_message(range_source, n_ok_time: int, n_all_rows: int) -> None:
 def _open_binary(path: Path):
     with Path(path).open("rb") as f:
         yield f
+
+
+_BREAK = re.compile(rb"\r\n|\r|\n")
+
+
+def skip_lines(stream: io.BufferedIOBase, n: int, *, blockbytes: int = 1 << 20) -> bool:
+    """Position ``stream`` after ``n`` rows - what ``skiprows=n`` means - and report whether it did.
+
+    pandas materialises an integer ``skiprows`` as ``set(range(n))`` (tens of bytes per row) before
+    parsing ⇒ a deep page offset costs far more memory than the page itself.  Blocks are counted at
+    C speed; only the block holding the target is walked match by match.  Rows break exactly like
+    pandas' universal newlines (``\\n``, ``\\r\\n``, a lone ``\\r``).  Returns ``False`` (stream
+    untouched) when it is not seekable (an archive member).
+    """
+    if n <= 0:
+        return True
+    if not stream.seekable():
+        return False
+    pos = stream.tell()
+    seen = 0
+    pending_cr = False  # the previous block ended with CR ⇒ its row may continue here
+    for block in iter(lambda: stream.read(blockbytes), b""):
+        join = 1 if pending_cr and block.startswith(b"\n") else 0  # this LF closed a counted CR
+        breaks = block.count(b"\n") + block.count(b"\r") - block.count(b"\r\n") - join
+        if seen + breaks >= n:
+            need = n - seen
+            for m in _BREAK.finditer(block):
+                if join and not m.start():
+                    join = 0  # the LF closed a row counted at the end of the previous block
+                    continue
+                need -= 1
+                if not need:
+                    end = m.end()
+                    if m.group() == b"\r" and end == len(block) and stream.read(1) == b"\n":
+                        end += 1  # CRLF split across the block boundary
+                    stream.seek(pos + end)
+                    return True
+        seen += breaks
+        pending_cr = block.endswith(b"\r")
+        pos += len(block)
+    stream.seek(pos)  # fewer rows than requested ⇒ already at EOF
+    return True
 
 
 def extract_csv_io(
@@ -286,6 +329,27 @@ def read_csv_io(
         return (None, stats) if return_scan_stats else None
 
 
+def _interpolate_duplicates(time: np.ndarray) -> np.ndarray:
+    """Give rows sharing a timestamp distinct sub-second values inside their gap.
+
+    The plot keeps every row of a burst recorded with one-second resolution
+    (``corr_time_mode="interpolate_dup_time"``), but the xarray index must stay unique:
+    each run is spread over the gap to the next distinct stamp, never crossing it.
+    """
+    ns = time.astype("datetime64[ns]").astype(np.int64)
+    change = np.flatnonzero(np.r_[True, ns[1:] != ns[:-1], True])  # run starts + sentinel
+    counts = np.diff(change)
+    if counts.size == 0 or counts.max() == 1:  # every stamp distinct
+        return time
+    ends = change[1:]
+    first = ns[change[:-1]]
+    nxt = np.where(ends < ns.size, ns[np.minimum(ends, ns.size - 1)], first + 1_000_000_000)
+    step = np.maximum(1.0, (nxt - first) / counts)
+    gid = np.repeat(np.arange(counts.size), counts)
+    pos = np.arange(ns.size) - np.repeat(change[:-1], counts)
+    return np.rint(ns + pos * step[gid]).astype(np.int64).astype("datetime64[ns]")
+
+
 def csv_process(
     df: pd.DataFrame,
     cfg_in: Mapping[str, Any],
@@ -333,8 +397,13 @@ def csv_process(
     if stage_cb:
         stage_cb()
     # ``corr_time_mode=False`` is the explicit "mask only" mode: no snapping and
-    # no diagnostics.  Keep the historical True/string behavior unchanged.
-    process = False if first_last_row or cfg_in.get("corr_time_mode") is False else not first_last_row
+    # no diagnostics.  ``"interpolate_dup_time"`` (plot) also never snaps - every row is
+    # kept and equal stamps are spread apart below.  Keep the historical
+    # True/string behavior unchanged.
+    mode = cfg_in.get("corr_time_mode")
+    process = (
+        False if first_last_row or mode is False or mode == "interpolate_dup_time" else not first_last_row
+    )
     time_cor, b_ok = time_corr.time_corr(
         date,
         cfg_in,
@@ -349,11 +418,10 @@ def csv_process(
 
     time_arr = np.asarray(time_cor, dtype="datetime64[ns]")
     b_filtered = ~np.asarray(b_ok, dtype=bool) & ~np.isnat(time_arr)
+    ranges = time_corr.parse_time_ranges(cfg_in.get("time_ranges"))
     out_of_range = np.zeros(time_arr.size, dtype=bool)
-    if b_filtered.any() and (time_ranges := cfg_in.get("time_ranges")):
-        out_of_range[b_filtered] = ~time_corr.make_range_mask(
-            time_arr.view(np.int64)[b_filtered], time_ranges
-        )
+    if b_filtered.any() and ranges.size:
+        out_of_range[b_filtered] = ~time_corr.make_range_mask(time_arr.view(np.int64)[b_filtered], ranges)
     bad_times = time_cor[out_of_range]
     if n_out := int(out_of_range.sum()):
         lf.info(
@@ -366,20 +434,21 @@ def csv_process(
         t_start = pd.Timestamp(bad_times.min())
         # Chunks are read in file order: once a whole chunk starts after the
         # last range bound, the rest of the file cannot come back in range.
-        ranges = list(cfg_in.get("time_ranges") or [])
-        if ranges and len(ranges) % 2 == 0 and ranges[-1] is not None:
-            if t_start > pd.Timestamp(ranges[-1]) and isinstance(state := cfg_in.get("_state"), dict):
+        if ranges.size and ranges.size % 2 == 0 and not np.isnat(ranges[-1]):
+            if t_start > ranges[-1] and isinstance(state := cfg_in.get("_state"), dict):
                 state["past_end"] = True
         raise NoTimeSelectedError(
             f"No time selected: all {b_ok.size} points outside input.time_ranges"
-            f"={list(cfg_in.get('time_ranges') or [])} "
-            f"while file times start {t_start:%Y-%m-%d %H:%M:%S} (UTC). "
+            f"={time_corr.format_time_ranges(ranges)} "
+            f"while file times start {t_start:%Y-%m-%d %H:%M:%S} UTC. "
             "Fix time_ranges in cfg_proc/run YAML or metadata."
         )
 
     t_prev = df.loc[df.index[-n_overlap:], "Time"]
     df_filt = df.loc[b_ok, list(cfg_in["dtype_out"].names)]
     time_filt = time_cor[b_ok]
+    if cfg_in.get("corr_time_mode") == "interpolate_dup_time":  # display: equal stamps spread apart
+        time_filt = _interpolate_duplicates(time_filt)
     if (dup_mask := pd.DatetimeIndex(time_filt).duplicated()).any():
         raise ValueError(
             f"csv_process: {int(dup_mask.sum())} duplicate time(s) after b_ok filter. "

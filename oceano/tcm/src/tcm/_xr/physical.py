@@ -12,7 +12,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import xarray as xr
-from numpy.polynomial.polynomial import polyval2d
+from numpy.polynomial.polynomial import polyval, polyval2d
 from tqdm.auto import tqdm
 
 try:
@@ -120,10 +120,25 @@ def add_vabs_vdir(ds: xr.Dataset) -> xr.Dataset:
 # --------------------------------------------------------------------------- #
 
 
+def temperature_channels(ds: xr.Dataset, *, PTemp: Sequence | None = None) -> dict[str, xr.DataArray]:
+    """Physical temperature channels from the raw temperature columns.
+
+    ``T`` from ``Temp`` and ``Tp`` from ``TempP``, each through the legacy linear
+    correction triple ``PTemp`` (``y = PTemp[0] + PTemp[1]·x``; the default
+    ``[0, 1]`` is the identity, so the result then coincides with the raw
+    column).  Only columns present in *ds* yield a channel.  This is the single
+    implementation of the temperature correction: the pressure polynomial
+    consumes ``Tp`` (else ``T``) from here, and the plot displays the same values.
+    """
+    coef = np.asarray(PTemp if PTemp is not None else [0.0, 1.0], dtype=float)
+    return {dst: polyval(ds[src], coef) for src, dst in (("Temp", "T"), ("TempP", "Tp")) if src in ds}
+
+
 def calc_pressure(
     ds: xr.Dataset,
     P_t: np.ndarray | None = None,
     bad_p_at_bursts_starts_period: str = "",
+    PTemp: Sequence | None = None,
     **kwargs,
 ) -> xr.Dataset:
     """
@@ -132,25 +147,38 @@ def calc_pressure(
     Parameters
     ----------
     ds
-        Dataset with ``P`` or ``P_counts`` and ``Temp`` variables.
+        Dataset with ``P`` or ``P_counts`` and the temperature columns.
     P_t
-        2-D polynomial coefficients for temperature compensation.
+        2-D polynomial coefficients for temperature compensation.  ``None``
+        behaves as an all-zero matrix (zero pressure), exactly like the zeros
+        shown in the GUI sheet: the channel disappears only with no pressure
+        column.
     bad_p_at_bursts_starts_period
         Pandas offset alias (e.g. ``'1h'``, ``'30min'``) for pressure burst
         NaN-out — nulls the first 2 points of each burst period.  Empty string
         disables.  Ported from legacy ``incl_calc/physical.py:440-449``.
+    PTemp
+        Linear temperature correction triple for :func:`temperature_channels`.
+
+    The polynomial's temperature input is the physical ``Tp`` (from ``TempP``)
+    when that column exists, else ``T`` (from ``Temp``) — the same values the
+    plot shows.
     """
-    if P_t is None:
-        return ds
     col = "P" if "P" in ds else "P_counts" if "P_counts" in ds else None
-    if col is None:
+    if col is None:  # no pressure data: no channel
         return ds
+    temps = temperature_channels(ds, PTemp=PTemp)
+    t = temps.get("Tp", temps.get("T"))
+    if t is None:  # no temperature column: the polynomial still runs at t = 0
+        lf.debug("calc_pressure: no temperature column, using t = 0")
+        t = xr.zeros_like(ds[col], dtype=float)
+    matrix = np.zeros((3, 3)) if P_t is None else P_t
 
     arr = xr.apply_ufunc(
         polyval2d,
         ds[col].astype(float),
-        ds["Temp"],
-        P_t,
+        t,
+        matrix,
         dask="parallelized",
     )
     ds = ds.drop_vars(col)
@@ -382,16 +410,17 @@ def plot_bundle(
                 bad_p_at_bursts_starts_period=(cfg_filter or {}).get("bad_p_at_bursts_starts_period", "")
                 if isinstance(cfg_filter, Mapping)
                 else "",
+                PTemp=c.get("PTemp"),
             )
             if "Pressure" in p_ds:
                 computed["Pressure"] = np.asarray(p_ds["Pressure"].values, dtype=float)
         except Exception:  # noqa: BLE001
             lf.debug("plot_bundle: pressure computation failed", exc_info=True)
 
-    # raw extras
-    for name in ("P_counts", "Temp", "TempP", "Battery"):
-        if name in raw and name not in computed:
-            computed[name] = raw[name].copy()
+    # Physical temperature channels: the same correction the pressure input uses
+    # (no raw column is copied into the computed set).
+    for name, values in temperature_channels(ds_raw, PTemp=c.get("PTemp")).items():
+        computed[name] = np.asarray(values.values, dtype=float)
 
     return {"time": time, "raw": raw, "computed": computed}
 

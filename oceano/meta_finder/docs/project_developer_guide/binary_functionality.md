@@ -35,7 +35,7 @@ The canonical extension sets live in
 - HDF5/MAT: `.h5`, `.hdf5`, `.mat`
 - NC: `.nc`
 - binary: HDF5/MAT plus NC
-- archives: `.zip`, `.7z`
+- archives: suffix hints from the stdlib unpackers; other formats are recognized by content
 
 ## TCM NC layout
 

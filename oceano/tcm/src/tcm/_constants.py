@@ -51,7 +51,8 @@ EXT_HDF5 = set(dlc.hdf5_exts)
 EXT_NC = set(dlc.nc_exts)
 EXT_BINARY = EXT_HDF5 | EXT_NC
 ARCHIVE_EXTS = set(dlc.archive_exts)
-"""Archive extensions — zip + 7z, mirrors ``meta_finder.config.extensions_archive``."""
+"""Archive suffix hints from the stdlib unpackers; other formats (7z, rar, …) are
+recognized by content in ``meta_finder.utils_sys``."""
 
 # Available extensions given current installation — HDF5/NC require h5py
 # (NC depends on HDF5 stack, so both are hidden when H5 is unavailable).

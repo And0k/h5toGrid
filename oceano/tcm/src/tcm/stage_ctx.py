@@ -316,14 +316,34 @@ def section(name: str, details: str = "", *args):
     active, so the journal's probe tree ignores these records while the console
     and log file still show and colour them.
     """
+    token = begin_section(name, details, *args)
+    try:
+        yield
+    finally:
+        end_section(token)
+
+
+def begin_section(name: str, details: str = "", *args) -> contextvars.Token:
+    """Open a section for an event span (no ``with`` block); close with :func:`end_section`.
+
+    For spans that outlive one call, like user activity between Scan and Run:
+    the GUI thread opens it once and every later record on that thread nests
+    under it.  Contexts are per-thread, so the span never leaks into a Run
+    worker started afterwards.
+    """
     prev = _cv_section.get()
     token = _cv_section.set((*prev, name))
     _cv_fresh.set(len(prev) + 1)
+    _lf.info(details.format(*args) if args else details or name, stacklevel=2)
+    return token
+
+
+def end_section(token: contextvars.Token) -> None:
+    """Close a span opened by :func:`begin_section` (silent no-op in another context)."""
     try:
-        _lf.info(details or "%s", *args if details else (name,), stacklevel=2)
-        yield
-    finally:
         _cv_section.reset(token)
+    except ValueError:  # token created in another context (thread): nothing to close here
+        _lf.debug("section end ignored: the span was opened in another context")
 
 
 def set_stage_plan(n_active: int, stages: list | None = None) -> None:

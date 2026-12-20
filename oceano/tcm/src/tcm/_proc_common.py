@@ -47,7 +47,7 @@ def _source_fs_path(path: Path) -> Path:
     their metadata (``stat``/``exists``) belongs to the archive itself.
     """
     if layout_ap.is_archive_composite(path) and (sp := layout_ap.split_archive_path(path)) is not None:
-            return sp[0]
+        return sp[0]
     return path
 
 
@@ -290,7 +290,7 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
             ds_tsv = raw
             if time_ranges:
                 t_ns = time_corr.to_utc(raw["time"].values).view(np.int64)
-                mask = time_corr.make_range_mask(t_ns, time_ranges)
+                mask = time_corr.make_range_mask(t_ns, time_corr.parse_time_ranges(time_ranges))
                 if not mask.any():
                     lf.debug(
                         "Trim TSV export: group {} / {} has no samples in time_ranges",

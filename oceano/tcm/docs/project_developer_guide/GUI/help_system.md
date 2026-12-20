@@ -15,6 +15,7 @@ Two independent help sources — one per widget category:
 |---|---|---|---|
 | `STR` (``const.py``) | Chrome widgets (`self._path_lbl`, `_path_field`, `_overall_lbl`, `_run_btn`) + dynamic tabs | Attribute name → role (aliased via `_CHROME_ALIAS`) → ``STR["{role}.tooltip"]`` / ``STR["{role}.status"]`` | Replace ``STR`` dict wholesale at build for target language |
 | ``_help.py`` (``config_reference.md``) | Config cells (``_meta[iid]["path"]`` keys) + PathField statuses | ``section_body_short(help_for_path(strip_index(path)))`` | Replace ``config_reference_<lang>.md`` |
+| ``_help.py`` (``parameters_reference.md``) | Plot legend channel checkboxes | ``channel_help(channel_label(name, raw=…))`` appended to ``STR["plot.legend.channel.status"]`` on a new line | Replace ``parameters_reference_<lang>.md`` |
 
 Companion pages: [GUI Architecture](architecture.md) ·
 [GUI Widgets](widgets.md) ·
@@ -301,6 +302,26 @@ return ""
 
 ``#### Detailed`` (and bare ``### Detailed``) is the **only** body that arms the
 dwell tooltip — section short bodies and group prose never do.
+
+## Parameters reference: plot legend channel hints
+
+`parameters_reference{_lang}.md` defines every channel the time plot legend can
+show.  It reuses `parse_reference` with its own registered sections
+(`_PARAMS_SECTIONS = {"channels"}`, passed via `field_sections=`; the config doc
+keeps `_FIELD_SECTIONS` as default), cached per language in `_PARAMS_CACHE`
+(`_load_params` / `params_reload_cache`) and resolved by the shared `_resolve`
+of `help_for_path`.
+
+Field names are normalized on both sides by `_help.field_key`: identifiers stay
+verbatim, display names fold without losing case (`Gz -1` → `Gz-1`, `|G| -1` →
+`G-1`), so table-hostile notation is writable and `|V|` ≠ `v`.
+
+Consumer: `PlotLegend._channel_hint` = `channel_help(<displayed label>)` +
+`"\n\n"` + `STR["plot.legend.channel.status"]` (a blank line: the status renders
+as Markdown, where a single newline collapses to a space).  The label
+(`plot.data.channel_label`) already distinguishes raw and computed names (`Ax`
+vs `Gx`), so no mode tags are needed.  Statuses go through
+`on_status = App._set_status` (Markdown), so reference links render.
 
 ## Error tooltip in `_status_lbl`
 

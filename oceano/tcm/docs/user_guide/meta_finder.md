@@ -2,7 +2,8 @@
 
 `tcm` reuses the `meta_finder` package for everything that happens **before**
 processing: finding cruise/device directories, enumerating raw files (including
-inside `.zip`/`.7z`), extracting deployment time ranges and burst gaps, and
+inside archives of any format the installed backends can read — zip, 7z, rar, tar, …),
+extracting deployment time ranges and burst gaps, and
 reading/writing `info_devices.yaml`. You never call `meta_finder` directly —
 but its folder-structure expectations decide what the GUI/CLI finds. For the
 full function-level map, see [meta_finder Integration](../reference/meta_finder_integration.md).
@@ -28,7 +29,7 @@ Rules:
 - A **device dir** name contains a keyword (`inclinometer`, `incl`, `tcm`,
   `wave gauge`, `pressure`, `@i…`) or a device-id suffix
   (`…@i3,5,9,w1-6`, `…@i,t-chain`), and is **valid** only with a `_raw/`
-  (or `text_output/`) subdir or a `*_raw.zip`/`.7z` archive.
+  (or `text_output/`) subdir or a `*_raw.*` archive readable by a backend.
 - **Excluded**: `DOC`, `GRIDDING`, `CTD_…` (no keyword/id match), plus names
   ending with `-`, `bad`, `test…`.
 

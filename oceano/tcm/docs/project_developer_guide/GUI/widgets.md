@@ -3,6 +3,7 @@
 Interactive overlay widgets floating above the tksheet surfaces.
 
 Companion pages: [GUI Architecture](architecture.md) ·
+[Layout](layout.md) ·
 [GUI Help System](help_system.md) —
 index: [GUI Internals](_index.md).
 
@@ -16,7 +17,7 @@ index: [GUI Internals](_index.md).
 ## Floating browse button (`_browse_button.py`)
 
 A `…📁` / `…📄` button that appears next to the active editor (tksheet
-TextEditor or `ttk.Entry`) and writes the selected path to **column 0** of
+TextEditor or `tk.Entry`) and writes the selected path to **column 0** of
 the target row, regardless of which column the user clicked.
 
 ### Two usage sites
@@ -121,4 +122,3 @@ serves the top-level path field's own hover button.
 `_hover_resolve` uses `_iid_of_row` cache (rebuilt in `load()`) and
 publishes status for any row (not just browse rows).  `_on_sheet_leave`
 triggers `_schedule_field_hide` (pointer-check vetoes over field).
-

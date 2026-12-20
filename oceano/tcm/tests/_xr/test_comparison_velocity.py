@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from numpy.polynomial.polynomial import polyval2d
 
-from tcm._xr.physical import add_vabs_vdir, calc_pressure, calc_velocity
+from tcm._xr.physical import add_vabs_vdir, calc_pressure, calc_velocity, temperature_channels
 from tcm.calibration.orientation import tilt_from_vertical
 from tcm.incl_calc.calc import (
     fG,
@@ -45,7 +45,9 @@ def _reference_velocity_pipeline(
     Hxyz = fG(Mxyz, Ah, Ch)
     incl = tilt_from_vertical(Gxyz)
     GsumMinus1 = np.linalg.norm(Gxyz, axis=0) - 1
-    Vabs = v_abs_from_incl(incl, kVabs, calc_version=calc_version, kVabs_switch_to_linear=kVabs_switch_to_linear)
+    Vabs = v_abs_from_incl(
+        incl, kVabs, calc_version=calc_version, kVabs_switch_to_linear=kVabs_switch_to_linear
+    )
     # Vdir formula from old pipeline (with GsumMinus1+1 correction)
     Vdir = azimuth_shift_deg - np.degrees(
         np.arctan2(
@@ -188,9 +190,16 @@ class TestVelocityComparison:
 class TestPressureComparison:
     """_xr/physical.py::calc_pressure vs numpy polyval2d reference."""
 
-    def test_pressure_identity(self, sensor_ds_with_pressure):
-        """P_t=None → pressure column unchanged."""
-        assert "P_counts" in calc_pressure(sensor_ds_with_pressure, P_t=None)
+    def test_pressure_without_coefs_is_zero(self, sensor_ds_with_pressure):
+        """P_t=None behaves as a zero matrix (the zeros shown in the sheet)."""
+        result = calc_pressure(sensor_ds_with_pressure, P_t=None)
+        assert "Pressure" in result
+        np.testing.assert_allclose(result.Pressure.values, 0.0)
+
+    def test_pressure_channel_needs_pressure_column(self, sensor_ds_with_pressure):
+        """No P/P_counts column → no pressure channel."""
+        result = calc_pressure(sensor_ds_with_pressure.drop_vars("P_counts"), P_t=np.ones((3, 3)))
+        assert "Pressure" not in result
 
     def test_pressure_simple_poly(self, sensor_ds_with_pressure):
         """Simple polynomial conversion matches numpy reference."""
@@ -201,3 +210,29 @@ class TestPressureComparison:
         assert "P_counts" not in result
         expected = polyval2d(ds.P_counts.values.astype(float), ds.Temp.values, P_t)
         np.testing.assert_allclose(result.Pressure.values, expected, atol=1e-10)
+
+    def test_pressure_prefers_temp_p(self, sensor_ds_with_pressure):
+        """``TempP`` is the polynomial's t input when the column exists."""
+        ds = sensor_ds_with_pressure.assign(TempP=("time", sensor_ds_with_pressure.Temp.values + 5.0))
+        P_t = np.array([[2.0, 3.0], [0.0, 0.0]])
+        result = calc_pressure(ds, P_t=P_t)
+        expected = polyval2d(ds.P_counts.values.astype(float), ds.TempP.values, P_t)
+        np.testing.assert_allclose(result.Pressure.values, expected, atol=1e-10)
+
+    def test_pressure_uses_corrected_temperature(self, sensor_ds_with_pressure):
+        """The ``PTemp`` linear triple corrects the t input (shared with the plot channels)."""
+        ds = sensor_ds_with_pressure.assign(TempP=("time", sensor_ds_with_pressure.Temp.values + 5.0))
+        P_t = np.array([[2.0, 3.0], [0.0, 0.0]])
+        result = calc_pressure(ds, P_t=P_t, PTemp=[1.0, 2.0])
+        expected = polyval2d(ds.P_counts.values.astype(float), 1.0 + 2.0 * ds.TempP.values, P_t)
+        np.testing.assert_allclose(result.Pressure.values, expected, atol=1e-10)
+
+    def test_temperature_channels_apply_ptemp(self, sensor_ds_with_pressure):
+        """``T``/``Tp`` come from ``Temp``/``TempP`` through the same correction."""
+        ds = sensor_ds_with_pressure.assign(TempP=("time", sensor_ds_with_pressure.Temp.values + 5.0))
+        identity = temperature_channels(ds)
+        np.testing.assert_allclose(identity["T"].values, ds.Temp.values)
+        np.testing.assert_allclose(identity["Tp"].values, ds.TempP.values)
+        corrected = temperature_channels(ds, PTemp=[1.0, 2.0])
+        np.testing.assert_allclose(corrected["T"].values, 1.0 + 2.0 * ds.Temp.values)
+        np.testing.assert_allclose(corrected["Tp"].values, 1.0 + 2.0 * ds.TempP.values)

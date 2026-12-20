@@ -7,7 +7,7 @@ Esc undo.  Display uses tksheet: left-aligned by default; on hover the
 tksheet widget shrinks to ``viewport − button`` (same
 ``_field_place_kw`` pattern as ConfigSheet's floated field) and
 switches to right-aligned scroll-to-filename.  Editing uses a plain
-``ttk.Entry`` overlaid on the cell — native single-line scroll, no
+``tk.Entry`` overlaid on the cell — native single-line scroll, no
 wrapping, cursor always visible, right-justified with the cursor at
 the path end.
 
@@ -18,6 +18,7 @@ anchored, during edit) and ``BrowseOverlay`` + ``SheetHoverBinder``
 
 from __future__ import annotations
 
+import tkinter as tk
 from collections.abc import Callable
 from contextlib import suppress
 from tkinter import TclError, ttk
@@ -75,7 +76,7 @@ class PathField(ttk.Frame):
     widget is shrunk to ``frame − button`` (``place(width=…)``) and
     switches to right-aligned — filename ends right before the browse
     button, same geometry as ConfigSheet's ``_field_place_kw``.
-    Editing uses a plain ``ttk.Entry`` overlay, always right-justified
+    Editing uses a plain ``tk.Entry`` overlay, always right-justified
     with the cursor at the path end; the tksheet editor behind an open
     dropdown list keeps the same right-justified edit text (only the
     list itself is left-aligned).
@@ -132,7 +133,7 @@ class PathField(ttk.Frame):
         self._editing = False
         self._locked = False  # scan/Run phase: no path edits, no browse launch
         self._busy = False  # scan phase: clock cursor regardless of hover state
-        self._entry: ttk.Entry | None = None
+        self._entry: tk.Entry | None = None
         self._expand_once = False  # label/Up-Down expand bypasses the pointer-band check once
         self._hovering = False
         self._btn_w: int | None = None
@@ -685,7 +686,7 @@ class PathField(ttk.Frame):
 
     # ── edit lifecycle (Entry overlay) ─────────────────────────────
     def _on_begin_edit(self, event) -> str | None:
-        """Open a ``ttk.Entry`` over the cell instead of tksheet's editor.
+        """Open a ``tk.Entry`` over the cell instead of tksheet's editor.
 
         An arrow click on a dropdown cell expands the list instead (see
         :meth:`_is_dropdown_expand`): tksheet's ``open_dropdown_window``
@@ -802,12 +803,29 @@ class PathField(ttk.Frame):
             return False
 
     def _open_entry(self) -> None:
-        """Create and place a ``ttk.Entry`` filling the PathField frame."""
+        """Create and place a ``tk.Entry`` filling the PathField frame.
+
+        Classic ``tk.Entry`` (not ``ttk``) because only it exposes
+        ``selectbackground``/``selectforeground``: the ttk Entry element ignores
+        them, leaving the native blue selection inside our themed field.
+        """
         bold = self.sh.font()
         # always right-justified, cursor at the path end so the
         # filename stays visible while editing long paths.  (``justify`` takes
         # left/center/right — NOT tksheet's "w"/"e", which raised TclError.)
-        ent = ttk.Entry(self, font=bold, justify="right")
+        ent = tk.Entry(
+            self,
+            font=bold,
+            justify="right",
+            background=tcm_gui.theme.ENTRY_BG_FALLBACK,
+            foreground=tcm_gui.theme.FG_DEFAULT,
+            insertbackground=tcm_gui.theme.FG_DEFAULT,
+            selectborderwidth=0,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=0,
+        )
+        tcm_gui.theme.apply_selection(ent)
         ent.insert(0, self._pre_edit)
         ent.icursor("end")
         ent.xview_moveto(1.0)

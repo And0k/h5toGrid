@@ -19,7 +19,9 @@ xarray loading, coefficient-array parsing, and persistence.
 
 ## Contracts reused verbatim
 
-- Archive extensions `.zip`/`.7z` (`config.extensions_archive` ↔ `tcm._constants.ARCHIVE_EXTS`).
+- Archive suffix hints from the stdlib unpackers (`config.extensions_archive` ↔
+  `tcm._constants.ARCHIVE_EXTS`); archives of any other readable format (7z, rar, tar, …)
+  are recognized by content in `meta_finder.utils_sys`, and text files are never unpacked.
 - Directory exclusion `.*-(?:\.|$)`, `^bad$`, `^test[^.]*$`.
 - Device keywords `inclinometers?|incl|tcm|wave_?gau?ges?|pressure|pres|@i[0-9]?`
   plus device-id suffix grammars (complex `i3,5,9,w1-6`, ranges, parentheses).

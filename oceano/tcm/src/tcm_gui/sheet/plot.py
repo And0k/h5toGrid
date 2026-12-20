@@ -50,14 +50,19 @@ from tcm_gui.plot import (
     OutputSource,
     PlotSource,
     SheetTimePlot,
+    add_res_span,
     channel_names,
+    count_within,
     default_selection,
     discover_output_sources,
+    epoch_pair,
     merge_pages,
     plot_data_from_page,
+    replace_span,
     source_from_path,
     source_time_bounds,
     traces_for,
+    unresolved_parts,
 )
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -69,6 +74,8 @@ _PREROLL_FRACTION = 0.1
 _VIEW_POLL_MS = 200
 _PLOT_DEBOUNCE_MS = 150
 _PREVIEW_MIN_INTERVAL_S = 0.5  # one preview render per interval: the next preview carries the same data
+_PLOT_STALL_S = 120.0  # no page/preview for this long: stop claiming the plot is loading
+_MISSING_MIN_FRACTION = 0.01  # an unloaded edge sliver below this share of the view is ignored
 _PLOT_IO_RETRY_DELAYS_S = (1.0, 2.0, 5.0)  # transient drive/handle IO (Errno 22, sharing violation)
 _PLOT_IO_RETRIES = 3
 
@@ -122,6 +129,11 @@ class SheetPlotMixin:
         self._plot_target_window: PlotWindow | None = None
         self._plot_requested_window: PlotWindow | None = None
         self._plot_request_job = None
+        self._plot_held_item = None  # a settled page kept back while a drag is in flight
+        self._plot_stale_parts: tuple = ()  # view parts being reloaded (tinted under the data)
+        self._plot_res_spans: list = []  # (start, end, s per sample) of what was loaded at which detail
+        self._plot_res_spans_by: dict = {}  # per source: base spans never answer for output
+        self._plot_res_owner: PlotSource | None = None  # the source _plot_res_spans belongs to
         self._plot_selected: set[str] = set()
         self._plot_selected_by_source: dict[PlotSource, set[str]] = {}
         self._plot_fit_y_pending = False
@@ -130,12 +142,14 @@ class SheetPlotMixin:
         self._plot_active = False
         self._plot_loading = False
         self._plot_retry_used = False
+        self._plot_verified_at = None  # loaded extent at the last view top-up (no-progress guard)
         self._plot_applying_view = False
         self._plot_view_dirty = False
         self._plot_follow_data = True  # X may follow loaded chunks until the user moves the view
         self._plot_last_xlim: tuple[float, float] | None = None
         self._plot_cancel = threading.Event()
         self._plot_token = 0
+        self._plot_touch = time.monotonic()  # last page/preview activity of the base load
         self._plot_queue: Queue = Queue()
         self._plot_poll_job = None
         self._plot_refresh_job = None
@@ -145,6 +159,7 @@ class SheetPlotMixin:
         self.on_plot_view = None  # app hook: (xlim) after every user X change
         self.on_plot_link = None  # app hook: (bool) combine/split all plots by time
         self.plot_link_state = None  # app hook: () → the current combine state
+        self.plot_link_available = None  # app hook: () → False hides the switch (one tab)
         self._plot_page_signature: str | None = None
         self._plot_total_rows: int | None = None
         self._plot_base_cache: tuple[str, str] | None = None
@@ -155,6 +170,7 @@ class SheetPlotMixin:
         self._run_plot_meta = None
         self.plot_extra_files = None  # app hook: processed files already shown in the stage tree
         self.on_plot_loading = None
+        self.on_plot_source = None  # app hook: (source, selected) after a user legend change
         self.on_plot_progress = None  # app hook: (chunks done, chunks planned) while a page loads
         # Persisted-output sources: one bounded page, its own worker/token/cancel.
         self._plot_output_sources: tuple[OutputSource, ...] = ()
@@ -168,6 +184,7 @@ class SheetPlotMixin:
         self._plot_output_loading = False
         self._plot_output_requested: PlotWindow | None = None
         self._plot_output_key: tuple | None = None
+        self._plot_output_probe: tuple[float, float] | None = None  # a hole requested exactly
         self._plot_output_cancel = threading.Event()
         self._plot_output_token = 0
         self._plot_output_queue: Queue = Queue()
@@ -184,7 +201,8 @@ class SheetPlotMixin:
 
     @property
     def _plot_has_data(self) -> bool:
-        return bool(self._plot_data is not None and self._plot_data.has_data)
+        """Something to draw: a base page or a persisted output page."""
+        return any(data is not None and data.has_data for data in (self._plot_data, self._plot_output_data))
 
     def _destroy_time_plot(self) -> None:
         """Remove the canvas plot before rows change or the tab is hidden."""
@@ -260,7 +278,7 @@ class SheetPlotMixin:
             if self._time_plot is not None:
                 self._time_plot.set_blocked(True)
             return
-        if preserve and self._time_plot is not None and self._plot_data is not None:
+        if preserve and self._time_plot is not None and self._plot_has_data:
             self._cancel_plot_worker()
             self._plot_retry_used = False
             if self._plot_source is PlotSource.OUTPUT and self._plot_output_available:
@@ -270,6 +288,20 @@ class SheetPlotMixin:
             ) is not None:
                 self._request_page(window, reset_view=False)
             return
+        view, path = self._plot_pending_view, self._plot_path()
+        if path and self._plot_loading and not self._plot_source_user:
+            # A rebuild often follows a load it did not know about: asking for the
+            # same time range again would cancel a running read and re-read the file.
+            window = (self._window_for_view(view[0]) if view is not None else None) or self._initial_window(
+                path
+            )
+            if self._same_plot_time(window, self._plot_requested_window):
+                _lf.debug(
+                    "plot refresh: {}..{} kept (the same range is already loading)",
+                    window.time_start,
+                    window.time_end,
+                )
+                return
         self._plot_cancel.set()
         self._cancel_output_worker()
         self._destroy_time_plot()
@@ -278,9 +310,9 @@ class SheetPlotMixin:
         self._plot_window = None
         self._plot_target_window = None
         self._plot_requested_window = None
+        self._plot_held_item = None
         self._plot_retry_used = False
         self._plot_loading = False
-        view = self._plot_pending_view
         self._plot_view_dirty = view is not None  # a queued view must survive its first page
         self._plot_last_xlim = None if view is None else view[0]
         self._plot_page_signature = None
@@ -289,9 +321,14 @@ class SheetPlotMixin:
         self._sync_plot_busy()
         if getattr(self, "_loading", False):
             return
-        path = self._plot_path()
         if not path:
             return
+        if not self._plot_source_user and self._plot_source is not PlotSource.OUTPUT:
+            # Pick the best source before the first read: discovering the output only
+            # after the base page settled started a TXT read that was cancelled at once
+            # ("Drawing TXT…" flashing before "Drawing TSV…").
+            self._recompute_output_state()
+            self._ensure_plot_source()
         if self._plot_source is PlotSource.OUTPUT and self._plot_output_available:
             # The output owns the plot: a rebuild must not start a parallel base read.
             self._request_output_page()
@@ -349,19 +386,26 @@ class SheetPlotMixin:
     def _sync_plot_busy(self) -> None:
         """Mirror paging activity to the stage-progress indicator.
 
-        The caption names the load that is actually running (base first) and is
-        compared by text, so it switches when one load hands the plot to the
-        other instead of keeping the settled load's kind.
+        Only real transitions are emitted: the app counts each ``active=True``
+        as one claim on the stage bar and releases it on ``active=False``, so a
+        caption change while still busy (one load handing the plot to the other)
+        is not emitted at all - a second claim would leak, and a release first
+        would reset the determinate progress.  The caption is kept for the next
+        transition.
         """
-        active = bool(self._plot_loading or self._plot_output_loading)
+        # Only the load whose data the plot shows counts as busy: a base read behind a
+        # selected output must not flash "Drawing TXT…" while the output owns the plot.
+        shown_output = self._plot_source is PlotSource.OUTPUT
+        active = bool(self._plot_output_loading or (self._plot_loading and not shown_output))
         text = (
             _S.get("plot.drawing_by", "Drawing {kind}…").format(
-                kind=self._active_kind(output=not self._plot_loading)
+                kind=self._active_kind(output=shown_output or not self._plot_loading)
             )
             if active
             else ""
         )
-        if (active, text) == (self._plot_busy_shown, self._plot_busy_text):
+        if active == self._plot_busy_shown:
+            self._plot_busy_text = text  # caption only: the claim is already counted
             return
         self._plot_busy_shown, self._plot_busy_text = active, text
         if self.on_plot_loading is not None:
@@ -438,6 +482,7 @@ class SheetPlotMixin:
                 self.sh.after_cancel(job)
         self._plot_cancel.set()
         self._plot_loading = False
+        self._plot_held_item = None
         self._plot_target_window = None
         self._plot_requested_window = None
         self._plot_token += 1
@@ -658,10 +703,30 @@ class SheetPlotMixin:
             )
         self._remember_plot_selection()
 
-    def _output_window(self) -> PlotWindow | None:
-        """Current visible window, expressed for the processed-NC loader."""
+    def _output_window(self, *, fine: bool = False) -> PlotWindow | None:
+        """Missing part of the visible window, expressed for the processed-NC loader.
+
+        Only the not-yet-loaded side(s) of the view are requested, with the same
+        look-ahead margin as the base plot - panning must not reload the range
+        already in memory.  ``fine`` reloads a covered view anyway: a zoom-in
+        needs a page at finer resolution than one decimated to ``max_points``.
+        ``None`` when the view is fully loaded and no finer page is wanted.
+        """
         if self._time_plot is not None and self._time_plot.xlim is not None:
             x0, x1 = (float(v) for v in sorted(self._time_plot.xlim))
+            if self._plot_res_spans:
+                # The spans know what is loaded and how finely: request only what is
+                # really not there - the page-missing side would also re-read regions
+                # whose spans are adequate (they are already drawn).
+                holes = self._unresolved_at_view((x0, x1))
+                span = holes[0] if holes else None
+            else:
+                span = self._plot_missing_span((x0, x1), self._plot_loaded_xlim())
+            if span is None:
+                if not (fine or self._view_needs_detail((x0, x1))):
+                    return None
+                span = (x0, x1)  # the view is covered but drawn too coarsely: reload it finer
+            x0, x1 = span
             return PlotWindow(
                 time_start=self._epoch_to_iso(x0),
                 time_end=self._epoch_to_iso(x1),
@@ -679,11 +744,35 @@ class SheetPlotMixin:
             return PlotWindow(
                 time_start=tr[0], time_end=tr[1], max_points=self._max_points(), page_rows=_PAGE_ROWS
             )
+        if (
+            (source := self._plot_output_source or self._legacy_output_source()) is not None
+            and (bounds := source_time_bounds(source)) is not None
+            and bounds.start is not None
+        ):
+            # Nothing drawn yet and no configured window: start at the source head with
+            # one page worth of time (the base pager's first-page analogue) instead of
+            # the whole file.  The view then grows as the output pages settle.
+            start = float(np.datetime64(bounds.start, "ns").astype("int64") / 1e9)
+            stop = start + _PAGE_ROWS * bounds.step_s if bounds.step_s > 0 else None
+            if bounds.end is not None:
+                end = float(np.datetime64(bounds.end, "ns").astype("int64") / 1e9)
+                stop = end if stop is None else min(stop, end)
+            return PlotWindow(
+                time_start=self._epoch_to_iso(start),
+                time_end=None if stop is None else self._epoch_to_iso(stop),
+                max_points=self._max_points(),
+                page_rows=_PAGE_ROWS,
+            )
         return None
 
-    def _clear_output_data(self) -> None:
+    def _clear_output_data(self, reason: str = "") -> None:
+        """Drop the persisted output page and its drawn data (logged: it explains a gray view)."""
+        if self._plot_output_data is not None or self._plot_output_page is not None:
+            _lf.debug("output data cleared: {}", reason or "unspecified")
         self._plot_output_page = None
         self._plot_output_data = None
+        self._plot_res_spans = []  # the resolution history described that data
+        self._plot_res_spans_by.pop(PlotSource.OUTPUT, None)
 
     def _cancel_output_worker(self) -> None:
         """Cancel the output page worker and drop its pending request."""
@@ -709,26 +798,42 @@ class SheetPlotMixin:
             bin_s=0,
         )
 
-    def _request_output_page(self) -> None:
-        """Load one bounded page for the active persisted output source."""
+    def _request_output_page(self, *, fine: bool = False, span=None) -> None:
+        """Load one bounded page for the active persisted output source.
+
+        ``fine`` forces a reload of an already covered view (a zoom-in); *span*
+        requests an exact hole instead of the missing side of the view.
+        """
         if not self._plot_active or self._plot_source is not PlotSource.OUTPUT:
             return
         source = self._plot_output_source or self._legacy_output_source()
         if not self._plot_output_available or source is None or not source.paths:
             return
-        if (window := self._output_window()) is None:
+        window = self._window_for_view(span) if span is not None else self._output_window(fine=fine)
+        if window is None:
+            _lf.debug("output page: covered, no request (fine={})", fine)
             return
         key = (source.cache_key, window.time_start, window.time_end)
         if key == self._plot_output_key and (self._plot_output_loading or self._plot_output_data is not None):
+            _lf.debug("output page: same window already requested {}..{}", window.time_start, window.time_end)
             return
         if self._plot_output_loading:
             self._plot_output_cancel.set()
             self._plot_output_loading = False
             self._plot_output_token += 1
         self._plot_output_key = key
+        self._plot_output_probe = tuple(span) if span is not None else None
         self._plot_output_loading = True
         self._plot_output_requested = window
         self._plot_output_token += 1
+        _lf.debug(
+            "output page request {}..{} (fine={}, view={}, loaded={})",
+            window.time_start,
+            window.time_end,
+            fine,
+            self._fmt_span(self._time_plot.xlim if self._time_plot is not None else None),
+            self._fmt_span(self._plot_loaded_xlim()),
+        )
         self._sync_plot_busy()
         token = self._plot_output_token
         cancel = threading.Event()
@@ -813,7 +918,16 @@ class SheetPlotMixin:
         self._plot_output_requested = None
         self._sync_plot_busy()
         current = self._output_window()
-        if current is not None and current != window:
+        if current is not None and current != window and self._plot_output_probe is None:
+            # A probe answers an exact hole: apply it even though the view still
+            # misses more - discarding it loses the only page that ever covered it.
+            _lf.debug(
+                "output page {}..{} settled short: next {}..{}",
+                window.time_start,
+                window.time_end,
+                current.time_start,
+                current.time_end,
+            )
             self._request_output_page()
             return
         if page is None:
@@ -822,6 +936,14 @@ class SheetPlotMixin:
             self._render_traces(reset_view=False)
             self._consume_pending_fit_y()
         elif not page.time.size:
+            if self._plot_output_probe is not None and self._plot_output_data is not None:
+                # A hole probe found nothing: keep what is drawn and stop asking for it
+                self._resolve_output_probe(None)
+                self._refresh_plot_tint()
+                self._plot_output_reason = "no processed data in this window"
+                self._consume_pending_fit_y()
+                self._top_up_output()  # another hole may still be open
+                return
             self._clear_output_data()
             self._plot_output_reason = "no processed data in this window"
             self._render_traces(reset_view=False)
@@ -836,15 +958,47 @@ class SheetPlotMixin:
                 return
             self._plot_output_page = page
             old = self._plot_output_data
-            merged = merge_pages(old, data, keep=self._plot_keep_xlim(), cap=4 * self._max_points())
+            merged = merge_pages(
+                replace_span(old, data), data, keep=self._plot_keep_xlim(), cap=4 * self._max_points()
+            )
             changed = self._plot_data_changed(old, merged)
             self._plot_output_data = merged
+            self._note_res_span(page)  # where this page loaded, and how finely
+            self._resolve_output_probe(data)
+            _lf.debug(
+                "output page settled {}: old {} drawn {}",
+                self._fmt_span(epoch_pair(data.time)),
+                self._fmt_span(epoch_pair(old.time) if old is not None and old.time.size else None),
+                self._fmt_span(epoch_pair(merged.time)),
+            )
             self._plot_output_reason = ""
             selection = set(self._plot_selected)
             self._sync_plot_selection()
+            self._refresh_plot_tint()  # the finer page settled: re-tint only what is still missing
             if changed or self._plot_selected != selection:
                 self._render_traces(reset_view=False)
             self._consume_pending_fit_y()
+            # The rest of the view still has no data: ask for it now.  Coverage comes
+            # from every recorded span (a single side-loaded page makes the other side
+            # look missing forever: the ping-pong), and the same hole is asked only
+            # once until the next gesture.
+            self._top_up_output()
+
+    def _top_up_output(self) -> None:
+        """Ask for the first hole of the view at the needed resolution, once per hole.
+
+        The hole is requested exactly: a page whose row estimate starts late
+        leaves a sliver no side request would ever ask for again.  The same hole
+        is not asked twice - a probe that finds nothing marks it exhausted.
+        """
+        view = getattr(self._time_plot, "xlim", None)
+        if view is None or not (holes := self._unresolved_at_view(tuple(sorted(view)))):
+            return
+        if holes[0] == self._plot_verified_at:
+            return
+        self._plot_verified_at = holes[0]
+        _lf.debug("output top-up: hole {} after {}", self._fmt_span(holes[0]), self._fmt_span(view))
+        self._request_output_page(span=holes[0])
 
     def _sync_output_after_base(self) -> None:
         """Refresh output traces for the newly applied base window."""
@@ -890,8 +1044,12 @@ class SheetPlotMixin:
         self._ensure_time_plot(fit_y=not self._plot_fit_y_pending)
         self._notify_plot_ready()
 
-    def _set_plot_source(self, source: PlotSource | OutputSource) -> None:
-        """Switch raw / live-calc / any persisted output while keeping the view."""
+    def _set_plot_source(self, source: PlotSource | OutputSource, *, propagate: bool = True) -> None:
+        """Switch raw / live-calc / any persisted output while keeping the view.
+
+        ``propagate`` announces the final state to the app, which copies it to
+        the other tabs where showing it needs no read (``_adopt_plot_state``).
+        """
         self._plot_action()
         if source is PlotSource.CUSTOM:
             self._open_custom_plot_source()
@@ -940,6 +1098,59 @@ class SheetPlotMixin:
         self._plot_fit_y_pending = pending
         self._ensure_time_plot(fit_y=not pending)
         self._notify_plot_ready()
+        if propagate:
+            self._notify_plot_source()
+
+    def _notify_plot_source(self) -> None:
+        """Announce the legend state so the app can copy it to tabs that need no read."""
+        if self.on_plot_source is not None:
+            with suppress(Exception):
+                self.on_plot_source(self._plot_source, set(self._plot_selected))
+
+    def _adopt_plot_state(self, source, selected: set[str]) -> None:
+        """Copy another tab's legend state where showing it needs no file read here.
+
+        Base sources share the loaded base page (raw and computed channels come
+        from one ``PlotPage``), so any tab holding it can switch instantly.  An
+        output is adopted only when this tab already shows that very source.
+        The channel boxes are plain state and always copied: with no page loaded
+        they are intersected when the next page arrives, so a box checked in one
+        tab is still checked after a tab switch that unloaded that plot.
+        """
+        if self._adopt_plot_source(source):
+            self._plot_selected = set(selected)
+            self._sync_plot_selection()  # names the adopted source does not offer are dropped
+        else:
+            names = set(self._plot_visible_names())
+            if names:
+                compatible = set(selected) & names
+                if not compatible:
+                    return
+                self._plot_selected = compatible
+            else:
+                # Nothing loaded to filter against: keep the full set, the next
+                # applied page intersects it with the channels it offers.
+                self._plot_selected = set(selected)
+            self._remember_plot_selection()
+        self._ensure_time_plot(fit_y=True)
+        self._notify_plot_ready()
+
+    def _adopt_plot_source(self, source) -> bool:
+        """Switch to *source* when its data is already here; the copy never reads."""
+        if isinstance(source, OutputSource):
+            if self._plot_output_data is None:
+                return False  # no output page in memory: adopting would read the file
+            if self._plot_output_source != source:
+                return False  # another result file: never switch it in from a copy
+            self._plot_source = PlotSource.OUTPUT
+        elif source in (PlotSource.RAW, PlotSource.LIVE_CALC):
+            if self._plot_data is None:
+                return False  # no base page in memory: adopting would read the file
+            self._plot_source = source
+        else:
+            return False
+        self._plot_source_user = True
+        return True
 
     def _plot_pcid(self, path: str | Path) -> str:
         stem = getattr(self, "_page_stem", "") or Path(str(path)).stem
@@ -979,7 +1190,12 @@ class SheetPlotMixin:
 
     @staticmethod
     def _epoch_to_iso(seconds: float) -> str:
-        return np.datetime_as_string(np.datetime64(int(float(seconds) * 1e9), "ns"), unit="s")
+        """Canvas epoch seconds → ISO-8601 seconds text (plain ``str``, never ``np.str_``)."""
+        return np.datetime_as_string(np.datetime64(int(float(seconds) * 1e9), "ns"), unit="s").tolist()
+
+    def _fmt_span(self, span) -> str:
+        """Epoch span for logs as ``start..end`` calendar time, ``none`` when empty."""
+        return "none" if span is None else "..".join(self._epoch_to_iso(v) for v in span)
 
     def _apply_burst_density(self, row_map) -> None:
         """Burst mode: rows live only in ``burst_dt`` of every ``bursts_t`` ⇒ use active time.
@@ -993,7 +1209,7 @@ class SheetPlotMixin:
         if isinstance(md, (list, tuple)) and len(md) >= 10:
             try:
                 burst_dt, bursts_t = float(md[8]), float(md[9])
-            except (TypeError, ValueError):
+            except TypeError, ValueError:
                 pass  # placeholder ("?") or absent
             else:
                 if bursts_t > 0 and 0 < burst_dt < bursts_t:
@@ -1044,6 +1260,22 @@ class SheetPlotMixin:
         fields = ("time_start", "time_end", "page_rows", "anchor", "row_offset", "row_count", "preroll_rows")
         return a is not None and b is not None and all(getattr(a, f) == getattr(b, f) for f in fields)
 
+    @staticmethod
+    def _same_plot_time(a: PlotWindow | None, b: PlotWindow | None) -> bool:
+        """Same time range requested: row addressing and budget are read optimizations, not content.
+
+        A rebuild or a second entry point can ask for the very same range with a
+        different row slice; restarting the read for it only re-reads the file.
+        Row-only windows (no time range) are not the same request.
+        """
+        return (
+            a is not None
+            and b is not None
+            and a.time_start is not None
+            and a.time_end is not None
+            and (a.time_start, a.time_end) == (b.time_start, b.time_end)
+        )
+
     def _request_page(self, window: PlotWindow, *, reset_view: bool = False) -> None:
         """Start one paged load, cancelling any older in-flight window."""
         if self._plot_run_active or window is None:
@@ -1053,7 +1285,9 @@ class SheetPlotMixin:
             # never resurrect a parallel base read after the automatic switch.
             return
         if self._plot_loading:
-            if self._same_plot_view(window, self._plot_requested_window):
+            if self._same_plot_view(window, self._plot_requested_window) or self._same_plot_time(
+                window, self._plot_requested_window
+            ):
                 return
             self._plot_cancel.set()
             self._plot_loading = False
@@ -1070,6 +1304,7 @@ class SheetPlotMixin:
         text_type = pcid[:1] or cfg_in.get("text_type") or "i"
         tbl = tcm_format.pcid_to_raw_name(pcid) if pcid else ""
         self._plot_loading = True
+        self._plot_touch = time.monotonic()  # a fresh request restarts the stall window
         self._plot_requested_window = window
         self._plot_token += 1
         token = self._plot_token
@@ -1091,26 +1326,33 @@ class SheetPlotMixin:
                     if window.row_offset is not None
                     else f"{window.time_start}..{window.time_end}"
                 )
-                with stage_ctx.section("Plot", "load page at %s", where):
-                    prepared, matrix = prepare_plot_coefs(
-                        load_path, cfg_in, pcid=pcid, text_type=text_type, tbl=tbl
-                    )
-                    if cancel.is_set():
-                        return
-                    signature = processing_signature(prepared, matrix, cfg_filter, cfg_in)
-                    page = self._load_page_with_io_retry(
-                        load_path,
-                        cfg_in,
-                        window,
-                        pcid=pcid,
-                        text_type=text_type,
-                        tbl=tbl,
-                        cfg_filter=cfg_filter,
-                        prepared_coefs=prepared,
-                        coef_zeroing_matrix=matrix,
-                        cancel=cancel,
-                        on_partial=_preview,
-                    )
+                # A page read is a consequence, not a section: the controlling
+                # gesture/decision is the section, this is its plain detail line.
+                _lf.info("load page at {}", where)
+                prepared, matrix = prepare_plot_coefs(
+                    load_path, cfg_in, pcid=pcid, text_type=text_type, tbl=tbl
+                )
+                if cancel.is_set():
+                    return
+                signature = processing_signature(prepared, matrix, cfg_filter, cfg_in)
+                page = self._load_page_with_io_retry(
+                    load_path,
+                    cfg_in,
+                    window,
+                    pcid=pcid,
+                    text_type=text_type,
+                    tbl=tbl,
+                    cfg_filter=cfg_filter,
+                    prepared_coefs=prepared,
+                    coef_zeroing_matrix=matrix,
+                    cancel=cancel,
+                    on_partial=_preview,
+                )
+            except MemoryError:  # a real OOM: pandas internals in a traceback add nothing
+                _lf.warning(
+                    "plot page failed for {}: not enough memory - reduce the page rows", Path(str(path)).name
+                )
+                page, signature = None, None
             except Exception:  # noqa: BLE001 - a bad page hides the plot, never the sheet
                 _lf.exception("plot page failed for {}", Path(str(path)).name)
                 page, signature = None, None
@@ -1162,28 +1404,48 @@ class SheetPlotMixin:
         self._plot_poll_job = None
         if not self.sh.winfo_exists():
             return
-        try:
-            item = self._plot_queue.get_nowait()
-        except Empty:
-            if self._plot_loading:
+        if self._plot_loading and time.monotonic() - self._plot_touch > _PLOT_STALL_S:
+            # A worker that never reports back must not pin the indicator forever.
+            _lf.warning("plot page: no result for {} s - clearing the busy state", int(_PLOT_STALL_S))
+            self._plot_loading = False
+            self._plot_held_item = None
+            self._sync_plot_busy()
+        if (held := self._plot_held_item) is not None:
+            if self._plot_interacting():  # the drag still frames the view: keep the page back
                 self._schedule_plot_poll()
-            return
-        while item[5]:  # a preview: a newer one supersedes it
+                return
+            self._plot_held_item = None
+            item = held
+        else:
             try:
-                nxt = self._plot_queue.get_nowait()
+                item = self._plot_queue.get_nowait()
             except Empty:
-                break
-            item = nxt
+                if self._plot_loading:
+                    self._schedule_plot_poll()
+                return
+            while item[5]:  # a preview: a newer one supersedes it
+                try:
+                    nxt = self._plot_queue.get_nowait()
+                except Empty:
+                    break
+                item = nxt
         token, requested, reset_view, page, signature, partial = item
+        self._plot_touch = time.monotonic()  # the load is alive: a result just arrived
+        if not partial and self._plot_interacting():
+            # Never repaint (or follow data) under a drag: the box maps onto its press-time view.
+            _lf.debug("plot page: held until the drag ends")
+            self._plot_held_item = item
+            self._schedule_plot_poll()
+            return
         if partial:
             # A chunk preview never settles the load: keep busy state and the
             # final page pending; only the visible part grows.  Renders are
             # throttled: the newest preview supersedes what a skip would show.
             if token == self._plot_token and not self._plot_run_active and page is not None:
-                if self._preview_ready():
+                self._update_row_map(page)  # anchors refine the plan for the next zoom
+                if not self._plot_interacting() and self._preview_ready():
                     self._apply_partial(page, requested)
                     self._plot_preview_last = time.monotonic()
-                    self._update_row_map(page)  # partial anchors refine the plan for the next zoom
                     if self.on_plot_progress is not None and (
                         plan := self._plot_chunk_progress(page, requested)
                     ):
@@ -1199,7 +1461,9 @@ class SheetPlotMixin:
         if token != self._plot_token:
             if self._plot_target_window is not None:
                 self._flush_plot_request()
-            elif self._plot_loading:
+            if self._plot_loading:
+                # The newest request's result may already be queued: keep polling even
+                # when the flush above was a no-op (its window was already in flight).
                 self._schedule_plot_poll()
             return
         self._plot_loading = False
@@ -1231,7 +1495,8 @@ class SheetPlotMixin:
         self._update_row_map(page)
         # A late page must not clamp or reset a view the user moved, or is still
         # framing with a gesture: the drag maps its box onto the press-time view.
-        busy = self._plot_view_dirty or self._plot_interacting()
+        # A view the user set (follow-data off) is never clamped or reset by a late page.
+        busy = self._plot_view_dirty or self._plot_interacting() or not self._plot_follow_data
         # A view-preserving correction (stream the exact time range) may follow a
         # gesture; only row moves/clamps are suppressed while the view is fresh.
         corrective = self._corrective_window(page, requested, move=not busy)
@@ -1246,6 +1511,8 @@ class SheetPlotMixin:
         )
         if corrective is not None:
             self._request_page(corrective, reset_view=corrective.row_offset is not None)
+        else:
+            self._request_missing_after_page()  # the rest of the view still shows gray
 
     def _update_row_map(self, page) -> None:
         row_map = get_row_time_map(self._plot_path())
@@ -1282,14 +1549,17 @@ class SheetPlotMixin:
         want0, want1 = span
         got0, got1 = (np.datetime64(v, "ns") for v in page.time_bounds)
         loaded_rows = page.filled_rows or page.row_count or _PAGE_ROWS
-        if got1 < want0:  # loaded too early → move forward
+        if got1 < want0 or got0 > want1:  # loaded entirely on one side of the view
             if not move:
-                return None
-            new_offset = page.row_offset + loaded_rows
-        elif got0 > want1:  # loaded too late → move back
-            if not move:
-                return None
-            new_offset = max(0, page.row_offset - (page.row_count or _PAGE_ROWS))
+                # Never shift a fresh gesture view - but stream its exact range instead:
+                # the row estimate was wrong and the page refined the map for this retry.
+                self._plot_retry_used = True
+                return replace(requested, row_offset=None, row_count=None, preroll_rows=0)
+            new_offset = (
+                page.row_offset + loaded_rows
+                if got1 < want0  # loaded too early → move forward
+                else max(0, page.row_offset - (page.row_count or _PAGE_ROWS))  # too late → move back
+            )
         else:
             if want0 <= got0 and got1 <= want1:
                 # The page is inside the view: never clamp it.
@@ -1324,6 +1594,46 @@ class SheetPlotMixin:
                 self._time_plot.set_limits(xlim=db)
         finally:
             self._plot_applying_view = False
+
+    def _request_missing_after_page(self) -> None:
+        """Top up whatever the view still shows as not loaded after a page settled.
+
+        Coverage comes from every span recorded since the last gesture
+        (``_unresolved_at_view``), never from the last page alone: two adjacent
+        pages that each cover one side of the view made the other side look
+        missing forever (the ping-pong).  The same hole is asked once - a span
+        that produced no data must not be asked again - until a gesture
+        restarts the chain.
+        """
+        tp = self._time_plot
+        if getattr(tp, "xlim", None) is None or self._plot_loading or self._plot_interacting():
+            return
+        if self._plot_source is PlotSource.OUTPUT:
+            self._request_output_page()
+            return
+        view = tuple(sorted(tp.xlim))
+        if not (holes := self._unresolved_at_view(view)):
+            return
+        hole = holes[0]
+        if hole == self._plot_verified_at:
+            _lf.debug("plot top-up: no progress at {}", self._fmt_span(hole))
+            return
+        x0, x1 = view
+        w = x1 - x0
+        if holes[0][0] <= x0 + 1e-6 * w and holes[-1][1] >= x1 - 1e-6 * w:
+            # Both sides missing (a jump or zoom-out): one page around the whole
+            # view instead of two side reads.
+            span = x0 - 0.5 * w, x1 + 0.5 * w
+        else:  # one side: pad by a quarter view each way so a small drag is not a sliver read
+            pad = 0.25 * w
+            span = hole[0] - pad, hole[1] + pad
+        if (loadable := self._plot_loadable_span(span)) is None:
+            return
+        if (window := self._window_for_view(loadable)) is None:
+            return
+        self._plot_verified_at = hole
+        _lf.debug("plot page: topping up the not-loaded spans of the view")
+        self._request_page(window, reset_view=False)
 
     @staticmethod
     def _plot_data_changed(old, new) -> bool:
@@ -1361,7 +1671,21 @@ class SheetPlotMixin:
         old = self._plot_output_data if output else self._plot_data
         if not self._plot_data_changed(old, data):
             return  # the preview added nothing new: a render would redraw identical lines
-        merged = data
+        tp = self._time_plot
+        xlim = getattr(tp, "xlim", None) if tp is not None else None
+        if (
+            xlim is not None
+            and not self._plot_follow_data
+            and count_within(data, xlim) <= count_within(old, xlim)
+        ):
+            # The streamed chunk adds no sample inside the view (it may even be a new
+            # request starting sparser): repainting would only lose detail on screen.
+            return
+        # A new request's previews start from its first chunk: never let them erase the
+        # span already drawn.  The bounded merge keeps the union (pruned to the view,
+        # extrema-preserving cap), so each chunk only refines and extends the picture.
+        merged = merge_pages(old, data, keep=xlim, cap=4 * self._max_points())
+        self._recede_plot_stale(page)  # the reload tint follows the covered part
         if output:
             self._plot_output_data = merged
         else:
@@ -1369,29 +1693,20 @@ class SheetPlotMixin:
             self._recompute_output_state()  # output sources may appear with the base page
         self._ensure_plot_source()
         self._sync_plot_selection()
-        tp = self._time_plot
-        xlim = getattr(tp, "xlim", None) if tp is not None else None
-        if xlim is not None and (db := _bounds_epoch(page.time_bounds)) is not None:
+        if xlim is not None and self._plot_follow_data:  # initial/reset view: follow the data
             x0, x1 = (float(v) for v in sorted(xlim))
-            d0, d1 = db
             with suppress(Exception):
-                if (x1 - x0) > (d1 - d0):
-                    tp.set_partial(d1)  # view wider than loaded data: shade the unloaded rest
-                elif self._plot_follow_data:  # initial/reset view: follow the data while it loads
-                    tp.set_partial(None)
-                    # Grow with the *merged* data, never with the raw page bounds: a
-                    # page-bound union leaves an empty strip whenever the loaded data
-                    # starts later than the old view (and outruns the drawn line).
-                    if merged.time.dtype.kind == "M":
-                        k0, k1 = (
-                            float(np.datetime64(v, "ns").astype("int64") / 1e9)
-                            for v in (merged.time[0], merged.time[-1])
-                        )
-                    else:
-                        k0, k1 = float(merged.time[0]), float(merged.time[-1])
-                    tp.set_limits(xlim=(min(x0, k0), max(x1, k1)))
-                else:  # a user view never moves (never shrinks to the loaded subset)
-                    tp.set_partial(None)
+                # Grow with the *merged* data, never with the raw page bounds: a
+                # page-bound union leaves an empty strip whenever the loaded data
+                # starts later than the old view (and outruns the drawn line).
+                if merged.time.dtype.kind == "M":
+                    k0, k1 = (
+                        float(np.datetime64(v, "ns").astype("int64") / 1e9)
+                        for v in (merged.time[0], merged.time[-1])
+                    )
+                else:
+                    k0, k1 = float(merged.time[0]), float(merged.time[-1])
+                tp.set_limits(xlim=(min(x0, k0), max(x1, k1)))
         _lf.debug(
             "plot preview {}: merged {} pts bounds={}, view {}..{}, follow={}",
             "output" if output else "base",
@@ -1421,21 +1736,25 @@ class SheetPlotMixin:
         ``consume_fit=False`` keeps a source-switch Y fit pending while a
         corrective page is still queued.
         """
-        if self._time_plot is not None:
-            with suppress(Exception):
-                self._time_plot.set_partial(None)  # the settled page owns the view now
         data = plot_data_from_page(page, self._plot_path())
         if data is None:
             return
         self._plot_page_signature = signature
         # A sparse page (approximate paging over bursts) must not erase samples the
         # previous page already drew inside the view; overlap merges, a real move replaces.
+        # A finer page first drops the coarser samples under it: never mix resolutions.
+        old = self._plot_data
         self._plot_data = merge_pages(
-            self._plot_data, data, keep=self._plot_keep_xlim(), cap=4 * self._max_points()
+            replace_span(old, data),
+            data,
+            keep=self._plot_keep_xlim(),
+            cap=4 * self._max_points(),
         )
+        self._note_res_span(page)  # where this page loaded, and how finely
         self._recompute_output_state()
         self._ensure_plot_source()
         self._sync_plot_selection()
+        self._refresh_plot_tint()  # the finer page settled: re-tint only what is still missing
         self._render_traces(reset_view=reset_view)
         if consume_fit and self._plot_source is not PlotSource.OUTPUT:
             self._consume_pending_fit_y()
@@ -1445,6 +1764,171 @@ class SheetPlotMixin:
         """True while a canvas gesture (drag/box) is in flight."""
         tp = self._time_plot
         return bool(tp is not None and getattr(tp, "interacting", False))
+
+    def _clear_plot_stale(self) -> None:
+        """Drop the stale-region fill: a settled page or a new gesture supersedes it."""
+        if self._plot_stale_parts:
+            _lf.debug("tint cleared (was {})", self._fmt_fill(self._plot_stale_parts))
+        self._plot_stale_parts = ()
+        if (tp := self._time_plot) is not None:
+            with suppress(Exception):
+                tp.set_stale(None)
+
+    def _fmt_fill(self, parts) -> str:
+        """Compact ISO interval list for the fill logs."""
+        return " ".join(self._fmt_span(p) for p in parts or ()) or "-"
+
+    def _sync_res_spans(self) -> list:
+        """The span list of the active source, swapped in when the shown source changes.
+
+        Resolution history is per source: a base page must never make the
+        output look loaded (it would then request nothing while the view is blank).
+        """
+        if self._plot_res_owner is not self._plot_source:
+            if self._plot_res_owner is not None:
+                self._plot_res_spans_by[self._plot_res_owner] = self._plot_res_spans
+            self._plot_res_spans = self._plot_res_spans_by.get(self._plot_source, [])
+            self._plot_res_owner = self._plot_source
+        return self._plot_res_spans
+
+    def _note_res_span(self, page) -> None:
+        """Remember at which resolution a settled page loaded its span.
+
+        The tint then only covers parts with no data at the needed resolution -
+        a region loaded in detail is never grayed just because some later page
+        was a wide overview, and a good region behind the view still counts.
+        """
+        self._sync_res_spans()
+        time = getattr(page, "time", None)
+        if (bounds := _bounds_epoch(page.time_bounds)) is None or time is None or not time.size:
+            return
+        span = bounds[1] - bounds[0]
+        self._plot_res_spans = add_res_span(self._plot_res_spans, bounds, span / time.size if span else 0.0)
+
+    def _unresolved_at_view(self, view) -> tuple[tuple[float, float], ...]:
+        """Parts of *view* with no data at the resolution the view needs (4 px per sample).
+
+        Sub-pixel slivers are dropped: the source extent usually exceeds its data a
+        hair, and a read for it costs seconds while it cannot be seen.
+        """
+        pixel = (view[1] - view[0]) / max(self._max_points() // 4, 1)  # max_points = 4 per pixel
+        return tuple(
+            p for p in unresolved_parts(self._sync_res_spans(), view, needed=4 * pixel) if p[1] - p[0] > pixel
+        )
+
+    def _plot_view_in_memory(self, view) -> bool:
+        """True when *view* shows everything drawn (a reset) at a usable resolution.
+
+        Nothing was discarded since it was loaded (the merge keeps every span),
+        so a reset back to the source extent can be restored from memory instead
+        of being re-read chunk by chunk.  Only for a view that contains all the
+        drawn data: a pan or zoom into a part must still load its missing side,
+        however dense the background happens to be.
+        """
+        data = self._plot_output_data if self._plot_source is PlotSource.OUTPUT else self._plot_data
+        if data is None or not data.time.size or (db := epoch_pair(data.time)) is None:
+            return False
+        tol = (view[1] - view[0]) / 1000  # one pixel: the source extent may exceed its data a hair
+        if db[0] < view[0] - tol or db[1] > view[1] + tol:
+            return False  # some drawn data is outside the view: this is a pan/zoom, load it
+        return not self._view_has_holes(view)  # the page span does not matter here: the drawn data does
+
+    def _resolve_output_probe(self, data) -> None:
+        """A hole probe settled: keep tinting and asking only if the hole was really filled.
+
+        The probe is requested at the display budget, so a page that covers the
+        span with budget-limited density answers it (its span was recorded by
+        :meth:`_note_res_span`).  A page that misses the span, or is sparser than
+        the display could use, means the source has nothing better there: the
+        span is recorded as exhausted (resolution 0, which always counts as
+        covered), so an empty or sparse region is neither tinted nor asked
+        forever without ever hiding data that a later page could bring.
+        """
+        if (probe := self._plot_output_probe) is None:
+            return
+        self._sync_res_spans()  # the history of the active source, never another one
+        self._plot_output_probe = None
+        db = epoch_pair(data.time) if data is not None and data.time.size else None
+        budget = (probe[1] - probe[0]) / max(self._max_points(), 1)
+        got = (probe[1] - probe[0]) / data.time.size if db is not None else float("inf")
+        if db is not None and db[0] <= probe[0] and db[1] >= probe[1] and got <= 2 * budget:
+            return  # the page filled the hole at display resolution
+        self._plot_res_spans = add_res_span(self._plot_res_spans, probe, 0.0)
+        _lf.debug(
+            "output probe {} exhausted ({} over {} pts)",
+            self._fmt_span(probe),
+            self._fmt_span(db),
+            0 if db is None else data.time.size,
+        )
+
+    def _tint_unresolved(self, view, *, loading: bool = False) -> None:
+        """Tint the parts of *view* with no data at the resolution the view needs.
+
+        The criterion is the recorded span boundaries, not the current load
+        window (that is only a special case): a region drawn in detail is
+        covered by its own span, the newly revealed or zoom-refined parts are
+        not, whatever is being loaded at the moment.  While *loading*, the span
+        being fetched is tinted too: an older recorded span must not hide the
+        fill before the requested data actually arrives.
+        """
+        parts = self._unresolved_at_view(view)
+        if (
+            loading
+            and not self._plot_res_spans
+            and (missing := self._plot_missing_view_span(view)) is not None
+        ):
+            a, b = max(missing[0], view[0]), min(missing[1], view[1])
+            if a < b:
+                merged: list[tuple[float, float]] = []
+                for p0, p1 in sorted((*parts, (a, b))):  # one fill per region, not overlapping copies
+                    if merged and p0 <= merged[-1][1]:
+                        merged[-1] = (merged[-1][0], max(merged[-1][1], p1))
+                    else:
+                        merged.append((p0, p1))
+                parts = tuple(merged)
+        if parts != self._plot_stale_parts:
+            _lf.debug(
+                "tint {} -> {} (view {}, loading={})",
+                self._fmt_fill(self._plot_stale_parts),
+                self._fmt_fill(parts),
+                self._fmt_span(view),
+                loading,
+            )
+        self._plot_stale_parts = parts
+        if (tp := self._time_plot) is not None:
+            with suppress(Exception):
+                tp.set_stale(parts or None)
+
+    def _refresh_plot_tint(self) -> None:
+        """Re-tint from the recorded spans (cleared when the view is resolved)."""
+        tp = self._time_plot
+        if tp is not None and getattr(tp, "xlim", None) is not None:
+            self._tint_unresolved(tuple(float(v) for v in sorted(tp.xlim)))
+        else:
+            self._clear_plot_stale()
+
+    def _recede_plot_stale(self, page) -> None:
+        """Shrink the tint to what the finer page has not covered yet."""
+        if not self._plot_stale_parts or (db := _bounds_epoch(page.time_bounds)) is None:
+            return
+        d0, d1 = db
+        before = self._plot_stale_parts
+        self._plot_stale_parts = tuple(
+            p
+            for s in self._plot_stale_parts
+            for p in ((s[0], min(d0, s[1])), (max(d1, s[0]), s[1]))
+            if p[0] < p[1]
+        )
+        if self._plot_stale_parts != before:
+            _lf.debug(
+                "tint receded {} -> {} (page {})",
+                self._fmt_fill(before),
+                self._fmt_fill(self._plot_stale_parts),
+                self._fmt_span(db),
+            )
+        if (tp := self._time_plot) is not None:
+            with suppress(Exception):
+                tp.set_stale(self._plot_stale_parts or None)
 
     def _plot_keep_xlim(self) -> tuple[float, float] | None:
         """Current X view, the anchor for merging overlapping pages | ``None``."""
@@ -1487,6 +1971,9 @@ class SheetPlotMixin:
         if (extent := self._full_plot_xlim()) is not None:
             with suppress(Exception):
                 self._time_plot.set_data_extent(xlim=extent)
+        if self._time_plot is not None:
+            with suppress(Exception):
+                self._time_plot.set_expected_x(self._plot_expected_xlim())  # fill ends where loading ends
         if fit_y and not self._plot_interacting() and self._time_plot is not None:
             with suppress(Exception):
                 self._time_plot.fit_y()
@@ -1525,6 +2012,7 @@ class SheetPlotMixin:
                 on_action=self._plot_action,
                 on_link=self.on_plot_link,
                 link_state=self.plot_link_state,
+                link_available=self.plot_link_available,
             )
             self._time_plot.set_blocked(self._plot_run_active)
             if (view := self._plot_pending_view) is not None:  # tab-switch restore, before any page reset
@@ -1536,6 +2024,44 @@ class SheetPlotMixin:
                 self._time_plot.set_series(traces, reset_view=False)
         except Exception:  # noqa: BLE001 - plot failure must not break the sheet
             _lf.exception("time plot creation failed for {}", self._plot_path())
+
+    def _view_needs_detail(self, view) -> bool:
+        """True when *view* is inside a decimated page that cannot show its detail.
+
+        The page decides whether more detail can exist (only a decimated page
+        hides rows), its span whether reloading the view would help (a page
+        already focused on the view is as fine as the source gets), and the
+        drawn samples' widest hole measures the local resolution: a gap wider
+        than a few pixels reads as missing data, however many points sit
+        elsewhere in the view.
+        """
+        page = self._plot_output_page if self._plot_source is PlotSource.OUTPUT else self._plot_page
+        if page is None or not getattr(page, "decimated", False):
+            return False
+        bounds = _bounds_epoch(page.time_bounds)
+        if bounds is None or (view[1] - view[0]) >= 0.5 * (bounds[1] - bounds[0]):
+            return False  # the page is already focused on the view
+        return self._view_has_holes(view)
+
+    def _visible_epochs(self, view) -> np.ndarray:
+        """Sorted epoch seconds of the drawn samples inside *view*."""
+        data = self._plot_visible_data()
+        if data is None or not data.time.size:
+            return np.empty(0)
+        t = data.time
+        t = t.astype("datetime64[ns]").astype("int64") / 1e9 if t.dtype.kind == "M" else t.astype(float)
+        return np.sort(t[(t >= view[0]) & (t <= view[1])])
+
+    def _view_has_holes(self, view) -> bool:
+        """True when the drawn samples leave a gap wider than 4 px inside *view*."""
+        t = self._visible_epochs(view)
+        if t.size < 2:
+            return True
+        pixel = (view[1] - view[0]) / max(self._max_points() // 4, 1)  # max_points = 4 per pixel
+        gaps = np.diff(t)
+        for a, b in ((a, b) for a, b, r in self._sync_res_spans() if r <= 0.0):
+            gaps[(t[:-1] >= a) & (t[1:] <= b)] = 0.0  # exhausted: nothing can load there
+        return bool(gaps.max() > 4 * pixel)  # a hole wider than 4 px reads as missing
 
     def _on_view_changed(self, xlim) -> None:
         """Record the latest pan/zoom target; a debounce starts one load."""
@@ -1557,16 +2083,52 @@ class SheetPlotMixin:
                 self.on_plot_view(tuple(float(v) for v in sorted(xlim)))
         self._plot_fit_y_pending = False  # a new user gesture wins over a deferred source fit
         self._plot_retry_used = False
+        self._plot_verified_at = None  # a new gesture restarts the view top-up chain
         self._plot_view_dirty = True
         current = tuple(float(v) for v in sorted(xlim))
         previous, self._plot_last_xlim = self._plot_last_xlim, current
+        self._clear_plot_stale()  # a new gesture supersedes the previous reload fill
+        span = self._plot_missing_view_span(current)
+        if span is not None and self._plot_view_in_memory(current):
+            _lf.debug("plot gesture: view already in memory {}: no request", self._fmt_span(current))
+            span = None  # a reset back into retained data is restored instantly
+        _lf.debug(
+            "plot gesture {}: source={} page={} expected={} missing={}",
+            self._fmt_span(current),
+            self._plot_source,
+            self._fmt_span(self._plot_loaded_xlim()),
+            self._fmt_span(self._plot_expected_xlim()),
+            self._fmt_span(span),
+        )
         if self._plot_source is PlotSource.OUTPUT:
             # Output is time-addressed by the same viewport: no base-file page
             # is needed (reset view included).
-            self._request_output_page()
+            need = self._view_needs_detail(current)
+            missing = self._plot_missing_view_span(current) is not None
+            in_memory = self._plot_view_in_memory(current)
+            if need or (missing and not in_memory):
+                self._tint_unresolved(current, loading=True)
+                self._request_output_page(fine=need)
+            else:  # a reset back into retained data needs no read
+                self._clear_plot_stale()
+                if self._plot_output_loading:
+                    self._cancel_output_worker()  # a late preview must not recede it chunk by chunk
             return
-        window = self._plot_edge_window(current, previous) or self._window_for_view(xlim)
-        if window is None or self._same_plot_view(window, self._plot_target_window):
+        window = self._plot_edge_window(current, previous) or (
+            self._window_for_view(span) if span is not None else None
+        )
+        if window is None and self._view_needs_detail(current):
+            # Zoom-in inside loaded data: the range is covered, its resolution may not be
+            # (a page decimated to max_points over a wide span): reload the view finer.
+            if (loadable := self._plot_loadable_span(current)) is not None:
+                window = self._window_for_view(loadable)
+        self._tint_unresolved(current, loading=window is not None)
+        if window is None:  # the view is fully loaded: drop any older debounced target
+            self._cancel_plot_request()
+            self._plot_target_window = None
+            self._clear_plot_stale()  # nothing will load: the view is already in memory
+            return
+        if self._same_plot_view(window, self._plot_target_window):
             return
         self._plot_target_window = window
         self._schedule_plot_request()
@@ -1643,6 +2205,81 @@ class SheetPlotMixin:
             preroll_rows=preroll,
         )
 
+    def _plot_loaded_xlim(self) -> tuple[float, float] | None:
+        """Time extent covered at the current resolution (the last page) | ``None``.
+
+        The merged data keeps a display halo outside it, but that halo may be
+        older and coarser: counting it as loaded made a pan into it request
+        nothing and show no fill while only the old resolution was drawn.
+        """
+        page = self._plot_output_page if self._plot_source is PlotSource.OUTPUT else self._plot_page
+        return None if page is None else _bounds_epoch(page.time_bounds)
+
+    def _plot_missing_view_span(self, view) -> tuple[float, float] | None:
+        """The not-loaded part of *view* at the current resolution | ``None`` when covered."""
+        if (loadable := self._plot_loadable_span(view)) is None:
+            return None  # the view lies outside what the source can load
+        return self._plot_missing_span(loadable, self._plot_loaded_xlim())
+
+    @staticmethod
+    def _plot_missing_span(
+        view: tuple[float, float], loaded: tuple[float, float] | None
+    ) -> tuple[float, float] | None:
+        """The not-yet-loaded part of *view*, widened so one load covers ≥ 1.5 views.
+
+        Nothing is fetched for a view inside the loaded extent; crossing its edge
+        loads from that edge outward in the pan direction, with a half-view of
+        look-ahead beyond the view, so a small drag never refetches the whole
+        visible range.  ``None`` means everything is already loaded.
+        """
+        if loaded is None:
+            return view
+        x0, x1 = view
+        l0, l1 = loaded
+        if x0 >= l0 and x1 <= l1:
+            return None
+        w = max(x1 - x0, 1e-9)
+        if x1 < l0 or x0 > l1:  # a jump: no part of the view is loaded
+            return x0 - 0.5 * w, x1 + 0.5 * w
+        # The source extent is usually a hair wider than its data: an edge sliver
+        # of a few pixels must not trigger a read of the whole range.
+        left, right = x0 < l0 - _MISSING_MIN_FRACTION * w, x1 > l1 + _MISSING_MIN_FRACTION * w
+        if not (left or right):
+            return None
+        if left and right:  # a zoom-out: one page around the view
+            return x0 - 0.5 * w, x1 + 0.5 * w
+        if right:  # pan right: from the loaded edge outward
+            return l1, max(x1 + 0.5 * w, l1 + 1.5 * w)
+        return min(x0 - 0.5 * w, l0 - 1.5 * w), l0  # pan left
+
+    def _plot_missing_window(self, xlim) -> PlotWindow | None:
+        """Request only the not-yet-loaded rows of the view (see `_plot_missing_span`)."""
+        span = self._plot_missing_view_span(xlim)
+        return None if span is None else self._window_for_view(span)
+
+    def _plot_expected_xlim(self) -> tuple[float, float] | None:
+        """Where the active source can still load, or ``None`` for no limit.
+
+        An output source has its own bounds.  The base source has none: the plot
+        reads the whole file, not ``input.time_ranges`` (that window is for Run
+        only), and the source extent already bounds the pending fill.
+        """
+        if self._plot_source is not PlotSource.OUTPUT:
+            return None
+        source = self._plot_output_source or self._legacy_output_source()
+        if source is None or (bounds := source_time_bounds(source)) is None:
+            return None
+        if bounds.start is None or bounds.end is None:
+            return None
+        return tuple(float(np.datetime64(v, "ns").astype("int64") / 1e9) for v in (bounds.start, bounds.end))
+
+    def _plot_loadable_span(self, xlim) -> tuple[float, float] | None:
+        """*xlim* limited to what the active source can load (``None``: entirely outside)."""
+        x0, x1 = (float(v) for v in sorted(xlim))
+        if (expected := self._plot_expected_xlim()) is not None:
+            x0, x1 = max(x0, expected[0]), min(x1, expected[1])
+        return (x0, x1) if x0 < x1 else None
+
     def _window_for_view(self, xlim) -> PlotWindow | None:
         path = self._plot_path()
         if not path:
@@ -1704,7 +2341,9 @@ class SheetPlotMixin:
         allowed = set(self._plot_visible_names())
         self._plot_selected = {name for name in selected if name in allowed}
         self._remember_plot_selection()
-        self._ensure_time_plot(fit_y=fit_y)
+        with stage_ctx.section("Channels", "{}", ", ".join(sorted(self._plot_selected)) or "none"):
+            self._ensure_time_plot(fit_y=fit_y)
+        self._notify_plot_source()
 
     def _on_plot_change(self, _cells: list) -> None:
         """Repaint sheet state after the plot writes into ``input.time_ranges``."""

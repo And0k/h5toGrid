@@ -47,17 +47,36 @@ are already in the scaled coordinate system — no multiplier needed.
 | **ttk.Style** | All `ttk.Frame`, `ttk.Label`, `ttk.Button`, `ttk.Entry`, `ttk.Notebook`, `ttk.Progressbar` | `theme._apply_ttk_dark(root)` → switches to ``clam`` theme (native themes ``vista``/``xpnative`` ignore ``Style().configure()`` for rendering), then ``ttk.Style().configure()`` with bg/fg from theme globals + ``style.map()`` for active/selected states; root window ``bg`` set directly |
 | **tksheet** | Sheet canvas (table, header, index, scrollbars, selection) | `ConfigSheet.__init__` calls `self.sh.change_theme("dark")` when `theme.THEME == "dark"` + `scrollbar_theme_inheritance="default"` so tksheet's canvas scrollbars inherit the same ttk theme as `App.Vertical.TScrollbar`; `PathField` uses explicit `table_bg`/`table_fg` from theme at construction (no `change_theme` needed — headers/index/scrollbars hidden) |
 
+## Text selection
+
+Every text surface (`LogText`, `MarkdownLabel`, `_overall_lbl`, the PathField
+`tk.Entry` editor) takes its selection look from the same tksheet palette the
+sheet uses: `theme.apply_selection` reads `table_editor_select_bg` /
+`table_editor_select_fg` from `theme.sheet_theme()` (`theme_dark` or
+`theme_light_blue`, chosen by `THEME` exactly like `ConfigSheet.change_theme`).
+It mirrors the background into `inactiveselectbackground` where the widget has
+it (`Text`; these surfaces never hold focus, and Tk hides an unfocused selection
+otherwise) and raises the `sel` tag above content tags, so a level/link colour
+cannot drown the selected text.  If the pair ever falls below the WCAG AA
+body-text ratio (4.5), `selection_colors` replaces the foreground with the most
+contrasting colour already present in the palette.
+
+A surface that is dark regardless of the app theme passes `mode="dark"` and
+gets the dark palette always: the About header and its version line are black
+(`theme_dark` table background), so their text and selection both come from the
+dark palette; the metadata block below keeps the dialog surface.
+
 ## Widget-specific notes
 
 | Widget | bg/fg source |
 |---|---|
-| `tk.Text` + `ttk.Scrollbar` (log) | `bg=theme.ENTRY_BG_FALLBACK`, `fg=theme.FG_DEFAULT`, `insertbackground=theme.FG_DEFAULT`; manual container replaces `ScrolledText` to get a real `ttk.Scrollbar` |
+| `tk.Text` + `ttk.Scrollbar` (log) | `bg=theme.ENTRY_BG_FALLBACK`, `fg=theme.FG_DEFAULT`, `insertbackground=theme.FG_DEFAULT`; manual container replaces `ScrolledText` to get a real `ttk.Scrollbar`; selection via `theme.apply_selection` |
 | Log scrollbar | `ttk.Scrollbar` with `style="App.Vertical.TScrollbar"` — matches tksheet via shared theme inheritance (`scrollbar_theme_inheritance="default"`) |
-| `MarkdownLabel` (status) | `background=theme.FRAME_BG_FALLBACK`, `foreground=theme.FG_DEFAULT` |
+| `MarkdownLabel` (status) | `background=theme.FRAME_BG_FALLBACK`, `foreground=theme.FG_DEFAULT`; selection via `theme.apply_selection` |
 | `ttk.Label` + `StageProgress` (§2 status row) | `ttk.Label` inherits `TLabel`; `_prog_stage` is the custom `StageProgress` frame pair (`_stage_progress.py`): the planned-but-not-done remainder is `TAG_COLORS["warning"]`, the completed fill is `DONE_FG` (green). It is not a `ttk.Progressbar`, so it does not inherit a native theme element. |
 | `ConfigSheet` (tksheet) | `change_theme("dark")` + `scrollbar_theme_inheritance="default"` in `__init__`; `_apply_styles` uses `theme.resolved_frame_bg()` + `theme.FG_DEFAULT` |
 | `PathField` (1×1 tksheet) | `table_bg=theme.ENTRY_BG_FALLBACK`, `table_fg=theme.FG_DEFAULT` — set at construction |
-| `ttk.Entry` (PathField editor) | inherits from `ttk.Style("TEntry")` dark configuration |
+| `tk.Entry` (PathField editor) | explicit `ENTRY_BG_FALLBACK`/`FG_DEFAULT`/insert colour + `theme.apply_selection` (classic Entry: the ttk element ignores selection colours) |
 | Root window + title bar | `root.configure(bg=...)` + `GetAncestor(winfo_id(), GA_ROOT)` to get real toplevel HWND (Tk's `winfo_id()` returns a child widget, not the DWM-controlled frame) + `DwmSetWindowAttribute(DWMWA_USE_IMMERSIVE_DARK_MODE=TRUE)` via `ctypes.WinDLL("dwmapi")` (Win32 only, Win11 22000+) |
 | `ttk.Notebook` + tabs | `style.configure("TNotebook.Tab", ...)` + `style.map` for selected state |
 | `ttk.Button` (Run) | `style.configure("TButton", ...)` + `style.map` for active/pressed |

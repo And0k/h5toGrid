@@ -10,7 +10,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from utils.paths import split_user_path_pattern
+from utils.paths import path_str, split_user_path_pattern
 
 
 def display_path(value: str | os.PathLike | None) -> str:
@@ -30,6 +30,6 @@ def display_path(value: str | os.PathLike | None) -> str:
         return p.as_posix()
     try:
         root, pattern = split_user_path_pattern(raw)
-    except (OSError, ValueError):
+    except OSError, ValueError:
         return raw
-    return f"{root.as_posix()}/{pattern}" if pattern else root.as_posix()
+    return path_str((root, pattern))

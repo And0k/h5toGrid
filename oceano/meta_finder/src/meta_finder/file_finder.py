@@ -25,6 +25,53 @@ from . import utils_sys
 logger = logging.getLogger(__name__)
 
 
+def _list_archive(path: Path) -> list[dict[str, Any]]:
+    """Members of *path* when a backend reads it as an archive, else [] (quiet for non-archives)."""
+    try:
+        return list(utils_sys.gen_from_archive(path))
+    except ValueError:  # no available backend supports this file
+        return []
+    except Exception:
+        logger.exception(f"Error listing contents of archive {path}")
+        return []
+
+
+def _scan_archives(root: Path) -> dict[Path, list[dict[str, Any]]]:
+    """Archive file ⇒ listed members: every non-data file is probed once by content."""
+    return {
+        entry: members
+        for entry in sorted(Path(root).rglob("*"))
+        if entry.is_file()
+        and entry.suffix.lower() not in (config.extensions_text | config.extensions_binary)
+        and (members := _list_archive(entry))
+    }
+
+
+def _archive_names(listings: Mapping[Path, Any]) -> dict[Path, list[str]]:
+    """Archive parent dir ⇒ archive file names (prefixes of materialised members)."""
+    names: dict[Path, list[str]] = {}
+    for archive in listings:
+        names.setdefault(archive.parent, []).append(archive.name)
+    return names
+
+
+def _is_flat_member(entry: Path, archive_names: Mapping[Path, list[str]]) -> bool:
+    """True when *entry* is a materialised member file or lives in its flat dir.
+
+    Materialised members keep the archive name as a prefix of their file or
+    directory name (see ``data_layout.archive_paths.flat_member_dir``) ⇒ they are
+    not new sources.
+    """
+    if any(entry.name.startswith(f"{name}-") for name in archive_names.get(entry.parent, ())):
+        return True
+    p = entry if entry.is_dir() else entry.parent
+    while p != p.parent:
+        if any(p.name.startswith(f"{n}-") for n in archive_names.get(p.parent, ())):
+            return True
+        p = p.parent
+    return False
+
+
 def find_cruise_directories(top_search_dirs: list[Path | str]) -> list[Path]:
     """Find all valid cruise directories matching the pattern YYMMDD_{cruise_name}.
     Only search 1 level deep
@@ -70,7 +117,7 @@ def is_valid_device_dir(device_dir):
         return True
     stem_matches = {dlc.raw_dir, dlc.text_output_dir}
     for f in device_dir.iterdir():
-        if f.stem in stem_matches and f.suffix.lower() in config.extensions_archive:
+        if f.stem in stem_matches and utils_sys.is_archive(f):
             return True
     return False
 
@@ -180,11 +227,17 @@ def find_raw_directory_files(
 
     # Initialize defaultdict with nested defaultdict structure
     devices = defaultdict(lambda: defaultdict(list))
+    try:
+        listings = _scan_archives(raw_dir)
+    except Exception:
+        logger.exception("Error pre-scanning archives in %s", raw_dir)
+        listings = {}
+    archive_names = _archive_names(listings)
     # Process files in _raw directory and its subdirectories
     try:
         # Use rglob to recursively find all files in _raw directory
         for entry in raw_dir.rglob("*"):
-            if not entry.is_file():
+            if not entry.is_file() or _is_flat_member(entry, archive_names):
                 continue
             # Only process supported file types
             if entry.suffix.lower() in (config.extensions_text | config.extensions_binary):
@@ -201,20 +254,17 @@ def find_raw_directory_files(
                     # The relative_path is just the filename (relative to parent_dir)
                     relative_path = PurePosixPath(entry.name)
                     devices[dev_id][parent_dir].append(relative_path)
-            # Also check for files with archive extensions
-            elif entry.suffix.lower() in config.extensions_archive:
-                # Add the file paths within the archive
+            # Anything that is not data may be an archive: the available backends
+            # decide by content, so rar/7z/zip/tar/… need no extension list here.
+            elif members := listings.get(entry):
                 archive_path = PurePosixPath(entry)
-                try:
-                    for item in utils_sys.gen_from_archive(archive_path):
-                        if (
-                            not item["is_folder"]
-                            and (rel_path := item["rel_path"]).suffix.lower() in config.extensions_text
-                        ):
-                            if dev_id := extract_device_id_from_raw_file_name(rel_path.name):
-                                devices[dev_id][archive_path].append(rel_path)
-                except Exception:
-                    logger.exception(f"Error listing contents of archive {entry}")
+                for item in members:
+                    if (
+                        not item["is_folder"]
+                        and (rel_path := item["rel_path"]).suffix.lower() in config.extensions_text
+                    ):
+                        if dev_id := extract_device_id_from_raw_file_name(rel_path.name):
+                            devices[dev_id][archive_path].append(rel_path)
     except Exception:
         logger.exception(f"Error reading _raw directory {raw_dir}")
 
@@ -248,8 +298,10 @@ def find_raw_files_recursive(
     posix path. Archives are enumerated (not extracted) via
     :func:`meta_finder.utils_sys.gen_from_archive`.
 
-    Filtering accepts extensions in ``config.extensions_text |
-    config.extensions_binary | config.extensions_archive``. *ptn*, when given,
+    Data files use ``config.extensions_text | config.extensions_binary``; every
+    other file is an archive candidate, and the available backends decide by
+    content (zip/7z/rar/tar/…), so no archive extension list is needed.  Text
+    files are never unpacked (``utils_sys.looks_text``).  *ptn*, when given,
     is matched against ``f.name`` / ``rel.name`` with the same ``@``-prefix
     handling as :func:`tcm.csv_load.search_csv_files` (try both ``name`` and
     ``name[1:]`` when it starts with ``@``); for H5 members the stem is
@@ -267,19 +319,16 @@ def find_raw_files_recursive(
     """
     raw_dir = Path(raw_dir)
     out: list[tuple[Path, PurePosixPath]] = []
-    # Flat corrected archive members live next to their archive as ``archive.name-*``
-    # (see data_layout.archive_paths.flat_member_name) ⇒ they are not new sources.
-    archive_names: dict[Path, list[str]] = {}
+    data_exts = config.extensions_text | config.extensions_binary
+
+    # Enumerate archives once: non-data files are probed by content and the
+    # listing is reused by the main pass below.
     try:
-        for entry in raw_dir.rglob("*"):
-            if entry.is_file() and entry.suffix.lower() in config.extensions_archive:
-                archive_names.setdefault(entry.parent, []).append(entry.name)
+        listings: dict[Path, list[dict[str, Any]]] = _scan_archives(raw_dir)
     except Exception:
         logger.exception("Error pre-scanning archives in %s", raw_dir)
-
-    def _is_flat_member(entry: Path) -> bool:
-        """True when *entry* is a materialised member of an archive in the same dir."""
-        return any(entry.name.startswith(f"{name}-") for name in archive_names.get(entry.parent, ()))
+        listings = {}
+    archive_names = _archive_names(listings)
 
     def _matches(name: str, ext: str = "") -> bool:
         if ptn is None:
@@ -300,27 +349,21 @@ def find_raw_files_recursive(
 
     try:
         for entry in sorted(raw_dir.rglob("*")):
-            if not entry.is_file():
+            if not entry.is_file() or _is_flat_member(entry, archive_names):
                 continue
             ext = entry.suffix.lower()
-            if ext in config.extensions_archive:
-                # Archive entry — enumerate members without extraction
-                try:
-                    for item in utils_sys.gen_from_archive(entry):
-                        if item["is_folder"]:
-                            continue
-                        rel: PurePosixPath = item["rel_path"]
-                        if rel.suffix.lower() not in config.extensions_text:
-                            continue
-                        if not _matches(rel.name, rel.suffix.lower()):
-                            continue
-                        out.append((Path(entry), rel))
-                except Exception:
-                    logger.exception("Error listing contents of archive %s", entry)
-            elif ext in (config.extensions_text | config.extensions_binary):
-                if _is_flat_member(entry):
-                    logger.debug("Skipping flat corrected archive member %s", entry.name)
-                    continue
+            if (members := listings.get(entry)) is not None:
+                # Archive entry — members were already enumerated without extraction
+                for item in members:
+                    if item["is_folder"]:
+                        continue
+                    rel: PurePosixPath = item["rel_path"]
+                    if rel.suffix.lower() not in config.extensions_text:
+                        continue
+                    if not _matches(rel.name, rel.suffix.lower()):
+                        continue
+                    out.append((Path(entry), rel))
+            elif ext in data_exts:
                 if not _matches(entry.name, ext):
                     continue
                 # Loose file — dir_archive is parent dir, rel is filename
@@ -545,18 +588,19 @@ def extract_devices_from_text_output(
     for text_output_dir in text_output_dirs:
         logger.debug(f"Processing text_output directory/archive: {text_output_dir}")
 
-        # Determine directories and archives to scan
-        if text_output_dir.is_file() and text_output_dir.suffix.lower() in config.extensions_archive:
+        # Determine directories and archives to scan (archives by content, not suffix)
+        if text_output_dir.is_file() and utils_sys.is_archive(text_output_dir):
             directories: list[Path] = []
             archives = [text_output_dir]
         elif text_output_dir.is_dir():
             directories = [text_output_dir]
-            # Find nested archives using targeted globs per extension (avoids rglob('*'))
+            # Find nested archives: probe every non-text file once
             archives = [
                 item
-                for ext in sorted(config.extensions_archive)
-                for item in text_output_dir.rglob(f"*{ext}")
+                for item in text_output_dir.rglob("*")
                 if item.is_file()
+                and item.suffix.lower() not in config.extensions_text
+                and utils_sys.is_archive(item)
             ]
         else:
             continue

@@ -1,7 +1,10 @@
 """Smoke tests for shared/data_layout primitives."""
 
+from pathlib import PurePosixPath
+
 import pytest
 
+from data_layout import archive_paths as dap
 from data_layout import constants as dlc
 from data_layout import dates as dld
 from data_layout import device_ids as dli
@@ -93,6 +96,21 @@ def test_constants_roles():
     assert dlc.raw_dir == "_raw"
     assert dlc.ctd_exported_dir == "Exported"
     assert "exported" in dlc.exported_dir_names
+
+
+def test_split_archive_path_by_existing_file(tmp_path):
+    """Unknown archive suffix: the first existing file prefix is the archive boundary."""
+    archive = tmp_path / "pack.weird"
+    archive.write_bytes(b"x")
+    member = archive / "inner" / "i_01.txt"
+    assert dap.split_archive_path(member) == (archive, PurePosixPath("inner/i_01.txt"))
+
+
+def test_split_archive_path_ignores_text_file_prefix(tmp_path):
+    """A text/NC/HDF5 file prefix is never taken for an archive."""
+    text = tmp_path / "data.txt"
+    text.write_text("x", encoding="utf-8")
+    assert dap.split_archive_path(text / "inner.txt") is None
 
 
 def test_get_path_in_parents(tmp_path):

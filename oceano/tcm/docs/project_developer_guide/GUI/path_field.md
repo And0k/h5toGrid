@@ -3,7 +3,7 @@
 Companion pages: [GUI Widgets](widgets.md) · [GUI Architecture](architecture.md) —
 index: [GUI Internals](_index.md).
 
-A 1×1 tksheet for **display** + a `ttk.Entry` overlay for **editing**.
+A 1×1 tksheet for **display** + a `tk.Entry` overlay for **editing**.
 
 **Display mode**: column=4096, `align="w"` by default — long paths
 show the beginning (directory).  On hover the tksheet widget shrinks
@@ -16,7 +16,7 @@ defaults to `"w"` (standalone); ConfigSheet passes `align="e"` for the
 floated field.
 
 **Edit mode**: `_on_begin_edit` returns `None` to **veto** tksheet's
-built-in `tk.Text` editor, then places a `ttk.Entry` filling the
+built-in `tk.Text` editor, then places a `tk.Entry` filling the
 PathField frame (`relx=0, rely=0, relwidth=1, relheight=1`).
 The Entry has `justify="right"` so the cursor starts at the filename
 end.  Enter commits, Esc cancels — same contract as a tksheet cell.
@@ -37,7 +37,7 @@ without `_notify`.
 Exception: an arrow-band click on a dropdown cell (`_is_dropdown_expand`)
 returns the cell text instead — yielding to tksheet's list, no Entry.
 
-## Why `ttk.Entry` instead of tksheet's `tk.Text` editor
+## Why `tk.Entry` instead of tksheet's `tk.Text` editor
 
 tksheet's editor is a `tk.Text` widget that defaults to `wrap="char"`.
 There is no tksheet API to set `wrap="none"` on the editor.  Options
@@ -50,10 +50,16 @@ tried and rejected:
 | Monkey-patch `MT.open_text_editor` | `wrap="none"` + right-justify: `see("insert")` can't scroll right-justified content past the left edge |
 | Constrain column + left-align during edit | `wrap="char"` still wraps regardless of alignment |
 
-`ttk.Entry` is inherently single-line — no wrapping, native horizontal
+`tk.Entry` is inherently single-line — no wrapping, native horizontal
 scroll, cursor always visible.  Vetoing the tksheet editor via
 `return None` from the `begin_edit_cell` callback is the documented
 tksheet mechanism for custom editor implementations.
+
+The classic `tk.Entry` (not `ttk.Entry`) also owns its selection colours:
+only it exposes `selectbackground`/`selectforeground` as widget options, so
+`theme.apply_selection` can paint the same tksheet-editor selection as the log
+and labels ([Text selection](theme.md#text-selection)); the ttk entry element
+ignores them and keeps the native blue selection.
 
 ## Edit lifecycle
 
@@ -67,7 +73,7 @@ _double-click / keypress / Ctrl+V / Delete / Ctrl+X (single click)_.
       _pre_edit = get()           # snapshot for Esc-undo
       _ov.hide()                  # hide browse overlay (+ restore left-align)
       _on_begin_edit_cb()         # coef_sheet: cancel hide, hide btn, expand field
-      _open_entry()               # ttk.Entry fills PathField frame
+      _open_entry()               # tk.Entry fills PathField frame
       return None                 # VETO tksheet's tk.Text editor
 
   Ctrl+V path: _on_paste unbinds tksheet's own paste (paste_bindings) and
@@ -147,7 +153,7 @@ caption: `selected/total` on exact dropdown match, default caption otherwise.
 the cell after programmatic `set()` (which bypasses `end_edit_cell`).
 Dropdown selection strips the `N. ` prefix, updates the number, and calls
 `on_select(path)` → path-field `set` + rescan of that single `_raw`.
-Manual typing via the `ttk.Entry` overlay refreshes the number in
+Manual typing via the `tk.Entry` overlay refreshes the number in
 `App._on_path_changed`. No `Demo` — the module is library-only.
 
 Display/value split mechanics (tksheet writes display strings back, so each
@@ -242,7 +248,7 @@ Enter commit → `_hover_write` (set_cell_data + `_apply_edit_value` +
 `coefs.path` notify).  Esc undo → `_commit_entry(cancel=True)`.  Browse
 button → separate `BrowseOverlay` at the sheet's right edge (Shift toggles
 dir/file).  PathField's own internal browse overlay is suppressed — only
-the reparented button is active.  Editing uses `ttk.Entry` overlay (not
+the reparented button is active.  Editing uses `tk.Entry` overlay (not
 tksheet's `tk.Text`) — same `justify="right"` behavior as the top path
 field.
 
@@ -269,7 +275,7 @@ When the user clicks the floated PathField to edit:
    cancels pending hide job, hides browse button, expands field to
    full width (`_field_full_width_kw`), forces geometry via
    `update_idletasks`.
-2. PathField constrains column to frame width, opens `ttk.Entry`,
+2. PathField constrains column to frame width, opens `tk.Entry`,
    returns `None` (vetoes tksheet editor).
 3. Enter/Esc → `_commit_entry` → `_editing = False` → calls
    `_on_end_edit_cb` → `ConfigSheet._on_field_edit_end` →

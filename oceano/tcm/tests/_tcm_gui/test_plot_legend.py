@@ -240,10 +240,11 @@ def test_legend_checkbox_text_hugs_indicator_with_right_gap(_session_tk_root):
         top.destroy()
 
 
-def test_legend_checkbox_hover_arms_plot_help(_session_tk_root):
+def test_legend_checkbox_hover_arms_plot_help(_session_tk_root, monkeypatch):
     """Hovering a channel checkbox (or the frame) arms the shared plot help."""
     if _session_tk_root is None:
         pytest.skip("Tk display unavailable")
+    monkeypatch.setattr("tcm_gui.plot.legend.channel_help", lambda label: f"DEF({label})")
     helped: list[str] = []
     left: list[bool] = []
     statuses: list[str] = []
@@ -269,6 +270,7 @@ def test_legend_checkbox_hover_arms_plot_help(_session_tk_root):
 
     assert helped == ["PLOT HELP"], f"checkbox hover must arm the plot help - {helped=}"
     assert left, "leaving the checkbox must cancel the dwell"
-    assert statuses == ["CHANNEL HINT", "", "SOURCE HINT"], (
-        f"each legend control must publish its own status hint - {statuses=}"
+    assert statuses == ["DEF(u)\n\nCHANNEL HINT", "", "SOURCE HINT"], (
+        f"each legend control must publish its own status hint; the channel shows "
+        f"its definition with the shared hint below it - {statuses=}"
     )

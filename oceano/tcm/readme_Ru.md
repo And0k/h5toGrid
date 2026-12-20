@@ -46,6 +46,7 @@
 Точные, авторитетные спецификации.
 
 - [Справочник по полям схемы конфигурации и метаданным устройств](docs/reference/config_reference_Ru.md)
+- [Справочник входных и выходных параметров](docs/reference/parameters_reference_Ru.md)
 - [Config Tuning — Decision Tables & Behavior](docs/reference/config_tuning.md)
 - [Run YAML Write Path](docs/reference/config_yaml.md)
 - [CLI Reference](docs/reference/cli.md)
@@ -74,6 +75,7 @@
 #### [GUI Internals](docs/project_developer_guide/GUI/_index.md)
 - [GUI Architecture](docs/project_developer_guide/GUI/architecture.md)
 - [GUI Data Flow](docs/project_developer_guide/GUI/data_flow.md)
+- [Plot Canvas Core](docs/project_developer_guide/GUI/plot_core.md)
 - [GUI Dark / Light Theme](docs/project_developer_guide/GUI/theme.md)
 - [GUI Internationalization (i18n)](docs/project_developer_guide/GUI/i18n.md)
 - [GUI Runtime Modes (Simple / Full)](docs/project_developer_guide/GUI/modes.md)

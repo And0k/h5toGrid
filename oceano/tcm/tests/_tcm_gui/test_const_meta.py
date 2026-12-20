@@ -476,3 +476,84 @@ class TestThemeDetection:
         assert style.lookup("TLabel", "foreground") == tcm_gui.theme.FG_DEFAULT, (
             f"TLabel fg={style.lookup('TLabel', 'foreground')!r} ≠ {tcm_gui.theme.FG_DEFAULT!r}"
         )
+
+
+# ── Text selection colours ──────────────────────────────────────────────────
+
+
+class TestTextSelection:
+    """Selection mirrors the active tksheet theme and never sinks below WCAG AA."""
+
+    @pytest.mark.parametrize("mode", ["light", "dark"])
+    def test_follows_sheet_theme(self, _tk_root, monkeypatch, mode):
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        monkeypatch.setattr(tcm_gui.theme, "THEME", mode)
+        widget = tk.Text(_tk_root)
+        try:
+            bg, fg = tcm_gui.theme.selection_colors(widget)
+            palette = tcm_gui.theme.sheet_theme()
+            assert bg == palette["table_editor_select_bg"], f"{mode}: selection bg ≠ tksheet editor bg"
+            assert fg == palette["table_editor_select_fg"], f"{mode}: selection fg ≠ tksheet editor fg"
+            assert tcm_gui.theme.contrast(widget, fg, bg) >= tcm_gui.theme._MIN_SELECT_CONTRAST, (
+                f"{mode}: selected text contrast below WCAG AA"
+            )
+        finally:
+            widget.destroy()
+
+    def test_low_contrast_pair_falls_back_to_palette(self, _tk_root, monkeypatch):
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        palette = {
+            "table_editor_select_bg": "#ffffff",
+            "table_editor_select_fg": "#eeeeee",  # invisible on white
+            "table_fg": "#000000",
+        }
+        monkeypatch.setattr(tcm_gui.theme, "sheet_theme", lambda _mode=None: palette)
+        widget = tk.Text(_tk_root)
+        try:
+            assert tcm_gui.theme.selection_colors(widget) == ("#ffffff", "#000000"), (
+                "a drowning foreground must be replaced by the palette's most contrasting colour"
+            )
+        finally:
+            widget.destroy()
+
+    def test_mode_override_forces_dark_palette(self, _tk_root, monkeypatch):
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        monkeypatch.setattr(tcm_gui.theme, "THEME", "light")
+        widget = tk.Text(_tk_root)
+        try:
+            bg, _fg = tcm_gui.theme.selection_colors(widget, mode="dark")
+            assert bg == tcm_gui.theme.sheet_theme("dark")["table_editor_select_bg"], (
+                "a dark surface must keep dark selection colours under the light app theme"
+            )
+        finally:
+            widget.destroy()
+
+    def test_apply_mirrors_inactive_and_tops_tags(self, _tk_root):
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        widget = tk.Text(_tk_root)
+        try:
+            widget.tag_configure("content", foreground="#123456")
+            tcm_gui.theme.apply_selection(widget)
+            assert widget.cget("inactiveselectbackground") == widget.cget("selectbackground"), (
+                "an unfocused selection must keep the active colour"
+            )
+            assert widget.tag_names()[-1] == "sel", "sel must outrank content tags"
+        finally:
+            widget.destroy()
+
+    def test_entry_takes_selection_colours(self, _tk_root):
+        """Classic Entry has no ``inactiveselectbackground``/tags — apply must still work."""
+        if _tk_root is None:
+            pytest.skip("Tk unavailable")
+        entry = tk.Entry(_tk_root)
+        try:
+            tcm_gui.theme.apply_selection(entry)
+            assert entry.cget("selectbackground") == tcm_gui.theme.selection_colors(entry)[0], (
+                "the path-field editor must use the sheet selection background"
+            )
+        finally:
+            entry.destroy()

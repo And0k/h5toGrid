@@ -82,7 +82,9 @@ class TestMakeRangeMaskInverted:
     def test_inverted_pair_matches_nothing(self):
         """Inverted pair yields all-False mask — documents why the fallback must drop it."""
         t_ns = np.array(["2000-01-01T00:07:00", "2000-01-01T00:10:00"], dtype="M8[ns]").view(np.int64)
-        mask = time_corr.make_range_mask(t_ns, ["2000-01-01T00:14:12", "2000-01-01T00:07:06"])
+        mask = time_corr.make_range_mask(
+            t_ns, time_corr.parse_time_ranges(["2000-01-01T00:14:12", "2000-01-01T00:07:06"])
+        )
         assert not mask.any(), f"inverted pair must match nothing — {mask=!r}"
 
 

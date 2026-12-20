@@ -12,8 +12,9 @@ instrument=None)` accepts a concrete file, glob/regex, GUI multi-file composite 
 - Shallow entries are scanned first, then `search_csv_files_recursive` filters device
   directories through [`file_finder`](../../src/meta_finder/file_finder.py) and enumerates
   each `_raw` without an unfiltered `rglob`.
-- Archive members are returned as composite paths (`archive.zip/inner/file.txt`) and are
-  read without extraction.
+- Archive members are returned as composite paths (`archive/inner/file.txt`) and are
+  read without extraction; archives are recognized by content through the available
+  backends (zip, 7z, rar, tar, …), and text files are never unpacked.
 - `allowed_exts` gates H5/NC by the caller's I/O policy; omit it for the default text +
   binary set.
 - Corrected (`@`) files suppress their raw counterparts per probe identity.

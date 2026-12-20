@@ -21,8 +21,10 @@ pages:
 - [GUI Runtime Modes (Simple / Full)](modes.md) — Ctrl-at-startup escalation, row builders, persistence
 - [GUI Progress Plumbing](progress.md) — ProgressBank, progress_stage, stage tree, log navigation, bridges
 - [GUI Status Bar and Layout](layout.md) — status row geometry, one-shot clear, scan phase, hover-hide
+- [Plot Canvas Core](plot_core.md) — Tk time canvas: render ladder, unloaded-span fill, gestures, view history
+- [Interactive Time Plot](plot.md) — paging, sources, previews, merge/fill semantics, the `plot/` data and legend modules
 - [GUI Widgets](widgets.md) — browse button, PathField, floated PathField, SheetHoverBinder, rich clipboard, TabRail
-- [GUI Help System](help_system.md) — chrome auto-registration, doc-driven config-cell hover, `config_reference.md` parser internals, error / dwell tooltips, F1 doc browser
+- [GUI Help System](help_system.md) — chrome auto-registration, doc-driven config-cell hover, `config_reference.md`/`parameters_reference.md` parser internals, error / dwell tooltips, F1 doc browser
 - [Testing the tcm Suites](../testing.md) — suite map, GUI test patterns, workflow→test map
 
 ## Development log

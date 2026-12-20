@@ -66,7 +66,8 @@ discovered NC/TSV `result: <file>` ranked by resolution (NC wins a tie) and an
 lazily, and the picker searches an NC only for the current probe group.
 `_begin_run_plot`/Pause cancel both workers; `off|auto|on` and the RAM
 reserve live in `program.plot`.  With `use_h5=off`, NC discovery is skipped and
-existing processed TSV remains the automatic fallback.
+existing processed TSV remains the automatic fallback.  The canvas itself
+(rendering, fill, gestures) is [Plot Canvas Core](plot_core.md).
 
 Run publishes only `RunPlotMeta(signature, noavg_path, tbl, has_noavg, n_rows,
 reason)` after the NC/TSV loop: the visible base page already exists, so the

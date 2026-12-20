@@ -265,6 +265,7 @@ class MarkdownLabel(LinkActivationMixin, tk.Text):
         self._fonts = self._build_fonts(font)
         self._configure_tags()
         self._raise_span_tags()
+        theme.apply_selection(self)
         bind_link_activation(self, "link")
         self.tag_bind("link", "<Enter>", lambda _e: self.configure(cursor="hand2"))
         self.tag_bind("link", "<Leave>", lambda _e: self.configure(cursor=""))
@@ -453,6 +454,7 @@ class MarkdownLabel(LinkActivationMixin, tk.Text):
             else:
                 self.insert("end", self._hover_line, "normal")
 
+        self.tag_raise("sel")  # spans created during the render outrank sel again
         self.configure(state="disabled", wrap=self._wrap)
         self.configure(cursor="")  # content swapped → stale hand2 from a link hover
         self._fitted_h = None  # content changed → re-measure height

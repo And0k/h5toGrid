@@ -20,6 +20,7 @@ import numpy as np
 import xarray as xr
 from csv_io import time_corr
 from data_layout import archive_paths as layout_ap
+from meta_finder import utils_sys
 from omegaconf import DictConfig, OmegaConf
 from utils import log_init
 from utils import paths as upaths
@@ -186,7 +187,13 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     raw_path = Path(raw_input).expanduser()
     raw_abs = raw_path.absolute()
     raw_suffix = raw_path.suffix.lower()
-    is_archive = layout_ap.is_archive_composite(raw_path)
+    is_archive_member = layout_ap.is_archive_composite(raw_path)
+    # A concrete archive file (zip/7z/rar/… recognized by content) is an archive source
+    # too: its whole content is scanned like a directory, not filtered by its name.
+    archive_source = (
+        raw_abs if not is_archive_member and raw_path.is_file() and utils_sys.is_archive(raw_path) else None
+    )
+    is_archive = is_archive_member or archive_source is not None
     is_binary = not is_archive and raw_suffix in _EXT_BINARY
     if is_archive:
         path_in = raw_abs
@@ -302,7 +309,10 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 new_idents = source_idents - existing_idents
                 new_pcids = {ident[0] for ident in new_idents}
                 if new_idents and (pcids_requested == {format.PROBE_WILDCARD} or pcids_requested & new_pcids):
-                    lf.info("Source files without configs: {} — will generate", new_idents)
+                    lf.info(
+                        "Source files without configs: {} — will generate",
+                        ", ".join(map(format.ident_str, sorted(new_idents))),
+                    )
                     regenerate = True
             except FileNotFoundError, OSError:
                 pass  # discovery fails → skip regeneration check
@@ -346,7 +356,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 )
                 parts.append(f"stale config(s): {stale_details}")
             if ignored:
-                parts.append(f"not in input.ids: {ignored} — will be skipped")
+                parts.append(f"not in input.ids: {', '.join(sorted(ignored))} — will be skipped")
             lf.warning(
                 "Orphan configs (input.path points to not existing file): {} — ignored!",
                 "; ".join(parts),
@@ -361,7 +371,8 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     elif pcids_requested:
         if not_found := pcids_requested - set(cfgs_existed):
             raise ValueError(
-                f"Requested probes have no configs: {not_found}. Available: {sorted(cfgs_existed)}"
+                f"Requested probes have no configs: {', '.join(sorted(not_found))}. "
+                f"Available: {', '.join(sorted(cfgs_existed))}"
             )
         cfgs_to_run = {k: v for k, v in cfgs_existed.items() if k in pcids_requested}
     else:
@@ -415,7 +426,28 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 return False
 
         _ry = config_yaml._ry(write=False)
-        if input_is_dir:
+        if archive_source is not None:
+            # Whole-archive trigger: keep only configs whose data lives in this archive.
+            _scope = archive_source.resolve()
+            filtered = {}
+            for pcid, stems in cfgs_to_run.items():
+                matched = []
+                for s in stems:
+                    with contextlib.suppress(Exception):
+                        y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
+                        if (ip := (y or {}).get("input", {}).get("path", "")) and _under(ip, _scope):
+                            matched.append(s)
+                if matched:
+                    filtered[pcid] = matched
+            if filtered != cfgs_to_run:
+                lf.debug(
+                    "input.path archive scope '{}' → {} probes (was {})",
+                    archive_source,
+                    len(filtered),
+                    len(cfgs_to_run),
+                )
+            cfgs_to_run = filtered
+        elif input_is_dir:
             # Directory trigger: keep only YAMLs whose data lives under it —
             # orphans from sibling subfolders (e.g. h5-old) stay out.
             try:
@@ -457,7 +489,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                             variants.add(raw.name)
                 return variants
 
-            if is_archive:
+            if is_archive_member:
                 # Archive member: compare the inner filename; no directory scope.
                 _ip_re = re.compile(re.escape(path_in.name), re.IGNORECASE)
                 entered_key: tuple[str, str] | None = format.pcid_key(path_in.name)
@@ -512,7 +544,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                     filtered[pcid] = matched
             if filtered != cfgs_to_run:
                 lf.debug(
-                    "input.path filter '{}' → {} probes (was {})",
+                    "input.path filter {} → {} probes (was {})",
                     raw_input,
                     len(filtered),
                     len(cfgs_to_run),
@@ -1033,6 +1065,7 @@ def run_processing(cfg: DictConfig):
     # CSV/HDF5 sources: write all coefs on first creation, or changed coefs on re-run.
     # YAML is ALWAYS updated when yaml_path exists and coefs changed (not just noh5 fallback).
     changed_coefs = {k for k, v in dates.items() if v is True}
+    changed_str = ", ".join(sorted(changed_coefs))
     changed_payload = {k: coefs_merged[k] for k in changed_coefs}
     changed_dates = (
         config_yaml.stamp_coef_dates({k: dates[k] for k in changed_coefs}) if changed_coefs else {}
@@ -1042,7 +1075,7 @@ def run_processing(cfg: DictConfig):
     lf.debug(
         "Coef write decision for {}: changed={} yaml_path={} binary_src={} has_raw_db={} from_raw_nc={}",
         pcid,
-        sorted(changed_coefs),
+        changed_str,
         yaml_path,
         src_path.suffix.lower() in _EXT_BINARY,
         bool(cfg["out"].get("raw_db_path")),
@@ -1069,7 +1102,7 @@ def run_processing(cfg: DictConfig):
                 ds_raw.close()
             try:
                 xr_coefs.save_coefs_to_nc(src_path, tbl, coefs_merged, pcid=pcid, dates=dates)
-                lf.info("Overwrote coefs {} in {}", sorted(changed_coefs), src_path.name)
+                lf.info("Overwrote coefs {} in {}", changed_str, src_path.name)
             except OSError:
                 lf.warning(
                     "Could not write coefs to {} (file locked) — coefficients may "
@@ -1086,7 +1119,7 @@ def run_processing(cfg: DictConfig):
             )
             yaml_written = True
         elif changed_coefs:
-            lf.warning("Coefs changed ({}) but no write target available", sorted(changed_coefs))
+            lf.warning("Coefs changed ({}) but no write target available", changed_str)
         else:
             lf.debug("Coefs unchanged for {} — skipping write", pcid)
     elif policy.io() and (raw_nc := cfg["out"].get("raw_db_path")):
@@ -1115,7 +1148,7 @@ def run_processing(cfg: DictConfig):
         )
         yaml_written = True
     elif changed_coefs:
-        lf.warning("Coefs changed ({}) but no write target available", sorted(changed_coefs))
+        lf.warning("Coefs changed ({}) but no write target available", changed_str)
     else:
         lf.debug("Coefs unchanged for {} — skipping write", pcid)
 

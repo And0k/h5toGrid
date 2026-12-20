@@ -12,6 +12,7 @@ Run:  pytest test_time_corr_new.py -v
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 
@@ -19,9 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from csv_io.plot_time_corr_diagnostics import (
-    build_diag_cmap, build_show_diag, plot_time_corr_diagnostics
-)
+from csv_io.plot_time_corr_diagnostics import build_diag_cmap, build_show_diag, plot_time_corr_diagnostics
 
 # import importlib.util, logging, sys, types
 # # ---------------------------------------------------------------------------
@@ -45,6 +44,7 @@ from csv_io.time_corr import (
     GRID_ORIGIN_NS,
     NS,
     DiagBit,
+    TimeLike,
     _bilateral_check,
     _ceil_to_precision,
     _correct_time,
@@ -59,7 +59,9 @@ from csv_io.time_corr import (
     drain_freq_values,
     drain_used_freq_values,
     edge_drops,
-    make_range_mask,
+    format_time_ranges,
+    make_range_mask as _mask_datetime64,
+    parse_time_ranges,
     robust_freq,
     robust_span,
     rms_quantization_theory,
@@ -72,6 +74,11 @@ from csv_io.time_corr import (
 # Shared test helpers
 # ---------------------------------------------------------------------------
 _CFG: dict = {"corr_time_outlier_threshold_s": 0.6}
+
+
+def make_range_mask(t_ns: np.ndarray, time_ranges: Sequence[TimeLike] | None) -> np.ndarray:
+    """Test-side text boundary: mixed time-like input → canonical datetime64[ns], then the primitive."""
+    return _mask_datetime64(t_ns, parse_time_ranges(time_ranges))
 
 
 def _floor(t: np.ndarray) -> np.ndarray:
@@ -175,10 +182,10 @@ class TestMakeRangeMask:
         assert make_range_mask(t, tr).all()
 
     def test_pandas2_us_unit(self) -> None:
-        """pandas ≥2.0 infers datetime64[us] from Python datetime; .as_unit('ns') required."""
+        """pandas ≥2.0 infers datetime64[us] from Python datetime; ns conversion required."""
         t = self._t(3600)  # 11:00 UTC
         tr = [datetime(2000, 1, 1, 10, 0), datetime(2000, 1, 1, 12, 0)]
-        assert make_range_mask(t, tr).all(), ".as_unit('ns') missing: us-precision mismatch vs ns timestamps"
+        assert make_range_mask(t, tr).all(), "us→ns conversion missing: precision mismatch vs ns timestamps"
 
     def test_inclusive_end_includes_sub_second(self) -> None:
         """Second-precision end bound includes sub-second data within that second.
@@ -219,6 +226,25 @@ class TestMakeRangeMask:
         ]
         m = make_range_mask(t, tr)
         np.testing.assert_array_equal(m, [True, False], err_msg="end_val and end_val+1")
+
+
+# ===========================================================================
+class TestTimeRangesBoundary:
+    """parse/format is the one boundary between mixed time-like text and datetime64[s]."""
+
+    def test_parse_canonicalizes_mixed_input(self) -> None:
+        r = parse_time_ranges(["2000-01-01T00:00:00", pd.Timestamp("2000-01-01T01:00:00"), None])
+        assert r.dtype == np.dtype("datetime64[ns]"), f"canonical unit expected: {r.dtype}"
+        assert np.isnat(r[-1]), "None must map to NaT (open bound)"
+
+    def test_format_returns_plain_str(self) -> None:
+        r = parse_time_ranges([np.str_("2000-01-01T00:00:00"), np.str_("2000-01-01T01:00:00")])
+        out = format_time_ranges(r)
+        assert out == ["2000-01-01T00:00:00", "2000-01-01T01:00:00"], f"ISO seconds expected: {out=!r}"
+        assert all(type(v) is str for v in out), f"no np.str_ past the boundary: {list(map(type, out))}"
+
+    def test_empty_round_trip(self) -> None:
+        assert format_time_ranges(parse_time_ranges(None)) == [], "open window stays empty"
 
 
 # ===========================================================================
@@ -910,6 +936,7 @@ class TestPlotDiagnostics:
         assert out is not None and out.exists(), (
             "fate-only diagnostics must still render Panels 2–3 instead of being skipped"
         )
+
 
 class TestTimeCorrMaskOnly:
     """``process=False`` keeps raw timestamps but the kept index must stay unique."""

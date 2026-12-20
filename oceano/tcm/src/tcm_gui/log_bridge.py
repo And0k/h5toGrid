@@ -298,14 +298,13 @@ class LogText(LinkActivationMixin, tk.Text):
 
     def __init__(self, master=None, **kwargs) -> None:
         super().__init__(master, **kwargs)
-        # The log never keeps keyboard focus (disabled Text), and an unfocused
-        # Text hides its selection when the inactive colour is empty: without
-        # this, Select All / mouse selections vanish once focus moves elsewhere.
-        self.configure(inactiveselectbackground=self.cget("selectbackground"))
         self.tag_configure("loglink", foreground=theme.LINK_FG, underline=True)
         self.tag_configure("srclink", foreground=theme.FUNC_COLOR)
         tab_px = tkfont.Font(self, self.cget("font")).measure("0" * _LOG_TAB_COLUMNS)
         self.tag_configure("aligned", tabs=(tab_px,))
+        # The log never keeps keyboard focus (disabled Text): the shared helper
+        # mirrors the selection into its inactive colour and tops every tag.
+        theme.apply_selection(self)
         bind_link_activation(self, "loglink", "srclink")
         self.tag_bind("loglink", "<Enter>", lambda _e: self.configure(cursor="hand2"))
         self.tag_bind("loglink", "<Leave>", lambda _e: self.configure(cursor=""))

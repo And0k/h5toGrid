@@ -52,11 +52,21 @@ mechanism for config-cell dwell tooltips on fields that do not have
 mode-dependent meanings.
 
 
+Field names are normalized by :func:`field_key`: plain identifiers (every
+config path component) stay verbatim, display names fold like a heading slug
+but keep their case (``Gz -1`` → ``Gz-1``, ``|G| -1`` → ``G-1``) so a
+Markdown table can carry notation it cannot hold literally.
+
 Arrays are resolved at the field level: ``Ag[0]`` / ``Ag[1][2]`` are stripped
 to ``Ag`` before lookup.
 
-Localization uses ``config_reference_{lang}.md`` when present, with fallback
-to ``config_reference.md``.
+A second document, ``parameters_reference{_lang}.md``, reuses the same parser
+with its own registered section set (:data:`_PARAMS_SECTIONS`) to define the
+input columns and output parameters shown in the plot legend
+(:func:`channel_help`).  Its fields are the displayed legend labels.
+
+Localization uses ``{doc}_{lang}.md`` when present, with fallback to
+``{doc}.md``.
 """
 
 from __future__ import annotations
@@ -65,7 +75,7 @@ import dataclasses
 from utils import log_init
 import re
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import get_type_hints
@@ -81,8 +91,9 @@ _lf = log_init.LoggingStyleAdapter(__name__)
 # Sections whose ``## ``{section}```` heading opens table-driven field scanning,
 # inferred from the structured schema: top-level ``Config`` groups plus nested
 # dataclass groups of ``input`` (``input.coefs``, ``input.calib``).  ``proc`` is
-# not a ``Config`` field and decision-table sections carry non-identifier first
-# columns (``Stage``, ``Column``, …) — both stay excluded by construction.
+# not a ``Config`` field and stays excluded; decision tables are excluded by the
+# same rule (their section names are not registered) or live inside a ``###``
+# mode body, whose rows never become fields.
 # ``_unwrap`` resolves the ``X | None`` union around nested group hints.
 # ``metadata`` and ``path_field`` are non-schema sections: per-probe deployment
 # journal and the GUI search path (its ``<mode>`` bodies feed PathField statuses).
@@ -95,6 +106,14 @@ _FIELD_SECTIONS: frozenset[str] = frozenset(
     }
     | {"metadata", "path_field"}
 )
+
+# Sections of ``parameters_reference{_lang}.md`` scanned for field rows: the
+# plot legend's input columns and computed parameters.  Explicit (not derived
+# from the schema): these are display labels, not Hydra config paths.
+_PARAMS_SECTIONS: frozenset[str] = frozenset({"channels"})
+
+# Base name of the parameter reference (``{name}[_{lang}].md`` in docs/reference).
+_PARAMS_DOC_NAME = "parameters_reference"
 
 # ``## ``input.coefs`` — subtitle``.  Backticks optional around the section
 # name and the subtitle — a plain heading registers iff its name is in
@@ -132,10 +151,14 @@ _RE_HEADING = re.compile(r"^(?P<hashes>#{1,6})\s+(?P<body>.*)$")
 # Code-fence toggle.  ``#`` inside a fence is not a heading.
 _RE_FENCE = re.compile(r"^\s*(```|~~~)")
 
-# Table row whose first cell is a backtick-quoted identifier optionally followed
-# by `` = default`` — the joined ``Field = Default`` column:
-# ``| `field_name` = default | … | description |``.
-_RE_FIELD_ROW = re.compile(r"^\|\s*`(?P<field>[A-Za-z_]\w*)`[^|]*\|")
+# Table row whose first cell is a backtick-quoted field name optionally followed
+# by `` = default`` or any note before the next cell:
+# ``| `field_name` = default | … | description |``.  Any backticked text is
+# accepted and normalized by :func:`field_key` (display names like ``Gz -1``).
+_RE_FIELD_ROW = re.compile(r"^\|\s*`(?P<field>[^`]+)`[^|]*\|")
+
+# A plain identifier field name: used verbatim (config path components).
+_RE_PLAIN_FIELD = re.compile(r"[A-Za-z_]\w*")
 
 # Array indices at lookup time: ``Ag[0]`` / ``Ag[1][2]`` → ``Ag``.
 _RE_ARR_INDEX = re.compile(r"\[\d+\]")
@@ -166,6 +189,23 @@ def slugify(text: str) -> str:
     match the viewer's heading ids (dots are dropped: ``input.path`` → ``inputpath``).
     """
     return _slug(text)
+
+
+def field_key(text: str) -> str:
+    """Lookup key of a reference field name: identifiers verbatim, display names folded.
+
+    Plain identifiers (every config path component) are used as written.  A
+    display name may carry notation a Markdown table cannot hold literally
+    (``|G| -1``) or non-identifier glyphs (``Ψ°``), so it folds like a heading
+    slug (:func:`slugify`) except that case is kept and words are joined with
+    ``_``: ``Gz -1`` → ``Gz-1``, ``|V|`` → ``V``.  Case matters: ``|V|`` (speed
+    magnitude) and ``v`` (north component) are different parameters.
+    """
+    t = text.strip()
+    if _RE_PLAIN_FIELD.fullmatch(t):
+        return t
+    t = re.sub(r"[^\w\s-]", "", t)  # drop table-breaking glyphs (pipes, degree)
+    return "_".join(re.sub(r"\s*-\s*", "-", t).split())
 
 
 def _slug(text: str) -> str:
@@ -278,23 +318,29 @@ class _State:
         self.sub_details.clear()
 
 
-def parse_reference(text: str) -> dict[str, HelpEntry]:
-    """Parse ``config_reference.md`` content into path → :class:`HelpEntry`.
+def parse_reference(text: str, *, field_sections: Collection[str] | None = None) -> dict[str, HelpEntry]:
+    """Parse a reference document into path → :class:`HelpEntry`.
 
     Args:
         text: Full markdown source text.
+        field_sections: ``##`` section names whose tables carry field rows
+            (default :data:`_FIELD_SECTIONS` for ``config_reference``;
+            pass :data:`_PARAMS_SECTIONS` for ``parameters_reference``).
 
     Returns:
         Mutable mapping ``{dotted.path: HelpEntry}``.
 
     Behavior:
         * ``## ``section`` headings define field sections.
-        * Table rows inside those sections create short help entries.
+        * Table rows inside those sections create short help entries; the
+          first cell's backticked text is the field name, normalized by
+          :func:`field_key`.
         * ``### ``field.path`` <mode>…</mode>`` headings create mode bodies.
         * ``#### <tag>`` headings inside a mode create named detail blocks.
         * Code fences are ignored for heading detection, but fence markers
           and fenced content are preserved inside open mode bodies.
     """
+    sections = _FIELD_SECTIONS if field_sections is None else frozenset(field_sections)
     entries: dict[str, HelpEntry] = {}
     bodies: defaultdict[str, dict[str, ModeValue]] = defaultdict(dict)
     st = _State()
@@ -407,7 +453,7 @@ def parse_reference(text: str) -> dict[str, HelpEntry]:
             section = m["section"]
             st.section = section
             st.section_level = 2
-            st.in_field_section = section in _FIELD_SECTIONS
+            st.in_field_section = section in sections
             st.last_field_path = None
 
             if st.in_field_section:
@@ -437,8 +483,8 @@ def parse_reference(text: str) -> dict[str, HelpEntry]:
             path = m["path"]
             # Bare ``### `path_field` `` opens its own section when the doc
             # carries no ``## `path_field` `` heading — the section registers
-            # iff its name is in :data:`_FIELD_SECTIONS`.
-            if st.section != path and path in _FIELD_SECTIONS:
+            # iff its name is in the registered section set.
+            if st.section != path and path in sections:
                 st.section, st.in_field_section = path, True
                 # Heading level of ``### `path_field` `` is 3; derive generically if needed.
                 if hm2 := _RE_HEADING.match(line):
@@ -620,7 +666,7 @@ def parse_reference(text: str) -> dict[str, HelpEntry]:
             continue
 
         if st.in_field_section and (section := st.section) and (m := _RE_FIELD_ROW.match(line)):
-            field_name = m["field"]
+            field_name = field_key(m["field"])
             path = f"{section}.{field_name}"
             st.last_field_path = path
             cells = split_table_row(line)
@@ -647,29 +693,55 @@ def parse_reference(text: str) -> dict[str, HelpEntry]:
 # ── loader & resolver ─────────────────────────────────────────────────────────
 
 
+def _localized_doc(name: str, lang: str | None = None) -> Path:
+    """``docs/reference/{name}[_{lang}].md``; English fallback when the localized file is absent."""
+    reference = _constants.DOC_DIR / "reference"
+    if lang and (p := reference / f"{name}_{lang}.md").is_file():
+        return p
+    return reference / f"{name}.md"
+
+
 def doc_path(lang: str | None = None) -> Path:
     """Localized ``config_reference`` path; English fallback.
 
     The source document for :func:`help_for_path` entries — also the base
     directory for relative markdown links inside their bodies (tooltips).
     """
-    if lang and (p := _constants.DOC_DIR / "reference" / f"config_reference_{lang}.md").is_file():
-        return p
-    return _constants.DOC_DIR / "reference" / "config_reference.md"
+    return _localized_doc("config_reference", lang)
+
+
+def params_doc_path(lang: str | None = None) -> Path:
+    """Localized ``parameters_reference`` path; English fallback.
+
+    Source of :func:`channel_help` definitions; lives next to
+    ``config_reference`` so relative links resolve the same way.
+    """
+    return _localized_doc(_PARAMS_DOC_NAME, lang)
 
 
 _CACHE: dict[str, dict[str, HelpEntry]] = {}
-"""Per-language parsed entries.
+"""Per-language parsed entries of ``config_reference``.
 
 Key = resolved two-letter language code.  Populated lazily by :func:`_load`
 and cleared by :func:`reload_cache`.
 """
 
+_PARAMS_CACHE: dict[str, dict[str, HelpEntry]] = {}
+"""Per-language parsed entries of ``parameters_reference`` (see :func:`_load_params`)."""
 
-def _load(lang: str | None = None) -> Mapping[str, HelpEntry]:
-    """Load and cache help entries for *lang*.
+
+def _load_cached(
+    cache: dict[str, dict[str, HelpEntry]],
+    doc: str,
+    sections: frozenset[str],
+    lang: str | None = None,
+) -> Mapping[str, HelpEntry]:
+    """Parse one reference document per language into *cache*.
 
     Args:
+        cache: Per-language entry cache owned by the caller.
+        doc: Document base name (``config_reference`` / ``parameters_reference``).
+        sections: Registered ``##`` field sections for this document.
         lang: Two-letter language code.  ``None`` resolves the current
             application language via :func:`resolve_lang`.
 
@@ -680,26 +752,49 @@ def _load(lang: str | None = None) -> Mapping[str, HelpEntry]:
     if lang is None:
         lang = resolve_lang()
 
-    if lang in _CACHE:
-        return _CACHE[lang]
+    if lang in cache:
+        return cache[lang]
 
-    path = doc_path(lang)
+    path = _localized_doc(doc, lang)
 
     try:
-        entries = parse_reference(path.read_text(encoding="utf-8"))
+        entries = parse_reference(path.read_text(encoding="utf-8"), field_sections=sections)
     except OSError:
-        _lf.error("config_reference not found at {} — hover disabled", path)
+        _lf.error("{} not found at {} — hover disabled", doc, path)
         entries = {}
     except Exception:  # noqa: BLE001 — parse failure is non-fatal for tooltips
-        _lf.error("config_reference parse error at {} — hover disabled", path, exc_info=True)
+        _lf.error("{} parse error at {} — hover disabled", doc, path, exc_info=True)
         entries = {}
-    _lf.debug("Loaded {} config help entries from {} (lang={})", len(entries), path, lang)
-    _CACHE[lang] = entries
+    _lf.debug("Loaded {} help entries from {} (lang={})", len(entries), path, lang)
+    cache[lang] = entries
     return entries
 
 
+def _load(lang: str | None = None) -> Mapping[str, HelpEntry]:
+    """Load and cache ``config_reference`` entries for *lang* (see :func:`_load_cached`)."""
+    return _load_cached(_CACHE, "config_reference", _FIELD_SECTIONS, lang)
+
+
+def _load_params(lang: str | None = None) -> Mapping[str, HelpEntry]:
+    """Load and cache ``parameters_reference`` entries for *lang* (see :func:`_load_cached`)."""
+    return _load_cached(_PARAMS_CACHE, _PARAMS_DOC_NAME, _PARAMS_SECTIONS, lang)
+
+
+def _reload(
+    cache: dict[str, dict[str, HelpEntry]],
+    load,
+    lang: str | None = None,
+) -> Mapping[str, HelpEntry]:
+    """Evict one language (all when *lang* is ``None``) from *cache* and reload through *load*."""
+    if lang is None:
+        cache.clear()
+    else:
+        cache.pop(lang, None)
+    return load(lang)
+
+
 def reload_cache(lang: str | None = None) -> Mapping[str, HelpEntry]:
-    """Clear cached parsed entries and reload. Helpd testing
+    """Clear cached ``config_reference`` entries and reload. Helpd testing
 
     Args:
         lang: Language code to evict/reload.  ``None`` clears all cached
@@ -708,48 +803,24 @@ def reload_cache(lang: str | None = None) -> Mapping[str, HelpEntry]:
     Returns:
         Fresh mapping ``{dotted.path: HelpEntry}``.
     """
-    if lang is None:
-        _CACHE.clear()
-    else:
-        _CACHE.pop(lang, None)
-
-    return _load(lang)
+    return _reload(_CACHE, _load, lang)
 
 
-def help_for_path(
-    path: str,
-    *,
+def params_reload_cache(lang: str | None = None) -> Mapping[str, HelpEntry]:
+    """Clear cached ``parameters_reference`` entries and reload (same contract as :func:`reload_cache`)."""
+    return _reload(_PARAMS_CACHE, _load_params, lang)
+
+
+def _resolve(
+    entry: HelpEntry | None,
     mode: str | None = None,
     detail: str | None = None,
 ) -> HelpEntry | None:
-    """Resolve a dotted Hydra path to a :class:`HelpEntry`.
+    """Reduce a full entry to one mode/detail view (shared by both reference docs).
 
-    Array indices are stripped before lookup:
-
-        ``Ag[0]``      → ``Ag``
-        ``Ag[1][2]``   → ``Ag``
-
-    Args:
-        path: Dotted Hydra path, e.g. ``input.coefs.Ag[0]``.
-        mode: Optional mode selector, e.g. ``"files"`` or ``"dirs"``.
-        detail: Optional ``####`` detail tag inside *mode*, e.g.
-            ``"Detailed"``.
-
-    Returns:
-        * ``None`` if the path is undocumented.
-        * If ``mode is None``: the full entry.  ``entry.body`` is a mapping
-          ``mode → str | ModeBody``.
-        * If ``mode`` is given and ``detail is None``: a reduced entry whose
-          ``body`` is the mode's short text.
-        * If both ``mode`` and ``detail`` are given: a reduced entry whose
-          ``body`` is the named detail block, or ``""`` if absent.
+    See :func:`help_for_path` for the return contract.
     """
-    entry = _load().get(_RE_ARR_INDEX.sub("", path))
-
-    if entry is None:
-        return None
-
-    if mode is None:
+    if entry is None or mode is None:
         return entry
 
     raw = entry.body.get(mode) if isinstance(entry.body, Mapping) else None
@@ -801,6 +872,55 @@ def help_for_path(
             body = ""
 
     return replace(entry, body=body)
+
+
+def help_for_path(
+    path: str,
+    *,
+    mode: str | None = None,
+    detail: str | None = None,
+) -> HelpEntry | None:
+    """Resolve a dotted Hydra path to a :class:`HelpEntry`.
+
+    Array indices are stripped before lookup:
+
+        ``Ag[0]``      → ``Ag``
+        ``Ag[1][2]``   → ``Ag``
+
+    Args:
+        path: Dotted Hydra path, e.g. ``input.coefs.Ag[0]``.
+        mode: Optional mode selector, e.g. ``"files"`` or ``"dirs"``.
+        detail: Optional ``####`` detail tag inside *mode*, e.g.
+            ``"Detailed"``.
+
+    Returns:
+        * ``None`` if the path is undocumented.
+        * If ``mode is None``: the full entry.  ``entry.body`` is a mapping
+          ``mode → str | ModeBody``.
+        * If ``mode`` is given and ``detail is None``: a reduced entry whose
+          ``body`` is the mode's short text.
+        * If both ``mode`` and ``detail`` are given: a reduced entry whose
+          ``body`` is the named detail block, or ``""`` if absent.
+    """
+    return _resolve(_load().get(_RE_ARR_INDEX.sub("", path)), mode, detail)
+
+
+def channel_help(label: str) -> str:
+    """Short definition of a displayed plot channel from ``parameters_reference``.
+
+    *label* is the legend text (``plot.data.channel_label``), not the internal
+    channel key: the raw and computed sources show different names for the same
+    key (``Ax`` vs ``Gx``), so the displayed name identifies the parameter.
+    Names are folded by :func:`field_key` on both sides, so the document may
+    write notation a Markdown table cannot hold literally (``G -1`` documents
+    ``|G| -1``).
+
+    Returns:
+        The ``###`` section lead-in when one exists, else the table row text;
+        ``""`` when the reference is absent or the name is undocumented.
+    """
+    entry = _load_params().get(f"channels.{field_key(label)}")
+    return "" if entry is None else (section_body_short(entry) or entry.short)
 
 
 def section_body_short(entry: HelpEntry) -> str:

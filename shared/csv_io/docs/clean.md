@@ -27,13 +27,18 @@ cc.restore_csv("@tcm_001.csv")  # ⇒ sanitised original, bytes
 
 ## Read-time contract
 
-`clean_chunks(source, *, fmt, dest=None, chunksize=None, mode=Mode.FULL, validate=None, **read_kwargs)`
+`clean_chunks(source, *, fmt, dest=None, chunksize=None, mode=Mode.FULL, validate=None, split_at=None,
+name_for=None, drop_at=None, time_of=None, split_time=None, **read_kwargs)`
 
-- `Mode.FULL` (Run): scan, parse, trim, validate and commit. A raw is corrected into `dest`
-  (`@` + name by default) and removed; a perfectly clean raw is only renamed.
-- `Mode.GUARDED` (plot paging, edge reads): exactly one caller-shaped pandas read; a clean slice
-  writes nothing (even with extra legacy head rows). On a parse failure the whole file is cleaned
-  once into `dest`, then the same read is repeated on `dest`.
+- `Mode.FULL` (Run): scan, parse, trim, validate and commit - **streamed** (`_clean_stream`): the frame
+  is never held whole, rows are parsed in `chunksize` chunks and handed out as they parse. A raw is
+  corrected into `dest` (`@` + name by default) and removed; a perfectly clean raw is only renamed.
+  The commit is finished when the generator is exhausted; closing it early (consumer stopped, e.g.
+  past the end of `time_ranges`) commits from the scan without parsing the remainder.
+- `Mode.GUARDED` (plot paging, edge reads): at most one caller-shaped pandas read, handed out in
+  `chunksize` slices; a clean slice writes nothing (even with extra legacy head rows). On a parse
+  failure nothing has been handed out yet ⇒ the whole file is cleaned once into `dest`, then the
+  same read is repeated on `dest`.
 - An existing `@` is **read-only**: parsed as-is; dtype-rejected rows are dropped in memory with a
   warning and the file is never rewritten. Delete it to force re-cleaning.
 - `source` may be a binary block stream (an archive member): it is consumed once into the flat
@@ -41,11 +46,19 @@ cc.restore_csv("@tcm_001.csv")  # ⇒ sanitised original, bytes
 - `split_at(df)` + `name_for(part, df)` (optional, `Mode.FULL` only): a non-empty boundary list
   commits the output as several parts instead of one file. Each part is a standalone table (same
   head, its rows) with its own undo patch, and restoring all parts in order reproduces the
-  original. The original is removed only after every part verified.
+  original. The original is removed only after every part verified. In the stream, boundaries are
+  decided at EOF from the rows already handed out: pass `time_of(frame)` (⇒ time column in ns) and
+  `split_time(t)` (⇒ boundaries) instead of a whole-frame `split_at`; `name_for` still receives a
+  frame of each part (its first row is read from the source).
 - `drop_at(df)` (optional): row ranges to remove before committing. Their lines are
   flagged like a rejected validation row, so they are written to the undo patch and never to the
   clean file. Applied in `Mode.FULL` and in the `Mode.GUARDED` fallback clean. Used for short
-  out-of-consensus edge runs that would otherwise invert the file edges.
+  out-of-consensus edge runs that would otherwise invert the file edges. The stream calls it on a
+  buffer of `_STREAM_EDGE_ROWS` (1000) rows at the head and at the tail ⇒ return only ranges that
+  touch the frame edge (the `time_corr.edge_drops` policy); the head decision is made when the
+  buffer is full, the tail one at EOF.
+- `validate(df)` in `Mode.FULL` runs per chunk ⇒ row-wise masks only (a frame-wide check, e.g.
+  monotone time, is meaningless on a chunk).
 
 ## What you get
 
@@ -177,17 +190,22 @@ parse (same header and kwargs) and are merged back by line number (file order, `
 
 **Limits**
 - Scan memory is block-bounded (`_BLOCK_BYTES`, 32 MB ⇒ ≈ 3.6× that transient) + bytes of flagged
-  lines + the DataFrame.
+  lines. The streamed read adds at most one `chunksize` chunk (plus the time column, 8 B/row, when
+  parts are decided) instead of the whole DataFrame.
 - No quoted fields (`QUOTE_NONE`): a separator inside quotes counts as a separator.
+- A deep paged offset is seeked past (`csv_io.read.skip_lines`), not passed to pandas as `skiprows`:
+  pandas expands an integer `skiprows` to `set(range(n))` (tens of bytes per row) ⇒ a page at row
+  15 M would need ~1 GiB before parsing.
 - Head damage still costs one streaming write (no portable way to cut the start of a file).
 - `git apply -R` rewrites its target in place — run it on a copy of `@name`.
-- Single-process only; no locking against concurrent writers.
+- Concurrent cleaners of one destination are serialised only for the commit; parsing overlaps on
+  private temp files (a second committer finds `@` published and drops its staging).
 
 ## API summary
 
 | Name | Purpose |
 |---|---|
-| `clean_chunks(source, *, fmt, dest, chunksize, mode, validate, split_at, name_for, drop_at, **read_kwargs)` | read-time entry point ⇒ DataFrame chunks; corrects a raw or reads `@` as-is |
+| `clean_chunks(source, *, fmt, dest, chunksize, mode, validate, split_at, name_for, drop_at, time_of, split_time, **read_kwargs)` | read-time entry point ⇒ DataFrame chunks; corrects a raw or reads `@` as-is |
 | `clean_csv(source, *, fmt, validate, dest, drop_at, **read_kwargs)` | `clean_chunks(Mode.FULL)` concatenated ⇒ one `DataFrame` |
 | `Mode` | `FULL` (correct and commit) / `GUARDED` (one read, repair only on damage) |
 | `Fmt(sep, n_head, ncols, allowed, drop_unterminated, row, keep_head)` | table layout and validity rules |

@@ -230,7 +230,7 @@ Supported text data-file extensions.
 
 ## `extensions_archive`
 
-Supported archive extensions.
+Archive suffix hints. Any other file that is not a known data type is probed by content through the available backends (libarchive, py7zr), so 7z/rar/tar/… work without being listed here.
 
 - **Type:** `set`
 - **Default:** `set(data_layout.constants.archive_exts)`

@@ -1,10 +1,9 @@
-import pytest
-import os
 import json
 from pathlib import Path
+
 from meta_finder.collect import process_all_metadata
-from meta_finder.file_writer import write_metadata_table
 from meta_finder.config import get_config
+from meta_finder.file_writer import write_metadata_table
 
 
 def test_full_pipeline_with_combined_device_comments(create_test_device_structure, test_output_dir):
@@ -50,7 +49,6 @@ def test_full_pipeline_with_combined_device_comments(create_test_device_structur
 
     try:
         # Discover cruise directories and their device directories
-        from meta_finder.file_finder import discover_device_dirs
         cruise_dir_list = [cruise_dir]  # Use the created cruise directory
         cruise_to_dev_dirs = {cruise_dir: [device_dir]}  # Manually create the mapping
 

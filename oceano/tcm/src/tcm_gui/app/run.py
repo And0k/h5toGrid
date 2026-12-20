@@ -238,6 +238,8 @@ class AppRunMixin:
             pass
 
     def _on_run(self, event=None, ctrl=False) -> None:
+        # The run owns the journal again: close the user-edit span.
+        self._user_act_span(False)
         # Ctrl+click forces a splice (overwrite) run instead of the default append.
         if not ctrl:
             try:
@@ -670,6 +672,7 @@ class AppRunMixin:
         finally:
             self._set_search_locked(False)
             self._plot_run_end()
+            self._user_act_span(True)  # the screen is the user's again
             with suppress(Exception):
                 motion = getattr(self, "_on_stage_tree_motion", None)
                 if callable(motion):

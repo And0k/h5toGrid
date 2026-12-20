@@ -273,6 +273,25 @@ def test_show_stage_tree_during_run_installs_fresh_plan():
     )
 
 
+def test_clicking_the_shown_tab_keeps_the_page_untouched():
+    """Clicking the current tab must not destroy and reload the same plot page."""
+    calls: list[str] = []
+    page = SimpleNamespace(
+        _plot_adopt=lambda *_: calls.append("adopt"),
+        _refresh_time_plot=lambda *_: calls.append("refresh"),
+    )
+    ns = SimpleNamespace(
+        _tab_of={"i90": SimpleNamespace(tkraise=lambda: calls.append("raise"))},
+        _current="i90",
+        _pages={"i90": page},
+    )
+    ns._select_tab = AppPagesMixin._select_tab.__get__(ns)
+
+    ns._select_tab("i90")
+
+    assert calls == ["raise"], f"only the raise may happen, no plot reload: {calls!r}"
+
+
 def test_select_tab_during_run_leaves_tree_to_run_follow():
     """Manual tab picks during Run must not inject old journal colours."""
     ns = SimpleNamespace(

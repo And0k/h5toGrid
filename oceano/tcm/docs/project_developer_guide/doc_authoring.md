@@ -277,4 +277,16 @@ General rules:
 | `<mode>dir</mode>` / `<mode>file</mode>` (STR `input.coefs.path.status.*`) | Coefficient source: directory vs single file | `input.coefs.path` status hints (md general + STR suffix) |
 | - | Input specification patterns — glob, regex, directory, YAML | General field information, error message, CLI help |
 
+## parameters_reference.md
+
+The plot legend's channel definitions reuse this contract through the same
+parser with their own registered section set: only `## `channels`` is scanned
+(`parse_reference(..., field_sections={"channels"})`).  One row per name shown
+in the legend (`| `Gx` | … |`), no `<mode>` tags: raw and computed sources
+display different names for the same channel (`Ax` vs `Gx`), so each displayed
+parameter has exactly one row.  Field text is normalized on both sides by
+`_help.field_key` (identifiers verbatim; display notation folds: `Gz -1` →
+`Gz-1`, `|G| -1` → `G-1`), so rows may omit glyphs a Markdown table cannot
+hold.  Both localized files (`parameters_reference[_Ru].md`) are required.
+
 Parser internals: [§Field detail sections](GUI/help_system.md#field-detail-sections-in-config_referencemd).

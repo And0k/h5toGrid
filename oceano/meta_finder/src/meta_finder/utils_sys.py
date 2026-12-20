@@ -2,6 +2,7 @@
 System utility functions for working with directories and files including archives in Windows
 """
 
+import codecs
 import io
 import logging
 import shutil
@@ -14,6 +15,8 @@ from contextlib import contextmanager
 from io import TextIOWrapper
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO
+
+from data_layout import constants as dlc
 
 from . import config
 
@@ -34,6 +37,37 @@ def decode_bytes(data: bytes) -> str:
         except (UnicodeDecodeError, ValueError):
             continue
     return data.decode("utf-8", errors="ignore")
+
+
+_TEXT_SAMPLE = 4096
+
+
+def _known_exts() -> set[str]:
+    """Suffixes of known files whose content is never read for archive detection.
+
+    Data files may be corrupt (a broken ``*.txt`` is undecidable by content) and our
+    own outputs (``*.xlsx``/``*.npz``/``*.vsz``) are not archive sources even when
+    zip-based.
+    """
+    return config.extensions_text | config.extensions_binary | dlc.output_exts
+
+
+def looks_text(path: Path) -> bool:
+    """Heuristic text detection without extension lists: no NUL bytes in a sample.
+
+    UTF-16/32 text is recognized by its BOM.  Archive headers are binary, so text
+    files (yaml/json/log/md/ini/toml/… whatever their suffix) are never unpacked.
+    """
+    try:
+        with Path(path).open("rb") as f:
+            sample = f.read(_TEXT_SAMPLE)
+    except OSError:
+        return False
+    if sample.startswith(
+        (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)
+    ):
+        return True
+    return b"\x00" not in sample
 
 
 # Try to import libarchive for better archive handling
@@ -336,8 +370,8 @@ def read_first_last_lines(archive_path: Path, inner_file: str | PurePosixPath, s
     chunk_size = 10 * 1024 * 1024  # 10 MB chunks
 
     # --- ZIP case ---
-    if archive_path.suffix.lower() in config.extensions_archive:
-        if archive_path.suffix.lower() == ".zip":
+    if kind := _archive_kind(archive_path):
+        if kind == "zip":
             with zipfile.ZipFile(archive_path) as zf, zf.open(target) as f:
                 reader = TextIOWrapper(f, encoding="utf-8-sig", errors="ignore")
                 first = None
@@ -352,7 +386,7 @@ def read_first_last_lines(archive_path: Path, inner_file: str | PurePosixPath, s
             return first, last
 
         # --- 7z case ---
-        elif archive_path.suffix.lower() == ".7z":
+        elif kind == "7z":
             if py7zr is None:
                 raise ImportError(f"py7zr was not found to extract {archive_path}")
 
@@ -387,18 +421,34 @@ def read_first_last_lines(archive_path: Path, inner_file: str | PurePosixPath, s
                     return first, last
 
     else:
-        raise ValueError(f"Unsupported archive format, only {config.extensions_archive} supported")
+        raise ValueError(f"No archive backend could read {archive_path}")
+
+
+def _archive_kind(path: Path) -> str:
+    """Fallback backend selected by content: ``zip`` | ``7z`` | ``''`` (libarchive runs first)."""
+    if zipfile.is_zipfile(path):
+        return "zip"
+    if py7zr is not None and py7zr.is_7zfile(path):
+        return "7z"
+    return ""
 
 
 def gen_from_archive(archive_path: Path) -> Generator[dict[str, Any], None, None]:
     """
-    Recursively lists files/folders in ZIP or 7z archive.
+    Recursively lists files/folders in an archive readable by the available backends
+    (libarchive first, then zipfile/py7zr).  Text files are never unpacked.
     Returns a flat list of all items in the archive:
     {
         'rel_path': PurePosixPath path within archive
         'is_folder': bool,
     }
     """
+    archive_path = Path(archive_path)
+    if archive_path.suffix.lower() in _known_exts():
+        return  # known file: never read its content for archive detection
+    if looks_text(archive_path):
+        logger.debug("Skip text file as archive: %s", archive_path)
+        return
     if HAS_LIBARCHIVE:
         try:
             yield from _list_libarchive_contents(archive_path)
@@ -408,29 +458,44 @@ def gen_from_archive(archive_path: Path) -> Generator[dict[str, Any], None, None
                 f"libarchive listing failed for {archive_path}: {e}, falling back to standard method"
             )
 
-    archive_suffix = archive_path.suffix.lower()
-    if archive_suffix in config.extensions_archive:
+    kind = _archive_kind(archive_path)
+    if kind == "zip":
         try:
-            if archive_suffix == ".zip":
-                with zipfile.ZipFile(archive_path) as zf:
-                    for item in zf.namelist():
-                        yield {"rel_path": PurePosixPath(item), "is_folder": bool(item.endswith("/"))}
-            elif archive_suffix == ".7z":
-                if py7zr is None:
-                    raise ImportError(f"py7zr was not found to extract {archive_path}")
-                with py7zr.SevenZipFile(archive_path, mode="r") as archive:
-                    for item in archive.getnames():
-                        yield {"rel_path": PurePosixPath(item), "is_folder": bool(item.endswith("/"))}
-
-        except Exception as e:
-            # Missing py7zr for 7z is expected on noh5 env — downgrade to debug, zip still works
-            if "py7zr" in str(e):
-                logger.debug(f"Skipping 7z archive {archive_path} (py7zr not available): {e}")
-            else:
-                logger.error(f"Error listing archive contents {archive_path}: {e}", exc_info=True)
-            return []
+            with zipfile.ZipFile(archive_path) as zf:
+                for item in zf.namelist():
+                    yield {"rel_path": PurePosixPath(item), "is_folder": bool(item.endswith("/"))}
+        except Exception:
+            logger.exception("Error listing archive contents %s", archive_path)
+    elif kind == "7z":
+        if py7zr is None:
+            logger.debug("Skipping 7z archive %s (py7zr not available)", archive_path)
+            return
+        try:
+            with py7zr.SevenZipFile(archive_path, mode="r") as archive:
+                for item in archive.getnames():
+                    yield {"rel_path": PurePosixPath(item), "is_folder": bool(item.endswith("/"))}
+        except Exception:
+            logger.exception("Error listing archive contents %s", archive_path)
     else:
-        raise ValueError(f"Unsupported archive format, only {config.extensions_archive} supported")
+        raise ValueError(f"Unsupported archive format {archive_path.suffix!r} for {archive_path}")
+
+
+def is_archive(path: Path) -> bool:
+    """True when an available backend reads *path* as an archive (content, not suffix).
+
+    Known data extensions are never probed by content: raw ``*.txt`` may be corrupt,
+    so a broken text file must not be mistaken for (or tested as) an archive.
+    """
+    path = Path(path)
+    if not path.is_file() or path.suffix.lower() in _known_exts():
+        return False
+    gen = gen_from_archive(path)
+    try:
+        return next(gen, None) is not None
+    except Exception:
+        return False
+    finally:
+        gen.close()
 
 
 def list_archive_recursive(archive_path: Path) -> list[dict[str, Any]]:
@@ -504,12 +569,12 @@ def list_archive_recursive(archive_path: Path) -> list[dict[str, Any]]:
             )
 
     try:
-        archive_suffix = archive_path.suffix.lower()
-        if archive_suffix in config.extensions_archive:
-            if archive_suffix == ".zip":
+        kind = _archive_kind(archive_path)
+        if kind:
+            if kind == "zip":
                 with zipfile.ZipFile(archive_path) as zf:
                     return zip_walk(zf)
-            elif archive_suffix == ".7z":
+            elif kind == "7z":
                 if py7zr is None:
                     logger.debug(f"Skipping 7z archive {archive_path} (py7zr not available)")
                     return []
@@ -538,7 +603,7 @@ def list_archive_recursive(archive_path: Path) -> list[dict[str, Any]]:
 
                 with py7zr.SevenZipFile(archive_path, mode="r") as archive:
                     return py7zr_walk(archive)
-        raise ValueError(f"Unsupported archive format, only {config.extensions_archive} supported")
+        raise ValueError(f"No archive backend could read {archive_path}")
     except Exception as e:
         logger.error(f"Error listing archive contents {archive_path}: {e}", exc_info=True)
         return []  # Return empty list instead of None when there's an error
@@ -642,7 +707,7 @@ def read_archive_file_lines(
                             last_line = lines[-1]
 
     else:
-        raise ValueError(f"Unsupported archive format, only {config.extensions_archive} supported")
+        raise ValueError(f"No archive backend could read {archive_path}")
 
     return lines, last_line
 
@@ -836,8 +901,6 @@ def open_archive_member(archive_path: Path, inner_file: str | PurePosixPath) -> 
     archive_path = Path(archive_path)
     inner = str(inner_file)
     suffix = archive_path.suffix.lower()
-    if suffix not in config.extensions_archive:
-        raise ValueError(f"Unsupported archive format {suffix!r} for {archive_path}")
 
     # libarchive first — streams without extraction.  Keep the yield OUTSIDE the
     # setup try/except: an exception raised by the consumer must not be mistaken

@@ -10,7 +10,8 @@ Implementation: [`file_finder.py`](../../src/meta_finder/file_finder.py) (discov
 
 ### Text data files
 
-Tab-separated text files in `text_output/` directories or archives (`.zip`, `.7z`).
+Tab-separated text files in `text_output/` directories or archives (any format an
+installed backend reads: zip, 7z, rar, tar, …).
 
 **Tilt current meter (inclinometer) data files contain the following titled data columns (with tab separator):**
 - Time – Kaliningrad time, `yyyy-mm-dd HH:MM:SS.ffffff`, (in older versions the column might also be named `index`)

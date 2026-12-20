@@ -6,7 +6,9 @@ role sets are stored in lowercase and helpers lowercase names before lookup.
 
 from __future__ import annotations
 
+import shutil
 from dataclasses import dataclass
+from pathlib import Path
 
 # TCM / meta_finder / veusz_helpers markers
 raw_dir = "_raw"
@@ -36,7 +38,27 @@ text_exts = frozenset({".txt", ".tsv", ".csv"})
 hdf5_exts = frozenset({".h5", ".hdf5", ".mat"})
 nc_exts = frozenset({".nc"})
 binary_exts = hdf5_exts | nc_exts
-archive_exts = frozenset({".zip", ".7z"})
+output_exts = frozenset({".xlsx", ".npz", ".vsz"})
+"""Files we generate ourselves (workbooks, cached arrays, Veusz scripts) — known
+outputs, never archive sources even when zip-based."""
+
+
+def _advertised_archive_exts() -> frozenset[str]:
+    """Archive suffixes advertised by the stdlib unpackers registered in this interpreter.
+
+    Backends without an extension API (libarchive, py7zr) are not listed here: their
+    formats are recognized by content through ``meta_finder.utils_sys`` instead.
+    """
+    return frozenset(
+        suffix
+        for _, exts, _ in shutil.get_unpack_formats()
+        for ext in exts
+        if (suffix := Path(f"x{ext}").suffix)
+    )
+
+
+archive_exts = _advertised_archive_exts()
+"""Known archive suffixes (hint only) — content probing covers the remaining formats."""
 
 # TCM DB suffix names
 TCM_DB_SUFFIX_RAW = "raw"

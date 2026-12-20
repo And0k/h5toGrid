@@ -30,7 +30,7 @@ path_field.placeholder: "D:/data/_raw/*i*.txt"
 path_field.placeholder_files: "D:/data/_raw/(i*raw_file1[.]txt|i*raw_file2[.]txt)"
 path_field.placeholder_probe: "i_01_measurement.txt"
 path_field.status.dirs: "**(Re)loads configurations into tabs**. The `Browse` button opens a *directory* picker (to search for data with default mask `*i*.txt`)."
-path_field.status.files: "**(Re)loads configurations into tabs**. The `Browse` button opens a picker for individual *files*: data or their configs `{pcid}*.yaml` (the data path is already inside them). Hold `Shift` to select a *directory* instead."
+path_field.status.files: "**(Re)loads configurations into tabs**. The `Browse` button opens an unrestricted picker for individual *files*: data, archives with them, or their configs `{pcid}*.yaml` (the data path is already inside them). Hold `Shift` to select a *directory* instead."
 input.path.placeholder: "D:/data/_raw/@i_p5.txt"
 input.coefs.path.placeholder: "D:/cfg_proc/run/@i.yaml"
 input.coefs.path.status.dirs: "The `Browse` button opens a dialog to select a directory of YAML files. Hold `Shift` to select files."
@@ -91,7 +91,7 @@ rail.status: "Configuration rail — click a tab to switch; vertical fill = proc
 # ── Plot legend help (checkboxes and their frame) ─────────────────────────
 plot.legend.tooltip: |-
   **Plot** — click the canvas to focus its keys:
-  **Mouse:** click <4px marks X; drag a window line moves it; drag/MMB pans (X|Y band: one axis; Ctrl X only); wheel zooms X+Y with Y re-fitted to the visible data (Ctrl X, Shift Y); Shift at any time turns a drag into a zoom box (stays until release, Esc cancels), Ctrl confines it to X; double-click Y/X band fits Y / full X; right click opens the menu.
+  **Mouse:** click <4px marks X; drag a window line moves it; drag/MMB pans (X|Y band: one axis; Ctrl X only); wheel zooms X+Y with Y re-fitted to the visible data (Ctrl X, Shift Y); Shift before the pan moves turns a drag into a zoom box (stays until release, Esc cancels), Ctrl confines it to X; double-click Y/X band fits Y / full X; right click opens the menu.
   **Keys:** `+`/`-` zoom; `←→↑↓` pan (Shift ×5); `Home` full view; `Ctrl+Home`/`End` X start/end; `Shift+Home`/`End` Y bottom/top; `PgUp`/`PgDn` screen (Ctrl ×10, Shift ×100, both ×1000); `F` fit Y; `Backspace`/`Shift+Backspace` back/forward; `Esc` cancels the drag in progress.
 plot.legend.channel.status: "Legend: click toggles a channel and fits Y; Shift+click keeps the Y scale"
 plot.legend.source.status: "Data source selector (raw / from source / result file)"
@@ -147,10 +147,10 @@ dialog.scan_action.run: "Run on found"
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Browse data path"
 dialog.data_files: "Browse data files"
+dialog.search_files: "Data files (*.txt/csv/tsv), archives with them or configs (.yaml) pointing to them"
 dialog.coefs_dir: "Coefficients directory"
 dialog.coefs_files: "Coefficient files"
 dialog.filter_coefs: "Coefs"
-dialog.filter_search: "Data & configs"
 dialog.filter_data: "Data"
 dialog.filter_all: "All"
 dialog.save_log.title: "Save log"

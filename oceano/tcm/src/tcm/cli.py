@@ -1034,13 +1034,14 @@ def main_init(
     if tr := cfg_t["input"].get("time_ranges"):
         valid_tr, dropped_tr = time_corr.drop_inverted_pairs(tr)
         if dropped_tr:
+            dropped_str = "; ".join(f"{s} → {e}" for s, e in dropped_tr)  # plain text for logs
             lf.warning(
                 "Inverted time_ranges {} ignored for {} — full-file load to determine min/max",
-                dropped_tr,
+                dropped_str,
                 cfg_t["input"].get("path", "?"),
             )
             cfg_t["input"]["time_ranges"] = valid_tr
-            cfg_t["_dropped_time_ranges"] = [(str(s), str(e)) for s, e in dropped_tr]
+            cfg_t["_dropped_time_ranges"] = dropped_str
 
     # Resolve output paths: raw_db_path, text_path, not_joined_db_path, db_path.
     # PathLayout operates on the original DictConfig; copy results to cfg_t["out"].
