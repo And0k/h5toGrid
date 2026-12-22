@@ -22,7 +22,7 @@ from csv_io import time_corr
 from data_layout import archive_paths as layout_ap
 from meta_finder import utils_sys
 from omegaconf import DictConfig, OmegaConf
-from utils import log_init
+from utils import errors, log_init
 from utils import paths as upaths
 
 import tcm.scan_probe
@@ -32,6 +32,7 @@ from tcm import (
     cli,
     config_yaml,
     format,
+    input_diagnosis,
     paths,
     plan,
     policy,
@@ -214,6 +215,11 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     # Binary members inside archives are not supported as direct inputs.
     if is_archive and raw_suffix in _EXT_BINARY:
         raise ValueError("Binary archive members are not supported; extract them first")
+
+    # NC/HDF5 input outside this build's I/O policy: fail before any scan with
+    # the same reason the GUI shows instead of a generic discovery miss.
+    if reason := input_diagnosis.check_unsupported(raw_path):
+        raise errors.UserInputError(reason)
 
     # Generation-only ``out`` overrides (GUI simplified Scan); empty for Run,
     # CLI and full mode, so omitted YAML keys keep the structured defaults.

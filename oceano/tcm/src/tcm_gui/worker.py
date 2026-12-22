@@ -13,7 +13,7 @@ from meta_finder.utils_sys import is_archive
 from utils import errors, log_init
 from utils import paths as upaths
 
-from tcm import paths
+from tcm import input_diagnosis, paths
 
 from ._i18n import STRINGS as _S
 from .cli_cfg import SIMPLE_OUT_DEFAULTS
@@ -164,6 +164,13 @@ class Worker:
             p_resolved_probe = Path(raw_input)
             _lf.info("Worker scan input={} (root resolve failed)", data_path)
 
+        # NC/HDF5 input outside this build's I/O policy: fail fast with the
+        # specific reason instead of a generic discovery miss.
+        if not archive and concrete is not None and (reason := input_diagnosis.check_unsupported(concrete)):
+            _lf.error("Worker scan: {}", reason)
+            self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, errors.UserInputError(reason)))
+            return
+
         # Data-driven parent detection: shallow hit → single-anchor,
         # shallow miss → filtered recursive via meta_finder → scan_list if >1 valid anchor.
         # No unfiltered rglob; anchor discovery lives in csv_load/search via find_device_dirs.
@@ -184,9 +191,13 @@ class Worker:
             try:
                 discovered = {} if is_yaml_trigger else _cl.search_csv_files(search_target, trigger=data_path)
             except FileNotFoundError as exc:
-                # No files at all → surface as scan_error with input path in message
-                _lf.info("Worker scan: no files for input={} → {}", data_path, exc)
-                self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
+                # Name the real cause when provable, else keep discovery's own
+                # message (it states root, pattern and allowed extensions).
+                reason = input_diagnosis.explain(
+                    concrete or root, pattern="" if archive else rel_pattern
+                ) or str(exc)
+                _lf.info("Worker scan: no files for input={} → {}", data_path, reason)
+                self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, errors.UserInputError(reason)))
                 return
             # discovered is {(model,num):[paths,...]} grouped over all valid anchors
             # Derive distinct anchors from composite paths

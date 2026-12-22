@@ -408,6 +408,11 @@ stopped.
 | **Files...** | Select specific data files → regex pattern → auto-scan |
 | **Dir...** (Shift held) | Select a data directory → auto-scan |
 
+The top search field's file dialog title lists the data extensions usable in
+this runtime (`*.txt/csv/tsv`, plus NC/HDF5 when binary I/O is enabled) and
+states that archives with them or `.yaml` configs pointing to them are accepted;
+the list follows `program.use_h5`.
+
 Reopen rule (2nd press): the dialog opens at the deepest existed part of the
 field value — the value itself when it is a directory, else the first existed
 parent (patterns/globs resolve to their existed directory; a multi-path value

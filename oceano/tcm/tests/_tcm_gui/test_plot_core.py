@@ -145,6 +145,31 @@ def test_pan_impossible_at_x_edge_starts_an_x_zoom_box():
     assert cv.box[-4:] == (50, 1, 40, 98), f"X-only box must be full height: {cv.box=}"
 
 
+def test_middle_button_pan_never_becomes_a_zoom_box():
+    """MMB is pan only: at the X edge it clamps instead of starting an automatic zoom."""
+    cv = _Canvas()
+    plot = _bare_plot(
+        xlim=(2000.0, 3000.0),
+        ylim=(0.0, 10.0),
+        _xfull=(0.0, 3000.0),
+        _yfull=(0.0, 10.0),
+        _is_time=False,
+        _geom=(0, 0, 100, 100),
+        _drag=_Drag("pan", (50, 50), ((2000.0, 3000.0), (0.0, 10.0)), button=2),
+        _rubber_id=None,
+        _colors=SimpleNamespace(rubber="#000000"),
+        cv=cv,
+        blocked=False,
+        on_view_changed=None,
+        _request=lambda: None,
+        _set_cursor=lambda _name: None,
+    )
+    plot._motion(SimpleNamespace(x=40, y=50, state=0))
+    assert plot._drag.kind == "pan", f"MMB must stay a pan: {plot._drag.kind=}"
+    assert plot.xlim == (2000.0, 3000.0), f"the MMB pan must stop at the boundary: {plot.xlim=}"
+    assert cv.box is None, f"MMB must never draw a zoom box: {cv.box=}"
+
+
 def test_pan_reaching_the_x_edge_mid_drag_stays_pan():
     """Once the pan has moved, the edge clamps it: no late switch to a zoom box."""
     cv = _Canvas()

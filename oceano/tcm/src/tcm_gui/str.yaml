@@ -147,7 +147,7 @@ dialog.scan_action.run: "Run on found"
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Browse data path"
 dialog.data_files: "Browse data files"
-dialog.search_files: "Data files (*.txt/csv/tsv), archives with them or configs (.yaml) pointing to them"
+dialog.search_files: "Data files (*.{exts}), archives with them or configs (.yaml) pointing to them"
 dialog.coefs_dir: "Coefficients directory"
 dialog.coefs_files: "Coefficient files"
 dialog.filter_coefs: "Coefs"

@@ -109,7 +109,7 @@ class PathField(ttk.Frame):
         on_begin_edit: Callable[[], None] | None = None,
         on_end_edit: Callable[[], None] | None = None,
         dir_title: str = _S["dialog.data_dir"],
-        files_title: str = _S["dialog.data_files"],
+        files_title: str | Callable[[], str] = _S["dialog.data_files"],
         filetypes=COEF_FILETYPES,
         on_status: Callable[[str], None] | None = None,
         status_hint: str | Callable[[], str] = "",

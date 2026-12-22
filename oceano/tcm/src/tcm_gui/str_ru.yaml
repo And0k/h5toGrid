@@ -149,7 +149,7 @@ dialog.scan_action.run: "Запустить Run"
 # ── Browse dialog titles ──────────────────────────────────────────────────
 dialog.data_dir: "Обзор пути данных"
 dialog.data_files: "Обзор файлов данных"
-dialog.search_files: "Файлы данных (*.txt/csv/tsv), архивы с ними или конфигурации (.yaml) указывающие на них"
+dialog.search_files: "Файлы данных (*.{exts}), архивы с ними или конфигурации (.yaml) указывающие на них"
 dialog.coefs_dir: "Каталог коэффициентов"
 dialog.coefs_files: "Файлы коэффициентов"
 dialog.filter_coefs: "Коэфф."

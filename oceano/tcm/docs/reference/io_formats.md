@@ -37,6 +37,28 @@ categories), see
 [Binary Functionality (HDF5/MAT/NC)](../../../meta_finder/docs/project_developer_guide/binary_functionality.md);
 this page does not duplicate that layout.
 
+### Input diagnosis
+
+When a path yields no data, [`input_diagnosis.explain()`](../../src/tcm/input_diagnosis.py)
+names the first provable cause instead of a generic miss:
+
+| Condition | Message core |
+|-----------|--------------|
+| path missing (or archive / member missing) | `path does not exist` / `archive not found` / `archive member not found or unreadable` |
+| NC/HDF5 suffix, I/O policy forbids binary | `NC/HDF5 input is not supported here ({policy reason})` |
+| NC/HDF5 processed output (`.proc`, `.proc_Avg`, `.proc_noAvg`) | `processed output …, not a raw input` |
+| NC/HDF5 without probe identity | `no probe identity in the name (expected i<number>)` |
+| text data suffix without probe identity | `text data file without probe identity in the name` |
+| unknown suffix, text content | `text file of unknown type, not a TCM data file` |
+| unknown suffix, readable archive | `archive is readable but holds no probe data matching /{pattern}/` |
+| otherwise | `unknown type '{suffix}' … no archive backend could open it` |
+
+The `_raw` anchor is never blamed: [`paths.find_dir_raw_absolute()`](../../src/tcm/paths.py)
+always resolves an anchor (nearest `_raw` or the fallback directory), so "not under
+`_raw`" would not be a truthful reason.  [`check_unsupported()`](../../src/tcm/input_diagnosis.py)
+fails NC/HDF5 input the policy cannot read before any scan; processed NC outputs are
+not refused there because combine flows consume them as inputs.
+
 ### CSV/TXT
 
 Chunked loading via `csv_load.load_from_csv_gen()` (streaming

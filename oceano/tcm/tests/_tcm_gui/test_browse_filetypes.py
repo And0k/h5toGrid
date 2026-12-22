@@ -11,7 +11,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tcm_gui._browse_button import BrowseOverlay
+from tcm import policy, schema
+from tcm_gui._browse_button import BrowseOverlay, search_files_title
 
 
 @pytest.fixture(autouse=True)
@@ -20,9 +21,44 @@ def _headless(monkeypatch):
     monkeypatch.setattr("tcm_gui._browse_button._is_ctrl_pressed", lambda: False)
 
 
+@pytest.fixture
+def io_policy(monkeypatch):
+    """Force the live I/O policy (``h5`` on/off) read by the title."""
+
+    def _set(h5: bool) -> None:
+        monkeypatch.setattr(policy, "io", lambda: policy.IOPolicy(request=schema.UseH5.AUTO, available=h5))
+
+    return _set
+
+
 def _overlay(**kwargs) -> BrowseOverlay:
     """Files-only overlay (``dir_title=""``) over magic hosts."""
     return BrowseOverlay(MagicMock(), MagicMock(), lambda: "", dir_title="", **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("h5", "must", "must_not"),
+    [
+        pytest.param(False, {"txt", "csv", "tsv"}, {"nc", "h5"}, id="h5_unavailable"),
+        pytest.param(True, {"txt", "csv", "tsv", "nc", "h5"}, set(), id="h5_available"),
+    ],
+)
+def test_search_files_title_follows_policy(io_policy, h5, must, must_not):
+    io_policy(h5)
+    exts = set(search_files_title().split("(*.")[1].split(")")[0].split("/"))
+    assert must <= exts and not (must_not & exts), (
+        f"title must follow policy h5={h5}: listed {sorted(exts)}, expected ⊇ {sorted(must)}, "
+        f"∩ {sorted(must_not)} = ∅"
+    )
+
+
+def test_callable_files_title_resolved_at_pick(monkeypatch):
+    captured: dict = {}
+    monkeypatch.setattr("tkinter.filedialog.askopenfilenames", lambda **kw: captured.update(kw) or ())
+    _overlay(files_title=lambda: "live title")._browse()
+    assert captured["title"] == "live title", (
+        f"callable title must be resolved at dialog-open time: {captured.get('title')!r}"
+    )
 
 
 def test_no_filetypes_omits_option(monkeypatch):

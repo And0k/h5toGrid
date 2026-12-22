@@ -32,7 +32,7 @@ from tcm_gui.cli_cfg import default_cfg, ensure_full_cfg, full_default_cfg
 from .. import _browse_button as _bb
 from .. import _threads
 from .._about import AboutDialog, local_readme
-from .._browse_button import SEARCH_FILETYPES
+from .._browse_button import SEARCH_FILETYPES, search_files_title
 from .._help import doc_path, help_for_path
 from .._i18n import (
     STRINGS as _S,
@@ -481,7 +481,7 @@ class App(
             on_browse_end=self._unfreeze_status,
             on_browse_pick=self._maybe_switch_to_full_mode,
             filetypes=SEARCH_FILETYPES,
-            files_title=_S["dialog.search_files"],
+            files_title=search_files_title,
             shift_selects_dir=True,
             on_status=self._on_browse_status,
             status_hint=_S["browse_btn.status_dirs"],

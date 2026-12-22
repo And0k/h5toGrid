@@ -972,6 +972,7 @@ class SheetTimePlot:
         dx, dy = event.x - d.xy[0], event.y - d.xy[1]  # a mode switch rebases the origin
         if (
             d.kind == "pan"
+            and d.button == 1  # the middle button only pans: never an automatic zoom
             and "x" in d.axes
             and not d.panned  # decided at the start: a pan already in motion keeps its kind
             and abs(dx) >= _CLICK_PX

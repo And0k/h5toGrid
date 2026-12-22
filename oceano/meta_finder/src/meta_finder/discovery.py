@@ -148,8 +148,11 @@ def search_csv_files_recursive(
     parent = Path(parent).expanduser().resolve()
     trigger = trigger if trigger is not None else parent
     instrument = instrument or tcm_instrument
+    allowed = set(allowed_exts) if allowed_exts is not None else _DEFAULT_EXTS
     if not parent.exists():
-        raise FileNotFoundError(f"No input files found matching {parent} (trigger={trigger})")
+        raise FileNotFoundError(
+            f"No input files found matching {parent}: path does not exist (trigger={trigger})"
+        )
 
     lf.debug("Recursive scan: trigger={} parent={} ptn=/{} /", trigger, parent, ptn.pattern)
     name_ptn = ptn if "/" not in ptn.pattern else None
@@ -206,10 +209,10 @@ def search_csv_files_recursive(
             entries = find_raw_files_recursive(Path(parent) / dlc.raw_dir, name_ptn)
         else:
             raise FileNotFoundError(
-                f"No input files found matching {parent} (recursive, no device dirs) from trigger={trigger}"
+                f"No input files found matching {parent} (recursive, no device dirs) from "
+                f"trigger={trigger}; pattern /{ptn.pattern}/, allowed {sorted(allowed)}"
             )
 
-    allowed = set(allowed_exts) if allowed_exts is not None else _DEFAULT_EXTS
     entries = [(da, rel) for da, rel in entries if rel.suffix.lower() in allowed]
     entries = [
         (da, rel)
@@ -217,7 +220,10 @@ def search_csv_files_recursive(
         if (rel_root := _entry_rel_to_root(da, rel, parent)) is not None and _matches_rel(ptn, rel_root)
     ]
     if not entries:
-        raise FileNotFoundError(f"No input files found matching {parent} (recursive) from trigger={trigger}")
+        raise FileNotFoundError(
+            f"No input files found matching {parent} (recursive) from trigger={trigger}; "
+            f"pattern /{ptn.pattern}/, allowed {sorted(allowed)}"
+        )
 
     lf.debug("Recursive scan: {} candidate entries under {} trigger={}", len(entries), parent, trigger)
     raw_files: list[tuple[tuple[str, int], Path, bool]] = []
@@ -231,7 +237,8 @@ def search_csv_files_recursive(
             lf.debug("Skipping %s — probe_from_name failed for %s", composite, rel.name)
     if not raw_files:
         raise FileNotFoundError(
-            f"No input files found matching {parent} (no probe identity) from trigger={trigger}"
+            f"No input files found matching {parent} (no probe identity) from trigger={trigger}; "
+            f"pattern /{ptn.pattern}/, allowed {sorted(allowed)}"
         )
     return _group_by_identity(raw_files, instrument, trigger)
 
@@ -287,7 +294,9 @@ def search_csv_files(
         ptn.pattern,
     )
     if not parent.exists():
-        raise FileNotFoundError(f"No input files found matching {path_in} (trigger={trigger})")
+        raise FileNotFoundError(
+            f"No input files found matching {path_in}: path does not exist (trigger={trigger})"
+        )
 
     allowed = set(allowed_exts) if allowed_exts is not None else _DEFAULT_EXTS
     if parent.is_file():
@@ -299,7 +308,9 @@ def search_csv_files(
     try:
         shallow_entries = sorted(parent.iterdir())
     except OSError as exc:
-        raise FileNotFoundError(f"No input files found matching {path_in}") from exc
+        raise FileNotFoundError(
+            f"No input files found matching {path_in}: cannot list {parent}: {exc}"
+        ) from exc
     for f in shallow_entries:
         if not f.is_file() or f.suffix.lower() not in allowed:
             continue

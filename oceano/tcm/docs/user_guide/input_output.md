@@ -22,6 +22,12 @@ Text inputs are sanitised before loading: the raw file is replaced by its `@`-pr
 lines.  A healthy file is only renamed.  Details:
 [CSV correction](../project_developer_guide/CLI.md#csv-correction).
 
+When a path yields no data, the scan reports the first provable cause instead of a bare
+"no input files found": missing path, NC/HDF5 unsupported in this build, processed output
+instead of a raw input, filename without probe identity, unknown file type, or an archive
+without probe data.  The `_raw` anchor is never blamed.  Full condition table:
+[Input diagnosis](../reference/io_formats.md#input-diagnosis).
+
 ## Probe identity (pcid)
 
 Each probe is identified by a canonical string (`pcid`) that links raw data,

@@ -50,6 +50,17 @@ def get_data_exts() -> set[str]:
     return _data_exts()
 
 
+def search_files_title() -> str:
+    """Browse title for the unrestricted search field, listing the live data extensions.
+
+    Resolved at dialog-open time (the overlay accepts callable titles), so the
+    list follows ``program.use_h5`` × runtime availability instead of a static
+    ``*.txt/csv/tsv`` snapshot.
+    """
+    exts = "/".join(sorted(e.lstrip(".") for e in _data_exts()))
+    return _S["dialog.search_files"].format(exts=exts)
+
+
 COEF_FILETYPES = [(_S["dialog.filter_coefs"], "*.h5 *.nc *.yaml"), (_S["dialog.filter_all"], "*.*")]
 # Top PathField: no type restriction - any file is accepted and the pipeline decides
 # by content (data, archive of it, or a YAML config pointing to it).
@@ -121,7 +132,8 @@ class BrowseOverlay:
     Ctrl held at click time or while confirming — the native dialog may
     swallow the key in between.  ``on_end`` runs after every dialog close
     (picked or cancelled), releasing host-side click-time freezes such as the
-    status hold.
+    status hold.  ``dir_title``/``files_title`` accept a callable resolved at
+    dialog-open time (live policy text, e.g. current data extensions).
     """
 
     _global_last_dir: str | None = None  # last pick across overlays (empty-field fallback)
@@ -133,8 +145,8 @@ class BrowseOverlay:
         read: Callable[[], str] | None = None,
         *,
         filetypes=COEF_FILETYPES,
-        dir_title: str = _S["dialog.coefs_dir"],
-        files_title: str = _S["dialog.coefs_files"],
+        dir_title: str | Callable[[], str] = _S["dialog.coefs_dir"],
+        files_title: str | Callable[[], str] = _S["dialog.coefs_files"],
         leave_hides: bool = False,
         on_status: Callable[[str], None] | None = None,
         status_hint: str | Callable[[], str] = "",
@@ -390,10 +402,14 @@ class BrowseOverlay:
         # Empty filetypes ⇒ omit the option entirely: Tk's _fixoptions iterates it
         # unconditionally (`TypeError: 'NoneType' object is not iterable`).
         opts = {"filetypes": self._filetypes} if self._filetypes else {}
+        # Titles may be callables: resolve at open time so policy-dependent text
+        # (live data extensions) is fresh, mirroring status_hint.
+        files_title = self._files_title() if callable(self._files_title) else self._files_title
+        dir_title = self._dir_title() if callable(self._dir_title) else self._dir_title
         try:
             if getattr(self, "_save_mode", False):
                 result = filedialog.asksaveasfilename(
-                    title=self._files_title,
+                    title=files_title,
                     initialdir=start,
                     defaultextension=getattr(self, "_save_ext", "") or None,
                     initialfile=os.path.basename(first) if first else None,
@@ -401,10 +417,10 @@ class BrowseOverlay:
                     **opts,
                 )
             elif files_mode:
-                paths = filedialog.askopenfilenames(title=self._files_title, initialdir=start, **opts)
+                paths = filedialog.askopenfilenames(title=files_title, initialdir=start, **opts)
                 result = ",".join(paths) if paths else ""
             else:
-                result = filedialog.askdirectory(title=self._dir_title, initialdir=start)
+                result = filedialog.askdirectory(title=dir_title, initialdir=start)
         except TclError:
             return "", False
         return result or "", files_mode
@@ -458,7 +474,7 @@ class BrowseButtonManager:
         on_status: Callable[[str], None] | None = None,
         status_hint: str = "",
         filetypes=COEF_FILETYPES,
-        dir_title: str = "",
+        dir_title: str | Callable[[], str] = "",
         shift_selects_dir: bool = False,
         on_shift: Callable[[bool], None] | None = None,
         on_click: Callable[[], None] | None = None,

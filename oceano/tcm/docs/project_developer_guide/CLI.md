@@ -35,6 +35,8 @@ tcm/
                               chunked loading (load_from_csv_gen, open_csv_chunks)
     format.py               ← probe identity mapping (pcid, pcid_from_parts, parse_name, stem_to_pcid,
                               to_pcid_from_name, probe_from_name, normalize_probes, pcid_key, ident_str)
+    input_diagnosis.py      ← provable reasons for a failed input (check_unsupported, explain) shared by
+                              the GUI worker and processing.run; never blames the _raw anchor
     paths.py                ← PathLayout — declarative, lazy path resolver; find_dir_raw, _fallback_anchor,
                               find_dir_raw_absolute
     _constants.py           ← RAW_DIR_NAME, version info, optional-dependency flags
@@ -682,6 +684,25 @@ corrected version is returned.  Matching uses canonical stem via
 Correction now happens on the first read (`resolve_csv_source` + `csv_read_gen`), so the
 already-filtered list is passed through unchanged: `@` files are read as-is, raw files are
 corrected into their canonical `@` sibling by that read.
+
+### Input diagnosis
+
+A discovery miss raises `FileNotFoundError` from `meta_finder.discovery` with the scanned
+root, the pattern and the allowed extensions. `tcm.input_diagnosis` turns it into a
+specific reason for the user:
+
+- `check_unsupported(path)` runs **before** discovery (GUI worker and `processing.run`):
+  an NC/HDF5 input that the I/O policy cannot read at all (`policy.io().h5` false) raises
+  `utils.errors.UserInputError` immediately.  Processed NC outputs are not refused here —
+  combine flows consume `.proc_noAvg.nc` / `.proc_Avg.nc` as inputs.
+- `explain(path, pattern=…)` runs **on a miss** and returns the first provable cause
+  (missing path/archive member, processed output, no probe identity, unknown text/type,
+  readable archive without matching members), or `None` so the discovery message stands.
+
+The `_raw` anchor is never blamed: `paths.find_dir_raw_absolute()` always resolves one
+(nearest `_raw` or the `_fallback_anchor` directory), so "not under _raw" would be false.
+`UserInputError` renders message-only in the GUI (`app/status.py::_error_short`).
+Condition table: [Input diagnosis](../reference/io_formats.md#input-diagnosis).
 
 ### Multi-table discovery for HDF5/NC
 
