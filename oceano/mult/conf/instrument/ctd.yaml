@@ -1,0 +1,4 @@
+# Second Instrument implementation — proves the extension point with zero shell edits.
+# Processing is the LPO `ctd2odv` package, imported lazily by the class.
+_target_: mult.instruments.ctd.CtdInstrument
+name: ctd

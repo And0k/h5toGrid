@@ -1,0 +1,4 @@
+# TCM instrument plugin entry — `_target_` is the class Hydra instantiates.
+# Scan delegates to the pipeline's own CFG_FROM_ARGS discovery.
+_target_: mult.instruments.tcm.TcmInstrument
+name: tcm

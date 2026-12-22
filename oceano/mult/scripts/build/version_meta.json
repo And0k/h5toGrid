@@ -1,0 +1,20 @@
+{
+  "name": "TCM",
+  "product": "mult-workbench",
+  "version": "2026.09+mult-build",
+  "filevers": [
+    2026,
+    9,
+    0,
+    0
+  ],
+  "description": "AB SIO RAS' Instrument Workbench — instant feedback laboratory for TCM processing",
+  "internal_name": "mult-workbench.exe",
+  "original_filename": "mult\\src\\mult\\__main__.py",
+  "company_name": "Atlantic Branch of Shirshov Institute of Oceanology, Russian Academy of Sciences (AB SIO RAS)",
+  "company_url": "https://atlantic.ocean.ru/",
+  "legal_copyright": "© Andrey Korzh <ao.korzh@gmail.com>",
+  "product_name": "Instrument Workbench",
+  "repo_url": "https://github.com/And0k/h5toGrid",
+  "docs_url": "https://github.com/And0k/h5toGrid/tree/master/oceano/tcm/docs"
+}
