@@ -3,9 +3,10 @@
 Every step is a call into the same machinery the Tk GUI drives, so the workbench
 cannot acquire a second notion of "run":
 
-* **Scan** — :func:`tcm.cli.call_in_raw_dir` with ``program.return_ = CFG_FROM_ARGS``,
-  which composes configs and returns **before any data is read**.  Read-only, and no
-  ``cfg_proc/log`` side effect (``enable_file_logging=False``).
+* **Scan** — :func:`tcm.cli.call_in_raw_dir` with
+  ``control.execution.return_ = CFG_FROM_ARGS``, which composes configs and returns
+  **before any data is read**.  Read-only, and no ``cfg_proc/log`` side effect
+  (``enable_file_logging=False``).
 * **Run** — the same call without the phase stop, pointed at a composite
   ``cfg_proc/run/(stem|stem).yaml`` so the pipeline filters by the selected rows.
 * **Writes** are the pipeline's: ``info_devices.yaml``, ``.nc`` and ``.txt`` go wherever
@@ -29,7 +30,7 @@ from typing import Any
 
 from omegaconf import OmegaConf
 from tcm import cli, paths, processing
-from tcm.schema import Return
+from tcm.config import Return
 from tcm_gui.progress_bridge import GuiTqdm, set_runtime, set_tqdm_class
 from tcm_gui.runtime import Runtime
 from utils import log_init
@@ -44,13 +45,13 @@ _dictconfig_patched = False
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
-#: Scan phases out before touching data; see ``tcm.schema.Return``.
+#: Scan phases out before touching data; see ``tcm.config.Return``.
 #: ``return_`` is the enum's *value* string, exactly what ``tcm_gui.worker`` passes: the
 #: pipeline compares against the string, so the enum form never matches, the early exit never
 #: fires, and the sweep runs for real with every probe landing in ``failed``.
 SCAN_KWARGS: dict[str, Any] = {
     "config_name": "config",
-    "program": {"return_": Return.CFG_FROM_ARGS.value},
+    "control": {"execution": {"return_": Return.CFG_FROM_ARGS.value}},
     "exit_on_error": False,
     "enable_file_logging": False,  # a scan must not litter cfg_proc/log/
 }
@@ -81,8 +82,8 @@ class Candidate:
 
     @property
     def pcid(self) -> str:
-        """Probe id — the ``input.ids`` entry, falling back to the stem."""
-        return self.get("input.ids.0", self.stem)
+        """Probe id — the override-only ``ids`` entry, falling back to the stem."""
+        return self.get("ids.0", self.stem)
 
 
 class ScanShapeError(RuntimeError):
@@ -124,15 +125,16 @@ def scan(data_path: str | Path) -> list[Candidate] | ScanList:
     ):
         lf.info("scan probe: parent {} holds {} anchor(s) — picker, no compose", data_path, len(anchors))
         return ScanList(path=str(data_path), anchors=tuple(str(a) for a in anchors))
-    out = cli.call_in_raw_dir(processing.run, input={"path": str(data_path)}, **SCAN_KWARGS)
+    out = cli.call_in_raw_dir(processing.run, raw={"path": str(data_path)}, **SCAN_KWARGS)
     return [
         Candidate(
             stem=stem,
             yaml_path=yaml_path,
-            # `plain`, not a bare `to_container`: the pipeline composes `input.coefs.path`,
-            # `out.text_path` and `_yaml_path` as Path objects, and everything downstream of a
-            # row — the sheet's YAML snapshots, the Run pre-write — reads the row as the plain
-            # data the run YAML itself is. See `config_tree.plain`.
+            # `plain`, not a bare `to_container`: the pipeline composes
+            # `coefficients.path`, `write.tsv.text_path` and `_yaml_path` as Path
+            # objects, and everything downstream of a row — the sheet's YAML snapshots, the Run
+            # pre-write — reads the row as the plain data the run YAML itself is.
+            # See `config_tree.plain`.
             cfg=scan_probe.lightweight_row(stem, plain(cfg))["cfg"],
         )
         for stem, yaml_path, cfg in collected(out)
@@ -143,7 +145,7 @@ def fill_row(row: Candidate) -> Candidate:
     """Recompose one stub row's full config (lazy fill on first table-select)."""
     from mult.config_tree import plain
 
-    out = cli.call_in_raw_dir(processing.run, input={"path": row.yaml_path}, **SCAN_KWARGS)
+    out = cli.call_in_raw_dir(processing.run, raw={"path": row.yaml_path}, **SCAN_KWARGS)
     for stem, yaml_path, cfg in collected(out):
         if stem == row.stem:
             return Candidate(stem=stem, yaml_path=yaml_path, cfg=plain(cfg))
@@ -189,7 +191,7 @@ def run(data_path: str | Path, stems: Sequence[str], stem_path: str | None = Non
     """Process the selected probes — the pipeline's own writes, unchanged.
 
     Without :attr:`SCAN_KWARGS`' phase stop, ``processing.run`` walks to
-    ``program.return_ = END``: coefficients, raw NC, no-avg and binned outputs.
+    ``control.execution.return_ = END``: coefficients, raw NC, no-avg and binned outputs.
     Stems become a composite run-YAML name so selection happens inside the
     pipeline, not in a second filtering pass here.
 
@@ -200,7 +202,7 @@ def run(data_path: str | Path, stems: Sequence[str], stem_path: str | None = Non
     """
     stem_path = stem_path or run_yaml_path(data_path, stems)
     lf.info("Run {} probe(s) via {}", len(stems), stem_path)
-    return cli.call_in_raw_dir(processing.run, input={"path": stem_path}, **RUN_KWARGS)
+    return cli.call_in_raw_dir(processing.run, raw={"path": stem_path}, **RUN_KWARGS)
 
 
 class Shell:
@@ -346,7 +348,7 @@ def keep_log_bridge(rt: Runtime) -> None:
 def setup_job(rt: Runtime) -> None:
     """Tk ``Worker._setup`` parity: argv hygiene + bridge install + dedup reset.
 
-    The data path is fed as an ``input.path`` override, never via ``sys.argv`` —
+    The data path is fed as a ``raw.path`` override, never via ``sys.argv`` —
     Hydra's ANTLR override parser chokes on ``@``/``:``/``,`` in Windows paths.
     *All* of argv is dropped, not just the positional path: ``hydra_main`` parses
     ``sys.argv[1:]`` with its own argparse, so a flag the workbench itself
@@ -362,3 +364,4 @@ def setup_job(rt: Runtime) -> None:
     if handler := rt.queue_handler:
         handler.reset_dedup()
     _reattach_log_bridge(rt)
+

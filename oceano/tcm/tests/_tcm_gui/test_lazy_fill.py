@@ -95,7 +95,7 @@ class TestLazyFillGuards:
     def test_has_time_ranges_noop(self, monkeypatch):
         """Complete time_ranges → return, pending never set."""
         _sync_thread(monkeypatch)
-        cs = _cs({"input": {"time_ranges": ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]}})
+        cs = _cs({"raw": {"time_ranges": ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]}})
         app = _app(pages={"s": cs})
         AppPagesMixin._lazy_fill_for_stem(app, "s")
         assert cs._lazy_pending is False
@@ -104,7 +104,7 @@ class TestLazyFillGuards:
     def test_pending_noop(self, monkeypatch):
         """Already scheduled → second trigger returns."""
         _sync_thread(monkeypatch)
-        cs = _cs({"input": {}})
+        cs = _cs({"raw": {}})
         cs._lazy_pending = True
         app = _app(pages={"s": cs})
         AppPagesMixin._lazy_fill_for_stem(app, "s")
@@ -113,7 +113,7 @@ class TestLazyFillGuards:
     def test_known_edges_and_burst_noop(self, monkeypatch):
         """Held data edges + known burst → no thread, no reload."""
         _sync_thread(monkeypatch)
-        cs = _cs({"input": {}})
+        cs = _cs({"raw": {}})
         cs._data_time_ranges = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
         md = [None] * 11
         md[8], md[9] = 60, 600
@@ -128,7 +128,7 @@ class TestLazyFillGuards:
         _sync_thread(monkeypatch)
         f = tmp_path / "i_p1a.TXT"
         _csv(f, 840)
-        cs = _cs({"input": {"path": str(f)}})
+        cs = _cs({"raw": {"path": str(f)}})
         cs._data_time_ranges = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
         app = _app(pages={"s": cs})
         AppPagesMixin._lazy_fill_for_stem(app, "s")
@@ -141,10 +141,12 @@ class TestLazyFillGuards:
         f = tmp_path / "i_p1a.TXT"
         _csv(f, 840)
         cfg_tr = ["2000-01-01T00:00:00", "2000-01-01T01:00:00"]
-        cs = _cs({"input": {"path": str(f), "time_ranges": list(cfg_tr)}})
+        cs = _cs({"raw": {"path": str(f), "time_ranges": list(cfg_tr)}})
         app = _app(pages={"s": cs})
         AppPagesMixin._lazy_fill_for_stem(app, "s")
-        assert cs._cfg["input"]["time_ranges"] == cfg_tr, "existing config time_ranges must stay untouched"
+        assert cs._cfg["raw"]["time_ranges"] == cfg_tr, (
+            "existing config time_ranges must stay untouched"
+        )
         assert cs._data_time_ranges == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"], (
             "file edges must become the held GUI default"
         )
@@ -154,24 +156,24 @@ class TestLazyFillGuards:
 class TestApplyLazyFill:
     def _page(self, tmp_path, tr_in=None):
         yp = tmp_path / "s.yaml"
-        yp.write_text("# @package _global_\ninput: {}\n", encoding="utf-8")
+        yp.write_text("# @package _global_\nraw: {}\n", encoding="utf-8")
         from tcm.config_yaml import _ry
 
         if tr_in is not None:
             cur = _ry().load(yp) or {}
-            cur.setdefault("input", {})["time_ranges"] = tr_in
+            cur.setdefault("raw", {})["time_ranges"] = tr_in
             _ry().dump(cur, stream=yp.open(encoding="utf-8", mode="w"))
-        cs = _cs({"input": ({} if tr_in is None else {"time_ranges": list(tr_in)})})
+        cs = _cs({"raw": ({} if tr_in is None else {"time_ranges": list(tr_in)})})
         return _app(pages={"s": cs}, yaml_paths={"s": yp}), cs, yp
 
     def test_fills_cfg_and_yaml(self, tmp_path):
         """Empty cfg + YAML → both patched; pending cleared; sheet reloaded."""
         app, cs, yp = self._page(tmp_path)
         AppPagesMixin._apply_lazy_fill(app, "s", ["2000-01-01T00:14:00", "2000-01-01T00:15:39"], None, None)
-        assert cs._cfg["input"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        assert cs._cfg["raw"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
         from tcm.config_yaml import _ry
 
-        assert (_ry().load(yp) or {})["input"]["time_ranges"] == [
+        assert (_ry().load(yp) or {})["raw"]["time_ranges"] == [
             "2000-01-01T00:14:00",
             "2000-01-01T00:15:39",
         ]
@@ -185,7 +187,7 @@ class TestApplyLazyFill:
         before = yp.read_bytes()
         AppPagesMixin._apply_lazy_fill(app, "s", tr, None, None)
         assert yp.read_bytes() == before
-        assert cs._cfg["input"]["time_ranges"] == tr
+        assert cs._cfg["raw"]["time_ranges"] == tr
 
     def test_dirty_config_keeps_unsaved_cells(self, tmp_path):
         """A late lazy fill must not patch/reload over an edited tab."""
@@ -195,7 +197,7 @@ class TestApplyLazyFill:
         tr = ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
         AppPagesMixin._apply_lazy_fill(app, "s", tr, None, None)
         test_description = "Dirty config tab must keep its unsaved cells"
-        assert cs._cfg == {"input": {}}, f"{test_description}: cfg was patched - {cs._cfg!r}"
+        assert cs._cfg == {"raw": {}}, f"{test_description}: cfg was patched - {cs._cfg!r}"
         assert yp.read_bytes() == before, f"{test_description}: YAML was rewritten"
         cs.load.assert_not_called()
         assert cs._data_time_ranges == tr, (
@@ -222,10 +224,10 @@ class TestApplyLazyFill:
         _sync_thread(monkeypatch)
         f = tmp_path / "i_p1a.TXT"
         _csv(f, 840)
-        cs = _cs({"input": {"path": str(f)}})
+        cs = _cs({"raw": {"path": str(f)}})
         app = _app(pages={"s": cs})
         AppPagesMixin._lazy_fill_for_stem(app, "s")
-        assert cs._cfg["input"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
+        assert cs._cfg["raw"]["time_ranges"] == ["2000-01-01T00:14:00", "2000-01-01T00:15:39"]
         assert cs._lazy_pending is False
 
     def test_scan_metadata_hit_skips_probe(self, tmp_path, monkeypatch):
@@ -233,7 +235,7 @@ class TestApplyLazyFill:
         _sync_thread(monkeypatch)
         f = tmp_path / "i_p1a.TXT"
         _csv(f, 840)
-        cs = _cs({"input": {"path": str(f)}})
+        cs = _cs({"raw": {"path": str(f)}})
         app = _app(pages={"s": cs})
         stages = {
             stage: StageOutcome(status="ok")

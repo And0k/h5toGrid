@@ -5,29 +5,25 @@ Uses pytest fixtures + monkeypatch (no unittest.mock.patch).
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
-from omegaconf import DictConfig
 
-from tcm import _constants, config_yaml as cfg_mod, csv_load, policy, schema
+from tcm import _constants, config, config_yaml as cfg_mod, csv_load, policy
 from tcm._xr import physical as _physical
 from tcm._constants import RAW_DIR_NAME
-from tcm.schema import Return
 from tcm.config_yaml import (
     find_stale_cfgs,
     get_existed_cfgs,
     save_config_to_yaml,
-    update_coefs_in_run_yaml,
 )
 from tcm.processing import run_processing
 import tcm.cli as _cli
 from tcm._xr import io as _xr_io
 import tcm.processing as _processing
-from tcm.incl_calc import coefs as _coefs
+
+from .conftest import _typed_cfg
 
 
 @pytest.fixture()
@@ -58,7 +54,7 @@ def _patch_discovery(monkeypatch, raw_dir, n_probes=1):
     search_result = {("i", i + 1): [f] for i, f in enumerate(files[:n_probes])}
     monkeypatch.setattr(csv_load, "search_csv_files", lambda p: search_result)
 
-    def fake_load(csv_files_dict, cfg_in, return_="first_last_row"):
+    def fake_load(csv_files_dict, cfg_raw, return_="first_last_row"):
         for (model, number), paths in csv_files_dict.items():
             yield _make_edge_df(), (f"i{number:02d}", f"i{number:02d}", paths[0])
 
@@ -67,18 +63,15 @@ def _patch_discovery(monkeypatch, raw_dir, n_probes=1):
 
 def _base_cfg(raw_dir, path=None):
     return {
-        "input": {
+        "raw": {
             "path": path or raw_dir / "i_01.txt",
             "tables": ["incl*"],
-            "coefs": {"path": None},
             "text_type": None,
-            "text_line_regex": None,
-            "prefix": None,
-            "dt_from_utc": 0,
-            "corr_time_mode": None,  # moved from filter
+            "time_correction": {"dt_from_utc": 0},
         },
-        "filter": {},
-        "out": {"dt_bins": [0], "table": ""},
+        "coefficients": {},
+        "processing": {"binning": {"dt_bins": [0]}},
+        "write": {},
     }
 
 
@@ -98,7 +91,12 @@ class TestIntegrationDiscovery:
         monkeypatch.setattr(
             cfg_mod,
             "prep_cfg_for_probe",
-            lambda pcid, *a, **kw: {"input": {"path": raw_dir / f"{pcid}.txt"}, "out": {}, "filter": {}},
+            lambda pcid, *a, **kw: {
+                "raw": {"path": raw_dir / f"{pcid}.txt"},
+                "coefficients": {},
+                "processing": {},
+                "write": {},
+            },
         )
 
         path = raw_dir / "i_01.txt" if n_probes == 1 else raw_dir / "*i*.txt"
@@ -112,23 +110,28 @@ class TestIntegrationDiscovery:
         monkeypatch.setattr(
             cfg_mod,
             "prep_cfg_for_probe",
-            lambda pcid, *a, **kw: {"input": {"path": raw_dir / f"{pcid}.txt"}, "out": {}, "filter": {}},
+            lambda pcid, *a, **kw: {
+                "raw": {"path": raw_dir / f"{pcid}.txt"},
+                "coefficients": {},
+                "processing": {},
+                "write": {},
+            },
         )
 
         results = list(cfg_mod.gen_metadata(_base_cfg(raw_dir), [raw_dir / "i_01.txt"]))
         cfg1, _ = results[0]
-        assert cfg1["input"].get("time_ranges") is not None
-        assert len(cfg1["input"]["time_ranges"]) == 2
+        assert cfg1["raw"].get("time_ranges") is not None
+        assert len(cfg1["raw"]["time_ranges"]) == 2
 
     def test_save_and_find_stale_cycle(self, raw_dir, monkeypatch):
 
         raw_path = raw_dir / "i_01.txt"
 
         fake_cfg1 = {
-            "input": {"path": raw_path, "tables": ["incl*"], "text_type": None, "corr_time_mode": None},
-            "out": {"dt_bins": [0], "table": ""},
-            "filter": {},
-            "coefs": {},
+            "raw": {"path": raw_path, "tables": ["incl*"], "text_type": None},
+            "coefficients": {},
+            "processing": {"binning": {"dt_bins": [0]}},
+            "write": {},
         }
         monkeypatch.setattr(
             cfg_mod,
@@ -210,47 +213,11 @@ class TestPipelineIntegration:
             coords={"time": time},
         )
 
-    def _make_cfg(self, tmp_path, csv_file):
-        """DictConfig for run_processing."""
-        out_dir = tmp_path / "out"
-        out_dir.mkdir(exist_ok=True)
-        return DictConfig(
-            {
-                "input": {
-                    "path": str(csv_file),
-                    "coefs": {"path": None},
-                    "tables": ["incl*"],
-                    "text_type": None,
-                    "text_line_regex": None,
-                    "prefix": None,
-                    "dt_from_utc": 0,
-                    "corr_time_mode": None,  # moved from filter
-                },
-                "out": {
-                    "dt_bins": [0],
-                    "dir": str(out_dir),
-                    "raw_db_path": str(out_dir / "i_01.raw.nc"),
-                },
-                "filter": {},
-            }
-        )
-
-    def _known_coefs(self):
-        """Standard coefs dict for pipeline tests."""
-        return {
-            "Ag": np.eye(3) * 0.00173,
-            "Cg": np.zeros(3),
-            "Ah": np.eye(3),
-            "Ch": np.zeros(3),
-            "kVabs": np.array([1.0, 0.0, 0.5]),
-            "azimuth_shift_deg": 180.0,
-        }
-
     def test_csv_to_proc_nc(self, pipeline_env, mock_pipeline, mocker):
         """CSV input → raw.nc (with coefs) → shared proc_noAvg.nc with group."""
         import h5py
 
-        pipeline_env.cfg.out.dt_bins = [0]
+        pipeline_env.cfg.processing.binning.dt_bins = [0]
         mock_pipeline(pipeline_env.cfg, pipeline_env, mocker)
         run_processing(pipeline_env.cfg)
 
@@ -275,11 +242,35 @@ class TestPipelineIntegration:
         finally:
             ds.close()
 
+    def test_defaults_only_coefs_stop_before_computed_outputs(
+        self, pipeline_env, mock_pipeline, mocker, caplog
+    ):
+        """No calibration coefficients: raw.nc is saved, then processing stops — no .proc*.nc, no TSV."""
+        pipeline_env.cfg.processing.binning.dt_bins = [0]
+        mock_pipeline(pipeline_env.cfg, pipeline_env, mocker)
+        # Never-loaded coefficients, as when neither calibration.h5 nor yaml_export
+        # holds this probe and the config carries schema defaults only.
+        mocker.patch("tcm.processing.get_coefs_from_cfg", return_value={"dates": {}})
+        mocker.patch("tcm.incl_calc.coefs.get_coefs_from_cfg", return_value={"dates": {}})
+
+        with caplog.at_level("WARNING", logger="tcm.processing"):
+            run_processing(pipeline_env.cfg)
+
+        assert pipeline_env.raw_db_path.exists(), "raw.nc must still be saved before the stop"
+        assert not pipeline_env.noavg_path.exists(), "proc_noAvg.nc must not be written without coefficients"
+        assert not pipeline_env.avg_path.exists(), "proc_Avg.nc must not be written without coefficients"
+        assert not list(pipeline_env.text_path.glob("*.tsv")) if pipeline_env.text_path.exists() else True, (
+            "no TSV may be written without coefficients"
+        )
+        assert "no calibration coefficients (schema defaults only)" in caplog.text, (
+            f"the stop must end with an explanatory warning: {caplog.text!r}"
+        )
+
     def test_prepare_coefs_called(self, pipeline_env, mock_pipeline, mocker):
         """prepare_coefs is wired into run_processing — coef_zeroing_matrix flows to process."""
 
-        pipeline_env.cfg.out.dt_bins = [0]
-        pipeline_env.cfg.input.calib.time_ranges_zeroing = [
+        pipeline_env.cfg.processing.binning.dt_bins = [0]
+        pipeline_env.cfg.coefficients.corrections.zeroing.time_ranges = [
             "2024-01-01T00:00:00",
             "2024-01-01T00:00:05",
         ]
@@ -297,7 +288,7 @@ class TestPipelineIntegration:
         """Second run skips already-processed raw data (incremental update)."""
         import h5py
 
-        pipeline_env.cfg.out.dt_bins = [0]
+        pipeline_env.cfg.processing.binning.dt_bins = [0]
         mock_pipeline(pipeline_env.cfg, pipeline_env, mocker)
 
         run_processing(pipeline_env.cfg)
@@ -324,7 +315,7 @@ class TestCoefPersistence:
         from tcm._xr.coefs import save_coefs_to_nc
 
         # Ensure use_h5 is enabled for fixture setup (NC write).
-        policy._io.set(policy.IOPolicy(schema.UseH5.REQUIRE, True))
+        policy._io.set(policy.IOPolicy(config.UseH5.REQUIRE, True))
         raw_nc = pipeline_env.raw_db_path
         # Write minimal NC structure + initial coefs
         ds = pipeline_env.synthetic_ds.copy()
@@ -334,51 +325,30 @@ class TestCoefPersistence:
         save_coefs_to_nc(raw_nc, "incl01", initial_coefs, pcid="i01")
 
         # Point cfg.input.path to the NC file (NC-source mode)
-        pipeline_env.cfg.input.path = str(raw_nc)
-        pipeline_env.cfg.input.tables = ["incl01"]
+        pipeline_env.cfg.raw.path = str(raw_nc)
+        pipeline_env.cfg.raw.tables = ["incl01"]
         return pipeline_env
 
     def test_nc_source_coef_overwrite(self, nc_source_env, mock_pipeline, mocker):
-        """Source=*.raw.nc, time_ranges_zeroing → Rz written back to source NC."""
-        import h5py
+        """Source=*.raw.nc, time_ranges → Rz written back to source NC."""
         from tcm._xr.coefs import load_coefs_from_nc
 
         env = nc_source_env
-        env.cfg.input.calib.time_ranges_zeroing = [
+        env.cfg.coefficients.corrections.zeroing.time_ranges = [
             "2024-01-01T00:00:00",
             "2024-01-01T00:00:05",
         ]
-        env.cfg.out.dt_bins = [0]
+        env.cfg.processing.binning.dt_bins = [0]
 
         # Mock for NC-source mode: main_init returns NC path, load_raw returns synthetic data
         from tcm.paths import PathLayout
 
         try:
-            layout = PathLayout.from_cfg(env.cfg.input, env.cfg.out)
-            layout.apply_to_cfg(env.cfg.out)
-        except (ValueError, OSError):
+            PathLayout.from_cfg(env.cfg).apply_to_cfg(env.cfg)
+        except ValueError, OSError:
             pass
 
-        cfg_t = {
-            "input": {
-                "path": Path(env.cfg.input.path),
-                "tables": ["incl01"],
-                "coefs": {"path": None},
-                "dt_from_utc": pd.Timedelta(0),
-                "corr_time_mode": None,
-                "calib": {"time_ranges_zeroing": env.cfg.input.calib.time_ranges_zeroing},
-            },
-            "out": {},
-            "filter": {},
-            "program": {"return_": Return.END},
-        }
-        for k in ("raw_db_path", "not_joined_db_path", "db_path", "text_path"):
-            v = env.cfg.out.get(k)
-            cfg_t["out"][k] = Path(v) if v is not None else None
-        for k, v in env.cfg.out.items():
-            if k not in cfg_t["out"]:
-                cfg_t["out"][k] = v
-        cfg_t["out"]["dt_bins"] = [pd.Timedelta(seconds=0)]
+        cfg_t = _typed_cfg(env.cfg)
 
         mocker.patch.object(_cli, "main_init", return_value=cfg_t)
         mocker.patch.object(
@@ -404,11 +374,11 @@ class TestCoefPersistence:
         from tcm._xr import coefs as xr_coefs_mod
 
         env = nc_source_env
-        env.cfg.input.calib.time_ranges_zeroing = [
+        env.cfg.coefficients.corrections.zeroing.time_ranges = [
             "2024-01-01T00:00:00",
             "2024-01-01T00:00:05",
         ]
-        env.cfg.out.dt_bins = [0]
+        env.cfg.processing.binning.dt_bins = [0]
 
         # Create a run YAML to receive coefs
         run_dir = env.raw_dir / "cfg_proc" / "run"
@@ -416,48 +386,29 @@ class TestCoefPersistence:
         yaml_path = run_dir / "@i_01.yaml"
         yaml_path.write_text(
             "# @package _global_\n"
-            "input:\n"
-            "  coefs:\n"
+            "coefficients:\n"
             "    Ag: [[0.00173,0,0],[0,0.00173,0],[0,0,0.00173]]\n"
-            "  calib:\n"
-            "    time_ranges_zeroing: ['2024-01-01T00:00:00', '2024-01-01T00:00:05']\n",
+            "    corrections:\n"
+            "      zeroing:\n"
+            "        time_ranges: ['2024-01-01T00:00:00', '2024-01-01T00:00:05']\n",
             encoding="utf-8",
         )
 
         # Monkeypatch H5_AVAILABLE to False + reset io to unavailable (noh5 auto-skip)
         mocker.patch.object(_constants, "H5_AVAILABLE", False)
-        policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, False))
+        policy._io.set(policy.IOPolicy(config.UseH5.AUTO, False))
 
         # Mock pipeline
         from tcm.paths import PathLayout
 
         try:
-            layout = PathLayout.from_cfg(env.cfg.input, env.cfg.out)
-            layout.apply_to_cfg(env.cfg.out)
-        except (ValueError, OSError):
+            PathLayout.from_cfg(env.cfg).apply_to_cfg(env.cfg)
+        except ValueError, OSError:
             pass
 
-        cfg_t = {
-            "input": {
-                "path": Path(env.cfg.input.path),
-                "tables": ["incl01"],
-                "coefs": {"path": None},
-                "dt_from_utc": pd.Timedelta(0),
-                "corr_time_mode": None,
-                "calib": {"time_ranges_zeroing": env.cfg.input.calib.time_ranges_zeroing},
-            },
-            "out": {},
-            "filter": {},
-            "program": {"return_": Return.SAVED_COEFS},
-            "_yaml_path": yaml_path,
-        }
-        for k in ("raw_db_path", "not_joined_db_path", "db_path", "text_path"):
-            v = env.cfg.out.get(k)
-            cfg_t["out"][k] = Path(v) if v is not None else None
-        for k, v in env.cfg.out.items():
-            if k not in cfg_t["out"]:
-                cfg_t["out"][k] = v
-        cfg_t["out"]["dt_bins"] = [pd.Timedelta(seconds=0)]
+        cfg_t = _typed_cfg(env.cfg)
+        cfg_t["control"]["execution"]["return_"] = config.Return.SAVED_COEFS
+        cfg_t["_yaml_path"] = yaml_path
 
         mocker.patch.object(_cli, "main_init", return_value=cfg_t)
         mocker.patch.object(
@@ -479,32 +430,32 @@ class TestCoefPersistence:
         ry = YAML(typ="safe", pure=True)
         with normal_path.open(encoding="utf-8") as f:
             data = ry.load(f)
-        coefs = data["input"]["coefs"]
+        coefs = data["coefficients"]
         assert "Rz" in coefs, f"Rz missing from YAML coefs after noh5 zeroing. Keys: {list(coefs)}"
         Rz = np.array(coefs["Rz"])
         assert Rz.shape == (3, 3)
         assert not np.allclose(Rz, np.eye(3)), f"Rz still identity in YAML after noh5 zeroing: {Rz}"
         test_description = "Pipeline YAML write stamps coefs and retires one-shot calib"
-        assert "T" in coefs["dates"]["Rz"], (
+        assert "T" in coefs["dates"]["dates"]["Rz"], (
             f"{test_description}: changed Rz was not timestamped, got {coefs.get('dates')!r}"
         )
-        assert coefs["date"] == coefs["dates"]["Rz"], (
-            f"{test_description}: overall date mismatch, got {coefs.get('date')!r}"
+        assert coefs["dates"]["date"] == coefs["dates"]["dates"]["Rz"], (
+            f"{test_description}: overall date mismatch, got {coefs['dates'].get('date')!r}"
         )
-        assert "calib" not in data["input"], (
-            f"{test_description}: one-shot calib was not consumed, got {data['input'].get('calib')!r}"
+        assert "corrections" not in coefs, (
+            f"{test_description}: one-shot calib was not consumed, got {coefs.get('corrections')!r}"
         )
         assert calib_path.is_file(), f"{test_description}: calibration config was not retired"
         with calib_path.open(encoding="utf-8") as f:
-            assert "calib" not in (ry.load(f) or {}).get("input", {}), (
+            retired_coefficients = (ry.load(f) or {}).get("coefficients", {})
+            assert "corrections" not in retired_coefficients, (
                 f"{test_description}: retired config still carries triggers"
             )
 
         # A rerun with consumed triggers must not touch the normal YAML.
         first_text = normal_path.read_text(encoding="utf-8")
         first_backups = sorted(run_dir.glob("@i01 - backup*.yaml"))
-        cfg_t["input"]["calib"] = {}
-        cfg_t["program"]["return_"] = Return.SAVED_COEFS
+        cfg_t["coefficients"]["corrections"] = {}
         cfg_t["_yaml_path"] = normal_path
         mocker.patch.object(_processing, "get_coefs_from_cfg", return_value=dict(coefs))
         run_processing(env.cfg)

@@ -10,7 +10,7 @@ preview can never drift from the pipeline:
 =====================  ====================================================
 Step                   Reused implementation
 =====================  ====================================================
-load one window        :func:`tcm._xr.io.load_raw` (window via ``cfg_in``),
+load one window        :func:`tcm._xr.io.load_raw` (window via ``cfg_raw``),
                        guarded by :func:`tcm.processing._load_raw_nc_if_covered`
 coefficients           :func:`tcm._xr.coefs.prepare_coefs`
 velocity + binning     :func:`tcm._xr.physical.process`
@@ -56,18 +56,19 @@ class PreviewRequest:
         Raw source for the probe (CSV/TXT/NC/HDF5).
     pcid
         Canonical probe id (``i_p01``) — selects the raw table name and logs.
-    cfg_in
-        Resolved ``input`` config (post-``main_init``); ``time_ranges`` is
-        overwritten with *window*.
+    cfg_raw
+        Resolved ``load`` stage section (post-``main_init``); its
+        ``read.time_ranges`` is overwritten with *window*.
     window
         ``(start, end)`` ISO strings; ``None`` on either side means open.
     coefs
         Coefficients resolved by :func:`tcm.incl_calc.coefs.get_coefs_from_cfg`.
-    cfg_filter
-        Process-stage thresholds handed to :func:`tcm._xr.physical.process`.
-    calib
-        ``input.calib`` triggers (``g0xyz``, ``time_ranges_*``, …) forwarded
-        to :func:`tcm._xr.coefs.prepare_coefs`.
+    cfg_processing
+        The ``processing`` stage section handed to :func:`tcm._xr.physical.process`
+        (``nan_out`` thresholds and ``pressure`` cleanup).
+    corrections
+        ``coefficients.corrections`` one-shot triggers, translated by
+        :func:`tcm.config.correction_kwargs` for :func:`tcm._xr.coefs.prepare_coefs`.
     text_type
         Probe model letter for CSV parsing.
     raw_nc
@@ -76,11 +77,11 @@ class PreviewRequest:
 
     path: Path
     pcid: str
-    cfg_in: Mapping[str, Any]
+    cfg_raw: Mapping[str, Any]
     window: tuple[str | None, str | None]
     coefs: Mapping[str, Any]
-    cfg_filter: Mapping[str, Any] | None = None
-    calib: Mapping[str, Any] | None = None
+    cfg_processing: Mapping[str, Any] | None = None
+    corrections: Mapping[str, Any] | None = None
     text_type: str = "i"
     raw_nc: Path | None = None
 
@@ -89,7 +90,7 @@ class PreviewRequest:
 class PreviewResult:
     """One preview pass: the processed window plus timing and tuning state.
 
-    ``after`` carries the active ``cfg_filter`` thresholds, ``before`` the
+    ``after`` carries the active ``processing`` thresholds, ``before`` the
     unfiltered baseline — the overlay pair the lab draws.  ``msg`` and
     ``dates`` come from :func:`tcm._xr.coefs.prepare_coefs` unchanged, so the
     log line and the YAML promotion see exactly what Run would.
@@ -152,18 +153,25 @@ def load_window(req: PreviewRequest) -> xr.Dataset:
         empty preview is never mistaken for a successful one.
     """
     start, end = sanitize_window(req.window)
-    cfg_in = {**req.cfg_in, "time_ranges": [start, end]}
+    pass  # raw-section overrides below
+    cfg_raw = {**req.cfg_raw, "time_ranges": [start, end]}
     tbl = pcid_to_raw_name(req.pcid)
 
     # raw.nc coverage check mirrors the pipeline fast-path (log-provenance aware)
     if req.raw_nc is not None and (
-        covered := _load_raw_nc_if_covered(req.raw_nc, tbl, cfg_in, source_path=req.path)
+        covered := _load_raw_nc_if_covered(req.raw_nc, tbl, cfg_raw, source_path=req.path)
     ):
         ds_raw, _ = covered
     else:
+        from csv_io.read import NoTimeSelectedError
         from tcm._xr.io import load_raw
 
-        ds_raw, _ = load_raw(req.path, tbl=tbl, text_type=req.text_type, cfg_in=cfg_in)
+        try:
+            ds_raw, _ = load_raw(req.path, tbl=tbl, text_type=req.text_type, cfg_raw=cfg_raw)
+        except NoTimeSelectedError as exc:  # every row outside the window: an empty preview
+            raise FileNotFoundError(
+                f"No data for {req.pcid} in window [{start}, {end}] — all filtered out or file empty"
+            ) from exc
 
     n = point_count(ds_raw) if ds_raw is not None else 0
     if n == 0:
@@ -178,7 +186,7 @@ def _pass(
     ds_raw: xr.Dataset,
     coefs: Mapping[str, Any],
     rz: np.ndarray | None,
-    cfg_filter: Mapping[str, Any] | None,
+    cfg_processing: Mapping[str, Any] | None,
     dt_bins: Sequence[timedelta],
     pcid: str,
 ) -> xr.Dataset:
@@ -191,7 +199,7 @@ def _pass(
         ds_raw,
         coefs=coefs,
         coef_zeroing_matrix=rz,
-        cfg_filter=cfg_filter,
+        cfg_processing=cfg_processing,
         dt_bins=dt_bins,
         dt_min_binning_proc=DT_MIN_BINNING_PROC,
         pcid=pcid,
@@ -207,8 +215,8 @@ def recompute(
     coefs: Mapping[str, Any],
     *,
     pcid: str = "",
-    cfg_filter: Mapping[str, Any] | None = None,
-    calib: Mapping[str, Any] | None = None,
+    cfg_processing: Mapping[str, Any] | None = None,
+    corrections: Mapping[str, Any] | None = None,
     dt_bins: Sequence[timedelta] = DT_BINS,
 ) -> tuple[xr.Dataset, xr.Dataset, np.ndarray | None, dict, str]:
     """Run the process kernels twice — active filter and unfiltered baseline.
@@ -216,8 +224,10 @@ def recompute(
     Returns ``(after, before, Rz, dates, msg)``.  Both datasets are
     ``add_vabs_vdir``-shaped, i.e. exactly the columns a TSV export carries.
     """
-    coefs_m, rz, dates, msg = prepare_coefs(dict(coefs), ds_raw, **(calib or {}))
-    after = _pass(ds_raw, coefs_m, rz, cfg_filter, dt_bins, pcid)
+    from tcm.config import correction_kwargs
+
+    coefs_m, rz, dates, msg = prepare_coefs(dict(coefs), ds_raw, **correction_kwargs(corrections))
+    after = _pass(ds_raw, coefs_m, rz, cfg_processing, dt_bins, pcid)
     before = _pass(ds_raw, coefs_m, rz, None, dt_bins, pcid)
     return after, before, rz, dates, msg
 
@@ -232,7 +242,7 @@ def preview(req: PreviewRequest) -> PreviewResult:
     ds_raw = load_window(req)
     start, end = sanitize_window(req.window)
     after, before, rz, dates, msg = recompute(
-        ds_raw, req.coefs, pcid=req.pcid, cfg_filter=req.cfg_filter, calib=req.calib
+        ds_raw, req.coefs, pcid=req.pcid, cfg_processing=req.cfg_processing, corrections=req.corrections
     )
     elapsed = _time.monotonic() - t0
     lf.info(
@@ -250,3 +260,4 @@ def preview(req: PreviewRequest) -> PreviewResult:
         window=(str(start or ""), str(end or "")),
         ds_raw=ds_raw,  # the session hands this to every pane; re-reading is a second pass
     )
+

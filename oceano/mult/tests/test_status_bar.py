@@ -78,16 +78,16 @@ def test_hints_start_empty_and_publish_as_json(_panel) -> None:
 def test_a_namespace_is_replaced_not_merged(_panel) -> None:
     """The sheet republishes on every probe change; stale paths must not survive it."""
     hints = status_bar.StatusLine().hints
-    hints.set("sheet", {"input.path": "Where the data lives"})
-    hints.set("sheet", {"input.step": "Sample interval"})
-    assert hints.as_dict() == {"input.step": "Sample interval"}
+    hints.set("sheet", {"raw.path": "Where the data lives"})
+    hints.set("sheet", {"raw.blocksize": "Sample interval"})
+    assert hints.as_dict() == {"raw.blocksize": "Sample interval"}
 
 
 def test_namespaces_do_not_overwrite_each_other(_panel) -> None:
     hints = status_bar.StatusLine().hints
     hints.set("chrome", {"run": "…"})
-    hints.set("sheet", {"input.path": "…"})
-    assert hints.as_dict() == {"run": "…", "input.path": "…"}
+    hints.set("sheet", {"raw.path": "…"})
+    assert hints.as_dict() == {"run": "…", "raw.path": "…"}
 
 
 def test_the_map_rides_a_parameter_not_a_hidden_node(_panel) -> None:
@@ -252,8 +252,8 @@ def test_the_renderer_is_the_vendored_marked_the_tk_doc_browser_serves(_panel) -
 def test_the_line_carries_markdown_source_not_rendered_html() -> None:
     """Python escapes; the browser renders.  A ``<code>`` in the text must survive untouched."""
     status = status_bar.Status("Ready")
-    status.set("see `input.path` for the **`_raw`** folder")
-    assert "input.path" in status.html and "<code>" not in status.html
+    status.set("see `raw.path` for the **`_raw`** folder")
+    assert "raw.path" in status.html and "<code>" not in status.html
 
 
 NODE_STUB = r"""

@@ -59,16 +59,23 @@ class TestReadTriggers:
     def test_a_config_round_trips_into_triggers(self) -> None:
         from omegaconf import OmegaConf
 
-        cfg = OmegaConf.create({"input": {"calib": {"g0xyz": list(G0XYZ), "azimuth_add": 12.5}}})
+        cfg = OmegaConf.create(
+            {
+                "coefficients": {
+                    "corrections": {
+                        "zeroing": {"g0xyz": list(G0XYZ)},
+                        "azimuth": {"azimuth_add": 12.5},
+                    }
+                }
+            }
+        )
         t = read_triggers(cfg)
         assert t.g0xyz_ready and t.add_ready and not t.coords_ready
 
     def test_an_absent_block_is_all_empty(self) -> None:
         from omegaconf import OmegaConf
 
-        assert states(read_triggers(OmegaConf.create({"input": {}}))) == {
-            k: "empty" for k in states(Triggers())
-        }
+        assert states(read_triggers(OmegaConf.create({}))) == {k: "empty" for k in states(Triggers())}
 
 
 class TestApply:
@@ -168,10 +175,11 @@ def test_calib_patch_carries_ready_values_and_windows() -> None:
         )
     )
     assert patch == {
-        "g0xyz": [0.0, 0.0, 1.0],
-        "coordinates": [54.70, 20.51],
-        "azimuth_add": 3.0,
-        "time_ranges_zeroing": [["2024-01-01T00:00:00", "2024-01-01T00:10:00"]],
+        "zeroing": {
+            "g0xyz": [0.0, 0.0, 1.0],
+            "time_ranges": [["2024-01-01T00:00:00", "2024-01-01T00:10:00"]],
+        },
+        "azimuth": {"coordinates": [54.70, 20.51], "azimuth_add": 3.0},
     }
 
 

@@ -17,6 +17,7 @@ from meta_finder import config
 from meta_finder.parse_data_file_name import (
     extract_device_ids_from_prefixed_name,
     parse_device_id_groups,
+    parse_filename_for_metadata,
     normalize_device_id,
 )
 from meta_finder.data_proc_funcs import _extract_device_ids_from_groups_in_data
@@ -54,6 +55,12 @@ class TestExtractDeviceIdsFromPrefixedName:
             ("i_b20,i_b28,29,i_b40", ["ib20", "ib28", "ib29", "ib40"]),
             ("ib27-30", ["ib27", "ib28", "ib29", "ib30"]),
             ("incl_p30,incl_b01", ["ip30", "ib1"]),
+            # Descending "-tail" is a file comment, not a range (i_p11-1 = probe 11, comment 1)
+            ("i_p11-1", ["ip11"]),
+            ("i_p11-2", ["ip11"]),
+            ("i11-1", ["i11"]),
+            # Ascending ranges still expand (regression guard for the descending guard above)
+            ("i_p11-19", ["ip11", "ip12", "ip13", "ip14", "ip15", "ip16", "ip17", "ip18", "ip19"]),
             ("i", []),  # type-only, no number — validate=True by default skips it
             ("w", []),  # type-only, no number
             ("text_output", []),  # no device pattern
@@ -76,9 +83,31 @@ class TestExtractDeviceIdsFromPrefixedName:
             # 230508_inclinometer@i03: @ is separator, devices extracted after @ → i03 → i3
             ("230508_inclinometer@i03", ["i3"]),
             # 201202P1-5,I1-2@i3,...: @ is present, devices extracted only after 1st @
-            ("201202P1-5,I1-2@i3,5,9,10,11,15,19,23,28,30,32,33,w1-6",
-             ["i3", "i5", "i9", "i10", "i11", "i15", "i19", "i23", "i28", "i30", "i32", "i33",
-              "w1", "w2", "w3", "w4", "w5", "w6"]),
+            (
+                "201202P1-5,I1-2@i3,5,9,10,11,15,19,23,28,30,32,33,w1-6",
+                [
+                    "i3",
+                    "i5",
+                    "i9",
+                    "i10",
+                    "i11",
+                    "i15",
+                    "i19",
+                    "i23",
+                    "i28",
+                    "i30",
+                    "i32",
+                    "i33",
+                    "w1",
+                    "w2",
+                    "w3",
+                    "w4",
+                    "w5",
+                    "w6",
+                ],
+            ),
+            # Generated config stem: dated prefix + @probe-comment ("-1" is a comment)
+            ("261218_1325@i_p11-1", ["ip11"]),
         ],
         ids=lambda v: repr(v) if isinstance(v, str) else str(v),
     )
@@ -86,9 +115,44 @@ class TestExtractDeviceIdsFromPrefixedName:
         """Device IDs extracted from directory names match expected values."""
         result = extract_device_ids_from_prefixed_name(dir_name, msg_what="directory name ")
         assert result == expected, (
-            f"extract_device_ids_from_prefixed_name({dir_name!r}) "
-            f"returned {result!r}, expected {expected!r}"
+            f"extract_device_ids_from_prefixed_name({dir_name!r}) returned {result!r}, expected {expected!r}"
         )
+
+    @pytest.mark.parametrize(
+        "file_name, expected",
+        [
+            # File context: "-" starts a comment — even ascending tails are no range
+            ("i_p1-2", ["ip1"]),
+            ("i_p11-19", ["ip11"]),
+            ("261218_1325@i_p11-1", ["ip11"]),
+            ("261218_1325@i_p1-2", ["ip1"]),
+        ],
+        ids=lambda v: repr(v) if isinstance(v, str) else str(v),
+    )
+    def test_file_names_have_no_ranges(self, file_name, expected):
+        """Raw file names (allow_ranges=False): comment tail never expands."""
+        test_description = f"allow_ranges=False on {file_name!r}"
+        result = extract_device_ids_from_prefixed_name(file_name, allow_ranges=False)
+        assert result == expected, f"{test_description}: returned {result!r}, expected {expected!r}"
+
+
+class TestParseFilenameForMetadataComments:
+    """parse_filename_for_metadata: a "-comment" tail names the probe, not '*'."""
+
+    @pytest.mark.parametrize(
+        "file_name, expected",
+        [
+            ("261218_1325@i_p11-1.txt", ["ip11"]),
+            ("261218_1325@i_p1-2.txt", ["ip1"]),
+            ("130510_i13.txt", ["i13"]),
+        ],
+        ids=lambda v: repr(v) if isinstance(v, str) else str(v),
+    )
+    def test_comment_tail_resolves_probe(self, file_name, expected):
+        """Filename metadata devices come from the probe part before the comment."""
+        test_description = f"parse_filename_for_metadata({file_name!r})"
+        result = parse_filename_for_metadata(file_name).get("devices")
+        assert result == expected, f"{test_description}: returned {result!r}, expected {expected!r}"
 
 
 class TestParseDeviceIdGroups:
@@ -237,6 +301,9 @@ class TestExtractDeviceIdFromRawFileName:
             ("#1.txt", "i1"),
             # no separator, '1.txt' — no type/model, no sep → returns None
             ("1.txt", None),
+            # Raw file names: "-" starts a comment, never a range (i_p1-2 = probe 1, comment 2)
+            ("i_p1-2.txt", "ip1"),
+            ("261218_1325@i_p11-1.txt", "ip11"),
         ],
         ids=lambda v: repr(v) if isinstance(v, str) else str(v),
     )
@@ -244,8 +311,7 @@ class TestExtractDeviceIdFromRawFileName:
         """Device ID extracted from raw file name matches expected value."""
         result = extract_device_id_from_raw_file_name(file_name)
         assert result == expected, (
-            f"extract_device_id_from_raw_file_name({file_name!r}) "
-            f"returned {result!r}, expected {expected!r}"
+            f"extract_device_id_from_raw_file_name({file_name!r}) returned {result!r}, expected {expected!r}"
         )
 
 
@@ -274,12 +340,9 @@ class TestExcludedDirPatterns:
     )
     def test_directory_exclusion_logic(self, dir_name, should_exclude):
         """Directory exclusion pattern correctly identifies excluded directories."""
-        is_excluded = any(
-            re.search(pattern, dir_name) for pattern in config.ptn_dir_exclude
-        )
+        is_excluded = any(re.search(pattern, dir_name) for pattern in config.ptn_dir_exclude)
         assert is_excluded == should_exclude, (
-            f"Directory {dir_name!r} exclusion status: "
-            f"expected {should_exclude}, got {is_excluded}"
+            f"Directory {dir_name!r} exclusion status: expected {should_exclude}, got {is_excluded}"
         )
 
 
@@ -305,9 +368,7 @@ class TestPatternBoundary:
         ],
         ids=lambda v: repr(v) if isinstance(v, str) else str(v),
     )
-    def test_pattern_matches_full_device_number_before_bin_suffix(
-        self, input_str, expected_match
-    ):
+    def test_pattern_matches_full_device_number_before_bin_suffix(self, input_str, expected_match):
         """Pattern should match the full device number before 'bin' suffix."""
         match = re.match(config.ptn_devices_groups_part, input_str, re.IGNORECASE)
         assert match is not None, f"Pattern did not match {input_str!r}"

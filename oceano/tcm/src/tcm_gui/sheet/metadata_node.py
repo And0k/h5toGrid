@@ -43,6 +43,7 @@ from utils import log_init
 from utils import paths as upaths
 
 from tcm import _constants, _meta_pairs
+from tcm.to_omegaconf import select_path
 from tcm_gui._cell_spec import iso_secs
 from tcm_gui._path_display import display_path
 
@@ -271,8 +272,6 @@ class MetadataNodeMixin:
         ``_metadata_pub`` to ``None``, so every rebuilt baseline forces the
         next real mutation to publish.
         """
-        stem = getattr(self, "_page_stem", "?")
-        # _lf.debug("_notify_metadata_changed called on {}", stem)
         if getattr(self, "_sync_guard", False):
             # _lf.debug("  -> suppressed by sync_guard")
             return
@@ -325,7 +324,7 @@ class MetadataNodeMixin:
         """
         if getattr(self, "_setups", None) is None:
             # Autofilled from an absent info_devices.yaml — seed from time_ranges
-            tr = (self._cfg.get("input", {}) or {}).get("time_ranges") or []
+            tr = select_path(self._cfg, "raw.time_ranges") or []
             md: list[Any] = [None] * 11
             if tr and len(tr) >= 2:
                 md[6], md[7] = tr[0], tr[-1]
@@ -344,7 +343,7 @@ class MetadataNodeMixin:
         # autofilled for a missing probe entry OR the target file is absent —
         # Run creates it.  The burst-stub path (``metadata`` supplied by the
         # scan) is not "autofilled", so file absence is checked independently;
-        # an empty derived path (default page, no input.path) stays clean.
+        # an empty derived path (default page, no raw.path) stays clean.
         target = bool(_path and str(_path).strip())
         file_absent = target and not Path(str(_path)).expanduser().is_file()
         self._metadata_unsaved = target and (autofilled or file_absent)
@@ -401,7 +400,7 @@ class MetadataNodeMixin:
             # root.  Repo-internal paths are skipped too: their default
             # device file would land in the code tree — the scan owns that
             # error verdict, not this default derivation.
-            probe_str = str((self._cfg.get("input", {}) or {}).get("path") or "").strip()
+            probe_str = str(select_path(self._cfg, "raw.path") or "").strip()
             probe = Path(upaths.path_root(probe_str)).absolute() if probe_str and probe_str != "." else None
             if probe is not None and (probe == _constants.REPO_ROOT or _constants.REPO_ROOT in probe.parents):
                 probe = None
@@ -694,7 +693,7 @@ class MetadataNodeMixin:
             self.sh.redraw()
         # Only the metadata subtree changed; config iids/values are untouched, so the
         # config snapshot must NOT be retaken — that would erase a config-dirty flag set
-        # by a concurrent input.fs update in the same _on_run_done pass.
+        # by a concurrent raw.time_correction.fs update in the same _on_run_done pass.
         self._take_metadata_snapshot()
         with suppress(Exception):
             self._apply_metadata_dirty_label()

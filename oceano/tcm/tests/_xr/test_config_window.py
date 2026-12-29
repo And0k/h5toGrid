@@ -1,7 +1,7 @@
 """Data edges vs. user crop: one auto window, one naming rule for data and YAML.
 
 ``commit_data_edges`` renames the corrected data (with its undo diff) from the
-data's own first row and only follows an auto-written ``input.time_ranges``; a
+data's own first row and only follows an auto-written ``raw.time_ranges``; a
 user crop keeps both its value and the YAML name.  ``apply_user_window`` /
 ``replace_auto_window`` are the two explicit mutators of that field.
 """
@@ -37,9 +37,9 @@ def _yaml(tmp_path: Path, stem: str, data: Path, time_ranges: list[str]) -> Path
     run_dir = tmp_path / "cfg_proc" / "run"
     run_dir.mkdir(parents=True, exist_ok=True)
     yp = run_dir / f"{stem}.yaml"
-    tr = "".join(f"  - '{v}'\n" for v in time_ranges)
+    tr = "".join(f"      - '{v}'\n" for v in time_ranges)
     yp.write_text(
-        f"# @package _global_\ninput:\n  path: {data.as_posix()}\n  time_ranges:\n{tr}",
+        f"# @package _global_\nraw:\n    path: {data.as_posix()}\n    time_ranges:\n{tr}",
         encoding="utf-8",
     )
     return yp
@@ -65,17 +65,17 @@ SPAN = ["2024-01-01T00:00:00", "2024-01-01T00:00:02"]
     ids=["auto", "user", "empty", "no-new"],
 )
 def test_replace_auto_window(stored, old_edges, new_edges, expected, test_description):
-    cfg = {"input": {"time_ranges": stored}}
+    cfg = {"raw": {"time_ranges": stored}}
     assert config_yaml.replace_auto_window(cfg, old_edges, new_edges) is expected, test_description
-    assert cfg["input"]["time_ranges"] == (new_edges if expected else stored), test_description
+    assert cfg["raw"]["time_ranges"] == (new_edges if expected else stored), test_description
 
 
 def test_apply_user_window_writes_crop():
-    cfg = {"input": {}}
+    cfg = {"raw": {}}
     config_yaml.apply_user_window(cfg, ["2024-01-01", "2024-01-02"])
-    assert cfg["input"]["time_ranges"] == ["2024-01-01", "2024-01-02"]
+    assert cfg["raw"]["time_ranges"] == ["2024-01-01", "2024-01-02"]
     config_yaml.apply_user_window(cfg, [])
-    assert cfg["input"]["time_ranges"] is None, "an empty edit clears the crop"
+    assert cfg["raw"]["time_ranges"] is None, "an empty edit clears the crop"
 
 
 def test_commit_renames_data_and_diff(tmp_path):
@@ -87,7 +87,7 @@ def test_commit_renames_data_and_diff(tmp_path):
     assert new_at.name == "240101_0000@i_1.txt", "prefix from the data's own first row"
     assert new_at.is_file() and not at.exists(), "same-directory rename, not a copy"
     assert not diff.exists(), "the undo diff moves with the data name"
-    assert (new_diff := new_at.parent / f"INKL_1({new_at.name}).diff").is_file(), "lineage kept"
+    assert (new_at.parent / f"INKL_1({new_at.name}).diff").is_file(), "lineage kept"
 
 
 def test_commit_keeps_part_suffix(tmp_path):
@@ -113,7 +113,7 @@ def test_commit_retargets_the_auto_yaml(tmp_path):
     assert new_yp.is_file() and not yp.exists(), "auto YAML follows the new prefix"
     text = new_yp.read_text(encoding="utf-8")
     assert "2023" not in text and SPAN[0] in text and SPAN[1] in text, f"auto window replaced: {text}"
-    assert new_at.as_posix() in text, "input.path follows the data rename"
+    assert new_at.as_posix() in text, "raw.path follows the data rename"
 
 
 def test_commit_keeps_a_user_crop_and_yaml_name(tmp_path):
@@ -126,7 +126,7 @@ def test_commit_keeps_a_user_crop_and_yaml_name(tmp_path):
     assert yp.is_file(), "user YAML keeps its name"
     text = yp.read_text(encoding="utf-8")
     assert "1905" in text, "user crop kept"
-    assert new_at.as_posix() in text, "input.path still follows the data file"
+    assert new_at.as_posix() in text, "raw.path still follows the data file"
 
 
 def test_commit_aborts_on_a_different_target(tmp_path):
@@ -149,8 +149,7 @@ def test_commit_drops_an_identical_target(tmp_path):
 def test_commit_aborts_the_data_rename_when_the_diff_cannot_move(tmp_path):
     at = _data(tmp_path, "@i_1.txt")
     diff = _diff(at)
-    (tmp_path / f"INKL_1(240101_0000@i_1.txt).diff").mkdir()  # a directory blocks the rename
+    (tmp_path / "INKL_1(240101_0000@i_1.txt).diff").mkdir()  # a directory blocks the rename
 
     assert repair.commit_data_edges(at, SPAN) == at, "data rename aborted with its lineage"
     assert at.is_file() and diff.is_file(), "both old names kept"
-

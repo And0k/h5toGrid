@@ -36,14 +36,10 @@ def _write_nc(path: Path, group: str, coef_date: str = "2024-06-13T12:00:00") ->
 def _binary_cfg(path: Path) -> dict:
     """Minimal top-level config accepted by direct binary generation."""
     return {
-        "input": {
-            "path": path,
-            "tables": ["incl*"],
-            "coefs": {"path": None},
-            "corr_time_mode": True,
-        },
-        "out": {"dt_bins": [0], "table": ""},
-        "filter": {},
+        "raw": {"path": path, "tables": ["incl*"], "time_correction": {"mode": "snap"}},
+        "coefficients": {"path": None},
+        "processing": {"binning": {}},
+        "write": {},
     }
 
 
@@ -60,8 +56,8 @@ def test_binary_generation_supplies_time_ranges_and_stable_sync(tmp_path, monkey
     generated = list(config_yaml.gen_metadata(_binary_cfg(nc_path), [nc_path]))
     assert generated, "direct NC generation should yield one probe config"
     cfg1, (_, pcid, _) = generated[0]
-    assert cfg1["input"]["time_ranges"] == ["2024-06-13T12:00:00", "2024-06-13T12:30:00"], (
-        "shared binary edges must populate input.time_ranges"
+    assert cfg1["raw"]["time_ranges"] == ["2024-06-13T12:00:00", "2024-06-13T12:30:00"], (
+        "shared binary edges must populate raw.time_ranges"
     )
 
     config_yaml.save_config_to_yaml(_binary_cfg(nc_path), [nc_path])

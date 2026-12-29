@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any, Dict
@@ -102,54 +101,6 @@ def simple_coefs() -> Dict[str, Any]:
         "Ch": np.zeros((3, 1)),
         "kVabs": np.array([1.0, 0.0, 0.5]),
         "azimuth_shift_deg": 0.0,
-    }
-
-
-# ---------------------------------------------------------------------------
-# Config fragments
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def cfg_in_minimal() -> Dict[str, Any]:
-    """Minimal ``cfg["in"]`` fragment required by :func:`cur_cfg`."""
-    return {
-        "path": None,
-        "tables": ["incl*"],
-        "coefs": {
-            "path": None,
-            "calc_version": "trigonometric(incl)",
-            "kVabs_switch_to_linear": 5.0,
-        },
-        "dt_min_binning_proc": pd.Timedelta("2s"),
-    }
-
-
-@pytest.fixture
-def cfg_out_minimal() -> Dict[str, Any]:
-    """Minimal ``cfg["out"]`` fragment."""
-    return {
-        "dt_bins": [timedelta(0), timedelta(seconds=60)],
-        "table": "",
-        "db_path": None,
-        "split_period": None,
-    }
-
-
-@pytest.fixture
-def cfg_filter_minimal() -> Dict[str, Any]:
-    """Minimal ``cfg["filter"]`` fragment."""
-    return {"min": {"M": 0}, "max": {"M": 100}}
-
-
-@pytest.fixture
-def cfg_full(cfg_in_minimal, cfg_out_minimal, cfg_filter_minimal) -> Dict[str, Any]:
-    """Top-level config dict combining in/out/filter."""
-    return {
-        "in": cfg_in_minimal,
-        "out": cfg_out_minimal,
-        "filter": cfg_filter_minimal,
-        "program": {"return_after_saving_to_raw_db": False, "dask_scheduler": None},
     }
 
 

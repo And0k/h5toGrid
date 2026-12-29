@@ -82,13 +82,14 @@ class TestDespikeWindow:
 
 
 class TestPromoteToYaml:
-    def test_patch_wraps_filter_section(self):
-        cfg_filter = {"max": {"g_minus_1": 1}}
-        assert patch(cfg_filter) == {"filter": {"max": {"g_minus_1": 1}}}
+    def test_patch_wraps_the_processing_nan_out_section(self):
+        nan_out = {"max": {"g_minus_1": 1}}
+        assert patch(nan_out) == {"processing": {"nan_out": {"max": {"g_minus_1": 1}}}}
 
-    def test_despike_merges_into_filter_body(self):
+    def test_despike_is_not_run_yaml_state(self):
+        """The apex belongs to the calibration document, so the run patch drops it."""
         p = patch({"max": {"g_minus_1": 1}}, despike={"blocks": (21, 7)})
-        assert p["filter"]["blocks"] == (21, 7)
+        assert p == {"processing": {"nan_out": {"max": {"g_minus_1": 1}}}}
 
     def test_empty_state_promotes_nothing(self):
         """No edits → no write (update_run_yaml never sees an empty patch)."""
@@ -103,11 +104,12 @@ class TestPromoteToYaml:
         yp = tmp_path / "run" / "@i_p01.yaml"
         update_run_yaml(yp, fp_patch({"max": {"g_minus_1": 2.5}}, despike={"blocks": (21, 7)}))
         text = yp.read_text(encoding="utf-8")
-        assert "# @package _global_" in text and "g_minus_1: 2.5" in text and "blocks:" in text
+        assert "# @package _global_" in text and "g_minus_1: 2.5" in text
+        assert "blocks:" not in text, "the apex is not written into the run YAML"
 
 
 class TestWidgetValues:
-    """The pane seeds itself from a config's ``filter`` block and writes it back."""
+    """The pane seeds itself from a config's ``nan_out`` block and writes it back."""
 
     def test_thresholds_seed_from_filter_max(self):
         assert widget_values({"max": {"g_minus_1": 1, "h_minus_1": 8}}) == {
@@ -125,7 +127,7 @@ class TestWidgetValues:
         The two thresholds are always present, as ``""`` when unset — the pane has
         a fixed shape, so a field cannot appear and vanish with the config.
         """
-        assert widget_values({"filter_calib": {"blocks": [21, 7], "offsets": [1.5, 2]}}) == {
+        assert widget_values({"apex": {"blocks": [21, 7], "offsets": [1.5, 2]}}) == {
             "g_minus_1": "",
             "h_minus_1": "",
             "blocks[0]": 21,
@@ -139,17 +141,15 @@ class TestFragment:
     def test_thresholds_become_a_filter_max_block(self):
         assert fragment({"g_minus_1": 1.5})["max"] == {"g_minus_1": 1.5}
 
-    def test_indexed_leaves_regroup_into_the_despike_lists(self):
-        out = fragment({"blocks[0]": 21, "blocks[1]": 7, "std_smooth_sigma": 4})
-        assert out["filter_calib"]["blocks"] == [21, 7]
-        assert out["filter_calib"]["std_smooth_sigma"] == 4.0
+    def test_apex_keys_are_dropped_from_the_run_yaml_fragment(self):
+        assert fragment({"blocks[0]": 21, "blocks[1]": 7, "std_smooth_sigma": 4}) == {}
 
     def test_a_cleared_widget_drops_its_key_rather_than_writing_zero(self):
         """Writing 0 would be a real threshold; writing nothing is the schema default."""
         assert "max" not in fragment({"g_minus_1": ""})
 
     def test_the_round_trip_preserves_the_config_shape(self):
-        cfg = {"max": {"g_minus_1": 1, "h_minus_1": 8}, "filter_calib": {"blocks": [21, 7]}}
+        cfg = {"max": {"g_minus_1": 1, "h_minus_1": 8}}
         assert fragment(widget_values(cfg)) == cfg
 
     def test_no_widgets_set_is_an_empty_fragment_not_a_crumb(self):
@@ -163,7 +163,7 @@ class TestBuildFilterPane:
         pytest.importorskip("panel", reason="panel is not in this environment")
         from mult.filter_panel import build_filter_pane
 
-        pane, widgets = build_filter_pane({"max": {"g_minus_1": 1}, "filter_calib": {"blocks": [21, 7]}})
+        pane, widgets = build_filter_pane({"max": {"g_minus_1": 1}, "apex": {"blocks": [21, 7]}})
         assert set(widgets) >= {"g_minus_1", "blocks[0]", "blocks[1]"}
         assert pane.objects
 

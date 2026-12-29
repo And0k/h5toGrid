@@ -47,20 +47,20 @@ class Worker:
     # ── internals ───────────────────────────────────────────────────
 
     def _out_overrides(self) -> dict:
-        """Simplified-mode ``out`` binning overrides for generated YAMLs (Scan only).
+        """Simplified-mode ``processing.binning`` overrides for generated YAMLs (Scan only).
 
         Scan stores these in :attr:`Runtime.config_gen_out`; ``save_config_to_yaml``
         applies them **only to newly written run YAMLs**, explicitly overwriting
-        the full-mode schema defaults with full-resolution averaging
-        (``out.dt_bins=[0]``, ``dt_bins_min_save_text=0``).  The base config and
-        existing YAMLs keep the full-mode structured defaults for omitted keys,
-        and Run never applies the overrides.  CLI ``sys.argv`` (still holding the
+        the full-mode model defaults with full-resolution averaging
+        (``processing.binning.dt_bins=[0]``, ``dt_bins_min_save_text=0``).  The base
+        config and existing YAMLs keep the full-mode structured defaults for omitted
+        keys, and Run never applies the overrides.  CLI ``sys.argv`` (still holding the
         user's overrides after :meth:`_setup`) wins — the guard skips injection
-        then.  Full mode keeps schema defaults untouched.
+        then.  Full mode keeps model defaults untouched.
         """
         if self.rt.full_mode or any("dt_bins" in a for a in sys.argv[1:]):
             return {}
-        return {"out": SIMPLE_OUT_DEFAULTS}
+        return {"processing": {"binning": SIMPLE_OUT_DEFAULTS}}
 
     def _spawn(self, target, *args) -> None:
         if self.busy:
@@ -71,7 +71,7 @@ class Worker:
     def _setup(self, original_argv: list[str]) -> None:
         """Clear GlobalHydra and reset sys.argv to the non-path CLI args.
 
-        The data path is fed to ``call_in_raw_dir`` as an ``input.path``
+        The data path is fed to ``call_in_raw_dir`` as a ``raw.path``
         override (OmegaConf merge), never via ``sys.argv`` — Hydra's ANTLR
         override parser chokes on ``@``/``:``/``,`` in Windows paths.  Strip
         the positional path from *original_argv* so only ``key=value`` and
@@ -125,6 +125,7 @@ class Worker:
         from tcm import cli, processing
 
         self.rt.scan_cancel.clear()  # a stale cancel must not kill this scan
+        self.rt.search_path = None  # a stale rewrite from a previous scan must not reapply
         self._setup(original_argv)
         # New scan invalidates the last Run's bank — else a re-scan after success
         # repaints every rail fill to 100% from still-done cells before Run.
@@ -239,7 +240,7 @@ class Worker:
                             inp = p_resolved_probe.resolve()
                             if anc != inp and anc.is_relative_to(inp):
                                 is_parent_list = True
-                        except ValueError, OSError:
+                        except (ValueError, OSError):
                             is_parent_list = True
             except Exception:
                 pass
@@ -267,13 +268,13 @@ class Worker:
         # Generation-only overrides: simplified Scan writes these into new
         # YAMLs while the base config keeps the full-mode structured defaults
         # for existing YAMLs whose keys are omitted.
-        self.rt.config_gen_out = self._out_overrides().get("out", {})
+        self.rt.config_gen_out = self._out_overrides()
         try:
             res = cli.call_in_raw_dir(
                 self._wrap(processing.run),
                 config_name="config",
-                input={"path": data_path},
-                program={"return_": "<cfg_from_args>"},
+                raw={"path": data_path},
+                control={"execution": {"return_": "<cfg_from_args>"}},
                 exit_on_error=False,
                 enable_file_logging=False,
             )
@@ -289,13 +290,23 @@ class Worker:
             if self.rt.scan_cancel.is_set():
                 self._scan_cancelled()
             else:
-                _lf.exception(_S.get("error.log.scan", "scan failed"))
+                _lf.exception("scan failed")  # journal is English-only (GUI/i18n.md)
                 self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
         else:
             if self.rt.scan_cancel.is_set():
                 self._scan_cancelled()
             else:
-                self.rt.result_queue.put((WorkerEventKind.SCAN_OK, ScanResult.from_raw(res)))
+                try:
+                    payload = ScanResult.from_raw(res)
+                except (TypeError, ValueError) as exc:
+                    # ``processing.run`` may return ``None`` (binary full-run
+                    # path, Hydra flag bypass): report scan_error instead of
+                    # dying here — an uncaught raise queues no event and the
+                    # GUI stays in the scan phase forever.
+                    _lf.exception("scan failed: malformed pipeline result for {}", data_path)
+                    self.rt.result_queue.put((WorkerEventKind.SCAN_ERROR, exc))
+                else:
+                    self.rt.result_queue.put((WorkerEventKind.SCAN_OK, payload))
 
     def _scan_cancelled(self) -> None:
         """Report a user-stopped scan: no error dialog, GUI decides what runs next."""
@@ -309,7 +320,7 @@ class Worker:
 
         # Minimal argv: no original CLI overrides.  YAML files (edited by user)
         # are the sole config source — averaging parameters follow the YAML (or
-        # the full-mode schema defaults when absent), never a mode override.
+        # the full-mode model defaults when absent), never a mode override.
         # Data path passed via overrides.
         self._setup(["__main__"])
         # Show a sliver on overall bar immediately (non-zero total → bar visible)
@@ -327,11 +338,11 @@ class Worker:
         stem_path = str(dir_raw / _constants.CFG_PROC_DIR_NAME / "run" / f"({'|'.join(stems)}).yaml")
         call_kw: dict = {
             "config_name": "config",
-            "input": {"path": stem_path},
+            "raw": {"path": stem_path},
             "exit_on_error": False,
         }
         if overwrite_db:
-            call_kw["out"] = {"overwrite_db": overwrite_db}
+            call_kw["write"] = {"nc": {"overwrite_db": overwrite_db}}
         try:
             res = cli.call_in_raw_dir(
                 self._wrap(processing.run),
@@ -346,5 +357,5 @@ class Worker:
             _lf.error("{}", exc)
             self.rt.result_queue.put((WorkerEventKind.RUN_ERROR, exc))
         except Exception as exc:
-            _lf.exception(_S.get("error.log.run", "run failed"))
+            _lf.exception("run failed")  # journal is English-only (GUI/i18n.md)
             self.rt.result_queue.put((WorkerEventKind.RUN_ERROR, exc))

@@ -21,7 +21,7 @@ tcm/
                               _read_run_params (reads latest from ``/param_spans/{tbl}``),
                               _time_ranges_in_nc, _trim_all_nc, _export_tsv_from_nc,
                               _load_raw_nc_if_covered
-    schema.py               ← Hydra structured config dataclasses + ConfigStore registration
+    config/                 ← unified stage model (Config, ExtensionsConfig, MetadataDocument), ConfigStore
     policy.py               ← h5 availability policy (IOPolicy), based on preferences (UseH5) and H5_AVAILABLE
     config_yaml.py          ← gen_metadata(), save_config_to_yaml(), stale detection,
                               get_existed_cfgs, find_stale_cfgs, update_coefs_in_run_yaml,
@@ -172,21 +172,21 @@ device file names are first-class — see
 python scripts/tcm_proc.py "_raw/*i*.txt"
 
 # Override any config field
-python scripts/tcm_proc.py "_raw/*i*.txt" 'input.ids=[i01,i_p02]'
-python scripts/tcm_proc.py "_raw/*i*.txt" out.text_path=./results input.corr_time_mode=false
+python scripts/tcm_proc.py "_raw/*i*.txt" '+ids=[i01,i_p02]'
+python scripts/tcm_proc.py "_raw/*i*.txt" write.tsv.text_path=./results raw.time_correction.mode=off
 
-# Filter by data file (non-directory input.path → matches YAML's input.path)
+# Filter by data file (non-directory raw.path → matches YAML's raw.path)
 python scripts/tcm_proc.py "_raw/@i01.TXT"
 
 # Filter by YAML stem pattern (skip generation, use existing configs only)
 python scripts/tcm_proc.py "_raw/cfg_proc/run/(*@i_p5*).yaml"
 
 # Dry-run: list matching configs without processing
-python scripts/tcm_proc.py "_raw/cfg_proc/run/(*).yaml" program.return_=<cfg_from_args>
+python scripts/tcm_proc.py "_raw/cfg_proc/run/(*).yaml" control.execution.return_=<cfg_from_args>
 
 # Drop-on-shortcut: Windows passes the raw path as sys.argv[1].
 # Commas, backslashes, quotes in the path are handled automatically —
-# input.path is injected directly into DictConfig via OmegaConf merge,
+# raw.path is injected directly into DictConfig via OmegaConf merge,
 # bypassing Hydra's ANTLR override parser entirely.
 ```
 
@@ -196,8 +196,8 @@ dict overrides — they skip the ``cfg_proc/run/`` discovery sweep:
 ```python
 cli.call_in_raw_dir(
     processing.run,
-    input={"path": "260624.raw.nc", "tables": ["incl_p05"],
-           "time_ranges": ["2026-06-25T17:23:30", "2026-06-25T17:25:00"]},
+    raw={"path": "260624.raw.nc", "tables": ["incl_p05"],
+         "time_ranges": ["2026-06-25T17:23:30", "2026-06-25T17:25:00"]},
 )
 ```
 
@@ -216,28 +216,30 @@ cli.call_in_raw_dir(
 1. `cli.parse_data_path(sys.argv)` → extract **first run of consecutive non-flag, non-`key=value` arguments** as the data path (joined with commas to reconstruct paths split by shell comma-handling, e.g. `@i,t-chain`), remaining CLI args returned unchanged
 2. `paths.find_dir_raw_absolute(path_in)` → `data_dir` (verified to exist on disk)
 3. `os.chdir(data_dir)` — all relative paths resolve against data directory
-4. Build `sys.argv` for Hydra via `_build_hydra_argv(data_dir)`: only `--config-dir <data_dir>/cfg_proc` (if exists) — targets Hydra's **argparse** layer which natively handles commas, backslashes, colons, parentheses, brackets, braces, equals signs, and other ANTLR special characters. ``input.path`` is injected via ``_prepare_overrides()`` into the overrides dict, then merged into ``DictConfig`` by :func:`hydra_main` — the path string **never passes through Hydra's ANTLR override parser**.
+4. Build `sys.argv` for Hydra via `_build_hydra_argv(data_dir)`: only `--config-dir <data_dir>/cfg_proc` (if exists) — targets Hydra's **argparse** layer which natively handles commas, backslashes, colons, parentheses, brackets, braces, equals signs, and other ANTLR special characters. ``raw.path`` is injected via ``_prepare_overrides()`` into the overrides dict, then merged into ``DictConfig`` by :func:`hydra_main` — the path string **never passes through Hydra's ANTLR override parser**.
 5. `hydra_main(processing.run, config_name="config")` — if no dict overrides, uses `@hydra.main(config_name="config", config_path=pkg://tcm.cfg.cfg_proc)` to compose the full `Config`
    (logging, run.dir, resolvers all active). If dict overrides are provided, composes defaults first via `@hydra.main`, then merges overrides on top via `OmegaConf.merge`.
 6. `processing.run(cfg)` — canonical orchestrator: discover → generate configs → filter → process.
-   For binary inputs this step **branches**: calls ``run_processing`` directly per table,
-   skipping the text-only config discovery/generation/sync chain.
-   When ``input.path`` ends with ``.yaml``/``.yml``, config generation is **skipped**
+   For binary inputs this step **branches** (full runs only): calls ``run_processing``
+   directly per table, skipping the text-only config discovery/generation/sync chain.
+   A binary *scan* (``return_=<cfg_from_args>``) falls through to the shared sweep —
+   see [``processing.run(cfg)``](#processingruncfg--canonical-orchestrator).
+   When `raw.path` ends with `.yaml`/`.yml`, config generation is **skipped**
    and ``path_in.stem`` becomes a filter matching YAML stems.  Example:
    ``<dir>/cfg_proc/run/(file1|file2).yaml`` → stem ``(file1|file2)`` → regex
-   alternation.  When ``input.path`` is not a directory and has no ``.yaml``
-   suffix, it acts as a filter: each YAML's stored **resolved** ``input.path``
+   alternation.  When `raw.path` is not a directory and has no `.yaml`
+   suffix, it acts as a filter: each YAML's stored **resolved** `raw.path`
    (always an absolute path to a concrete file, never a glob/regex) is matched
-   against the CLI ``input.path`` pattern. Combined with
-   ``program.return_=<cfg_from_args>``, this enables dry-run listing.
+   against the CLI pattern. Combined with
+   ``control.execution.return_=<cfg_from_args>``, this enables dry-run listing.
 
 ### Log output
 
 The file handler is created inside ``_store`` (in ``cli.py``) — not by Hydra's
 ``colorlog.yaml`` — so the filename is derived from the composed config's
-``program.return_`` via ``_setup_file_handler``:
+``control.execution.return_`` via ``_setup_file_handler``:
 
-| `program.return_` | Log filename |
+| `control.execution.return_` | Log filename |
 |---|---|
 | `<end>` (default) | `processing.log` |
 | `<cfg_from_args>` | `processing-cfg_from_args.log` |
@@ -313,9 +315,9 @@ would otherwise live inline in ``processing.py`` (``_probe_base``, ``_probe_tota
 cli.py:   set_probe("i90", stem_idx=1, n_cfgs_total=2, …)
           → probe_base=0, probe_total=200, context armed
 
-processing.py:  set_stage_plan(6, [load, coefs, proc, NC, TSV])
-                set_stage(1, "load", "Loading %s", path.name)
-                # INFO:  [## Probe i90›Load] Loading @i90.TXT
+processing.py:  set_stage_plan(6, [raw, coefs, proc, NC, TSV])
+                set_stage(1, "raw", "Loading %s", path.name)
+                # INFO:  [## Probe i90›Raw] Loading @i90.TXT
                 n_chunks = estimate_n_chunks(path, blocksize, skiprows)  # cheap 1 MB sample
                 set_work(n_chunks)  # seed Chunk 0/N for this stage
                 …
@@ -335,12 +337,12 @@ only bins binned from raw data, `Velocity`/`Pressure` own one pass per output
 dataset, and each `NC`/`TSV` tick owns its save chunk.
 
 Chunk numbers are 1-based pass numbers: `NC` runs `1..n_bins`, `TSV`
-`1..n_tsv_bins` (only bins at/above `dt_bins_min_save_text`), `Binning raw`
-counts positive bins at/below `input.dt_min_binning_proc`, and
-`Velocity`/`Pressure` count every output dataset including noAvg.  Load chunk
+`1..n_tsv_bins` (only bins at/above `processing.binning.dt_bins_min_save_text`), `Binning raw`
+counts positive bins at/below `processing.binning.dt_min_binning_proc`, and
+`Velocity`/`Pressure` count every output dataset including noAvg.  Raw chunk
 counts are an estimate: `advance()` grows the denominator when the actual count
 is higher, and `finalize_work()` clamps it to the completed count and republishes
-the terminal pair after loading.  The Load `[# … done]` marker also carries that
+the terminal pair after loading.  The Raw `[# … done]` marker also carries that
 count, so a 300 ms progress poll cannot leave the last chunk as `13/14` when the
 next stage starts.
 A finished exact pass that does not reach its denominator logs `ERROR` in the
@@ -366,16 +368,16 @@ journal when the next setter overwrites the armed mark (`NaN out`,
 | `[prefix]` | WARNING+ | any record within a scope, no mark |
 
 ```
-14:15:03|tcm.stage_ctx|INFO|[## Probe i90›Load] Loading @i90.TXT
-14:15:04|tcm.stage_ctx|DEBUG|[### Probe i90›Load›Read] chunk 1/3
-14:15:06|tcm.stage_ctx|DEBUG|[### Probe i90›Load›Time_corr] chunk 1/3
+14:15:03|tcm.stage_ctx|INFO|[## Probe i90›Raw] Loading @i90.TXT
+14:15:04|tcm.stage_ctx|DEBUG|[### Probe i90›Raw] chunk 1/3
+14:15:06|tcm.stage_ctx|DEBUG|[### Probe i90›Raw›Time_corr] chunk 1/3
 14:15:06|csv_io.time_corr|DEBUG|freq 5.02 Hz, rms 0.003
-14:15:10|csv_io.time_corr|WARNING|[Probe i90›Load›Time correction] non-monotone: 12 pts
+14:15:10|csv_io.time_corr|WARNING|[Probe i90›Raw›Time correction] non-monotone: 12 pts
 ```
 
 **Log prefix format**: `Probe {id}›Stage›Sub` — names only, no indexes or
 totals.  The GUI `_overall_lbl` is the only indexed surface:
-`N/T. Name` (e.g. `1/4. Load`), with `Chunk {k}/{N}` appended for chunked
+`N/T. Name` (e.g. `1/4. Raw`), with `Chunk {k}/{N}` appended for chunked
 work; a single sibling collapses to just its name.  Probe identity lives in
 the search-path caption (`{pct}% Probe {id}`), never in the state line.
 
@@ -393,10 +395,10 @@ with `Probe `).
 
 | Scenario | Prefix |
 |----------|--------|
-| any probe count | `Probe i90›Load` |
-| with sublevel | `Probe i90›Load›Read` |
+| any probe count | `Probe i90›Raw` |
+| with sublevel | `Probe i90›Raw›Time_corr` |
 | persistence pass | `Probe i90›Write›NC` |
-| GUI state line (chunk) | `1/4. Load›1/3. Read›Chunk 2/10` |
+| GUI state line (chunk) | `1/4. Raw›Chunk 2/10` |
 
 **Stages** (per-probe, sequential; unique logical stages 1–4):
 
@@ -420,10 +422,15 @@ open at the terminal boundary is painted as an unclosed error.
 
 | # | Name | Substages | Description |
 |---|------|-----------|-------------|
-| 1 | `load` | `read`, `time_correction`, `merge` | CSV chunked load + time correction |
-| 2 | `coefs` | `prepare`, `save` | prepare_coefs + save (coefficients and the raw archive) |
-| 3 | `proc` | `filter_nan_out`, `binning_raw`, `velocity`, `pressure` | physical.process; `binning_raw` only when raw-binned bins exist |
+| 1 | `raw` | `time_correction`, `merge`, `save` | CSV chunked read + time correction + raw archive |
+| 2 | `coefs` | `fit` (when auto-fit triggers) | prepare_coefs + coefficient save |
+| 3 | `proc` | `filter_nan_out`, `binning_raw`, `velocity`, `pressure`, `binning_calc`, `spectrum` (future) | physical.process; `binning_raw` only when raw-binned bins exist |
 | 4 | `write` | `NC`, `TSV`, `combine` | per-bin persistence + post-loop combine |
+
+The stage list is resolved from the configuration by `tcm.plan.resolve(cfg)` into an `OutputPlan`;
+its `.coefs_subplan` / `.proc_subplan` / `.write_subplan` are the concrete `SUBPLAN` operations,
+inserting `fit` (coefficients) when `coefficients.corrections.auto_fit` is set and
+`spectrum` (processing) when the spectrum extension document exists.  GUI tree and ticks share it.
 
 `NC`/`TSV` tick once per dt_bin but map to the single logical `write` stage —
 they are never top-level rows.  `combine` is a run-level `write` substage; the
@@ -442,7 +449,7 @@ GUI is not installed.
 
 **Stage plan accuracy**: `n_active` equals the count of ticks that actually
 fire.  NC ticks fire for every bin (incl. noAvg, `dt_bin=0`); TSV ticks
-fire only for bins where `dt_bin >= dt_bins_min_save_text` (default 1 s) —
+fire only for bins where `dt_bin >= processing.binning.dt_bins_min_save_text` (default 1 s) —
 noAvg (`dt_bin=0`) is skipped.  The plan counts
 `_n_tsv_bins = sum(b >= _min_save_ts for b in dt_bins)` so the final tick of
 the last probe reaches `frac=100` and the per-config rail fill completes.
@@ -458,7 +465,7 @@ to reach 100%.
 
 **Fast-path tick completion** (h5-specific): when `overwrite_db` is `"export"`
 or `"trim"`, `run_processing` returns early via `_fire_remaining_ticks()` —
-firing PROC + NC×n_bins + TSV×n_tsv_bins after LOAD+COEFS.  Without this,
+firing PROC + NC×n_bins + TSV×n_tsv_bins after RAW+COEFS.  Without this,
 only 2/N ticks fire and progress stalls at `round(2*100/N)%`.  The same
 applies to `SAVED_COEFS`/`SAVED_RAW` phase-stopping returns.  This is
 h5-specific because `raw_nc_dispatch` (required for export/trim) is only
@@ -523,7 +530,7 @@ process_fun(cfg_dc)                      # call the processing function
 ```
 
 This works because `base_cfg` from `@hydra.main` has **all** groups
-(input, out, filter, program) fully resolved — no MISSING sentinels —
+(raw, coefficients, processing, write, control) fully resolved — no MISSING sentinels —
 so the merge preserves defaults without manual fixups.
 
 **Duplicate handling**: when multiple YAMLs resolve to the same pcid
@@ -535,7 +542,7 @@ ranges (see [Re-run behavior](#re-run-behavior)). Coefs are written twice
 (last YAML wins). Combined output deduplicates via `dict.fromkeys()`.
 
 **Stem validation**: before calling `process_fun`, YAML stems are validated
-against `input.path` — ignored-stem configs (missing `@`, or a whole-stem
+against `raw.path` — ignored-stem configs (missing `@`, or a whole-stem
 parenthesized trigger; see `config_yaml.is_ignored_config_stem()`) and explicit-only
 stems (see `config_yaml.is_explicit_only_stem()`) are excluded at discovery, then
 canonical identities (`format.pcid_key()`) must agree. See
@@ -550,7 +557,7 @@ runtime for any entry point (calibration, etc.):
    straight to ``hydra_main`` without consuming positional args or resolving
    a data directory.  ``parse_data_path`` is skipped entirely so flag values
    like ``job`` (argument to ``--cfg``) are not consumed as path segments.
-2. Resolves `data_dir` from `input.path` (in kwargs or `sys.argv`).
+2. Resolves `data_dir` from `raw.path` (in kwargs or `sys.argv`).
    When **no** positional path was provided **and** no info flag is present,
    prints a user-friendly usage error via ``_print_usage_error`` instead of
    crashing with a cryptic ``FileNotFoundError``.
@@ -567,18 +574,18 @@ runtime for any entry point (calibration, etc.):
 cli.call_in_raw_dir(
     run.main, config_name="config",
     yaml_path=path_db_raw.parent / "cfg_proc" / "run" / "230811_1622@i_p5-маг.yaml",
-    input={"path": path_db_raw, "tables": tables_raw, "channels": ["M", "A"]},
-    out={"db_paths": [db_in]},
+    raw={"path": path_db_raw, "tables": tables_raw, "save": {"db_paths": [db_in]}},
+    extensions={"calibration": {"channels": ["M", "A"]}},
 )
 ```
 
 **Merge order**: `yaml_path=` loads the YAML as **base**, then kwargs override
 on top (`merge(yaml, kwargs)` → kwargs win).  This is the opposite of
-`input.path` pointing to a `.yaml` file, where `process_loading_yaml` merges
+`raw.path` pointing to a `.yaml` file, where `process_loading_yaml` merges
 the per-probe YAML **on top of** `base_cfg` (`merge(base, yaml)` → YAML wins).
 Use `yaml_path=` when CLI overrides must take priority over the YAML (e.g.
-calibration scripts overriding `input.tables`/`channels`).  Use
-`input.path=<dir>/(stems).yaml` when the YAML's own values should be
+calibration scripts overriding `raw.tables`/`extensions.calibration.channels`).  Use
+`raw.path=<dir>/(stems).yaml` when the YAML's own values should be
 authoritative.
 
 The `yaml_path` param loads the YAML via `OmegaConf.load` and uses it as
@@ -601,7 +608,7 @@ The inverse `pcid_to_raw_name()` maps `i01` → `incl01` (for HDF5/NC group name
 
 ## Input routing
 
-`processing.run_processing()` auto-detects format from `cfg.input.path` suffix
+`processing.run_processing()` auto-detects format from `cfg.raw.path` suffix
 (via `_xr.io.load_raw()`):
 
 | Suffix | Handler (`tcm/`) | Coefs source |
@@ -706,11 +713,11 @@ Condition table: [Input diagnosis](../reference/io_formats.md#input-diagnosis).
 
 ### Multi-table discovery for HDF5/NC
 
-When `cfg.input.tables` contains a glob pattern (e.g. `["incl*"]`),
+When `cfg.raw.tables` contains a glob pattern (e.g. `["incl*"]`),
 `_discover_tables()` in `config_yaml.py` scans the HDF5/NC file for
 top-level groups matching the pattern through shared
 `meta_finder.binary_processor.list_root_groups`, expanding the glob to concrete
-table names. Shared binary edges then populate generated `input.time_ranges`;
+table names. Shared binary edges then populate generated `raw.time_ranges`;
 see [Binary Functionality (HDF5/MAT/NC)](../../../meta_finder/docs/project_developer_guide/binary_functionality.md).
 
 ## Config system
@@ -725,8 +732,9 @@ The conversion chain: `main_init` → `ini2dict` → `type_fix` (per key).
 Key name-driven conversions by `type_fix` (`shared/utils` module `init.py`) see in `shared/utils/readme.md`.
 
 After `ini2dict`, `main_init` also:
-- Expands `M` shorthand → `Mx/My/Mz` in min/max dicts (`sugar_expand_m`)
-- Merges `min_date`/`max_date` into `time_ranges` (`sugar_condense_lim_date`)
+- Expands `M` shorthand → `Mx/My/Mz` in the `raw.min`/`max` and `processing.nan_out.min`/`max` dicts (`sugar_expand_m`)
+- Merges `min_date`/`max_date` into `raw.time_ranges` (`sugar_condense_lim_date`)
+- Validates `Period` fields and drops inverted `time_ranges` pairs (kept as `_dropped_time_ranges`)
 - Resolves output paths via `PathLayout` and copies them to the returned dict
 
 **Downstream rule**: after `main_init`, `cfg` is a plain `dict` — use `[]` /
@@ -739,7 +747,7 @@ argparse layer (bypasses ANTLR) so that per-project run YAMLs in `cfg_proc/run/`
 are discoverable by Hydra.
 
 - **Bundled config** — `tcm/cfg/cfg_proc/` package resolves `config.yaml` and
-  structured config groups (input/out/filter/program) from the package
+  structured config groups (raw/coefficients/processing/write/control) from the package
 - **`{data_dir}/cfg_proc`** — per-project `run/*.yaml` on disk (searchpath override)
 
 ### Config generation via `gen_metadata()`
@@ -748,10 +756,10 @@ are discoverable by Hydra.
 1. Locate CSV files for each input path and merges results. Logs `Discovered N
    probe(s) from {paths} (eager={bool})`. Raises `FileNotFoundError` when no files match
 2. Probes each loose text file once (`scan_probe.probe_loose_cfgs` →
-   `csv_load.probe_text_file`), caching the sample; archive/binary branches
-   use their own readers
+   `csv_load.probe_text_file`), recovering record parameters from the file and
+   caching the sample; archive/binary branches use their own readers
 3. Loads coefficients via `scan_probe.prep_cfg_for_probe()`
-4. Sets `cfg1["input"]["time_ranges"]` from edge-row timestamps (under `input`
+4. Sets `cfg1["raw"]["time_ranges"]` from record-parameter edge timestamps (under `raw`
    to survive `to_omegaconf_merge_compatible(cfg1, Config)` filtering). Edges are
    validated against the parsed-rows span and capped at the current time
    (`scan_probe.extracted_time_ranges`): a garbage or future edge never filters
@@ -761,12 +769,13 @@ are discoverable by Hydra.
 `save_config_to_yaml()` collects `gen_metadata()` candidates and writes one
 `date@probe-comment.yaml` per canonical identity `(pcid, comment)` with the
 `# @package _global_` header. Its optional `out_overrides` mapping is applied
-to each yielded `cfg1["out"]` just before writing — the GUI's simplified Scan
+to each yielded `cfg1["write"]` just before writing — the GUI's simplified Scan
 uses it to write full-resolution binning without touching the base config.
 New identities take `time_ranges` from
-`info_devices.yaml/.json` when available: **existing config > device metadata >
-data-discovered edges**. Metadata is loaded lazily only when a new identity
-needs it; generated keys are sorted; writes go through `_write_run_yaml`
+`info_devices.yaml/.json` when available: **existing config > setup metadata >
+record parameters recovered from the file**. Setup metadata is a fallback for
+absent ends only and is loaded lazily only when a new identity needs it;
+generated keys are sorted; writes go through `_write_run_yaml`
 (no-op without backup, exact float text).
 
 **Identity suppression**: any valid existing config of the same identity
@@ -780,7 +789,7 @@ losers are skipped with a WARNING. `diagnostics/` sources are outputs and are
 ignored. Multi-probe H5/NC yields one config per table probe, and
 `process_loading_yaml` validates binary configs against the pinned table name.
 
-**Calibration retirement**: a run whose `input.calib` is active writes the
+**Calibration retirement**: a run whose `coefficients.corrections` is active writes the
 calibrated coefficients to the normal YAML, clears the one-shot triggers from
 the retired copy, renames it with the `-calib` comment, and returns
 `{old_stem: normal_yaml_path}` as the 5th element of the non-scan `run()`
@@ -797,21 +806,25 @@ Each run YAML is linked to a corrected raw input file through **two mechanisms**
 
 1. **YAML filename stem**: `save_config_to_yaml()` names the YAML as
    `{datestamp}@{corrected_stem}.yaml` — the stem after `@` matches the
-   corrected input file stem.  The `datestamp` prefix metadata from
-   `input.time_ranges[0]` is not used in processing, it is for user only.
+   corrected input file stem.  The `datestamp` prefix derived from the
+   record-parameter default `raw.time_ranges[0]` is not used in processing;
+   it is for the user only.
 
-2. **`input.path` inside the YAML**: `gen_metadata()` resolves the source
-   path through `corrected_source_path()` and writes the canonical `@` name
-   into `cfg1["input"]["path"]` (the file itself is created by the first read);
-   `find_stale_cfgs()` validates it through `input_path_exists()`, which resolves
-   `@`/raw pairs.
+2. **`raw.path` inside the YAML**: `gen_metadata()` resolves the source
+   path through `corrected_source_path()` and writes the canonical dated `@`
+   name (prefix from the probe's first row) into `cfg1["raw"]["path"]` — the
+   exact file the first read will create; an already existing corrected file
+   wins over the predicted name.  `find_stale_cfgs()` validates it through
+   `input_path_exists()`, which resolves `@`/raw pairs, and journals a missing
+   `@` that still resolves to its raw sibling (INFO, will be generated) vs one
+   matching no raw data (WARNING, stale).
 
 | Run YAML stem | Corrected input file | Raw input file | pcid |
 |---|---|---|---|
-| `260624_1255@i_p5-press` | `@i_p5-press.TXT` | `i_p05-press.TXT` | `i_p05` |
-| `230811_1622@i_p5-маг` | `@i_p5-маг.TXT` | `i_p05-маг.TXT` | `i_p05` |
-| `260625_1708@i_p5-0_v_trube` | `@i_p5-0_v_trube.TXT` | `i_p05_0_v_trube.TXT` | `i_p05` |
-| `@i_p01-001` | `@i_p01-001.TXT` | `I_P01_001.txt` | `i_p01` |
+| `260624_1255@i_p5-press` | `260624_1255@i_p5-press.TXT` | `i_p05-press.TXT` | `i_p05` |
+| `230811_1622@i_p5-маг` | `230811_1622@i_p5-маг.TXT` | `i_p05-маг.TXT` | `i_p05` |
+| `260625_1708@i_p5-0_v_trube` | `260625_1708@i_p5-0_v_trube.TXT` | `i_p05_0_v_trube.TXT` | `i_p05` |
+| `@i_p01-001` | `@i_p01-001.TXT` (legacy undated) | `I_P01_001.txt` | `i_p01` |
 
 **Bridging logic** (all in `format.py`):
 - `stem_to_pcid(stem)` isolates the probe identity stripping `{prefix}@` and then `-{comment}` suffix.
@@ -820,7 +833,7 @@ Each run YAML is linked to a corrected raw input file through **two mechanisms**
 **Stem validation** (`processing.run()` → `cli.process_loading_yaml`):
 ignored-stem configs (missing `@`, or a whole-stem parenthesized trigger) and explicit-only
 stems are excluded first, then
-YAML stem and `input.path` canonical identities must agree via
+YAML stem and `raw.path` canonical identities must agree via
 `format.pcid_key()` — skipped with one WARNING, never deleted. Full rules:
 [Config-file matching](../reference/io_formats.md#config-file-matching).
 The pre-filter runs before the stem comparison because raw device file names
@@ -828,27 +841,27 @@ The pre-filter runs before the stem comparison because raw device file names
 `-`-comment comparison would skip freshly generated configs, yielding an empty
 `collected` and no GUI tabs.
 
-### Device-metadata `time_ranges` sync
+### Setup-metadata `time_ranges` sync {#device-metadata-time_ranges-sync}
 
 After config generation, `processing.run()` calls
 `scan_probe.sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs_existed)`
-to push `time_ranges` from `info_devices.yaml/.json` into any run YAML that
-lacks them. Bidirectional: when device `time_range[6,7]` exists but
-`input.time_ranges` is absent or has an empty end, that end is filled from
+to push `time_ranges` from setup metadata (`info_devices.yaml/.json`) into any
+run YAML that lacks them. Bidirectional: when setup `time_range[6,7]` exists but
+`raw.time_ranges` is absent or has an empty end, that end is filled from
 the device file (`[0]` or `[-1]` only — never overwrites existing ends).
 Returns `SyncResult {stem: {status, meta_tr, existing_tr?}}` (`written/kept/broader`)
 for the GUI scan path (`CFG_FROM_ARGS` 5th tuple element).
 
-Initial generation itself is metadata-free (`save_config_to_yaml` uses only
-data-discovered edges).  For identities generated in this scan, `run()` adds
+Initial generation itself uses only record parameters recovered from the file
+(no setup metadata).  For identities generated in this scan, `run()` adds
 `newly_generated: True` to their `SyncResult` entries; the GUI then overlays
-the first `input.time_ranges` value and the last pair's second value with
+the first `raw.time_ranges` value and the last pair's second value with
 `info_devices.time_range[6,7]` in the sheet (`ConfigSheet.load(newly_generated=…)`)
 while keeping the data edges as the held default; Run persists the overlaid
 endpoints to the run YAML (`_newly_generated_overlay` bypasses the clean-write
 fast path).  Existing configs are never overlaid.
 
-Idempotent; missing metadata file is EAFP (DEBUG, returns `None`).
+Idempotent; missing setup-metadata file is EAFP (DEBUG, returns `None`).
 Malformed YAML (e.g. tab characters) is caught at two levels:
 `metadata.load_file_meta` catches `yaml.YAMLError` (WARNING + traceback →
 `{}`), and `sync_yamls_devmeta_and_hydra`'s outer `except Exception` skips
@@ -862,16 +875,16 @@ The sync function logs at INFO per probe:
     written to 251204_1800@i_090.yaml          # written from metadata
 ```
 
-When all configs already have time_ranges matching metadata, only the
+When all configs already have time_ranges matching setup metadata, only the
 `info_devices` line appears (per-stem "already configured" → DEBUG).
-When a config's existing range is **broader** than metadata, a WARNING is
+When a config's existing range is **broader** than setup metadata, a WARNING is
 emitted showing the broader range — this signals a mismatch that may need
 manual review (also `INVALID_FG` tint on that `time_ranges` row in the GUI).
 
 Uses `tcm.metadata` — local extraction of `get_path_in_parents`,
 `load_file_meta`, `extract_devices_info` from `veusz_helpers.common.metadata`.
 `_load_devmeta_time_ranges` canonicalizes timestamps and applies the
-inverted-pair policy for the sync path; generation stays metadata-free.
+inverted-pair policy for the sync path; generation stays setup-metadata-free.
 The original module's `vsz_func` dependency (Veusz registry access at import
 time) made it unusable in the frozen distribution.
 
@@ -884,15 +897,15 @@ pcid from stem via `format.probe_from_name`, keeps all stems per pcid.
 
 ### `find_stale_cfgs(cfgs_existed, dir_cfgs)` → stale pcid set
 
-Defined in `tcm/config_yaml.py`. Opens each YAML, reads `input.path`. If the
+Defined in `tcm/config_yaml.py`. Opens each YAML, reads `raw.path`. If the
 referenced file doesn't exist → pcid is stale. No `ProbeFiles` dependency —
 checks YAML content directly. Per-stem details logged at DEBUG; the caller
 (`processing.run`) logs the summary set at WARNING level. After regeneration,
 `processing.run` re-checks and only warns about **still-stale** pcids that
-are in `input.ids` — orphans not in `input.ids` are reported as skipped.
+are in `+ids` — orphans not requested are reported as skipped.
 
 **Stale configs are never deleted** — only warned about.  The user decides
-how to handle them (manual cleanup, re-pointing `input.path`, etc.).
+how to handle them (manual cleanup, re-pointing `raw.path`, etc.).
 
 ### `has_run_yamls(dir_run)` → bool
 
@@ -904,41 +917,50 @@ at least one YAML.
 ### `processing.run(cfg)` — canonical orchestrator
 
 Accepts a Hydra-composed `DictConfig` (from `@hydra.main`). All groups
-(input, out, filter, program) are fully resolved — no MISSING sentinels.
+(raw, coefficients, processing, write, control) are fully resolved — no MISSING sentinels.
 
-**Binary inputs (NC/HDF5)**: if ``input.path`` suffix is non-text (``.nc``, ``.h5``, …),
+**Binary inputs (NC/HDF5)**: if ``raw.path`` suffix is non-text (``.nc``, ``.h5``, …),
 config discovery/generation is **skipped** — ``run()`` calls ``run_processing()``
-directly, once per ``input.tables`` entry (if present), or once inferring pcid from
-path stem.  These files carry their own coefs (``/{tbl}/coef/`` group) and are not
-part of the per-text-file config sweep.
+directly, once per ``raw.tables`` entry (if present), or once inferring pcid from
+path stem, and returns ``None``.  These files carry their own coefs (``/{tbl}/coef/`` group) and are not
+part of the per-text-file config sweep.  **Exception — scans**
+(``return_=<cfg_from_args>``): the direct branch is bypassed and the shared sweep
+below runs instead (generation uses the concrete file as input — binary
+``_gen_metadata`` maps ``Path`` over its inputs).  The concrete-file filter then
+scopes by **table-probe identity**, not filename: every probe with a table in the
+file (``raw.tables`` patterns via ``_discover_tables``) selects its best existing
+config — entered file > other binary > txt original, plain stem before
+comment-bearing — so txt-sourced configs of table probes are collected too, and
+the result is the usual scan tuple; the GUI worker relies on this and must never
+receive ``None`` for a scan.
 
 **Text inputs (CSV/TXT)**: the full discovery pipeline runs as below.
 
-1. **Config generation** (idempotent, **skipped when ``input.path`` ends with ``.yaml``**):
+1. **Config generation** (idempotent, **skipped when ``raw.path`` ends with ``.yaml``**):
    ``config_yaml.save_config_to_yaml(cfg, ...)`` is called when:
    - Stale configs exist (source file deleted), OR
    - No configs exist, OR
    - New source files are found that have no config yet — detected via
      ``meta_finder.discovery.search_csv_files()`` for **both** wildcard mode and specific
-     ``input.ids`` (when requested IDs lack configs but source data may exist).
+     ``+ids`` (when requested IDs lack configs but source data may exist).
      That same discovery map is forwarded to config generation, avoiding a
      second scan.
    After generation, orphan configs (no matching source file) produce a
    **warning only** — configs are never auto-deleted.
-2. **Device-metadata sync** (**skipped when ``input.path`` ends with ``.yaml``**):
+2. **Setup-metadata sync** (**skipped when ``raw.path`` ends with ``.yaml``**):
    `sync_yamls_devmeta_and_hydra(dir_raw.parent, dir_cfgs, cfgs_existed)`
    pushes `time_ranges` from `info_devices.yaml` into run YAMLs that lack them.
-3. **Resolve which configs to process** (by `input.ids` or all).
+3. **Resolve which configs to process** (by `+ids` or all).
    When specific IDs are requested and some have no config after discovery
    (source data truly absent), ``ValueError`` is raised — the error is now
    justified because config generation was already attempted in step 1.
-4. **Filter by ``yaml_path``** (derived from ``input.path`` ``.yaml`` suffix):
+4. **Filter by ``yaml_path``** (derived from ``raw.path`` ``.yaml`` suffix):
    ``path_in.stem`` is matched against YAML stems using
    ``csv_load._pattern_to_regex()`` — only matching stems are kept.
-5. **Filter by ``input.path``** (when not a directory **and no ``.yaml`` suffix**):
-   the CLI ``input.path`` may be a glob/regex pattern; each YAML's stored
-   ``input.path`` is always a **resolved absolute path** to a concrete file.
-   The filter matches the CLI pattern against the YAML's resolved ``input.path``
+5. **Filter by ``raw.path``** (when not a directory **and no ``.yaml`` suffix**):
+   the CLI path may be a glob/regex pattern; each YAML's stored
+   ``raw.path`` is always a **resolved absolute path** to a concrete file.
+   The filter matches the CLI pattern against the YAML's resolved ``raw.path``
    filename using ``csv_load._pattern_to_regex()``.  Raw and corrected filename
    counterparts are equivalent: ``meta_finder.instruments.tcm.mod_name()`` supplies both
    spellings (``I_070.TXT`` ≡ ``@i_70.TXT``), so a composite selection built
@@ -948,7 +970,7 @@ part of the per-text-file config sweep.
    Returns `(processed_pcids, failed_pcids, last_cfg)`.
 7. Combined output: `_combine_probes()` merges per-probe groups with `probe`
    dim (if >1 probe). Every outcome is logged at INFO — skip reason
-   (`out.db_path` unset / no positive `out.dt_bins` / avg file missing),
+   (`write.nc.db_path` unset / no positive `processing.binning.dt_bins` / avg file missing),
    start target (`Combine N probes → file`), completion counts
    (`Combine complete: …`); a failure is logged via `lf.exception` and
    swallowed so the `[# Done]` terminal boundary always prints (burst-write precedent).
@@ -963,7 +985,7 @@ part of the per-text-file config sweep.
 
 `tcm.recovery.retry_recoverable` is the single retry policy shared by the CLI and
 processing pipeline.  Transient `OSError` failures are retried at the operation
-that failed, from inner to outer: load (`_load` in `run_processing`),
+that failed, from inner to outer: raw (`_load` in `run_processing`),
 process/persist (`_process_and_persist`), then the whole probe
 (`process_loading_yaml`).  Each boundary restarts only its own operation;
 incremental storage skips already-covered groups, so completed bins are not
@@ -979,16 +1001,18 @@ existing skip semantics.
 ### `run_processing(cfg)` — single-file processing
 
 1. Derive probe identity (pcid) and table name (tbl):
-   - **Binary input** (NC/HDF5 suffix): pcid ← ``input.tables[0]`` via
+   - **Binary input** (NC/HDF5 suffix): pcid ← ``raw.tables[0]`` via
      ``format.to_pcid_from_name()``, tbl ← ``tables[0]`` as-is.
      ``run()`` pins ``tables=[single_tbl]`` per call when iterating.
    - **Text input** (CSV/TXT): pcid ← path stem via ``format.stem_to_pcid()``
      → ``format.to_pcid_from_name()``, tbl ← ``pcid_to_raw_name(pcid)``.
-2. Resolve output paths via `paths.PathLayout.from_cfg()` + `layout.apply_to_cfg(cfg.out)`
+2. Use the output paths already resolved by `main_init`
+   (`paths.PathLayout.from_cfg(cfg).apply_to_cfg(cfg)`)
 3. **Phase 1 — Load coefs**: `get_coefs_from_cfg()` + merge file coefs + HDF5 auto-migrate
    (extract coefs from `.raw.h5` if `.raw.nc` absent)
 4. **Phase 2 — Calc/update coefs**: `prepare_coefs()` — zeroing rotation from
-   `time_ranges_zeroing`, azimuth correction from `time_ranges_azimuth` (data-driven
+   `coefficients.corrections.zeroing.time_ranges`, azimuth correction from
+   `corrections.azimuth.time_ranges` (data-driven
    tilt direction) and/or `azimuth_add`/`coordinates` (manual/declination via WMM
    ([pygeomag](https://pygeomag.readthedocs.io/en/latest/)) at the station location for the current date)
 5. **Phase 3 — Save coefs**: write changed coefs to NC file (NC source or raw_db_path)
@@ -998,7 +1022,7 @@ existing skip semantics.
     Changed coefs are **always** mirrored to the run YAML when `yaml_path` exists
     (not just when h5py is unavailable) — keeps the config readable. Changed entries receive
     full-second ISO timestamps in `dates`, and the merged coefs' `date` becomes the latest
-    timestamp. A successful YAML write consumes `input.calib`.  Before first modification,
+    timestamp. A successful YAML write consumes `coefficients.corrections`.  Before first modification,
    `update_coefs_in_run_yaml` creates a timestamped backup
     (` - backupYYMMDD_HHMM.yaml` — explicit-only marker (`-backup…`), so ignored for
     discovery unless explicitly selected; a newly generated config uses
@@ -1016,7 +1040,7 @@ existing skip semantics.
    absent but whose raw NC has a matching log entry are **not** marked stale.
    Helpers: ``_load_raw_nc_if_covered``, ``_source_file_in_nc_log``,
    ``config_yaml._raw_nc_has_source``.
-8. **Trim fast-path** (``out.overwrite_db="trim"`` + ``time_ranges`` ⊆ existing):
+8. **Trim fast-path** (``write.nc.overwrite_db="trim"`` + ``time_ranges`` ⊆ existing):
    trim all NC files (raw, noavg, bins) to ``time_ranges`` via
    ``trim_group_to_range``, re-export TSV from NC, and return — no
    reprocessing needed.  When ``time_ranges`` extends existing, falls through
@@ -1026,7 +1050,7 @@ existing skip semantics.
    + `run_params_text` + `overwrite_db`
    to `_xr.physical.process()`
 
-### Phase-stopping (`program.return_`)
+### Phase-stopping (`control.execution.return_`)
 
 Controls how far the pipeline runs before stopping. See `config_tuning.md`
 (§Phase-stopping) for the complete decision table with return values.
@@ -1045,14 +1069,14 @@ YAML with backup + NC), before Phase 4 (raw NC save) and data processing.
 NC save). `<saved_noavg>` and `<saved_all>` stop after the corresponding
 NC write in `_process_and_persist`.
 
-`<plot>` stops after load + coef preparation, before Phase 3 — no coefs, raw
+`<plot>` stops after raw + coef preparation, before Phase 3 — no coefs, raw
 NC, processed NC/TSV or metadata are written. It builds
 :func:`tcm._xr.physical.plot_bundle` and publishes the raw/computed channels
 through the runtime plot sink/queue. :func:`tcm.processing.plot_processing` is
 the headless parity wrapper; non-Run GUI paging calls
 :func:`tcm._xr.plot.load_plot_page` directly (row-addressed for CSV, windowed
-for NC/HDF5, decimated; no writes).  `program.plot` carries
-`time_start`/`time_end`/`max_points`/`page_rows`/`anchor`; GUI row mode adds
+for NC/HDF5, decimated; no writes).  `control.plot` carries the persisted-output
+source policy (`run_overlay`, `run_overlay_min_free_mb`); GUI row mode adds
 `row_offset`/`row_count`/`preroll_rows` internally.
 
 ### Time correction
@@ -1070,7 +1094,7 @@ The correction pipeline (`_correct_time`):
 5. `_find_hole_edges` — segment boundaries on clean subset
 6. `_snap_to_grid` — `g(k) = origin + k·dt_step` per segment
 
-Three modes are available via `input.corr_time_mode` — see `config_tuning.md`
+The modes are selected via `raw.time_correction.mode` — see `config_tuning.md`
 (§Time correction modes) for the mode decision table and config fields.
 
 **Cross-chunk grid alignment.** During chunked CSV loading `csv_read_gen` sets
@@ -1083,10 +1107,10 @@ re-estimates; edge (`first_last_row`) scans never lock a frequency.
 
 **Determined frequency persistence.** After a probe load the per-chunk estimates are collected and a
 robust median is rounded with `fs_rounding` (`robust_freq`). It is logged; in the GUI it is pushed into
-the tksheet `input.fs` cell and appended to the metadata comment as
+the tksheet `raw.time_correction.fs` cell and appended to the metadata comment as
 `Calculated fs=…, processed fs=…` (idempotent), so closing the sheet asks the user to apply it. Outside
 the GUI only the warning is emitted. A mismatch against the grid used in the run, or against an
-explicitly set `input.fs`, logs a warning; the re-run then loads it and snaps on that grid without
+explicitly set `raw.time_correction.fs`, logs a warning; the re-run then loads it and snaps on that grid without
 re-estimating.
 
 **Diagnostics bitmask** — `save_time_corr_diagnostics()` and
@@ -1105,7 +1129,7 @@ with action bitmask per sample:
 
 ### Diagnostics under chunked CSV loading
 
-When `input.blocksize` is set (default 500 K), `csv_read_gen` feeds each chunk
+When `raw.blocksize` is set (default 500 K), `csv_read_gen` feeds each chunk
 through `csv_process` → `time_corr` independently.  Two mechanisms ensure the
 diagnostics NPZ is a **single consolidated file** per probe rather than a
 per-chunk overwrite:
@@ -1133,7 +1157,7 @@ chunk's estimate.  Since frequency is estimated independently per chunk
 
 ### Empty chunks under `time_ranges`
 
-A chunk whose every row falls outside `input.time_ranges` is **empty**, not a
+A chunk whose every row falls outside `raw.time_ranges` is **empty**, not a
 fatal condition: `csv_read_gen` catches `NoTimeSelectedError` from
 `csv_process`, logs `Skipping empty chunk (all outside time range)`, advances
 `n_rows`, and continues with the next chunk.  `t_prev` is deliberately kept:
@@ -1146,46 +1170,48 @@ the stored `NoTimeSelectedError`, so a misconfigured window still points at
 travels through the nested `_state` dict because `csv_read_gen(**cfg)` receives
 a copy of the config mapping.
 
-### Filter stages (load vs process)
+### Filter stages (raw vs process)
 
 Filtering is split into two distinct stages by namespace:
 
-1. **Load-stage** (`input.min`/`input.max` + `input.time_ranges`) — rows **dropped**. Applied in `_xr/io.py::load_raw()` for **all** sources (NC/HDF5: `apply_load_time_ranges` + `filter_drop_rows`; CSV: `filter_drop_rows` only, time_ranges applied by `time_corr`).
+1. **Raw-stage** (`raw.min`/`raw.max` + `raw.time_ranges`) — rows **dropped**. Applied in `_xr/io.py::load_raw()` for **all** sources (NC/HDF5: `apply_load_time_ranges` + `filter_drop_rows`; CSV: `filter_drop_rows` only, time_ranges applied by `time_corr`).
 
-   **Range mask end-bound semantics**: `input.time_ranges` end values are
+   **Range mask end-bound semantics**: `raw.time_ranges` end values are
    **inclusive** in the config (user specifies `"2026-07-20T09:55:05"` meaning
    "through that second").  Internally, `make_range_mask` converts to
    **exclusive**: whole-second ends get +1 s (`< 09:55:06` includes all
    sub-second data within that second), sub-second ends get +1 ns.  This
    prevents boundary data loss from CF float64 round-trip precision drift
    (~200 ns at current epoch) when re-reading NC files.
-   `input.time_ranges` is parsed once at the boundary by
+   `raw.time_ranges` is parsed once at the boundary by
    `csv_io.time_corr.parse_time_ranges` into a flat `datetime64[ns]` array
    (`NaT` = open bound); `make_range_mask` and config checks see only that type,
    and `format_time_ranges` turns it back into ISO text for logs/YAML.
 
-2. **Process-stage** (`filter.min`/`filter.max`) — values → NaN, rows **preserved**. Applied in `_xr/physical.py::process()` via `filter_nan_out()`. `bad_p_at_bursts_starts_period` NaN-out in `calc_pressure()`. `g_minus_1`/`h_minus_1` NaN-out in `calc_velocity()`.
+2. **Process-stage** (`processing.nan_out.min`/`max`) — values → NaN, rows **preserved**. Applied in `_xr/physical.py::process()` via `filter_nan_out()`. `processing.pressure.bad_p_at_bursts_starts_period` NaN-out in `calc_pressure()`. `g_minus_1`/`h_minus_1` NaN-out in `calc_velocity()`.
 
 ### Filter expansion
 
-`cfg.input.min`/`max` (load-stage DROP) and `cfg.filter.min`/`max` (process-stage NaN-out)
-both support `M` as a shorthand for `Mx`, `My`, `Mz`. Expansion runs at compose time via
-`_xr/filters.expand_m_shorthand()` — field semantics and YAML examples:
-[§`input.min` / `input.max`](../reference/config_reference.md#input-min-max).
+`raw.min`/`max` (raw-stage DROP) and `processing.nan_out.min`/`max` (process-stage NaN-out)
+both support `M` as a shorthand for `Mx`, `My`, `Mz`. Expansion runs in `cli.main_init` via
+`cli.sugar_expand_m()` — field semantics and YAML examples:
+[§`raw.min` / `raw.max`](../reference/config_reference.md#input-min-max).
 
 ### Processing pipeline stages
 
 `_xr/physical.py::process()` applies the following operations.  The stage-tree
-order is `NaN out` → `binning_raw` (raw bins only) → `velocity` → `pressure`;
-the actual binning call is raw-side for `0 < dt ≤ dt_min_binning_proc` and
-processed-side for larger bins, where it is charged to that bin's `pressure` pass.
+order is `NaN out` → `binning_raw` (raw bins only) → `velocity` → `pressure` →
+`binning_calc`; the actual binning call is raw-side for `0 < dt ≤ dt_min_binning_proc`,
+and larger bins are averaged **after** the velocity/pressure computations in
+their own `binning_calc` pass, so the pressure computation is one of those
+post-binning computations, not the owner of the averaging.
 User-facing stage sequence and branch points:
 [Processing Guide §Pipeline flow](../user_guide/processing.md#pipeline-flow-per-config-run_processing).
 
-1. **NaN out** — NaN-out on raw columns where `cfg_filter.min`/`max` thresholds exceeded
+1. **NaN out** — NaN-out on raw columns where `processing.nan_out.min`/`max` thresholds exceeded
 2. **velocity** — calibration (`fG`/`fInclination`), `g_minus_1` NaN-out on computed `GsumMinus1`, `v_abs_from_incl(kVabs, calc_version)`, `h_minus_1` NaN-out on computed `HsumMinus1`, `polar2dekart`
 3. **pressure** — `polyval2d` over `(u, t)`: `u` = `P`/`P_counts`, `t` = `Tp` (from `TempP`) else `T` (from `Temp`), both corrected by the `PTemp` linear triple in `temperature_channels()`; plus `bad_p_at_bursts_starts_period` (first-2-per-burst NaN-out; the removed count is logged)
-4. **binning** — `resample(time=dt_bin).mean()` with NaN threshold on valid-sample count.  Raw-side binning advances `binning_raw`; processed-side binning advances the current `pressure` pass.  When data is large (≥ 100 K rows), a persistent `TqdmCallback` is registered in `process()` and passed to each `binning()` call; the dataset is chunked along `time` (1 M rows) and `.compute()` materialises the dask graph so task-level progress is shown in a single bar shared across all bins (`_RESAMPLE_CHUNK_N`, `tqdm_cb` parameter).
+4. **binning** — `resample(time=dt_bin).mean()` with NaN threshold on valid-sample count.  Raw-side binning advances `binning_raw`; the averaging of already computed channels advances `binning_calc`.  When data is large (≥ 100 K rows), a persistent `TqdmCallback` is registered in `process()` and passed to each `binning()` call; the dataset is chunked along `time` (1 M rows) and `.compute()` materialises the dask graph so task-level progress is shown in a single bar shared across all bins (`_RESAMPLE_CHUNK_N`, `tqdm_cb` parameter).
 
 Coefficient application order (inside the velocity kernel, `calc_velocity()`):
 `prepare_coefs` (zeroing rotation) → `fG(Ag,Cg)` → `fInclination` → `v_abs_from_incl(kVabs, calc_version)` → `azimuth_shift_deg` → `polar2dekart`
@@ -1196,7 +1222,7 @@ All calculations use float64 for full precision; data is downcast to float32
 only at NC write time (`_downcast_float32` in `storage.py`).  Coefficients
 (`/{tbl}/coef/` HDF5 group) are always stored as float64.
 
-CSV loading is chunked (`input.blocksize`, default 500 K rows) to limit
+CSV loading is chunked (`raw.blocksize`, default 500 K rows) to limit
 per-chunk memory.  Chunks are progressively concatenated in `load_raw()`
 and `_load_batch()` — each chunk is freed after merge, avoiding the
 previous pattern of holding all frames + concat result simultaneously.
@@ -1253,13 +1279,14 @@ NC write so `to_netcdf` triggers `.compute()` with task-level progress
 Combined output lives in `db_path` (`*.proc.nc`) — see
 [Combined multi-probe output](#combined-multi-probe-output).
 
-Fallback: when PathLayout fails (no `_raw/` ancestor), output goes to
-`cfg.out.dir / @{pcid}.nc` — per-probe files only as last resort.
+Fallback: with no `_raw/` ancestor, `_fallback_anchor` plays the `_raw` role (deepest
+directory; inside `cfg_proc/` → its parent), so every output path resolves under
+`anchor.parent` instead of failing.
 
-**CSV/TSV export**: each binned result (`dt_bin >= dt_bins_min_save_text`) is
-exported to `{text_path}/{timestamp}{suffix}@{pcid}.tsv`.  Dev default:
+**CSV/TSV export**: each binned result (`dt_bin >= processing.binning.dt_bins_min_save_text`) is
+exported to `{write.tsv.text_path}/{timestamp}{suffix}@{pcid}.tsv`.  Dev default:
 threshold ≥ 1 s → no-avg (dt_bin=0) skipped.  **noh5 dist** default:
-`dt_bins_min_save_text=0` → no-avg TSV enabled alongside 1 h bin.
+`processing.binning.dt_bins_min_save_text=0` → no-avg TSV enabled alongside 1 h bin.
 
 **Logging directory**: configured in `cfg_proc/config.yaml` via
 `hydra.run.dir: ./cfg_proc/log/${now:...}`. Since `os.chdir(data_dir)` is called
@@ -1313,7 +1340,7 @@ differently:
 
 If processing parameters changed (coefs, filter thresholds), the pipeline
 raises `ValueError` with a unified diff showing what changed. Pass
-`out.overwrite_db=splice` to force reprocessing.
+`write.nc.overwrite_db=splice` to force reprocessing.
 
 for the re-run decision matrix and [Config Tuning §overwrite_db behavior](../reference/config_tuning.md#overwrite_db-behavior)
 for the full decision tables.
@@ -1374,7 +1401,7 @@ Raw data and coefficients are persisted in separate phases (see [run_processing]
   via `config_yaml.update_coefs_in_run_yaml()`.
 
 **Data persistence (Phase 4)** — CSV/HDF5 sources only:
-1. Checks `cfg.out.raw_db_path` — if absent, no raw NC storage
+1. Checks `raw.save.raw_db_path` — if absent, no raw NC storage
 2. Releases xarray's netCDF4 read handle on the source Dataset (`ds_raw.load();
    ds_raw.close()`) before the h5py write — Windows HDF5 mandatory locking
    prohibits opening a file that already has a read-only handle.  Same pattern
@@ -1676,85 +1703,42 @@ transparent migration from HDF5 to NC without config changes.
 
 ## CSV correction {#csv-correction}
 
-For the user-facing description of input file handling, see
-[Input / Output Guide](../user_guide/input_output.md).  The cleaner itself is documented in
-[csv_io.clean](../../../../shared/csv_io/docs/clean.md).
-
-Correction is a property of reading: `csv_load.resolve_csv_source(path) → (source, dest, read_as_is)`
-
-- an existing `@` wins and is trusted: `(@, @, True)` ⇒ parsed as-is.  The undo diff is
-  its lineage record, not a precondition for trust.  A defect (inverted edges, an
-  inversion run longer than the `1000`-row constant, or a read error) demotes that
-  exact file version for the session (`Verdict.NEEDS_REPAIR`) and the next read calls
-  `csv_io.clean.refilter_csv` ⇒ the new removals merge into the **same** diff and
-  `tcm.repair.commit_data_edges` renames the `@` file and its diff from the data's
-  own first row; the run YAML's `input.path` follows, while its stored window and its
-  own name move only if that window was still the auto default (a user crop stays);
-  no `@…-1` copy is created.  The verdict is cached per `(path, mtime, size)`, so a
-  rewritten file is trusted again;
-- otherwise the raw is the source and `dest` is the canonical `@` name
-  (`mod_name(name, add_prefix="@")`): `(raw, @, False)`; a config may reference
-  `@` before it exists — the raw sibling is found and used;
-- an archive composite resolves to its corrected member in the flat archive directory
-  (`_raw/<archive name>-<inner dirs>/@i_60.txt`) when present; a zero-size
-  `diff_path(composite, flat)` marks the packed member as processed (read it as-is); otherwise the
-  composite is the source and the first read materialises the flat copy.  Discovery treats every
-  `<archive name>-*` entry as a materialised output, never as a new source.
-
-The scan (`probe_text_file` → `read_csv_io`) cleans a loose raw during the same
-pass when it is no larger than the 1 MB density sample already read:
-`clean_csv` commits `@` once and the scan returns
-`CsvScanStats(path=@, corrected=True)`, so burst detection and Run then read
-the corrected source instead of repeating the work.  An existing `@` is read
-as-is and never cleaned again.
-
-`csv_read_gen` then:
-
-- `Mode.FULL` (Run): `csv_io.clean.clean_chunks(source, fmt=…, dest=dest, mode=FULL, time_of=…,
-  split_time=…, **read_args)`.
-  The same parse produces the loaded chunks and the committed `@`; the raw is
-  removed.  The read is streamed: the frame is never held whole, `drop_at` sees only an edge
-  buffer and the part boundaries are decided at EOF from the time column (`time_of` +
-  `split_time` = `tcm_instrument.frame_time_ns` + `time_corr.split_sections`).  `Fmt(n_head=skiprows, keep_head=min(3, n_head) or None, ncols=…,
-  allowed=numeric bytes, row=text_line_regex)` ⇒ a header/units line repeated in
-  the data area is dropped by the byte rule and the `@` file keeps the standard
-  3-row header.
-- `Mode.GUARDED` (`b_correct_raw=False`, plot paging): one caller-shaped read; a
-  clean slice writes nothing, damage triggers one full clean and the read is
-  repeated on `@`.
-- `@` inputs take the read-only fast path; only a detected defect repairs them (see above).
-  Without a repair, dtype-rejected rows are dropped in memory with a warning.
-
-Detection: `load_from_csv_gen` resolves each path, then calls
-`config_text_params(text_type, source)` + `init_input_cols` per file.  Different
-files in the same probe group may have different column counts (older 15-col vs
-newer 16-col pressure probes); each file's layout is resolved independently.
-
-### Header-vs-data column count guard
-
-`format_parts_select_raw()` compares the header column count against the first
-data row's column count.  When the header has more columns (e.g. a botched
-correction stripped trailing columns from data), the header is truncated
-to match the data.  This prevents `ValueError` in `init_input_cols` and
-`ParserError` in pandas `read_csv`.
+Correction is an input-format contract shared by the CLI pipeline, GUI Scan/Run
+and plot reads; its canonical specification — source resolution, scan-time and
+probe-triggered repair, FULL/GUARDED reads, and the distinction between record
+parameters recovered from the file and setup metadata from `info_devices` — is
+[Correction and recovered record parameters](../reference/io_formats.md#csv-correction).
+This page keeps only the CLI-managed invocation points that reach that contract.
 
 ## Coefficient loading {#coefficient-loading}
 
 For the coefficient source priority and user-facing description, see
 [§Coefficient source priority](../reference/io_formats.md#coefficient-source-priority).
 
-`incl_calc.coefs.get_coefs_from_cfg()` builds a three-tier fallback chain:
-1. `input.coefs` in YAML (highest priority)
-2. `coefs.path` (HDF5 `calibration.h5` or YAML directory)
-3. Sibling `cfg/coef/yaml_export/` directory — **always** appended as final fallback
-   (silently used in the noh5 distribution / `dist/tcm_proc` packaging where the `.h5` file was pruned)
-
-The same chain is mirrored in `_xr/coefs.prep_cfg_for_probe()`.
-HDF5 paths are gated on `H5_AVAILABLE` (`tcm._constants`) — when h5py is not
-installed the h5 candidate is silently skipped (no message).  When h5py IS
-installed but the file is missing, a WARNING is emitted (genuinely unexpected).
+`incl_calc.coefs.get_coefs_from_cfg()` resolves from the explicit
+`coefficients.path` document only (its schema default is `None` — the bundled
+`cfg/coef/` library is never appended implicitly; point `path` at it
+explicitly for standalone legacy use), overlaid by the `coefficients` leaves
+in YAML.  The same chain is mirrored in `_xr/coefs.prep_cfg_for_probe()`.
+When an explicit path holds no entry for the probe (or the file is missing),
+a WARNING is emitted; with no path set, resolution is silent.  A raw-NC
+embedded coef group layers under the run-config leaves in
+`resolve_prepared_coefs` (config values differing from schema defaults win).
 YAML loads log INFO only when loaded coefs contain **new** keys not already in
 the user overrides; otherwise the load is logged at DEBUG.
+
+When the resolved coefficients are still pure schema defaults — nothing loaded
+from any file or override and no calibration dates stamped
+(`tcm.config.coefs_are_defaults`, judged after stripping the `date`/`dates`
+meta keys a raw-NC coef group carries) — `run_processing` stops right after
+the Raw stage (the raw archive is already written when netCDF is available):
+no velocity/pressure computation runs and no computed output
+(`.proc*.nc`, TSV) is written at all, ending with one WARNING per probe
+naming the reason.  Inside `_xr.physical.process`/`plot_bundle` the same
+gate remains as defense for direct callers (raw channels only, persisted
+outputs pass through untouched).  Any loaded or calibrated value (including
+a one-shot zeroing/azimuth correction applied during preparation)
+re-enables computation.
 
 `incl_calc/coefs.get_coefs()`:
 - Merges from all sources; override keys from config win
@@ -1762,10 +1746,8 @@ the user overrides; otherwise the load is logged at DEBUG.
 - Computes `date` as max of all component dates
 - Dispatches on file suffix: directory → YAML, `.yaml`/`.yml` → direct,
   `.nc` → `load_coefs_from_nc()` (lazy import), else → `h5py`
-- **`P_t` supersedes `P`/`PBattery`/`PTemp`**: for pressure probes (`*p*`) the 2-D
-  polynomial `P_t` replaces the scalar triples. When `P_t` is defined (loaded
-  or overridden), the missing `P`/`PBattery`/`PTemp` defaults are silently ignored —
-  no warning about "not redefined from current run config".
+- **`P_t`**: the 2-D pressure polynomial is kept for pressure probes (`*p*`) and
+  dropped from the default for the others; an all-zero matrix is treated as unset.
 
 ### Coefficient NC storage
 
@@ -1800,7 +1782,7 @@ see [h5py-only file I/O](#h5py-only-file-io).
 ### Coefs preparation (xr-native)
 
 `_xr.coefs.prepare_coefs()`:
-1. Accepts `coefs`, `ds_raw`, and keyword args mirroring `ConfigInCalib_InclProc`
+1. Accepts `coefs`, `ds_raw`, and keyword args mirroring `CorrectionsConfig`
    (`g0xyz`, `time_ranges_zeroing`, `time_ranges_azimuth`, `azimuth_add`,
    `coordinates`) plus `data_date` — passed from `processing.run_processing` as
    `**{k: v for k, v in calib.items() if v}`
@@ -1809,7 +1791,7 @@ see [h5py-only file I/O](#h5py-only-file-io).
 4. If `time_ranges_azimuth`: tilt direction azimuth → `coef_azimuth_from_data()` → `azimuth_shift_deg`
    (uses `orientation.azimuth_shift()` on calibrated unit vectors, no kVabs dependency)
 5. `get_coef_zeroing_matrix(**coefs)` — computes rotation from `g0xyz` (if set;
-   the `input.calib.g0xyz` kwarg overrides any file-sourced value inside *coefs*)
+   the `coefficients.corrections.zeroing.g0xyz` kwarg overrides any file-sourced value inside *coefs*)
    or returns existing `Rz` (if non-identity). `g0xyz` takes precedence.
 6. Returns `(coefs_merged, coef_zeroing_matrix, dates, msg)`
 
@@ -1829,16 +1811,9 @@ Without this, numpy broadcasting silently produces `(3, 3)` and the subsequent
 For the user-facing naming rules and normalization examples, see
 [§File name parsing](../reference/io_formats.md#file-name-parsing).
 
-`format.parse_name(name)` in `tcm/format.py` extracts probe identity parts.
-Three regex steps (first match wins):
-
-1. **Regular stems**: `[^iw]*(i|w)(nkl|ncl|_?)(b|d|p|)_?0*(\d{1,4})(?P<comment>.*)`
-   — The first `i`/`w` is the **probe type** (not a prefix). `nkl`/`ncl` and
-   `_` after the type are consumed but ignored (instrument-name suffix).
-   Leading zeros before the number are consumed by `0*`. `comment` captures
-   everything after the number.
-2. **Glob patterns**: broader model capture with `chars3` for glob reconstruction.
-3. **Fallback**: `voln_v*` → wave gauge.
+`format.parse_name(name)` in `tcm/format.py` implements the identity grammar
+specified in [§File name parsing](../reference/io_formats.md#file-name-parsing)
+(three regex steps, first match wins).
 
 `meta_finder.instruments.tcm.mod_name()` normalizes raw filenames to
 **`@{pcid}-{comment}.{ext}`** format:

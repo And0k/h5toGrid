@@ -50,17 +50,17 @@ Pure Markdown parser (zero Tk dependency): `parse_inline()`, `parse_markdown()`,
 
 Background thread: `call_in_raw_dir` for Scan and Run.
 In simplified mode (`Runtime.full_mode`, set from `App._full_mode`) **Scan**
-stores `SIMPLE_OUT_DEFAULTS` (`cli_cfg.py` — `dt_bins=[0]`,
-`dt_bins_min_save_text=0`) in `Runtime.config_gen_out`.  `processing.run`
-passes that mapping to `save_config_to_yaml`, which applies it **only to the
-YAMLs it writes**, so the generated run YAMLs explicitly overwrite the
-full-mode schema defaults with full-resolution averaging.  The base config
-never carries the overrides: existing YAMLs merge over the
-`schema.ConfigOut_InclProc` defaults, so omitted keys keep their full-mode
-values. **Run** never applies the overrides.  Injection is skipped when
+stores `SIMPLE_OUT_DEFAULTS` (`cli_cfg.py` — the `processing.binning` leaves
+`dt_bins=[0]`, `dt_bins_min_save_text=0`) in `Runtime.config_gen_out`.
+`processing.run` passes that mapping to `save_config_to_yaml`, which applies
+it **only to the YAMLs it writes**, so the generated run YAMLs explicitly
+overwrite the full-mode model defaults with full-resolution averaging.  The
+base config never carries the overrides: existing YAMLs merge over the
+`config.BinningConfig` defaults, so omitted keys keep their full-mode values.
+**Run** never applies the overrides.  Injection is skipped when
 `sys.argv[1:]` (the surviving launch-time overrides, see
 [CLI integration](#cli-integration)) mentions `dt_bins` — CLI args win — and
-in full mode, which keeps the schema defaults.
+in full mode, which keeps the model defaults.
 
 `hydra_main` runs in the worker thread rather than the Compose API: logging,
 resolvers and runtime state require `@hydra.main`.
@@ -115,8 +115,9 @@ text match).
 ### `_cell_spec.py`
 
 Hydra dataclass → ``CellSpec`` (bool/enum/text/number/date) for cell rendering.
-Date helpers keep two contracts: `display_date` → GUI `YYYY-MM-DD HH:MM:SS`,
-`iso_secs` → stored ISO-T seconds; `as_date` is the tolerant parser used by both.
+Date helpers keep two contracts: `display_date` → GUI `YYYY-MM-DD HH:MM:SS[.ffffff]`,
+`iso_secs` → stored ISO-T (fraction preserved trimmed when present, whole
+seconds plain); `as_date` is the tolerant parser used by both.
 
 ### `_about.py`
 
@@ -170,10 +171,15 @@ Mutable runtime state: color globals (`FUNC_COLOR`, `FG_DEFAULT`, `NODE_DEFAULT_
 
 ### `cli_cfg.py`
 
-`CFG_DEFAULTS` (config-tree defaults) + `COEF_SHAPES` (auto-derived) + `COEFS_TYPE` — all derived from `Config` via `get_type_hints`, no per-section imports.
-`infer_coef_shapes()` walks `ConfigInCoefs_InclProc` fields: shape comes from the
-default value structure (when not `None`) or `Annotated` metadata; `P_t` is
-annotated `(3, 3)` because its default is `None`.
+`CFG_DEFAULTS` (config-tree defaults), `COEF_SHAPES` (auto-derived), `COEFS_TYPE`
+(flat coefficient view), `SIMPLE_OUT_DEFAULTS` and the model-path helpers
+`set_path`/`explicit_none`/`default_for_path` — all derived from
+`tcm.config.Config` via `get_type_hints`, no per-section imports.
+`COEFS_TYPE` is synthesised from `config.leaf_paths()` (each leaf's type resolved
+in the nested model, default from `config.coef_defaults()`), so
+`infer_coef_shapes()` keeps its contract: shape comes from the default value
+structure (when not `None`) or `Annotated` metadata; `P_t` is annotated `(3, 3)`
+because its default is `None`.
 
 ### `progress_bridge.py`
 
@@ -241,10 +247,10 @@ GUI accepts CLI args: first positional = data path (prefills GUI entry, auto-sca
 `key=value` = Hydra overrides passed verbatim via `sys.argv`
 (see [`cli.py` internals](../CLI.md#entry-point) for
 `call_in_raw_dir`, `parse_data_path`, `hydra_main`)
-Example: `python -m tcm_gui "D:/data/_raw/@i_p1.TXT" "input.ids=[i90]"`.
+Example: `python -m tcm_gui "D:/data/_raw/@i_p1.TXT" "+ids=[i90]"`.
 
 `App.__init__` stores `self._original_argv`.  Both **Scan** and **Run** feed
-the **live path-field value** to `call_in_raw_dir` as `input.path` (OmegaConf
+the **live path-field value** to `call_in_raw_dir` as `raw.path` (OmegaConf
 merge — bypasses Hydra's ANTLR parser, the documented safe channel for paths
 carrying `@`/`:`/`,` as in `D:/data/_raw/@i_p1.TXT`).  `Worker._setup` strips
 the positional path from `original_argv` via `cli.parse_data_path`, so only

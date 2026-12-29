@@ -139,18 +139,32 @@ def parse_time_ranges(time_ranges: Sequence[TimeLike] | None) -> TimeRanges:
 
     The single parsing boundary: pandas normalises every accepted spelling to UTC once,
     so mask math and config checks below see one type.  ``ns`` (not ``s``) keeps
-    sub-second bounds the mask contract supports.
+    sub-second bounds the mask contract supports.  ``format="ISO8601"`` parses each
+    element on its own ISO spelling, so a whole/fractional mix (``…:03`` next to
+    ``…:50.6``) is accepted — the default format inference from the first element
+    would reject the rest of such a list wholesale.
     """
     values = [] if time_ranges is None else list(time_ranges)
     if not values:
         return np.array([], dtype="datetime64[ns]")
-    return pd.to_datetime(values, utc=True).tz_convert(None).to_numpy("datetime64[ns]")
+    return pd.to_datetime(values, utc=True, format="ISO8601").tz_convert(None).to_numpy("datetime64[ns]")
 
 
 def format_time_ranges(time_ranges: TimeRanges) -> list[str | None]:
-    """``datetime64`` → ISO-8601 seconds text (NaT → None): the log/YAML serialisation boundary."""
-    texts = np.datetime_as_string(time_ranges, unit="s").tolist()
-    return [None if nat else text for nat, text in zip(np.isnat(time_ranges), texts)]
+    """``datetime64`` → ISO-8601 text, fraction preserved trimmed (NaT → None).
+
+    The log/YAML serialisation boundary: whole seconds stay plain, a sub-second
+    fraction is kept with trailing zeros trimmed (``.600000000`` → ``.6``) —
+    never silently truncated to seconds.
+    """
+    # Seconds base always spelled in full; the sub-second remainder is appended
+    # trimmed (unit="auto" would drop whole ":00" seconds / the time part itself).
+    base = np.datetime_as_string(time_ranges, unit="s").tolist()
+    frac = np.mod(time_ranges.astype("datetime64[ns]").astype(np.int64), 1_000_000_000)
+    return [
+        None if nat else text + (f".{f:09d}".rstrip("0") if f else "")
+        for nat, text, f in zip(np.isnat(time_ranges), base, frac, strict=True)
+    ]
 
 
 def make_range_mask(t_ns: NDArray[np.int64], time_ranges: TimeRanges) -> NDArray[np.bool_]:
@@ -227,7 +241,7 @@ def drop_inverted_pairs(
     for s_raw, e_raw in zip(flat[::2], flat[1::2]):
         try:
             dti = pd.to_datetime([s_raw, e_raw], utc=True)
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             valid.extend([s_raw, e_raw])
             continue
         s_nat, e_nat = pd.isna(dti[0]), pd.isna(dti[1])

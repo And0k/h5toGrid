@@ -99,10 +99,10 @@ assertable. Details: [fit](../project_developer_guide/calibration_fit.md).
 
 ## Promotion is one write with date markers
 
-Coefficients and the consume-once `input.calib` block are written by a single
-`update_coefs_in_run_yaml` call; splitting "write coefficients" from "clear triggers" would
-open a window where the triggers re-apply. `dates` markers give every written coefficient
-provenance.
+Coefficients and the consume-once `coefficients.corrections` block are written by a
+single `update_coefs_in_run_yaml` call; splitting "write coefficients" from "clear triggers"
+would open a window where the triggers re-apply. `dates` markers give every written
+coefficient provenance.
 
 ## The 3D pane waits for a tested kernel
 
@@ -231,7 +231,7 @@ English inside a Russian pane. Details:
 
 Panel's `JSONEditor` is a blob editor — it knows nothing about leaves, so defaults,
 per-field checks and field help cannot attach to it. The sheet is therefore a
-`Tabulator` of dotted OmegaConf paths (`input.time_ranges[0]`), one spelling for
+`Tabulator` of dotted OmegaConf paths (`raw.time_ranges[0]`), one spelling for
 reading, writing (`OmegaConf.update`) and the default lookup (`default_for_path`
 parses `[i]` too). Structure comes from the path prefix plus the header filter.
 Tabulator exposes selection, not hover, so clicking a row drives the help pane.
@@ -249,8 +249,8 @@ the user an edit that was never applied. Details:
 
 ## Only clean rows are reloaded after Run
 
-The pipeline consumes one-shot `input.calib` triggers
-([§`input.calib` → `input.coefs`](../../../tcm/docs/user_guide/processing.md#inputcalib--inputcoefs)),
+The pipeline consumes one-shot `coefficients.corrections` triggers
+([§`coefficients.corrections` → `coefficients`](../../../tcm/docs/user_guide/processing.md#coefficientspreparecorrections--coefficientsprepare)),
 so a reloaded row must take the on-disk state. Reloading a row with unsaved config or
 metadata edits would discard them, so dirty rows keep their in-memory state and their dirty
 dot.
@@ -272,9 +272,9 @@ dots) because Tabulator has no per-cell progress widget. Details:
 ## Two paths, one owner
 
 The bar's **Directory** is the scan/Run root (`_raw`, `cfg_proc`); each row's
-`input.path` is the concrete data file the pipeline opens for that probe, and the scan
+`raw.path` is the concrete data file the pipeline opens for that probe, and the scan
 owns it. Two fields because two jobs — a directory is not a file, and the pipeline
-derives probe identity from the `input.path` *filename*. They are labelled apart and the
+derives probe identity from the `raw.path` *filename*. They are labelled apart and the
 config tab header prints the probe's file, so the relationship is visible instead of
 guessed. Details:
 [path bar](../project_developer_guide/path_bar.md#the-two-paths-named).
@@ -354,9 +354,10 @@ enforced once, in one predicate — not in a cell editor and again in a callback
 ## An instant apply writes nothing
 
 Ticking apply recomputes the coefficients in memory and marks the row dirty; the Run
-pre-write persists them (`input.calib` is consume-once, so the trigger cells stay as
-typed until the pipeline takes them). The trigger cells are left in place deliberately —
-clearing them would destroy the input the user can still re-apply with. Details:
+pre-write persists them (`coefficients.corrections` is consume-once, so the trigger
+cells stay as typed until the pipeline takes them). The trigger cells are left in place
+deliberately — clearing them would destroy the input the user can still re-apply with.
+Details:
 [triggers](../project_developer_guide/calibration_triggers.md#the-tri-state-and-the-apply-cell).
 
 ## A malformed config edit is reverted
@@ -405,15 +406,16 @@ that owns the text; only `reset()` — a new scan or Run — clears an error. De
 
 ## The raw-database fast path is the pipeline's rule, not the lab's
 
-`lab._raw_nc` mirrors `tcm.processing:794` — the output-side `out.raw_db_path` may serve the
-window only for a **text** source. A `.nc`/`.h5`/`.hdf5`/`.mat` in `input.path` means that file
-*is* the raw data, so it is read directly and the fast path does not apply. `_EXT_BINARY` is
-imported from `tcm.processing` rather than copied, so a new extension follows automatically.
+`lab._raw_nc` mirrors `tcm.processing:794` — the output-side `raw.save.raw_db_path`
+may serve the window only for a **text** source. A `.nc`/`.h5`/`.hdf5`/`.mat` in
+`raw.path` means that file *is* the raw data, so it is read directly and the fast path
+does not apply. `_EXT_BINARY` is imported from `tcm.processing` rather than copied, so a new
+extension follows automatically.
 
-The lab originally applied `out.raw_db_path` unconditionally, which meant a binary
-`input.path` would be previewed from `out.raw_db_path` while Run read the `.nc` the user
-pointed at — the preview/Run divergence this module exists to prevent, caused by paraphrasing
-a condition instead of sharing it. Details:
+The lab originally applied `raw.save.raw_db_path` unconditionally, which meant a
+binary `raw.path` would be previewed from `raw.save.raw_db_path` while Run read
+the `.nc` the user pointed at — the preview/Run divergence this module exists to prevent,
+caused by paraphrasing a condition instead of sharing it. Details:
 [lab session](../project_developer_guide/lab.md#request-construction).
 
 
@@ -478,7 +480,7 @@ lands.  Details: [time-window selector](../project_developer_guide/selector.md#c
 
 ## A filter widget writes the config, not a file
 
-`build_filter_pane`'s `on_change` puts the `filter` block into the candidate's config and calls
+`build_filter_pane`'s `on_change` puts the `processing` block into the candidate's config and calls
 `_sheet_edited` - the same path a typed field takes.  There is no promote button in the pane:
 the Run pre-write already deep-merges the candidate's whole config through `update_run_yaml`,
 so a pane-level write would be a second path over the same keys, and the config sheet would
@@ -488,10 +490,11 @@ The despike lists render as **indexed leaves** (`blocks[0]`, `blocks[1]`) becaus
 the config sheet already produces for a list; a comma-separated text field would be a second
 spelling of the same value.
 
-The pane edits the flat shared apex, not the schema's per-axis `filter_calib.{A,M}.{x,y,z}`
-tree, because `despike_window` and `calib_fit.fit(despike=...)` accept one parameter set for
-all groups.  The per-axis tree stays in the config sheet, where it already appears as ordinary
-dotted leaves.  Details: [filter panel](../project_developer_guide/filter_panel.md#the-pane).
+The pane edits the flat shared apex, not the schema's per-axis
+`extensions.calibration.despike.{A,M}.{x,y,z}` tree, because `despike_window` and
+`calib_fit.fit(despike=...)` accept one parameter set for all groups.  The per-axis tree stays
+in the config sheet, where it already appears as ordinary dotted leaves.  Details:
+[filter panel](../project_developer_guide/filter_panel.md#the-pane).
 
 ## An instrument adds tabs; it cannot replace one
 
@@ -544,7 +547,7 @@ coefficients; the next slider move refits against the new window.
 
 ## The scan's phase stop is a string, not the enum
 
-`tcm_gui.worker` passes `program={"return_": "<cfg_from_args>"}`; passing
+`tcm_gui.worker` passes `control={"execution": {"return_": "<cfg_from_args>"}}`; passing
 `Return.CFG_FROM_ARGS` looks equivalent and is not. The pipeline compares against the
 string, so the enum never matches, the early exit never fires, the sweep runs for real and
 every probe lands in `failed`. Measured on `B:\Cruises\BalticSea\260711_Pionerskiy@i\_raw`,

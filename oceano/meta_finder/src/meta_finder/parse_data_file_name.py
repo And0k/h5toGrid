@@ -31,8 +31,12 @@ def normalize_device_id(
     )
 
 
-def expand_device_range(range_str: str, prefix: str = "") -> list[str]:
-    """Expand range with optional prefix. Splits on `..` or `-` and normalizes each part."""
+def expand_device_range(range_str: str, prefix: str = "", *, allow_ranges: bool = True) -> list[str]:
+    """Expand range with optional prefix. Splits on `..` or `-` and normalizes each part.
+
+    :param allow_ranges: when False (raw *file* names), a ``-<tail>`` after the
+        number is a comment, never a range — file names carry no ranges.
+    """
     if not (s := range_str.strip()):
         return []
     parts = re.split(r"\.\.|-", s)
@@ -45,6 +49,11 @@ def expand_device_range(range_str: str, prefix: str = "") -> list[str]:
             m_st_end = [re.match(r"^([a-z]*)(\d+)$", d) for d in st_end]
             prefix_clean = m_st_end[0].group(1)
             num_st_en = [int(m.group(2)) for m in m_st_end]
+        if num_st_en[1] < num_st_en[0] or not allow_ranges:
+            # "-tail" is a comment, not a range: ranges never descend, and in
+            # raw file names (``allow_ranges=False``) they do not occur at all
+            # (i_p11-1 / i_p1-2 = one probe + comment) — keep the start device.
+            return [f"{prefix_clean}{num_st_en[0]}"]
         num_st_en[1] += 1
         return [f"{prefix_clean}{i}" for i in range(*num_st_en)]
     elif len(parts) > 2:
@@ -75,7 +84,7 @@ re_device_group = re.compile(
 )
 
 
-def parse_device_group(group: str) -> list[str]:
+def parse_device_group(group: str, *, allow_ranges: bool = True) -> list[str]:
     """
     Parse a device group string into a list of normalized device IDs.
 
@@ -97,6 +106,7 @@ def parse_device_group(group: str) -> list[str]:
     ...     ("i03-5,6", ['i3', 'i4', 'i5', 'i6']),
     ...     ("i_b20,i_b28,29,i_b40", ['ib20', 'ib28', 'ib29', 'ib40']),
     ...     ("ib27-30", ['ib27', 'ib28', 'ib29', 'ib30']),
+    ...     ("i_p11-1", ['ip11']),  # descending "-1" is a comment, not a range
     ... ]:
     ...     assert parse_device_group(inp) == exp, f"Failed for {inp}"
     """
@@ -109,10 +119,12 @@ def parse_device_group(group: str) -> list[str]:
             if (content := m["content"]) is None
             else re.split("[,;]", content)
         )
-        return [x for it in items for x in expand_device_range(it, prefix=m["prefix"])]
+        return [
+            x for it in items for x in expand_device_range(it, prefix=m["prefix"], allow_ranges=allow_ranges)
+        ]
 
     items = re.split(r"[,;]", g)
-    return [x for it in items for x in expand_device_range(it)]
+    return [x for it in items for x in expand_device_range(it, allow_ranges=allow_ranges)]
 
 
 def split_top_level(s: str) -> list[str]:
@@ -135,7 +147,7 @@ def split_top_level(s: str) -> list[str]:
     return tokens + [s[start:].strip()]
 
 
-def parse_device_id_groups(devices_str, validate=True):
+def parse_device_id_groups(devices_str, validate=True, *, allow_ranges: bool = True):
     """
     Parse a string of device IDs into a list of normalized device IDs.
 
@@ -151,7 +163,7 @@ def parse_device_id_groups(devices_str, validate=True):
     for group in split_top_level(devices_str):
         if gr := group.strip():  # why need strip?
             # Normalize all parsed device IDs and validate against device pattern
-            for dev_id in parse_device_group(gr):
+            for dev_id in parse_device_group(gr, allow_ranges=allow_ranges):
                 if (device_id := normalize_device_id(dev_id, validate=validate)) is None:
                     logger.warning(
                         "Extracted device ID '%s' %s, skipping...",
@@ -274,15 +286,18 @@ def parse_filename_for_metadata(filename: str) -> dict[str, Any]:
         devices_str = devices_str.rstrip("-.")
         # Replace semicolons with commas for uniform processing
         devices_str = devices_str.replace(";", ",")
-        metadata["devices"] = devices = parse_device_id_groups(devices_str)
+        # Filename context: "-" starts a comment, ranges do not occur in file names.
+        metadata["devices"] = devices = parse_device_id_groups(devices_str, allow_ranges=False)
 
         if len(devices) == 1:
             metadata["device_id"] = devices[0]
     elif devices_str and any(c.isalnum() for c in devices_str):
-        # Single device ID
+        # Single device ID.  A "-comment" tail (raw file names carry no ranges)
+        # defeats plain normalization — retry as a comment-less group parse.
         if not (device_id := normalize_device_id(devices_str.rstrip(".-"))):
             logger.debug(f"Failed to parse device ID from {devices_str}")
-            device_id = "*"
+            grouped = parse_device_id_groups(devices_str, allow_ranges=False)
+            device_id = grouped[0] if grouped else "*"
         metadata["devices"] = [device_id]
         metadata["device_id"] = device_id
     else:
@@ -291,12 +306,17 @@ def parse_filename_for_metadata(filename: str) -> dict[str, Any]:
     return metadata
 
 
-def extract_device_ids_from_prefixed_name(devices_with_prefix_str: str, msg_what="") -> list[str]:
+def extract_device_ids_from_prefixed_name(
+    devices_with_prefix_str: str, msg_what="", *, allow_ranges: bool = True
+) -> list[str]:
     """Extract device IDs from a prefixed name (HDF5 group, directory, etc.).
 
     If ``@`` is present in the input, devices are extracted only from the part
     after the first ``@`` separator.  Otherwise the optional dated prefix and
     ``[@#_-]`` separators are stripped first.
+
+    :param allow_ranges: False for raw *file* names (a ``-comment`` tail is a
+        comment, never a range); group/directory contexts keep ranges.
 
     Args:
         devices_with_prefix_str: string containing device identifiers
@@ -322,7 +342,7 @@ def extract_device_ids_from_prefixed_name(devices_with_prefix_str: str, msg_what
         return []
     dev_groups_validated = match.group()
     try:
-        return parse_device_id_groups(dev_groups_validated)
+        return parse_device_id_groups(dev_groups_validated, allow_ranges=allow_ranges)
     except Exception as e:
         logger.debug(
             f"Failed to parse {msg_what}devices from {devices_with_prefix_str} "

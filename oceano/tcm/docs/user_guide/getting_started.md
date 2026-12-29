@@ -23,7 +23,7 @@ works identically — only NC/HDF5 output and ellipsoid fitting are unavailable.
 # 1. Point at your data directory
 tcm_proc.exe "D:/data/_raw"
 
-# 2. Edit generated configs (replace default coefs with actual calibration)
+# 2. Edit generated configs (replace default coefficients with actual calibration)
 #    Files are in: D:/data/_raw/cfg_proc/run/@i_XX.yaml
 
 # 3. Re-run to process

@@ -25,7 +25,7 @@ the target row, regardless of which column the user clicked.
 | Site | Trigger | Target |
 |------|---------|--------|
 | `_path_field.py` §1 — data path | `SheetHoverBinder` motion policy | PathField's single cell `(0, 0)` via `set_cell_data` + `_notify` |
-| `sheet/edit.py` — in-sheet edit | `_on_begin_edit_cell` for rows with `meta["browse"] = True` (`input`, `coefs.path`) | tksheet cell `(row, 0)` via `set_cell_data` |
+| `sheet/edit.py` — in-sheet edit | `_on_begin_edit_cell` for rows with `meta["browse"] = True` (`raw`, `coefficients.path`) | tksheet cell `(row, 0)` via `set_cell_data` |
 | `sheet/hover.py` — hover-edit | intent-delayed `PathField` (text) + separate `BrowseOverlay` (button at right edge) over browse rows | `_hover_write` → `set_cell_data` + `_apply_edit_value` + `coefs.path` notify |
 
 ### Create / destroy lifecycle
@@ -56,7 +56,9 @@ accumulation when the user rapidly switches between cells.
 ### Shift-aware icon
 
 `_is_shift_pressed()` polls `GetAsyncKeyState(0x10)` every 80 ms while the
-button is visible.  Default label `…📁` (directory), Shift label `…📄` (files).
+button is visible.  Default label `…📁` (directory), Shift label `…📄` (files);
+`shift_selects_dir=True` (search `PathField`, coef source path on both sheet
+surfaces) inverts the mapping — files by default, directory under Shift.
 
 ### Status-bar hint on hover
 
@@ -73,8 +75,8 @@ the hint in the GUI status bar; on `<Leave>` it calls
 | Site | `on_status` source | `status_hint` / `status_hint_files` |
 |------|-------------------|--------------------------------------|
 | `PathField` (§1 data path) | `App._on_browse_status` | files (default): `STR["browse_btn.status_files"]`, dir (Shift): `STR["browse_btn.status_dir"]` |
-| `BrowseButtonManager` (in-sheet edit) | `App._on_browse_status` | `STR["browse_btn.status"]` (dir-mode hint) |
-| `ConfigSheet._ensure_hover_field` (hover-edit) | `lambda text: self.on_hover_status(text, True)` | files-only: `STR["browse_btn.status_files"]` |
+| `BrowseButtonManager` (in-sheet edit) | `App._on_browse_status` | `STR["browse_btn.status"]` (dir-mode hint); reconfigured per row in `sheet/edit.py` — coefs row: `shift_selects_dir`, coef filetypes/titles, `status_dir`/`status_files` hints |
+| `ConfigSheet._ensure_hover_field` (hover-edit) | `lambda text: self.on_hover_status(text, True)` | files-only: `STR["browse_btn.status_files"]`; reconfigured per row in `_show_hover_field` — coefs row: `shift_selects_dir=True` + `status_dir`/`status_files` |
 
 `App._on_browse_status` sets `_browse_hovering = bool(text)` — included in
 `_any_hovering` — so the 300 ms poll does not clobber the hint during

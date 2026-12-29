@@ -1,7 +1,7 @@
 """``parameters_reference``: the plot legend's doc-driven channel definitions.
 
 Covers the shared parser's per-document section registration, the automatic
-field-name folding (display labels like ``Gz -1`` become lookup keys without a
+field-name folding (display labels like ``Gz - 1`` become lookup keys without a
 hand-written alias), and completeness of both localized documents against the
 channel registries the legend builds from.
 """
@@ -19,9 +19,9 @@ from tcm_gui.plot.data import COMPUTED_CHANNEL_ORDER, RAW_CHANNEL_ORDER, channel
     [
         ("Ax", "Ax"),
         ("P_counts", "P_counts"),
-        ("Gz -1", "Gz-1"),
+        ("Gz - 1", "Gz-1"),
         ("Az - 1", "Az-1"),
-        ("|G| -1", "G-1"),
+        ("|G| - 1", "G-1"),
         ("|V|", "V"),
         ("Ψ°", "Ψ"),
         ("θ°", "θ"),
@@ -43,8 +43,8 @@ def test_parse_reference_registers_only_given_sections():
         "## `channels`\n\n"
         "| Parameter | Definition |\n"
         "|---|---|\n"
-        "| `Gz -1` | deviation |\n"
-        "| `|G| -1` | magnitude |\n"
+        "| `Gz - 1` | deviation |\n"
+        "| `|G| - 1` | magnitude |\n"
     )
     entries = _help.parse_reference(text, field_sections={"channels"})
     assert entries["channels.Gz-1"].short == "deviation"

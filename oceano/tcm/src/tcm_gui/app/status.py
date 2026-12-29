@@ -5,6 +5,7 @@ Chrome/status engine: chrome help registration + hover, status label with deboun
 
 from __future__ import annotations
 
+import logging
 import re
 import tkinter as tk
 from contextlib import suppress
@@ -127,6 +128,10 @@ class AppStatusMixin:
         debounced switch must not bring it back afterwards.
         """
         self._cancel_status_job()
+        # getattr: partial test hosts bind this method without the mirror surface
+        if (cancel_log := getattr(self, "_cancel_log_status_job", None)) is not None:
+            cancel_log()  # a pre-phase DEBUG line must not resurrect after the clear
+        self._log_status_pending = self._log_status_shown = ""
         self._hide_tip()  # tip/dwell overlays + their jobs
         self._status_hovering = False
         self._status_last_text = ""
@@ -620,9 +625,10 @@ class AppStatusMixin:
         (worker's ``_lf.exception``) is already in ``_log``; here we add the
         localized prefix line + the markdown detail block rendered in
         ``_status_lbl`` (bottom-left overlay) via :meth:`_show_tip`.
-        The dwell tip shows only for an explicit *tip_path* (scan → ``path_field``;
-        instant-apply → the trigger's own doc path) or else file errors (``OSError`` →
-        ``path_field`` help)
+        The sticky tip is shown only for an explicit *tip_path* (instant-apply →
+        the trigger's own doc path).  Scan errors pass none: the stage text and
+        log already name the cause, and a generic-help floater stuck until Esc
+        would only hide them.
         """
         self._error_active = True
         short = self._error_short(exc)
@@ -634,7 +640,9 @@ class AppStatusMixin:
         error = self._stage_error_text(exc)
         self._prog_stage_text.config(text=f"{current}\n{error}" if current else error)
         self._show_stage_progress()
-        tip_src = tip_path or ("path_field" if isinstance(exc, OSError) else None)
+        # Sticky tip only on explicit request (instant-apply field doc); scan
+        # and run errors surface via log + stage text without hiding status.
+        tip_src = tip_path
         if tip_src and (tip := help_general_for_path(tip_src)):
             f1 = e.anchor if (e := help_for_path(tip_src)) else None
             self._show_tip(tip, f1)
@@ -704,6 +712,85 @@ class AppStatusMixin:
         self._status_last_text = text
         self._status_lbl.set_text(text, raw=raw, base=doc_path(resolve_lang()), link=link_url)
         self._status_lbl_f1_anchor = anchor
+
+    def _cancel_log_status_job(self) -> None:
+        """Cancel a pending throttled DEBUG→status flush."""
+        if (job := getattr(self, "_log_status_job", None)) is not None:
+            self.root.after_cancel(job)
+            self._log_status_job = None
+
+    def _log_status_idle(self) -> bool:
+        """Return True when no scan/run, worker task, or plot load owns the screen.
+
+        The idle ``[# User]`` span is the canonical case: edits and plot
+        gestures journal there while nothing is drawing.  Plot loading
+        aggregates the per-page flags exactly like
+        :meth:`AppPlotMixin._watch_plot_stage`.
+        """
+        return not any(
+            (
+                getattr(self, "_scan_active", False),
+                getattr(self, "_run_active", False),
+                getattr(getattr(self, "wk", None), "busy", False),
+                getattr(self, "_plot_stage_count", 0),
+                *(
+                    getattr(cs, "_plot_loading", False) or getattr(cs, "_plot_output_loading", False)
+                    for cs in getattr(self, "_pages", {}).values()
+                ),
+            )
+        )
+
+    def _note_log_status(self, rec: logging.LogRecord) -> None:
+        """Collect the latest DEBUG line for the status mirror; arm the throttle window.
+
+        Called per record from :meth:`AppEngineMixin._poll_logs`: the journal
+        ``debug`` elide tag only hides spans inside ``_log``, never the queue,
+        so the mirror reads the record itself and ignores the Debug toggle.
+        Keep only the frozen message's first line — one transient row, never
+        a traceback dump.  A pending window is not re-armed: the flush takes
+        the latest line collected by its end.
+        """
+        if rec.levelno != logging.DEBUG or not (text := (rec.getMessage() or "").strip()):
+            return
+        self._log_status_pending = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+        if getattr(self, "_log_status_job", None) is None:
+            self._log_status_job = self.root.after(self._LOG_STATUS_MS, self._flush_log_status)
+
+    def _flush_log_status(self) -> None:
+        """End one throttle window: show the latest DEBUG line, or erase a stale one when idle.
+
+        Replacements land at most once per :attr:`App._LOG_STATUS_MS`.  While
+        an error tip, dwell tip, the label itself, or any hover owns
+        ``_status_lbl`` a pending line waits for the next window.  A quiet
+        window erases the shown line only when idle and the label still shows
+        exactly it (``_status_last_text``); a busy screen or a hover-owned
+        label keeps the line until the usual mouse-motion statuses replace
+        it.  The window then stops — the next DEBUG record re-arms it.
+        """
+        self._log_status_job = None
+        owned = (
+            getattr(self, "_tip_active", False)
+            or getattr(self, "_dwell_active", False)
+            or getattr(self, "_status_hovering", False)
+            or getattr(self, "_any_hovering", False)
+        )
+        if pending := getattr(self, "_log_status_pending", ""):
+            if owned:
+                self._log_status_job = self.root.after(self._LOG_STATUS_MS, self._flush_log_status)
+                return
+            self._log_status_pending = ""
+            self._log_status_shown = pending
+            self._set_status(pending, raw=True)
+            self._log_status_job = self.root.after(self._LOG_STATUS_MS, self._flush_log_status)
+            return
+        if not (shown := getattr(self, "_log_status_shown", "")) or (
+            getattr(self, "_status_last_text", "") != shown
+        ):
+            self._log_status_shown = ""  # hover/tip already owns the label — the usual path replaced it
+        elif not owned and self._log_status_idle():
+            self._log_status_shown = ""
+            self._set_status("", raw=True)
+        # busy or hover-owned: leave the line untouched and stop the window
 
     def _on_status_enter(self, _event: tk.Event | None = None) -> None:
         """Pointer entered the status text — pause the dwell auto-close."""

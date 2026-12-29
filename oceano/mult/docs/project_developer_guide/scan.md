@@ -14,7 +14,7 @@ N>1 → `ScanList(path, anchors)` (anchor picker, no configs) instead of paying 
 
 ## Argv hygiene
 
-The data path travels as an `input.path` override, never via `sys.argv` — Hydra's
+The data path travels as a `raw.path` override, never via `sys.argv` — Hydra's
 ANTLR parser chokes on `@`/`:`/`,` in Windows paths. `setup_job` (called on
 submit, main thread) clears `GlobalHydra`, **empties argv entirely**, installs
 `Runtime`/`GuiTqdm` on `progress_bridge`, and resets the queue-handler dedup so one

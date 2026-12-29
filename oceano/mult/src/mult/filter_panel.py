@@ -2,13 +2,22 @@
 
 Two widget groups, both bound through one ``pn.bind`` recompute:
 
-* **process thresholds** — the :class:`tcm.schema.ConfigFilter_InclProc`
-  ``min``/``max`` dicts handed straight to
+* **process thresholds** — the :class:`tcm.config.NanOutConfig`
+  ``min``/``max`` dicts (``processing.nan_out``) handed straight to
   :func:`tcm._xr.physical.process` (via :func:`mult.preview.recompute`);
 * **despike apex** — ``blocks``/``offsets``/``std_smooth_sigma`` from
-  :class:`tcm.schema.ConfigFilterCalib`, applied to the previewed window by
+  :class:`tcm.config.ApexConfig` (``extensions.calibration.despike.apex``), applied
+  to the previewed window by
   :func:`tcm.calibration.filtering.despike_channels` so a slider move
   re-runs the kernel on the selected window instantly.
+
+**The despike apex is not run-YAML state.**  It belongs to the linked calibration
+document (``extensions.calibration.despike.apex``), consumed by the calibration fit,
+not by the processing run.  The pane still tunes it, but :func:`fragment` and
+:func:`patch` never emit it: no mult caller persists the calibration sidecar, and
+writing it into the run YAML would park a calibration-only setting where the
+pipeline never reads it (``update_run_yaml`` accepts any mapping, so nothing would
+reject it either).
 
 Promotion reuses the pipeline's single YAML write path
 :func:`tcm.config_yaml.update_run_yaml` — the lab never opens run YAMLs
@@ -80,78 +89,62 @@ def despike_window(ds: xr.Dataset, **kwargs: Any) -> xr.Dataset:
     return ds.sel(time=mask)
 
 
-def patch(cfg_filter: Mapping[str, Any], *, despike: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Lab filter state → ``update_run_yaml`` patch (``{"filter": {...}}``)."""
-    body = {**cfg_filter, **(despike or {})}
-    return {"filter": body} if body else {}
+def patch(nan_out: Mapping[str, Any], *, despike: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Lab filter state → ``update_run_yaml`` patch (``{"processing": {"nan_out": {...}}}``).
+
+    *despike* is accepted so a caller can hand over its whole pane state, but it is
+    never written: the apex is a calibration-document setting
+    (``extensions.calibration.despike.apex``), not a run-YAML key.
+    """
+    return {"processing": {"nan_out": dict(nan_out)}} if nan_out else {}
 
 
-#: Config path of the despike apex, relative to the config root (``filter`` is the parent).
-CALIB_PATH = "filter_calib"
+#: Local UI key for the despike apex in a pane's widget-value mapping.  Not a config
+#: path: the apex lives in the calibration extension, which the run YAML never carries.
+APEX_KEY = "apex"
 #: Despike fields that are *lists* - rendered as indexed leaves, not a text field.
 LIST_KEYS: tuple[str, ...] = ("blocks", "offsets")
 
 
-def widget_values(cfg_filter: Mapping[str, Any]) -> dict[str, Any]:
-    """A config's ``filter`` block -> the pane's widget values.
+def widget_values(nan_out: Mapping[str, Any]) -> dict[str, Any]:
+    """A config's ``processing.nan_out`` block (+ local apex) -> the pane's widget values.
 
     An absent threshold reads as ``""`` (off), never ``0``: a real zero would
     null every sample.  Lists expand to **indexed leaves** (``blocks[0]``)
     because that is how the config sheet already renders them, so the two
     surfaces cannot disagree about where a value lives.
     """
-    maxima = dict(cfg_filter.get("max") or {})
-    calib = dict(cfg_filter.get(CALIB_PATH) or {})
+    maxima = dict(nan_out.get("max") or {})
+    apex = dict(nan_out.get(APEX_KEY) or {})
     values: dict[str, Any] = {k: maxima.get(k, "") for k in THRESHOLD_KEYS}
     for key in LIST_KEYS:
-        for i, item in enumerate(calib.get(key) or ()):
+        for i, item in enumerate(apex.get(key) or ()):
             values[f"{key}[{i}]"] = item
-    if (sigma := calib.get("std_smooth_sigma")) is not None:
+    if (sigma := apex.get("std_smooth_sigma")) is not None:
         values["std_smooth_sigma"] = sigma
     return values
 
 
-def _regroup(values: Mapping[str, Any]) -> dict[str, Any]:
-    """Indexed leaves -> the flat list shape :func:`despike_cfg` expects."""
-    out = dict(values)
-    for key in LIST_KEYS:
-        indexed = sorted(
-            (k for k in out if k.startswith(f"{key}[")),
-            key=lambda k: int(k[len(key) + 1 : -1]),
-        )
-        if indexed:
-            out[key] = [out.pop(k) for k in indexed]
-    return out
-
-
 def fragment(values: Mapping[str, Any]) -> dict[str, Any]:
-    """Widget values -> the ``filter`` block: thresholds and despike apex together.
+    """Widget values -> the ``processing.nan_out`` body (thresholds only).
 
-    Reuses the two mapping functions this module already had rather than a third
-    spelling of the same conversion, and returns the *body* — the caller decides
-    where it goes.  An untouched pane yields ``{}``, so it cannot clear a window
-    the user never set.
+    Reuses :func:`thresholds_from_values` rather than a second spelling of the
+    same conversion.  The despike keys are deliberately dropped: the apex is not
+    run-YAML state (see the module docstring).  An untouched pane yields ``{}``,
+    so it cannot clear a threshold the user never set.
     """
-    flat = _regroup(values)
-    despike = despike_cfg(flat)
-    # despike_cfg yields tuples because that is what despike_channels takes; a config
-    # fragment is YAML-shaped, so the lists are restored here rather than there.
-    body = {
-        **thresholds_from_values(flat),
-        **(despike and {CALIB_PATH: {k: list(v) if isinstance(v, tuple) else v for k, v in despike.items()}}),
-    }
-    return body
+    return thresholds_from_values(values)
 
 
 def build_filter_pane(
-    cfg_filter: Mapping[str, Any] | None = None,
+    nan_out: Mapping[str, Any] | None = None,
     *,
     on_change: Callable[[dict[str, Any]], Any] | None = None,
 ) -> tuple[Any, dict[str, Any]]:
     """``(pane, widgets)`` - one widget per editable leaf, reporting the whole block.
 
-    *on_change* receives the ``filter`` block, not the single field, because the
-    app writes one config fragment and one dirty dot whatever was touched.
+    *on_change* receives the ``processing.nan_out`` body, not the single field,
+    because the app writes one config fragment and one dirty dot whatever was touched.
     """
     import panel as pn
 
@@ -161,7 +154,7 @@ def build_filter_pane(
         if on_change is not None:
             on_change(fragment({k: w.value for k, w in widgets.items()}))
 
-    for key, initial in widget_values(cfg_filter or {}).items():
+    for key, initial in widget_values(nan_out or {}).items():
         num = pn.widgets.IntInput if key.startswith("blocks[") else pn.widgets.FloatInput
         w = num(name=key, value=initial if initial != "" else None, width=120)
         w.param.watch(_emit, "value")

@@ -17,20 +17,40 @@ def _read(path) -> dict:
     ("calib", "expected", "test_description"),
     [
         pytest.param({}, False, "Empty calib is inactive", id="empty"),
-        pytest.param({"g0xyz": [1.0, 2.0, 3.0]}, True, "g0xyz triggers calibration", id="g0xyz"),
         pytest.param(
-            {"time_ranges_zeroing": ["2024-01-01T00:00:00"]},
+            {"corrections": {"zeroing": {"g0xyz": [1.0, 2.0, 3.0]}}},
+            True,
+            "g0xyz triggers calibration",
+            id="g0xyz",
+        ),
+        pytest.param(
+            {"corrections": {"zeroing": {"time_ranges": ["2024-01-01T00:00:00"]}}},
             True,
             "zeroing window triggers calibration",
             id="zeroing",
         ),
-        pytest.param({"coordinates": [55.0, 37.0]}, True, "coordinates trigger azimuth", id="coordinates"),
-        pytest.param({"azimuth_add": 2.5}, True, "non-zero azimuth_add triggers", id="azimuth-add"),
-        pytest.param({"azimuth_add": 0}, False, "zero azimuth_add is inactive", id="azimuth-zero"),
+        pytest.param(
+            {"corrections": {"azimuth": {"coordinates": [55.0, 37.0]}}},
+            True,
+            "coordinates trigger azimuth",
+            id="coordinates",
+        ),
+        pytest.param(
+            {"corrections": {"azimuth": {"azimuth_add": 2.5}}},
+            True,
+            "non-zero azimuth_add triggers",
+            id="azimuth-add",
+        ),
+        pytest.param(
+            {"corrections": {"azimuth": {"azimuth_add": 0}}},
+            False,
+            "zero azimuth_add is inactive",
+            id="azimuth-zero",
+        ),
     ],
 )
 def test_calib_is_active(calib, expected, test_description):
-    cfg = {"input": {"calib": calib}}
+    cfg = {"coefficients": calib}
     assert config_yaml.calib_is_active(cfg) is expected, (
         f"{test_description}: got {config_yaml.calib_is_active(cfg)!r}"
     )
@@ -39,7 +59,10 @@ def test_calib_is_active(calib, expected, test_description):
 def test_retire_calib_file_keeps_identity(tmp_path):
     """Retiring appends the normalized `calib` comment and preserves content."""
     calib = tmp_path / "@i64.yaml"
-    original = "input:\n  path: data/@i_064.TXT\n  calib:\n    azimuth_add: 2.5\n"
+    original = (
+        "raw:\n    path: data/@i_064.TXT\n"
+        "coefficients:\n    corrections:\n      azimuth:\n        azimuth_add: 2.5\n"
+    )
     calib.write_text(original, encoding="utf-8")
 
     retired = config_yaml.retire_calib_file(calib)
@@ -52,9 +75,9 @@ def test_retire_calib_file_keeps_identity(tmp_path):
 
 def test_retire_calib_file_collision_keeps_comment(tmp_path):
     """An existing `-calib` target gets an ordinal prefix, never a changed comment."""
-    (tmp_path / "@i64-calib.yaml").write_text("input:\n  path: x\n", encoding="utf-8")
+    (tmp_path / "@i64-calib.yaml").write_text("raw:\n    path: x\n", encoding="utf-8")
     calib = tmp_path / "@i64.yaml"
-    calib.write_text("input:\n  path: y\n", encoding="utf-8")
+    calib.write_text("raw:\n    path: y\n", encoding="utf-8")
 
     retired = config_yaml.retire_calib_file(calib)
 
@@ -68,14 +91,15 @@ def test_retire_calibration_updates_existing_normal(tmp_path):
     src.write_text("dummy\n", encoding="utf-8")
     calib = tmp_path / "251204_1817@i64.yaml"
     calib.write_text(
-        f"# @package _global_\ninput:\n  path: {src.as_posix()}\n  calib:\n    g0xyz: [1.0, 2.0, 3.0]\n",
+        f"# @package _global_\nraw:\n    path: {src.as_posix()}\n"
+        "coefficients:\n    corrections:\n      zeroing:\n        g0xyz: [1.0, 2.0, 3.0]\n",
         encoding="utf-8",
     )
     normal = tmp_path / "250101_0000@i64.yaml"
-    normal.write_text(f"# @package _global_\ninput:\n  path: {src.as_posix()}\n", encoding="utf-8")
+    normal.write_text(f"# @package _global_\nraw:\n    path: {src.as_posix()}\n", encoding="utf-8")
 
     result = processing._retire_calibration(
-        {"input": {"path": str(src)}},
+        {"raw": {"path": str(src)}},
         calib,
         src,
         {"Rz": RZ},
@@ -86,12 +110,14 @@ def test_retire_calibration_updates_existing_normal(tmp_path):
     )
 
     assert result == normal, f"normal path not returned, got {result!r}"
-    stored = _read(normal)["input"]
-    assert stored["coefs"]["Rz"] == RZ, f"calibrated coefs not written: {stored.get('coefs')!r}"
-    assert "calib" not in stored, f"normal config must stay trigger-free: {stored!r}"
+    stored = _read(normal)["coefficients"]
+    assert stored["Rz"] == RZ, f"calibrated coefs not written: {stored.get('Rz')!r}"
+    assert "corrections" not in stored, f"normal config must stay trigger-free: {stored!r}"
     retired = tmp_path / "251204_1817@i64-calib.yaml"
     assert retired.is_file(), "calibration config was not retired"
-    assert "calib" not in _read(retired)["input"], "one-shot triggers were not consumed"
+    assert "corrections" not in _read(retired)["coefficients"], (
+        "one-shot triggers were not consumed"
+    )
 
 
 def test_retire_calibration_creates_normal_when_missing(tmp_path, mocker):
@@ -100,18 +126,21 @@ def test_retire_calibration_creates_normal_when_missing(tmp_path, mocker):
     src.write_text("dummy\n", encoding="utf-8")
     calib = tmp_path / "251204_1817@i64.yaml"
     calib.write_text(
-        f"# @package _global_\ninput:\n  path: {src.as_posix()}\n  calib:\n    azimuth_add: 2.5\n",
+        f"# @package _global_\nraw:\n    path: {src.as_posix()}\n"
+        "coefficients:\n    corrections:\n      azimuth:\n        azimuth_add: 2.5\n",
         encoding="utf-8",
     )
     normal = tmp_path / "250101_0000@i64.yaml"
 
     def _generate(*_args, **_kwargs):
-        normal.write_text(f"# @package _global_\ninput:\n  path: {src.as_posix()}\n", encoding="utf-8")
+        normal.write_text(
+            f"# @package _global_\nraw:\n    path: {src.as_posix()}\n", encoding="utf-8"
+        )
 
     mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_generate)
 
     result = processing._retire_calibration(
-        {"input": {"path": str(src)}},
+        {"raw": {"path": str(src)}},
         calib,
         src,
         {"Rz": RZ},
@@ -122,7 +151,9 @@ def test_retire_calibration_creates_normal_when_missing(tmp_path, mocker):
     )
 
     assert result == normal, f"generated normal path not returned, got {result!r}"
-    assert _read(normal)["input"]["coefs"]["Rz"] == RZ, "full calibrated coefs must be written"
+    assert _read(normal)["coefficients"]["Rz"] == RZ, (
+        "full calibrated coefs must be written"
+    )
     assert (tmp_path / "251204_1817@i64-calib.yaml").is_file(), "calib config not retired"
 
 
@@ -131,14 +162,17 @@ def test_retire_calibration_failure_keeps_calib(tmp_path, mocker):
     src = tmp_path / "@i_064.TXT"
     src.write_text("dummy\n", encoding="utf-8")
     calib = tmp_path / "251204_1817@i64.yaml"
-    original = f"# @package _global_\ninput:\n  path: {src.as_posix()}\n  calib:\n    azimuth_add: 2.5\n"
+    original = (
+        f"# @package _global_\nraw:\n    path: {src.as_posix()}\n"
+        "coefficients:\n    corrections:\n      azimuth:\n        azimuth_add: 2.5\n"
+    )
     calib.write_text(original, encoding="utf-8")
     mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=OSError("write failed"))
 
     result = processing._retire_calibration(
-        {"input": {"path": str(src)}}, calib, src, {"Rz": RZ}, {}, {}, {}, None
+        {"raw": {"path": str(src)}}, calib, src, {"Rz": RZ}, {}, {}, {}, None
     )
 
     assert result is None, "failure must not report a rebind target"
     assert calib.read_text(encoding="utf-8") == original, "calibration config was not restored"
-    assert "calib" in _read(calib)["input"], "triggers must survive for retry"
+    assert "corrections" in _read(calib)["coefficients"], "triggers must survive for retry"

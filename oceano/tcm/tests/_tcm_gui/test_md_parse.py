@@ -17,7 +17,6 @@ import pytest
 from tcm._md_parse import (
     CodeBlock,
     Heading,
-    Inline,
     Paragraph,
     Table,
     parse_inline,
@@ -422,15 +421,15 @@ class TestHelpUsesSharedSplitter:
         from tcm_gui._help import parse_reference
 
         sample = textwrap.dedent("""\
-            ## `input` — Section
+            ## `raw`
 
             | Field | Type | Default | Purpose |
             |-------|------|---------|---------|
-            | `mode` | `str` | `True` | See `\\|col\\|` shorthand. |
+            | `path` | `str` | `True` | See `\\|col\\|` shorthand. |
         """)
         entries = parse_reference(sample)
-        assert "`|col|`" in entries["input.mode"].short, (
-            f"escaped pipe not restored: {entries['input.mode'].short!r}"
+        assert "`|col|`" in entries["raw.path"].short, (
+            f"escaped pipe not restored: {entries['raw.path'].short!r}"
         )
 
 

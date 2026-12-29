@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 from omegaconf import OmegaConf
-from tcm.schema import Return
+from tcm.config import Return
 
 from mult import scan_probe, shell
 from mult.scan_probe import ScanList
@@ -35,9 +35,9 @@ def test_scan_stops_at_config_composition(monkeypatch) -> None:
     # fires, the sweep runs for real and every probe lands in `failed` — measured on
     # `B:\Cruises\BalticSea\260711_Pionerskiy@i`: collected 0 / failed 2 as an enum,
     # collected 2 / failed 0 as a string.
-    assert seen["program"] == {"return_": Return.CFG_FROM_ARGS.value}
-    assert isinstance(seen["program"]["return_"], str), "the enum form silently scans nothing"
-    assert seen["input"] == {"path": "/data/raw"}
+    assert seen["control"]["execution"] == {"return_": Return.CFG_FROM_ARGS.value}
+    assert isinstance(seen["control"]["execution"]["return_"], str), "the enum form silently scans nothing"
+    assert seen["raw"] == {"path": "/data/raw"}
     assert seen["config_name"] == "config"
     assert seen["exit_on_error"] is False
     assert seen["enable_file_logging"] is False  # no cfg_proc/log noise from a scan
@@ -49,8 +49,8 @@ def test_a_real_scan_survives_the_launch_argv(tcm_csv, tmp_path, monkeypatch) ->
 
     Every other scan test stubs ``call_in_raw_dir``, so nothing exercised Hydra's own
     argparse until now — a launch flag aborted the first Scan with a usage error.  The
-    synthetic CSV yields no configs (the real generator needs device metadata), which is
-    the *other* live case: an empty answer must come back as an empty list, not a crash.
+    synthetic CSV is discoverable, so what this pins is that a real scan composes probe
+    rows and answers with a plain list instead of dying on the launch flags.
     """
     from tcm_gui.runtime import Runtime
 
@@ -63,7 +63,8 @@ def test_a_real_scan_survives_the_launch_argv(tcm_csv, tmp_path, monkeypatch) ->
     shell.setup_job(Runtime())
     assert sys.argv == ["mult-workbench.exe"]  # Hydra's argparse must see no flags
 
-    assert shell.scan(str(raw)) == []  # reached the pipeline; nothing to show, no exception
+    rows = shell.scan(str(raw))
+    assert isinstance(rows, list) and all(isinstance(r, shell.Candidate) for r in rows)
 
 
 @pytest.mark.parametrize("extra", [(), ("summary",), ("summary", {"b": 1}), ("summary", {"b": 1}, "bursts")])
@@ -75,7 +76,7 @@ def test_collected_unwraps_every_return_arity(extra: tuple) -> None:
     caller then unpacked the *tuple's first element* — the live
     ``not enough values to unpack (expected 3, got 0)``.
     """
-    row = ("i_p01", "cfg/i_p01.yaml", {"input": {}})
+    row = ("i_p01", "cfg/i_p01.yaml", {"raw": {}})
     assert shell.collected(([], [], None, [row], *extra)) == [row]
 
 
@@ -125,15 +126,15 @@ def test_scan_of_a_file_path_never_offers_a_picker(monkeypatch, tmp_path) -> Non
 
 def test_scan_rows_expose_stem_path_and_resolved_config(monkeypatch) -> None:
     """Rows are plain dicts so a Tabulator can bind them without OmegaConf."""
-    cfg = OmegaConf.create({"input": {"path": "a.txt"}, "program": {"return_": "<cfg_from_args>"}})
+    cfg = OmegaConf.create({"raw": {"path": "a.txt"}})
     monkeypatch.setattr(shell.cli, "call_in_raw_dir", lambda fun, **kw: [("i_p01", "cfg/i_p01.yaml", cfg)])
 
     (row,) = shell.scan("/data/raw")
     assert (row.stem, row.yaml_path) == ("i_p01", "cfg/i_p01.yaml")
     assert type(row.cfg) is dict
-    assert row.cfg["input"]["path"] == "a.txt"
+    assert row.cfg["raw"]["path"] == "a.txt"
     assert row.pcid == "i_p01"
-    assert row.get("input.path") == "a.txt"
+    assert row.get("raw.path") == "a.txt"
     assert row.get("nope.missing", "fallback") == "fallback"
 
 
@@ -207,12 +208,16 @@ def test_fill_row_populates_one_row_only(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(
         shell.cli,
         "call_in_raw_dir",
-        lambda fun, **kw: [("s1", "y1", {"input": {"time_ranges": ["x"]}}), ("s2", "y2", {"input": {}})],
+        lambda fun, **kw: [
+            ("s1", "y1", {"raw": {"time_ranges": ["x"]}}),
+            ("s2", "y2", {"raw": {}}),
+        ],
     )
     rows = shell.scan(str(tmp_path))
-    assert rows[0].cfg["input"]["time_ranges"] == []  # stub until selected
+    assert rows[0].cfg["raw"]["time_ranges"] == []  # stub until selected
     filled = shell.fill_row(rows[0])
-    assert filled.cfg["input"]["time_ranges"] == ["x"] and rows[1].cfg["input"].get("time_ranges", []) == []
+    assert filled.cfg["raw"]["time_ranges"] == ["x"]
+    assert rows[1].cfg["raw"].get("time_ranges", []) == []
 
 
 def test_run_yaml_uses_stem_alternatives() -> None:
@@ -290,8 +295,8 @@ def test_run_drops_the_phase_stop_and_targets_the_stem_composite(monkeypatch) ->
     monkeypatch.setattr(shell.cli, "call_in_raw_dir", lambda fun, **kw: seen.update(kw) or "done")
 
     assert shell.run("/data", ["i_p01"]) == "done"
-    assert "program" not in seen, "a phase stop in Run would silently produce no output"
-    assert seen["input"]["path"].endswith("(i_p01).yaml")
+    assert "control" not in seen, "a phase stop in Run would silently produce no output"
+    assert seen["raw"]["path"].endswith("(i_p01).yaml")
     assert seen["config_name"] == "config"
     assert seen["exit_on_error"] is False
 
@@ -300,7 +305,7 @@ def test_run_passes_selected_stems_through(monkeypatch) -> None:
     seen: dict = {}
     monkeypatch.setattr(shell.cli, "call_in_raw_dir", lambda fun, **kw: seen.update(kw))
     shell.run("/data", ["a", "b", "c"])
-    assert Path(seen["input"]["path"]).name == "(a|b|c).yaml"
+    assert Path(seen["raw"]["path"]).name == "(a|b|c).yaml"
 
 
 def test_pause_gate_holds_and_releases() -> None:

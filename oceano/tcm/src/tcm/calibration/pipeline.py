@@ -40,8 +40,10 @@ class PipelineConfig:
     """Parameters for the calibration pipeline.
 
     This is the **single source of truth** for all pipeline parameters.
-    :mod:`tcm.schema` re-exports it as ``ConfigProcCalib`` for Hydra's
-    ConfigStore — no separate duplicate dataclass.
+    The unified config model keeps them under
+    ``extensions.calibration.fit`` (:class:`tcm.config.FitConfig`:
+    ``robust``/``plots``/``legacy_rejection``); :mod:`tcm.calibration.run`
+    merges those groups onto this dataclass.
 
     Attributes
     ----------

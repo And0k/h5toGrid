@@ -49,6 +49,40 @@ class TestFindStaleCfgs:
         result = find_stale_cfgs({"i01": ["@i_01"], "i02": ["@i_02"]}, run_dir)
         assert result == {"i02": ["@i_02"]}, f"{result=!r}"
 
+    @pytest.mark.parametrize(
+        ("name", "fragment"),
+        [
+            pytest.param("@i_1.txt", "dated file with this suffix will be generated", id="undated"),
+            pytest.param("240101_0000@i_1.txt", "does not exist yet", id="dated"),
+        ],
+    )
+    def test_missing_corrected_with_raw_sibling_is_generatable_info(self, tmp_path, caplog, name, fragment):
+        """``@`` absent but raw present: INFO in the journal, config is not stale."""
+        run_dir = tmp_path / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        raw = tmp_path / "I_001.TXT"
+        raw.write_text("data\n")
+        at = tmp_path / name
+        (run_dir / "@i_01.yaml").write_text(f"raw:\n  path: {at}\n")
+        with caplog.at_level("INFO", logger="tcm.config_yaml"):
+            result = find_stale_cfgs({"i01": ["@i_01"]}, run_dir)
+        assert result == {}, f"generatable config must not be stale: {result=}"
+        assert fragment in caplog.text and "I_001.TXT" in caplog.text and "first full read" in caplog.text, (
+            f"the journal must name the missing file, its raw source and the full read: {caplog.text!r}"
+        )
+
+    def test_missing_without_counterpart_warns_stale(self, tmp_path, caplog):
+        """No file and no raw counterpart: WARNING naming the stale config."""
+        run_dir = tmp_path / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (run_dir / "@i_01.yaml").write_text("raw:\n  path: /nonexistent/file.txt\n")
+        with caplog.at_level("WARNING", logger="tcm.config_yaml"):
+            result = find_stale_cfgs({"i01": ["@i_01"]}, run_dir)
+        assert result == {"i01": ["@i_01"]}, f"{result=}"
+        assert "matches no existing raw data" in caplog.text, (
+            f"the journal must warn about the stale config: {caplog.text!r}"
+        )
+
     def test_multiple_stems_per_pcid(self, tmp_path):
         """When a pcid has multiple stems, all stale ones are listed."""
         run_dir = tmp_path / "cfg_proc" / "run"

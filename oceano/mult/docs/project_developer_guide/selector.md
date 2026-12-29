@@ -7,13 +7,13 @@
 
 | Channel | Config field | Color |
 |---|---|---|
-| `main` | `input.time_ranges` | blue |
-| `zeroing` | `input.calib.time_ranges_zeroing` | green |
-| `azimuth` | `input.calib.time_ranges_azimuth` | orange |
+| `main` | `raw.time_ranges` | blue |
+| `zeroing` | `coefficients.corrections.zeroing.time_ranges` | green |
+| `azimuth` | `coefficients.corrections.azimuth.time_ranges` | orange |
 
 The three fields' own semantics are
-[§`input.time_ranges`](../../../tcm/docs/reference/config_reference.md#inputtime_ranges) and
-[§`input.calib`](../../../tcm/docs/reference/config_reference.md#inputcalib--process-stage-calibration-correction);
+[§`raw.time_ranges`](../../../tcm/docs/reference/config_reference.md#inputtime_ranges) and
+[§`coefficients.corrections`](../../../tcm/docs/reference/config_reference.md#inputcalib);
 what the lab adds is the three-channel overlay on one axis
 ([multi-channel regions on one time axis](../reference/decisions.md#multi-channel-regions-on-one-time-axis)).
 
@@ -39,7 +39,7 @@ tz-naive, and subtracting a tz-aware epoch from a naive ISO string raises `TypeE
 
 `to_ms` / `from_ms` are the only converters. `from_ms` emits the `T` separator via `isoformat()`
 because that is the shape `time_ranges` uses in run YAML and in tcm's own metadata
-([§`input.time_ranges`](../../../tcm/docs/reference/config_reference.md#inputtime_ranges)).
+([§`raw.time_ranges`](../../../tcm/docs/reference/config_reference.md#inputtime_ranges)).
 
 ## Invalid regions
 
@@ -49,8 +49,8 @@ it, so invalid rows are discarded and the last valid state stands. `Regions.time
 runs `sanitize_time_ranges`, so the lab and Run drop the same pairs — its inverted-pair rule is
 tcm's ([§Inverted time_ranges](../../../tcm/docs/reference/config_tuning.md#inverted-time_ranges)).
 
-`patch()` omits empty channels on purpose — `input.calib.time_ranges_*` default to `[]`, and
-writing an empty list would look like a consumed one-shot calib block.
+`patch()` omits empty channels on purpose — the correction windows default to `[]`, and
+writing an empty list would look like a consumed one-shot corrections block.
 
 ## The draw tool
 

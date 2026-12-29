@@ -347,7 +347,7 @@ class SheetRowsMixin:
         so the next ``_build_*`` starts from an empty table.  Placeholder tracking
         is positional (row, col), so stale entries from the old layout must be
         dropped before the rebuild — otherwise a new row holding a real value
-        (e.g. ``out.db_path``) could read as an empty ghost.
+        (e.g. ``write.nc.db_path``) could read as an empty ghost.
         """
         if not (preserve_plot or getattr(self, "_plot_run_active", False)):
             with suppress(Exception):

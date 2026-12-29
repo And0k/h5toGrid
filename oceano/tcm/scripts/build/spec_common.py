@@ -218,7 +218,7 @@ LIBARCHIVE_DLLs: list[str] = [n for n in _dll_closure() if not n.lower().startsw
 if any(n.startswith("icuuc") for n in LIBARCHIVE_DLLs) and not any(
     n.startswith("icudt") for n in LIBARCHIVE_DLLs
 ):
-    LIBARCHIVE_DLLs += sorted(  # noqa: runtime-only load — not visible to the import walk
+    LIBARCHIVE_DLLs += sorted(  # runtime-only load — not visible to the import walk
         p.name for p in LIB_BIN.glob("icudt*.dll") if p.name.lower() not in map(str.lower, LIBARCHIVE_DLLs)
     )
 # Exclusion filter must never drop closure members (e.g. "libxml2" in EXCLUDE_BINARIES).

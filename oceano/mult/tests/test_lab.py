@@ -25,10 +25,10 @@ def _candidate(cfg: dict) -> Candidate:
 
 
 def _cfg(**over) -> dict:
-    """A minimal composed config: input path/ids/type and a filter, no outputs."""
+    """A minimal composed config: a load path/type and a processing threshold, no outputs."""
     base = {
-        "input": {"path": "D:/data/_raw/i_p01.txt", "ids": ["i_p01"], "text_type": "p"},
-        "filter": {"max": {"g_minus_1": 0.9}},
+        "raw": {"path": "D:/data/_raw/i_p01.txt", "text_type": "p"},
+        "processing": {"nan_out": {"max": {"g_minus_1": 0.9}}},
     }
     for key, value in over.items():
         base[key] = value
@@ -44,8 +44,8 @@ def _stub_coefs(monkeypatch, identity_coefs):
     """
     seen: list[tuple] = []
 
-    def _resolve(cfg_in, pcid):
-        seen.append((cfg_in, pcid))
+    def _resolve(prepare, pcid):
+        seen.append((prepare, pcid))
         return dict(identity_coefs)
 
     monkeypatch.setattr("tcm.incl_calc.coefs.get_coefs_from_cfg", _resolve)
@@ -59,17 +59,18 @@ class TestRequest:
         assert req.pcid == "i_p01"
         assert req.window == WINDOW
         assert req.text_type == "p"
-        assert req.cfg_filter == {"max": {"g_minus_1": 0.9}}
+        assert req.cfg_processing == {"nan_out": {"max": {"g_minus_1": 0.9}}}
 
     def test_coefficients_come_from_the_pipeline_resolver(self, _stub_coefs):
         """The lab must not resolve gains its own way — same input, same answer."""
-        cfg_in = {"ids": ["i_p01"], "text_type": "p"}
-        lab.request(_candidate(_cfg(input=cfg_in)), _cfg(input=cfg_in), WINDOW)
-        assert _stub_coefs == [(cfg_in, "i_p01")]
+        prepare = {"Ag": [[1.0, 0.0, 0.0]]}
+        cfg = _cfg(coefficients=prepare)
+        lab.request(_candidate(cfg), cfg, WINDOW)
+        assert _stub_coefs == [(prepare, "i_p01")]
 
     def test_processed_probe_is_served_from_its_own_netcdf(self):
-        """``out.raw_db_path`` is the pipeline's fast path, not a second read."""
-        cfg = _cfg(out={"raw_db_path": "D:/data/i_p01.raw.nc"})
+        """``raw.save.raw_db_path`` is the pipeline's fast path, not a second read."""
+        cfg = _cfg(raw={"path": "D:/data/_raw/i_p01.txt", "save": {"raw_db_path": "D:/data/i_p01.raw.nc"}})
         req = lab.request(_candidate(cfg), cfg, WINDOW)
         assert req.raw_nc is not None and req.raw_nc.name == "i_p01.raw.nc"
 
@@ -77,21 +78,21 @@ class TestRequest:
         assert lab.request(_candidate(_cfg()), _cfg(), WINDOW).raw_nc is None
 
     def test_text_source_may_be_served_from_the_raw_netcdf(self):
-        """``out.raw_db_path`` is the pipeline's fast path for a *text* source."""
-        cfg = _cfg(out={"raw_db_path": "D:/data/i_p01.raw.nc"})
+        """``raw.save.raw_db_path`` is the pipeline's fast path for a *text* source."""
+        cfg = _cfg(raw={"path": "D:/data/_raw/i_p01.txt", "save": {"raw_db_path": "D:/data/i_p01.raw.nc"}})
         assert lab.request(_candidate(cfg), cfg, WINDOW).raw_nc is not None
 
     def test_binary_source_is_the_data_and_never_the_out_fast_path(self):
-        """``input.path`` already being a ``.nc``/``.h5`` means the source *is* the data.
+        """``raw.path`` already being a ``.nc``/``.h5`` means the source *is* the data.
 
         ``tcm.processing`` skips the fast path for binary sources
         (``src_path.suffix not in _EXT_BINARY``); mirroring that is what keeps a
         preview and a Run reading the same file.  Without the guard the lab would
-        serve ``out.raw_db_path`` while Run reads the ``.nc`` the user pointed at.
+        serve ``raw.save.raw_db_path`` while Run reads the ``.nc`` the user
+        pointed at.
         """
         cfg = _cfg(
-            input={"path": "D:/data/i_p01.nc", "ids": ["i_p01"]},
-            out={"raw_db_path": "D:/data/i_p01.raw.nc"},
+            raw={"path": "D:/data/i_p01.nc", "save": {"raw_db_path": "D:/data/i_p01.raw.nc"}},
         )
         assert lab.request(_candidate(cfg), cfg, WINDOW).raw_nc is None
 
@@ -99,16 +100,15 @@ class TestRequest:
     def test_every_binary_extension_the_pipeline_treats_as_binary(self, suffix):
         """The set is ``tcm.processing``'s, not a local guess — a new one must follow."""
         cfg = _cfg(
-            input={"path": f"D:/data/i_p01{suffix}", "ids": ["i_p01"]},
-            out={"raw_db_path": "D:/data/i_p01.raw.nc"},
+            raw={"path": f"D:/data/i_p01{suffix}", "save": {"raw_db_path": "D:/data/i_p01.raw.nc"}},
         )
         assert lab.request(_candidate(cfg), cfg, WINDOW).raw_nc is None
 
-    def test_calib_block_is_forwarded_whole(self):
-        """``input.calib`` reaches ``prepare_coefs``; the lab never edits it here."""
-        calib = {"g0xyz": [1.0, 2.0, 3.0]}
-        cfg = _cfg(input={"calib": calib})
-        assert lab.request(_candidate(cfg), cfg, WINDOW).calib == calib
+    def test_corrections_are_forwarded_whole(self):
+        """``coefficients.corrections`` reaches ``prepare_coefs``; the lab never edits it."""
+        corrections = {"zeroing": {"g0xyz": [1.0, 2.0, 3.0]}}
+        cfg = _cfg(coefficients={"corrections": corrections})
+        assert lab.request(_candidate(cfg), cfg, WINDOW).corrections == corrections
 
 
 class TestGeneration:
@@ -205,7 +205,7 @@ class TestPump:
     def _req(self, tmp_path, tcm_csv):
         """A PreviewRequest over a real CSV, so the worker actually computes."""
         src = tcm_csv(tmp_path / "@i_p1.TXT", n=60, axes={"Ax": 100, "My": 200})
-        cfg = _cfg(input={"path": str(src), "ids": ["i_p01"], "text_type": "p"})
+        cfg = _cfg(raw={"path": str(src), "text_type": "p"})
         return lab.request(_candidate(cfg), cfg, WINDOW)
 
     def test_pump_runs_it_and_the_result_arrives_tagged_and_adoptable(self, tmp_path, tcm_csv):
@@ -244,7 +244,7 @@ class TestPump:
         """The edit path end to end: invalidate, queue, run, adopt."""
         sh, s = _Shell(), lab.LabSession()
         src = tcm_csv(tmp_path / "@i_p1.TXT", n=60, axes={"Ax": 100, "My": 200})
-        cfg = _cfg(input={"path": str(src), "ids": ["i_p01"], "text_type": "p"})
+        cfg = _cfg(raw={"path": str(src), "text_type": "p"})
         before = s.generation
         lab.want_preview(sh, s, _candidate(cfg), cfg, WINDOW)
         assert s.generation > before
@@ -264,7 +264,7 @@ class TestPump:
         sh.submit(lambda: gate.wait(5) and "done")
         try:
             src = tcm_csv(tmp_path / "@i_p1.TXT", n=60)
-            cfg = _cfg(input={"path": str(src), "ids": ["i_p01"], "text_type": "p"})
+            cfg = _cfg(raw={"path": str(src), "text_type": "p"})
             assert lab.want_preview(sh, s, _candidate(cfg), cfg, WINDOW) is False  # refused
             assert isinstance(s.take(), PreviewRequest), "the newer request replaced the older"
         finally:

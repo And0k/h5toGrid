@@ -161,7 +161,7 @@ class SheetStylesMixin:
     """Row/cell styling and validation for the config tree."""
 
     # Coef meta types — always numeric; skip Hydra path resolution for these.
-    _COEF_TYPES = frozenset({"2d", "1d", "1d_flat", "scalar", "_coef_child"})
+    _COEF_TYPES = frozenset({"2d", "1d_flat", "scalar", "_coef_child"})
 
     def _node_depth(self, iid: Any) -> int:
         """Tree depth of *iid*: top-level roots are 0, their children are 1."""
@@ -174,8 +174,8 @@ class SheetStylesMixin:
     def _apply_open(self) -> None:
         """Apply the auto open policy: default nodes contract, non-default ones expand.
 
-        Every all-default container contracts, including the top-level
-        ``input``/``metadata`` roots.  Non-default top-level sections expand;
+        Every all-default container contracts, including the stage roots
+        and the ``metadata`` root.  Non-default top-level sections expand;
         second-level containers always contract so a deep section never unfolds
         on load.  Deeper containers keep the default/non-default rule, so
         expanding the contracted second level reveals changed rows instantly.
@@ -183,14 +183,14 @@ class SheetStylesMixin:
         for iid, m in list(self._meta.items()):
             try:
                 children = self.sh.get_children(iid)
-            except AttributeError, TclError, TypeError, ValueError:
+            except (AttributeError, TclError, TypeError, ValueError):
                 children = ()
             if not children:
                 continue
             nad = getattr(self, "_node_at_default", None)
             try:
                 at_default = bool(nad(iid)) if callable(nad) else not bool(m.get("open"))
-            except AttributeError, IndexError, KeyError, TclError, TypeError, ValueError:
+            except (AttributeError, IndexError, KeyError, TclError, TypeError, ValueError):
                 at_default = not bool(m.get("open"))
             desired = False if at_default or self._node_depth(iid) == 1 else True
             with suppress(AttributeError, TclError, TypeError):
@@ -216,7 +216,7 @@ class SheetStylesMixin:
             idx = meta_col - self.DATA_COL_BASE
             if 0 <= idx < len(fields):
                 return spec_for_path(self._config_root, f"{m.get('path')}.{fields[idx]}")
-        # Strip array indices (e.g. "input.coefs.Ag[0]" → "input.coefs.Ag")
+        # Strip array indices (e.g. "coefficients.Ag[0]" → "…Ag")
         path = str(m.get("path", iid))
         clean = path.split("[")[0] if "[" in path else path
         return spec_for_path(self._config_root, clean)
@@ -387,7 +387,7 @@ class SheetStylesMixin:
                         or (isinstance(raw, (int, float, np.number)) and not isinstance(raw, bool))
                         or (isinstance(raw, str) and parse_float(raw) is not None)
                     )
-                    if numeric:  # skip string scalars such as calc_version
+                    if numeric:  # skip string scalars such as Vabs.version
                         sh.format_cell(r, col, formatter_options=_NUMBER_FMT, redraw=False)
                     sh.align_cells(r, col, align="e", redraw=False)
 
@@ -407,11 +407,11 @@ class SheetStylesMixin:
         Called after every edit commit and at the end of ``load()``.
         The failing row iids are tracked in ``_invalid_iids`` so
         :meth:`SheetTintMixin._node_has_error` can propagate the error to every
-        ancestor header (``input`` reddens for an invalid ``time_ranges``).
-        ``check: "exists"`` rows (``input.path``, ``input.coefs`` path cell) are
+        ancestor header (a stage root reddens for an invalid ``time_ranges``).
+        ``check: "exists"`` rows (``raw.path``, coef source path cell) are
         marked red when the path doesn't exist on disk; glob patterns are red
         only when zero matches; ``~`` is expanded.  ``check: "sorted"`` rows
-        (``input.time_ranges``, ``metadata.time_range``) — red on any date cell
+        (``raw.time_ranges``, metadata ``time_range``) — red on any date cell
         that is unparseable or breaks ascending order, see :meth:`_validate_dates`.  Values
         are read through :meth:`_cell_str` — a deleted value (ghost
         placeholder) reads empty and is skipped, never validated against the
@@ -459,7 +459,7 @@ class SheetStylesMixin:
                     elif m.get("type") == "input" and _input_path_matches_config(
                         path_str, getattr(self, "_page_stem", "")
                     ):
-                        # input.path "belongs" to this config — a different but same-probe
+                        # raw.path "belongs" to this config — a different but same-probe
                         # file (stem matches per pcid_key) also reads as default.
                         restore_fg = tcm_gui.theme.CELL_DEFAULT_VAL_FG
                     else:
@@ -488,12 +488,12 @@ class SheetStylesMixin:
     def _validate_dates(self, iid: Any, m: Mapping[str, Any], r: int) -> bool:
         """Red fg on date cells of a ``check: "sorted"`` row failing format or order.
 
-        ``input.time_ranges`` / ``metadata.time_range`` hold ordered ISO dates.
+        ``raw.time_ranges`` / ``metadata.time_range`` hold ordered ISO dates.
         A non-empty cell unparseable by :func:`as_date` (ISO or dd.mm.yyyy)
         gets :data:`~tcm_gui.theme.INVALID_FG` — the same format error that
         makes the write path skip the row (see ``sheet.patch.build_patch``).
         A parseable cell breaking the sequence against its parseable neighbors
-        gets the same error fg.  ``input.time_ranges`` and metadata ``time_range``
+        gets the same error fg.  ``raw.time_ranges`` and metadata ``time_range``
         cells are also red when the whole interval misses the newly determined
         data edges (:meth:`SheetTintMixin._outside_edges`).  Valid cells restore
         gray (at default, compared via :func:`~tcm_gui._cell_spec.iso_secs` so
@@ -518,18 +518,19 @@ class SheetStylesMixin:
         if not parsed:
             return invalid
 
-        # input.time_ranges — broader start/end endpoints warn independently;
+        # raw.time_ranges — broader start/end endpoints warn independently;
         # warning wins over the default-blue tint, but invalid dates win over both.
         start_broader, end_broader = (
             self._time_ranges_broader_ends()
-            if not m.get("is_metadata") and m.get("label") == "time_ranges"
+            if str(m.get("path") or "") == "raw.time_ranges"
             else (False, False)
         )
         last_col = max((c for c in range(self._own_cols(m)) if self._cell_str(iid, c)), default=None)
         # Whole interval outside the data edges is an error, like an inverted pair.
-        # Labels are unique to the two edge-scoped rows; calib rows use ``time_ranges_*``.
+        # Path-scoped: calib ``time_ranges`` rows share the label but not the edge rule.
         disjoint = bool(
-            m.get("label") in ("time_ranges", "time_range") and self._outside_edges([s for _, s, _ in parsed])
+            (str(m.get("path") or "") == "raw.time_ranges" or m.get("label") == "time_range")
+            and self._outside_edges([s for _, s, _ in parsed])
         )
 
         for i, (c, s, dt) in enumerate(parsed):

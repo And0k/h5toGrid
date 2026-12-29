@@ -2,13 +2,13 @@
 
 The fit is the pipeline's own loop, called directly:
 :func:`tcm.calibration.pipeline.calibrate_pipeline` with its
-:class:`~tcm.calibration.pipeline.PipelineConfig` (the same dataclass Hydra
-resolves as ``ConfigProcCalib``), so a slider move and a Run-time calibration
+:class:`~tcm.calibration.pipeline.PipelineConfig` (the ``extensions.calibration.fit``
+document of the unified model), so a slider move and a Run-time calibration
 cannot diverge.  The optional despike is the same
 :func:`tcm.calibration.filtering.despike_channels` call the pipeline makes
 before fitting, and the promotion is
 :func:`tcm.config_yaml.update_coefs_in_run_yaml` — the single write path that also
-consumes the one-shot ``input.calib`` block.
+consumes the one-shot ``coefficients.corrections`` block.
 
 The 3D pane is deliberately **not** here: it binds to
 :class:`~tcm.calibration.pipeline.CalibrationResult` once the kernel is trusted.
@@ -71,22 +71,24 @@ def fit(
 
 
 def coefs_from_fit(result: Any, channel: str) -> dict[str, np.ndarray]:
-    """Fit result → the ``input.coefs`` names the run YAML stores.
+    """Fit result → the coefficient leaf names the run YAML stores.
 
     Accelerometer gains live under ``Ag``/``Cg`` and the inclinometer's under
     ``Ah``/``Ch`` — the pipeline's per-channel naming, which
-    :func:`tcm.incl_calc.coefs.get_coefs_from_cfg` reads back.
+    :func:`tcm.incl_calc.coefs.get_coefs_from_cfg` reads back from
+    ``coefficients``.
     """
     suffix = COEF_SUFFIX[channel]
     return {f"A{suffix}": np.asarray(result.gain), f"C{suffix}": np.asarray(result.bias)}
 
 
 def promote(yaml_path: Any, coefs_changed: Mapping[str, Any], *, date: str | None = None) -> None:
-    """Write fitted coefficients and consume the one-shot ``input.calib`` block.
+    """Write fitted coefficients and consume the one-shot corrections block.
 
-    Delegates to the pipeline's writer: it merges under ``input.coefs``, stamps
-    ``input.coefs.dates``/``date``, and drops ``input.calib`` so the triggers cannot
-    re-apply.  Every written coefficient is marked changed, which is what
+    Delegates to the pipeline's writer: it merges under ``coefficients``,
+    stamps ``coefficients.dates.dates``/``date``, and drops
+    ``coefficients.corrections`` so the triggers cannot re-apply.  Every
+    written coefficient is marked changed, which is what
     :func:`tcm.config_yaml.stamp_coef_dates` turns into a full-second timestamp.
     An empty *coefs_changed* is a no-op there — a failed fit keeps the triggers for
     the next attempt.

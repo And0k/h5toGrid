@@ -1,10 +1,10 @@
-"""Combine-disabled warning fg on the config sheet's ``out`` rows.
+"""Combine-disabled warning fg on the config sheet's output rows.
 
 Regresses full mode showing thin YAMLs auto-saved in simplified mode without
 any signal that combined output (``.proc.nc`` / combined TSV) is disabled —
-``out.db_path`` / ``out.avg_db_path`` / ``out.dt_bins`` rows must tint with
-the shared ``sheet_warning`` fg while the live values mirror one of the
-:func:`tcm.processing._combine_probes` skip guards.
+``write.nc.db_path`` / ``write.nc.avg_db_path`` / ``processing.binning.dt_bins``
+rows must tint with the shared ``sheet_warning`` fg while the live values mirror
+one of the :func:`tcm.processing._combine_probes` skip guards.
 """
 
 from __future__ import annotations
@@ -56,7 +56,7 @@ def tint_log() -> list[str]:
     lg.setLevel(old)
 
 
-_DB, _AVG, _BINS = "out.db_path", "out.avg_db_path", "out.dt_bins"
+_DB, _AVG, _BINS = "write.nc.db_path", "write.nc.avg_db_path", "processing.binning.dt_bins"
 _META = {
     "db": {"path": _DB, "type": "scalar"},
     "avg": {"path": _AVG, "type": "scalar"},
@@ -110,13 +110,13 @@ class TestApplyCombineTint:
         assert any(_S["sheet.combine.no_bins"] in t for t in logged), (
             f"bins reason must reach the log once per tint, got {logged!r}"
         )
-        assert not any(_reason("out.db_path") in t or _reason("out.avg_db_path") in t for t in logged), (
+        assert not any(_reason(_DB) in t or _reason(_AVG) in t for t in logged), (
             f"context-None paths must not warn, got {logged!r}"
         )
 
     def test_pre_scan_empty_paths_are_default_not_warning(self, tint_log):
         """Before Scan no generated path is resolvable — empty is the expected default."""
-        cfg = {"input": {}, "out": {"dt_bins": [0, 600]}}
+        cfg = {"raw": {}, "processing": {"binning": {"dt_bins": [0, 600]}}}
         cs = _sheet({"db": ("",), "avg": ("",), "bins": ("0", "600")}, cfg=cfg)
 
         assert cs._combine_detail() == "", "pre-Scan empty paths must carry no warning reason"
@@ -134,8 +134,8 @@ class TestApplyCombineTint:
     def test_needed_but_unset_warns(self, tint_log, tmp_path):
         """Positive bins with a known data path warn on cleared path rows."""
         cfg = {
-            "input": {"path": str(tmp_path / "_raw" / "dummy.txt")},
-            "out": {"dt_bins": [0, 600]},
+            "raw": {"path": str(tmp_path / "_raw" / "dummy.txt")},
+            "processing": {"binning": {"dt_bins": [0, 600]}},
         }
         cs = _sheet({"db": ("",), "avg": ("",), "bins": ("0", "600")}, cfg=cfg)
         cs._apply_combine_tint()
@@ -144,7 +144,7 @@ class TestApplyCombineTint:
         assert calls[(3, 0)] == theme.TAG_COLORS["warning"], f"db row must warn, got {calls!r}"
         assert calls[(4, 0)] == theme.TAG_COLORS["warning"], f"avg row must warn, got {calls!r}"
         logged = [t for t in tint_log if "Combine disabled" in t]
-        assert any(_reason("out.db_path") in t and _reason("out.avg_db_path") in t for t in logged), (
+        assert any(_reason(_DB) in t and _reason(_AVG) in t for t in logged), (
             f"needed-but-unset paths must reach the log, got {logged!r}"
         )
 
@@ -177,8 +177,8 @@ class TestApplyCombineTint:
         assert calls[(3, 0)] == theme.TAG_COLORS["warning"], f"filled hdf5 path must warn, got {calls!r}"
         assert calls[(4, 0)] == cs._fg_default, f"empty hdf5 path must stay normal, got {calls!r}"
         logged = [t for t in tint_log if "Combine disabled" in t]
-        assert any(fmt_status(_S["sheet.combine.unused"], key="out.db_path") in t for t in logged), logged
-        assert not any("out.avg_db_path" in t for t in logged), logged
+        assert any(fmt_status(_S["sheet.combine.unused"], key=_DB) in t for t in logged), logged
+        assert not any(_AVG in t for t in logged), logged
 
     def test_rows_absent_noop(self):
         """Sheet without the ``out`` section (simplified mode) does nothing."""

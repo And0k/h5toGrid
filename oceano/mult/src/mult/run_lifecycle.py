@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from tcm import config_yaml, format
+from tcm import config_yaml, format, to_omegaconf
 from utils import log_init
 
 lf = log_init.LoggingStyleAdapter(__name__)
@@ -34,12 +34,14 @@ def config_patch(cfg: Any) -> dict[str, Any]:
     """The edited config as a merge patch (a ``DictConfig`` or a plain dict).
 
     The workbench sheet edits a *resolved* config, so every leaf it carries is the
-    user's state — the whole tree is the patch.  ``program``/``defaults`` internals
-    are dropped: they are Hydra composition artifacts, never user state.
+    user's state — the whole tree is the patch.  ``control``/``defaults``/``hydra``
+    are per-invocation artifacts, never probe state: ``control`` carries the phase
+    stop and plot source (passed per call, like the old ``program`` block, which was
+    dropped here for the same reason).
     """
     from mult.config_tree import plain
 
-    return {k: v for k, v in plain(cfg).items() if k not in ("program", "defaults", "hydra")}
+    return {k: v for k, v in plain(cfg).items() if k not in ("control", "defaults", "hydra")}
 
 
 def write_configs(entries: Sequence[ConfigWrite]) -> list[str]:
@@ -70,18 +72,17 @@ def compose_reload_cfg(prev: Any, disk: Any) -> dict[str, Any]:
     Ported from ``tcm_gui.app.reload.compose_reload_cfg`` — that module's package
     imports ``tksheet``, so the merge is restated over the headless-safe
     ``tcm.config_yaml._deep_merge`` and pinned by a test.  When the on-disk YAML no
-    longer carries ``input.calib`` the key is **dropped**: a successful pipeline
-    consumes those one-shot triggers, and leaving them on screen would invite a
-    second application.
+    longer carries ``coefficients.corrections`` the block is **dropped**: a
+    successful pipeline consumes those one-shot triggers, and leaving them on
+    screen would invite a second application.
     """
     merged = copy.deepcopy(config_patch(prev))
     if isinstance(disk, Mapping):
-        disk_input = disk.get("input")
+        disk_corrections = to_omegaconf.select_path(disk, "coefficients.corrections")
         config_yaml._deep_merge(merged, copy.deepcopy(dict(disk)))
-        if not (isinstance(disk_input, Mapping) and "calib" in disk_input) and isinstance(
-            merged.get("input"), dict
-        ):
-            merged["input"].pop("calib", None)
+        prepare = to_omegaconf.select_path(merged, "coefficients")
+        if not disk_corrections and isinstance(prepare, dict):
+            prepare.pop("corrections", None)
     return merged
 
 

@@ -23,6 +23,7 @@ except ImportError:
 from utils import log_init
 
 import tcm.calibration.orientation
+from tcm import config as _config
 from tcm import stage_ctx as _stage_ctx
 from tcm._xr import calc as calc_xr
 from tcm._xr.filters import filter_nan_out
@@ -69,7 +70,7 @@ def calc_velocity(
         Θ_last override (°) passed to ``v_abs_from_incl``; ``None`` keeps
         the legacy ``kVabs[-1]`` fallback inside the kernel.
     filt_max
-        Process-stage NaN-out thresholds from ``cfg_filter['max']``.
+        Process-stage NaN-out thresholds from ``processing.nan_out.max``.
         ``g_minus_1`` → NaN inclination where |‖Gxyz‖ − 1| > threshold.
         ``h_minus_1`` → NaN Vdir where |‖Hxyz‖ − 1| > threshold.
         Detailed despike/recover port deferred (see ``dtdr-todo.md`` D).
@@ -324,7 +325,7 @@ def plot_bundle(
     ds_raw: xr.Dataset,
     *,
     coefs: Mapping[str, Any],
-    cfg_filter: Mapping[str, Any] | None = None,
+    cfg_processing: Mapping[str, Any] | None = None,
     coef_zeroing_matrix: np.ndarray | None = None,
     processed: xr.Dataset | None = None,
 ) -> dict[str, Any]:
@@ -347,8 +348,12 @@ def plot_bundle(
             "Ah": coef_zeroing_matrix @ np.asarray(c["Ah"], dtype=float),
         }
 
-    filt_max = (cfg_filter or {}).get("max") if isinstance(cfg_filter, Mapping) else None
-    cc = calibrated_components(ds_raw, coefs=c, filt_max=filt_max)
+    proc = cfg_processing or {}
+    filt_max = (proc.get("nan_out") or {}).get("max")
+    # Never-loaded coefficients (schema defaults, no dates): live computation is
+    # meaningless — persisted outputs (processed=…) still pass through below.
+    defaults_only = processed is None and _config.coefs_are_defaults(c)
+    cc = {} if defaults_only else calibrated_components(ds_raw, coefs=c, filt_max=filt_max)
 
     time = np.asarray(ds_raw["time"].values)
     # normalise to datetime64 ns when the coordinator has a non-datetime dtype
@@ -403,24 +408,27 @@ def plot_bundle(
         if "u" in cc:
             computed["Ve"] = np.asarray(cc["u"].values, dtype=float)
         # pressure
-        try:
-            p_ds = calc_pressure(
-                ds_raw,
-                P_t=None if c.get("P_t") is None else np.asarray(c["P_t"], dtype=float),
-                bad_p_at_bursts_starts_period=(cfg_filter or {}).get("bad_p_at_bursts_starts_period", "")
-                if isinstance(cfg_filter, Mapping)
-                else "",
-                PTemp=c.get("PTemp"),
-            )
-            if "Pressure" in p_ds:
-                computed["Pressure"] = np.asarray(p_ds["Pressure"].values, dtype=float)
-        except Exception:  # noqa: BLE001
-            lf.debug("plot_bundle: pressure computation failed", exc_info=True)
+        if not defaults_only:
+            try:
+                p_ds = calc_pressure(
+                    ds_raw,
+                    P_t=None if c.get("P_t") is None else np.asarray(c["P_t"], dtype=float),
+                    bad_p_at_bursts_starts_period=(proc.get("pressure") or {}).get(
+                        "bad_p_at_bursts_starts_period"
+                    )
+                    or "",
+                    PTemp=c.get("PTemp"),
+                )
+                if "Pressure" in p_ds:
+                    computed["Pressure"] = np.asarray(p_ds["Pressure"].values, dtype=float)
+            except Exception:  # noqa: BLE001
+                lf.debug("plot_bundle: pressure computation failed", exc_info=True)
 
     # Physical temperature channels: the same correction the pressure input uses
     # (no raw column is copied into the computed set).
-    for name, values in temperature_channels(ds_raw, PTemp=c.get("PTemp")).items():
-        computed[name] = np.asarray(values.values, dtype=float)
+    if not defaults_only:
+        for name, values in temperature_channels(ds_raw, PTemp=c.get("PTemp")).items():
+            computed[name] = np.asarray(values.values, dtype=float)
 
     return {"time": time, "raw": raw, "computed": computed}
 
@@ -435,7 +443,7 @@ def process(
     *,
     coefs: Mapping[str, Any],
     coef_zeroing_matrix: np.ndarray | None = None,
-    cfg_filter: Mapping[str, Any] | None = None,
+    cfg_processing: Mapping[str, Any] | None = None,
     dt_bins: Sequence[timedelta] = (timedelta(0),),
     dt_min_binning_proc: timedelta = timedelta(seconds=2),
     pcid: str = "",
@@ -448,11 +456,15 @@ def process(
     ds_raw
         Raw sensor dataset (Ax..Mz, optionally P_counts, Temp).
     coefs
-        Calibration coefficients dict (Ag, Cg, Ah, Ch, kVabs, P_t, …).
+        Calibration coefficients dict (Ag, Cg, Ah, Ch, kVabs, P_t, …).  When
+        they are schema defaults with no calibration dates
+        (:func:`tcm.config.coefs_are_defaults`), velocity/pressure computation
+        and computed-column NaN-out are skipped — outputs carry raw channels only.
     coef_zeroing_matrix
         Optional rotation matrix applied to Ag, Ah before velocity calc.
-    cfg_filter
-        Filter configuration (passed to :func:`filter_nan_out`).
+    cfg_processing
+        The ``processing`` config section: ``nan_out`` (min/max NaN thresholds,
+        passed to :func:`filter_nan_out`) and ``pressure`` (burst cleanup period).
     dt_bins
         Binning intervals.  ``timedelta(0)`` means no-averaging output.
     dt_min_binning_proc
@@ -477,10 +489,24 @@ def process(
             **{c: coef_zeroing_matrix @ coefs[c] for c in ("Ag", "Ah")},
         }
 
+    proc = cfg_processing or {}
+    nan_out = proc.get("nan_out") or {}
+
+    # Never-loaded coefficients (schema defaults, no dates): velocity/pressure
+    # computation and computed-column NaN-out (filt_max inside calc_velocity)
+    # are disabled; raw-column filtering and binning still run.
+    compute_physical = not _config.coefs_are_defaults(coefs)
+    if not compute_physical:
+        lf.info(
+            "{} coefficients are schema defaults (never loaded, no calibration dates)"
+            " — velocity/pressure computation and computed nan_out disabled",
+            pcid or "probe",
+        )
+
     # 2. Filter
     _stage_ctx.set_sublevel("filter_nan_out", "process-stage NaN filtering")
-    ds = filter_nan_out(ds_raw, cfg_filter, ignore_absent={"h_minus_1", "g_minus_1"})
-    bad_p_period = cfg_filter.get("bad_p_at_bursts_starts_period", "") if cfg_filter else ""
+    ds = filter_nan_out(ds_raw, nan_out, ignore_absent={"h_minus_1", "g_minus_1"})
+    bad_p_period = (proc.get("pressure") or {}).get("bad_p_at_bursts_starts_period") or ""
 
     need_d_out = dt_bins[0] == timedelta(0)
     dt_bins_remaining = list(dt_bins)
@@ -491,8 +517,9 @@ def process(
     if need_d_out:
         dt_bins_remaining = dt_bins_remaining[1:]
 
-    # 3. Compute velocity/pressure per output dataset; only raw bins are counted
-    # on ``binning_raw`` (processed-data binning is charged to the pressure pass).
+    # 3. Compute velocity/pressure per output dataset; raw bins are counted on
+    # ``binning_raw`` and the averaging of already computed channels on
+    # ``binning_calc`` (Pressure is one computed channel, not the averaging pass).
     velocity_computed = pressure_computed = False
     n_rows = ds.sizes.get("time", 0)
     # Suppress tqdm for small data — avoids visual blink when each bin < ~1s
@@ -507,8 +534,9 @@ def process(
     )
     n_out = len(dt_bins)
     n_raw = sum(1 for b in dt_bins if timedelta(0) < b <= dt_min_binning_proc)
+    n_post = sum(1 for b in dt_bins if b > dt_min_binning_proc)
     dt_min_s = int(dt_min_binning_proc.total_seconds())
-    raw_i = vel_i = press_i = 0
+    raw_i = post_i = vel_i = press_i = 0
     if need_d_out:
         # noAvg is assembled after the loop but is output pass 1; reserve its
         # velocity/pressure passes so the live counters stay monotonic.
@@ -542,28 +570,44 @@ def process(
                 continue
             pbar.set_postfix_str(f"velocity {bin_label} ({ds_binned.sizes.get('time', 0):} rows)")
             _stage_ctx.set_sublevel("velocity", "...", chunk=vel_i, chunk_total=n_out)
-            d_avg = calc_velocity(ds_binned, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
+            d_avg = (
+                calc_velocity(ds_binned, filt_max=nan_out.get("max"), **coefs)
+                if compute_physical
+                else ds_binned
+            )
         else:
             # Compute velocity once on raw, then reuse it for every large bin.
             if not velocity_computed:
                 pbar.set_postfix_str(f"velocity raw ({n_rows:} rows)")
                 lf.debug("Computing velocity on raw data ({} rows)", n_rows)
                 _stage_ctx.set_sublevel("velocity", "...", chunk=vel_i, chunk_total=n_out)
-                d = calc_velocity(ds, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
+                d = calc_velocity(ds, filt_max=nan_out.get("max"), **coefs) if compute_physical else ds
                 velocity_computed = True
             else:
                 _stage_ctx.set_sublevel("velocity", "...", chunk=vel_i, chunk_total=n_out)
             d_avg = d
 
-        _stage_ctx.set_sublevel("pressure", "...", chunk=press_i, chunk_total=n_out)
         if bin_before_physical:
-            d_avg = calc_pressure(d_avg, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+            _stage_ctx.set_sublevel("pressure", "...", chunk=press_i, chunk_total=n_out)
+            if compute_physical:
+                d_avg = calc_pressure(d_avg, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
         else:
-            # Pressure is computed once on raw; the processed-data binning pass
-            # is charged to this output bin's pressure counter.
+            # The physical channels are computed once on raw data; each large bin
+            # then only averages them.  That averaging is its own pass, not
+            # Pressure work (Pressure is just one of the computed channels).
             if not pressure_computed:
-                d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+                _stage_ctx.set_sublevel("pressure", "...", chunk=press_i, chunk_total=n_out)
+                if compute_physical:
+                    d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
                 pressure_computed = True
+            post_i += 1
+            _stage_ctx.set_sublevel(
+                "binning_calc",
+                "averaging %s",
+                bin_label,
+                chunk=post_i,
+                chunk_total=n_post,
+            )
             pbar.set_postfix_str(f"{bin_label}-binning")
             if (d_avg := calc_xr.binning(d, dt_bin, progress=show_progress)) is None:
                 lf.error("No {} data after {}-binning of processed => Skipping", pcid, dt_bin)
@@ -581,6 +625,9 @@ def process(
     if press_i < n_out:
         _stage_ctx.set_sublevel("pressure")
         lf.error("Pressure passes incomplete for {}: {} of {}", pcid, press_i, n_out)
+    if post_i < n_post:
+        _stage_ctx.set_sublevel("binning_calc")
+        lf.error("Post-calculation binning incomplete for {}: {} of {}", pcid, post_i, n_post)
 
     # 4. Assemble: noAvg (if requested) + binned results
     result: list[xr.Dataset | None] = []
@@ -590,12 +637,13 @@ def process(
             t0 = _time.monotonic()
             n_rows = ds.sizes.get("time", 0)
             lf.debug("Computing velocity for noAvg ({} rows)", n_rows)
-            d = calc_velocity(ds, filt_max=cfg_filter.get("max") if cfg_filter else None, **coefs)
+            d = calc_velocity(ds, filt_max=nan_out.get("max"), **coefs) if compute_physical else ds
             velocity_computed = True
             lf.debug("noAvg velocity done ({:.1f}s)", _time.monotonic() - t0)
         _stage_ctx.set_sublevel("pressure", "pressure noAvg", chunk=press_i, chunk_total=n_out)
         if not pressure_computed:
-            d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
+            if compute_physical:
+                d = calc_pressure(d, bad_p_at_bursts_starts_period=bad_p_period, **coefs)
             pressure_computed = True
         result.append(d)
     result.extend(d_avgs)

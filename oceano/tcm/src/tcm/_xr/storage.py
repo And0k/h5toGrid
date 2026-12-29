@@ -210,7 +210,7 @@ def delete_h5py_group(nc_path: str | Path, tbl: str) -> bool:
                 f.flush()
                 return True
         return False
-    except OSError, KeyError:
+    except (OSError, KeyError):
         lf.debug("Failed to delete group {} from {}", tbl, nc_path, exc_info=True)
         return False
 
@@ -314,9 +314,9 @@ def store_processed_incremental(
 
     When *filter_params* is given, appends it to the ``/param_spans/{group}``
     interval table.  On skip, the latest stored entry is compared to
-    *filter_params* (ignoring ``input.time_ranges`` lines) — a **ValueError**
+    *filter_params* (ignoring ``raw.time_ranges`` lines) — a **ValueError**
     is raised if they differ.  Set *force_reprocess* to ``True``
-    (``out.overwrite_db="splice"``) to bypass the containment skip.
+    (``write.nc.overwrite_db="splice"``) to bypass the containment skip.
 
     When data extends beyond existing and *force_reprocess* is ``False``,
     a warning is emitted if stored params differ — existing data is kept
@@ -339,7 +339,7 @@ def store_processed_incremental(
         (filter + window + coefs).  Stored in ``/param_spans/{group}``.
     force_reprocess
         When ``True``, bypass the containment skip and splice overlapping
-        data via :func:`splice_group`.  Set via ``out.overwrite_db="splice"``.
+        data via :func:`splice_group`.  Set via ``write.nc.overwrite_db="splice"``.
 
     Returns
     -------
@@ -379,7 +379,7 @@ def store_processed_incremental(
                             ):
                                 raise ValueError(
                                     f"Coefficients/params changed for {path.name}//{group} since "
-                                    f"last write — re-run with out.overwrite_db=splice to overwrite "
+                                    f"last write — re-run with write.nc.overwrite_db=splice to overwrite "
                                     f"(or delete the group). Diff ( --- stored, +++ current):\n"
                                     f"{warn_run_params_diff(stored_latest, filter_params)}"
                                 )
@@ -417,7 +417,7 @@ def store_processed_incremental(
                                     (new_ns.max() - ex_ns.max()),
                                 )
                                 return path, "NC group covered at CF float64 precision"
-        except AttributeError, KeyError, OSError:
+        except (AttributeError, KeyError, OSError):
             pass  # group doesn't exist yet or is corrupted — fall through to write
 
     ds_out = ds
@@ -493,7 +493,7 @@ def splice_group(nc_path: str | Path, tbl: str, ds_new: xr.Dataset) -> bool:
                 _write_dataset_to_nc_group(ds_new, nc_path, tbl)
                 return True
             existing = _read_nc_group_as_dataset(f, tbl)
-    except OSError, KeyError, AttributeError:
+    except (OSError, KeyError, AttributeError):
         _write_dataset_to_nc_group(ds_new, nc_path, tbl)
         return True
 
@@ -547,7 +547,7 @@ def trim_group_to_range(
             if tbl not in f or "time" not in f[tbl]:
                 return False
             ds = _read_nc_group_as_dataset(f, tbl)
-    except OSError, KeyError, AttributeError:
+    except (OSError, KeyError, AttributeError):
         return False
 
     n_before = ds.sizes.get("time", 0)
@@ -602,7 +602,7 @@ def _nc_group_info(path: str, _mtime_ns: int, _size: int) -> tuple[tuple[str, ..
             names = tuple(f.keys())
             timed = tuple(name for name in names if isinstance(f[name], _h5py.Group) and "time" in f[name])
             return names, timed
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
 
 
@@ -1133,7 +1133,7 @@ def ensure_dim_scales(nc_path: Path) -> None:
                         break
                 if needs_fix:
                     break
-    except RuntimeError, OSError:
+    except (RuntimeError, OSError):
         needs_fix = True
 
     if not needs_fix:
@@ -1451,7 +1451,7 @@ def _resume_append(
             # precision-faithful comparison — avoids float64→int64→float64
             # round-trip that can shift the last ~100 ns.
             ex_max_cf = float(time_dset[-1])
-    except AttributeError, KeyError, OSError:
+    except (AttributeError, KeyError, OSError):
         return append_to_nc(ds_new, nc_path, tbl)
 
     new_ns = ds_new["time"].values.astype("datetime64[ns]").astype(np.int64)
@@ -1530,13 +1530,13 @@ def _canon_params(params: str) -> str:
 
 
 def strip_time_ranges(params: str) -> str:
-    """Remove ``input.time_ranges=...`` lines from *params* text.
+    """Remove ``raw.time_ranges=...`` lines from *params* text.
 
     Used to compare stored vs current run parameters while ignoring the
     time window — coefficient/filter changes are detected even when only
-    ``input.time_ranges`` differs.
+    ``raw.time_ranges`` differs.
     """
-    return "\n".join(line for line in params.splitlines() if not line.startswith("input.time_ranges"))
+    return "\n".join(line for line in params.splitlines() if not line.startswith("raw.time_ranges"))
 
 
 def warn_run_params_diff(stored: str, current: str) -> str:

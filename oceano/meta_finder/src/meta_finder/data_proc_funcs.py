@@ -1402,7 +1402,9 @@ def _read_shared_tcm(
             at = existing
         else:
             at = csv_clean.lower_ext(tcm_instrument.corrected_name(path, date_prefix=prefix))
-        read_path = at if at.is_file() else path
+        # A corrected name may not exist yet (config references ``@`` before the
+        # first read): fall back to its raw sibling instead of the missing path.
+        read_path = at if at.is_file() else (tcm_instrument.raw_for(path) or path)
         result = csv_read.read_csv_io(
             read_path,
             cfg_in={"text_type": identity[0]},
@@ -1520,7 +1522,13 @@ def probe_text_file(
             )
             return TextFileProbe(time_info=time_info, sep=sep)
         if not p.is_file():
-            return None
+            # ``@`` configs may reference a corrected name not yet created:
+            # probe its raw sibling instead of giving up.
+            from meta_finder.instruments import tcm as tcm_instrument
+
+            if (resolved := tcm_instrument.raw_for(p)) is None:
+                return None
+            p = resolved
         shared = _read_shared_tcm(p, encoding=encoding, sep=sep)
         time_info = None
         columns: tuple[str, ...] = ()

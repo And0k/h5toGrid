@@ -10,6 +10,7 @@ from tkinter import ttk
 
 from .. import theme as _th
 from .._help import channel_help
+from .._i18n import STRINGS as _S, fmt_status
 from .data import CHANNEL_COLORS, PlotSource, channel_label, channel_names
 
 # Tk sizes the indicator-to-text gap as 3 hDLUs (tkWinButton.c), an hDLU being a
@@ -50,6 +51,7 @@ class CheckBoxFlow(tk.Frame):
         self._on_help_leave = on_help_leave
         self._on_status = on_status
         self._status_text: dict[tk.Widget, str] = {}  # per-item immediate status hint
+        self._status_bound: set[tk.Widget] = set()  # widgets whose status enter/leave is bound
         self.bind("<Configure>", self._schedule_layout)
         self._bind_help(self)
 
@@ -59,8 +61,16 @@ class CheckBoxFlow(tk.Frame):
             widget.bind("<Enter>", self._help, add="+")
             if self._on_help_leave is not None:
                 widget.bind("<Leave>", self._help_leave, add="+")
-        if status and self._on_status is not None:
-            self._status_text[widget] = status
+        self.set_status_hint(widget, status)
+
+    def set_status_hint(self, widget: tk.Widget, status: str) -> None:
+        """Set/update *widget*'s immediate status hint; enter/leave bindings are added once."""
+        if not status or self._on_status is None:
+            self._status_text.pop(widget, None)
+            return
+        self._status_text[widget] = status
+        if widget not in self._status_bound:
+            self._status_bound.add(widget)
             widget.bind("<Enter>", self._status_enter, add="+")
             widget.bind("<Leave>", self._status_leave, add="+")
 
@@ -158,6 +168,7 @@ class CheckBoxFlow(tk.Frame):
             with suppress(tk.TclError):
                 for child in (widget, *widget.winfo_children()):
                     self._status_text.pop(child, None)
+                    self._status_bound.discard(child)
                 widget.destroy()
 
     def set_visible(self, widget: tk.Widget, visible: bool) -> None:
@@ -221,17 +232,37 @@ class PlotLegend(CheckBoxFlow):
         self._source_var: tk.StringVar | None = None
         self._source_box: ttk.Combobox | None = None
         self._source_labels: dict[str, object] = {}
-        # Popdown <Unmap> callback: narrows the field again when the list closes without a pick.
-        self._popdown_cmd: str | None = self.register(self._shrink_source_width)
+        # Popdown callbacks: <Unmap> narrows the field and drops the bad-row
+        # hint; the listbox <Motion>/<Leave> publish that hint over a bad row.
+        self._popdown_cmd: str | None = self.register(self._source_popdown_closed)
+        self._popdown_motion_cmd: str | None = self.register(self._on_source_popdown_motion)
+        self._source_popdown_listbox: str | None = None  # Tcl path of the popdown listbox
+        self._source_popdown_shown = ""  # warning status the listbox hover currently shows
         self._source: object = PlotSource.LIVE_CALC
         self._on_toggle = None
         self._on_source_change = None
         self._selected: set[str] = set()
         self._channel_status = channel_status
         self._source_status = source_status
+        self._reason = ""  # output explanation paragraphs, shown as warning lines under the blank-panel hover
+        self._source_reasons: list[str] = []  # per-selector-row bad-source detail, aligned with the labels
         # Structure of the last build: an identical update only re-syncs states,
         # so chunk previews never tear down and recreate the frame and selector.
         self._legend_key: tuple | None = None
+
+    def _warn(self, reason: str) -> str:
+        """Each paragraph of *reason* as its own warning fragment ("" when empty).
+
+        The Markdown color grammar cannot span a paragraph break, so every
+        detail paragraph gets its own ``{#warning}…{/}`` and the paragraphs
+        stack on separate lines.
+        """
+        template = _S.get("plot.legend.reason_suffix", "{#warning}{reason}{/}")
+        return "\n\n".join(fmt_status(template, reason=part) for part in reason.split("\n\n") if part)
+
+    def _with_reason(self, status: str) -> str:
+        """*status* with the output explanation as warning paragraphs below it."""
+        return "\n\n".join(part for part in (status, self._warn(self._reason)) if part)
 
     def update_legend(
         self,
@@ -243,20 +274,31 @@ class PlotLegend(CheckBoxFlow):
         *,
         sources: dict[object, str] | None = None,
         reason: str = "",
+        source_reasons: dict[object, str] | None = None,
     ) -> None:
         """Rebuild the legend for *data* and the selected *source*.
 
         ``sources`` maps each available source to its dropdown label; the output
         entry uses the persisted file name.  ``reason`` explains a blocked or
-        empty output source in one dim line.  An update with the same channels,
-        labels and reason only re-syncs the checkbox states and the selected
-        entry, so repeated chunk previews keep the same widgets.
+        empty output source; it is never printed inside the frame (the line
+        does not fit) but rides as warning-colored paragraphs below the hover
+        status of the frame's blank area only - channel and selector hovers
+        keep their plain hints.  ``source_reasons`` maps each selector row to
+        its own bad-source detail, shown while the open list sits over it.
+        An update with the same channels, labels and reason only re-syncs the
+        checkbox states and the selected entry, so repeated chunk previews keep
+        the same widgets.
         """
         labels = dict(sources or {PlotSource.RAW: "raw", PlotSource.LIVE_CALC: "live calc"})
         fallback = source.value if isinstance(source, PlotSource) else str(source)
-        raw = source is PlotSource.RAW
+        raw = isinstance(source, PlotSource) and source.is_raw
         names = tuple(channel_names(data, raw=raw))
-        key = (names, tuple(labels.items()), reason)
+        key = (
+            names,
+            tuple(labels.items()),
+            reason,
+            tuple((source_reasons or {}).get(src, "") for src in labels),
+        )
         if key == self._legend_key and self._source_box is not None and self._source_box.winfo_exists():
             # Same source set and channels: only the checked states change
             # (a chunk preview must not blink the frame or the selector away).
@@ -269,6 +311,9 @@ class PlotLegend(CheckBoxFlow):
             self._apply_collapsed()
             return
         self._legend_key = key
+        self._reason = reason
+        self._source_reasons = [(source_reasons or {}).get(src, "") for src in labels]
+        self._set_source_popdown_hint("")  # any popdown hint belonged to the old build
         self.clear()
         self._vars.clear()
         self._checks.clear()
@@ -277,6 +322,7 @@ class PlotLegend(CheckBoxFlow):
         self._selected = set(selected)
         self._source = source
         self._source_labels = {label: src for src, label in labels.items()}
+        self.set_status_hint(self, self._with_reason(self._source_status))
         pal = self._pal
         cell, hover = pal["track"], pal["hover"]
         self._source_var = tk.StringVar(self, value=labels.get(source, fallback))
@@ -317,8 +363,6 @@ class PlotLegend(CheckBoxFlow):
         self._shrink_source_width()  # start at the selected entry, not the longest one
         self.add_widget(self._source_box, status=self._source_status)
         self.add_label(": ", color=pal["text"], background=pal["base"])
-        if reason:
-            self.add_label(reason, color=pal["dim"], background=pal["base"])
         for name in names:
             var = self.add(
                 channel_label(name, raw=raw),
@@ -386,6 +430,50 @@ class PlotLegend(CheckBoxFlow):
         if not getattr(self._source_box, "_popdown_bound", False):
             self._source_box._popdown_bound = True  # type: ignore[attr-defined]
             self._source_box.tk.call("bind", popdown, "<Unmap>", f"+{self._popdown_cmd}")
+            # The popdown listbox (popdown.f.l) reports the bad row under the pointer.
+            self._source_popdown_listbox = listbox = f"{popdown}.f.l"
+            self._source_box.tk.call("bind", listbox, "<Motion>", f"+{self._popdown_motion_cmd} %x %y")
+            self._source_box.tk.call("bind", listbox, "<Leave>", f"+{self._popdown_motion_cmd}")
+
+    def _source_popdown_closed(self) -> None:
+        """Popdown closed: drop the bad-row hint and narrow the field again."""
+        self._set_source_popdown_hint("")
+        self._shrink_source_width()
+
+    def _set_source_popdown_hint(self, text: str) -> None:
+        """Publish the popdown hover status *text*, only when it changed."""
+        if text == self._source_popdown_shown:
+            return
+        self._source_popdown_shown = text
+        if self._on_status is not None:
+            self._on_status(text)
+
+    def _on_source_popdown_motion(self, x: str = "", y: str = "") -> None:
+        """Show the bad-row detail under the pointer in the open selector list.
+
+        Tk calls this with the listbox-relative ``%x %y`` on ``<Motion>`` and
+        with no arguments on ``<Leave>``; anything but a bad row clears it.
+        """
+        self._set_source_popdown_hint(self._source_popdown_reason_at(x, y))
+
+    def _source_popdown_reason_at(self, x: str, y: str) -> str:
+        """Warning text for the selector row under listbox point (*x*, *y*), else "".
+
+        ``index @x,y`` returns the nearest row even outside the rows, so the
+        row's ``bbox`` vertical span decides whether the pointer truly sits
+        on it; a row without a bad-source detail publishes nothing.
+        """
+        if not x or not y or self._source_popdown_listbox is None or self._source_box is None:
+            return ""
+        try:
+            xi, yi = int(x), int(y)
+            index = int(self._source_box.tk.call(self._source_popdown_listbox, "index", f"@{xi},{yi}"))
+            bbox = self._source_box.tk.call(self._source_popdown_listbox, "bbox", index)
+            _bx, by, _bw, bh = (int(v) for v in bbox)
+            detail = self._source_reasons[index] if 0 <= index < len(self._source_reasons) else ""
+        except (tk.TclError, ValueError):
+            return ""
+        return self._warn(detail) if detail and by <= yi < by + bh else ""
 
     def _shrink_source_width(self) -> None:
         """Narrow the field to the selected entry after a pick or popdown close."""
@@ -402,9 +490,10 @@ class PlotLegend(CheckBoxFlow):
             self._on_source_change(source)
 
     def destroy(self) -> None:
-        """Release the popdown callback registered for this legend."""
-        if self._popdown_cmd is not None:
-            with suppress(tk.TclError):
-                self.deletecommand(self._popdown_cmd)
-            self._popdown_cmd = None
+        """Release the popdown callbacks registered for this legend."""
+        for cmd in (self._popdown_cmd, self._popdown_motion_cmd):
+            if cmd is not None:
+                with suppress(tk.TclError):
+                    self.deletecommand(cmd)
+        self._popdown_cmd = self._popdown_motion_cmd = None
         super().destroy()

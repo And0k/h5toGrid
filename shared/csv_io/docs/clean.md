@@ -67,6 +67,7 @@ name_for=None, drop_at=None, time_of=None, split_time=None, **read_kwargs)`
 | File is fine | `name → @name` rename, **0 bytes written** | stale undo patch removed |
 | Only the **tail** is damaged | `truncate` in place + rename, **0 bytes of data written** | the diff holds removed lines |
 | Head / middle damaged, or any line trimmed | one streaming write of survivors | `@name` + diff |
+| `Fmt.head_lines` differs from the source head | one streaming write (replacement head + survivors; never rename/truncate) | `@name` + diff (leading `head` hunk) |
 | Head lines older than `keep_head` | one streaming write (the old head is cut) | `@name` + diff |
 | `@name` already exists | nothing | parsed as-is, read-only |
 | `split_at` returns boundaries | one streaming write per part | `part1`, `part2`, … each with its own diff |
@@ -140,6 +141,22 @@ unaffected. Use it when the raw file may start with remnants of another device r
 different format: `keep_head=3` leaves a 3-row header that other readers expect. The diff restores
 the removed head lines.
 
+## Replacing the head (`Fmt.head_lines`)
+
+`head_lines=(b"…\n", …)` replaces the whole head area of the clean file (mutually exclusive with
+`keep_head`). The source head leaves as one leading `head` hunk — every source head line as a `-`
+line (bad bytes sanitised to `?`, as everywhere), every replacement line as `+` — so `patch -R` /
+`restore_csv` reproduce the original head exactly (sanitised); later parts of a split carry the same
+replacement head as their own `head` addition, and their diffs restore their own segment. A
+replacement identical to the source head is a no-op (rename fast path, no diff); a differing one
+forces the streaming rewrite (never rename/truncate). The in-stream parse is unaffected — it still
+skips/parses against the *source* head and `n_head` — so give `ncols` explicitly alongside.
+`refilter_csv` ignores `head_lines` (with a warning; it only drops data lines) but preserves an
+existing head hunk when merging hunks (more `+` than `-` lines ride on the first `-` line as one
+multi-line replacement). The classification policy — which pre-data lines survive, which are
+replaced by a marker, and what synthetic header is inserted when none matched — belongs to the
+instrument (TCM: `meta_finder.instruments.tcm.clean_head`).
+
 ## Trimming (`Fmt.row`)
 
 For a flagged line the valid prefix recovered by
@@ -158,6 +175,9 @@ parse (same header and kwargs) and are merged back by line number (file order, `
 - *Unterminated last line* is never trimmed, always dropped (`drop_unterminated=True`).
 - *Blank lines* are never trimmed.
 - A trimmed row that pandas rejects or that `validate` rejects falls back to a plain drop.
+- *Probe row-count drift* (pandas counted a lone CR as a break somewhere, so the probe returns a
+  different row count than there are trimmed lines) drops all trims with a WARNING instead of
+  aborting the clean — trims are optional salvage, the plain drops still land in the diff.
 - Any trimmed line disables the in-place `truncate` path ⇒ the file is rewritten once.
 
 **Bytes and line endings**
@@ -165,7 +185,11 @@ parse (same header and kwargs) and are merged back by line number (file order, `
   restores exactly; `meta bytes_replaced` counts the others.
 - CRLF terminators are preserved verbatim in the clean file and diff. GNU `patch` needs `--binary`.
 - A **lone CR** (not before LF) flags the line `BYTES`, and pandas would count it as a line break ⇒
-  the main parse falls back to a buffered join (slower, still correct). The join is staged in a
+  the main parse falls back to a buffered join (slower, still correct). Probe and staged heads
+  neutralise lone CRs to `?` (they are skipped by line count anyway), so `skiprows` accounting stays
+  exact even when a head line glues two records. Staging files orphaned by a killed process are
+  swept at the next staged parse of the same source (only files older than this process).
+  The join is staged in a
   unique temp file beside the source (`tempfile.mkstemp`, `{name}.*.parse.tmp`): concurrent reads of
   one file (plot page + pipeline) must never share a staging path, or their writes and cleanups
   collide on Windows (sharing violations / `OSError` Errno 22).
@@ -197,6 +221,9 @@ parse (same header and kwargs) and are merged back by line number (file order, `
   pandas expands an integer `skiprows` to `set(range(n))` (tens of bytes per row) ⇒ a page at row
   15 M would need ~1 GiB before parsing.
 - Head damage still costs one streaming write (no portable way to cut the start of a file).
+- A pure head insertion (`n_head=0`, `Fmt.head_lines`) is spelled as a `-1,0` hunk: `restore_csv` and
+  `patch -R` handle it, but a later `refilter_csv` cannot regenerate it — its round-trip verification
+  refuses and leaves both files untouched (delete the `@` and re-clean instead).
 - `git apply -R` rewrites its target in place — run it on a copy of `@name`.
 - Concurrent cleaners of one destination are serialised only for the commit; parsing overlaps on
   private temp files (a second committer finds `@` published and drops its staging).
@@ -208,7 +235,7 @@ parse (same header and kwargs) and are merged back by line number (file order, `
 | `clean_chunks(source, *, fmt, dest, chunksize, mode, validate, split_at, name_for, drop_at, time_of, split_time, **read_kwargs)` | read-time entry point ⇒ DataFrame chunks; corrects a raw or reads `@` as-is |
 | `clean_csv(source, *, fmt, validate, dest, drop_at, **read_kwargs)` | `clean_chunks(Mode.FULL)` concatenated ⇒ one `DataFrame` |
 | `Mode` | `FULL` (correct and commit) / `GUARDED` (one read, repair only on damage) |
-| `Fmt(sep, n_head, ncols, allowed, drop_unterminated, row, keep_head)` | table layout and validity rules |
+| `Fmt(sep, n_head, ncols, allowed, drop_unterminated, row, keep_head, head_lines)` | table layout and validity rules (`head_lines` ⇒ replacement head, see its section) |
 | `restore_csv(clean, *, diff=None, out=None)` | pure-Python undo ⇒ sanitised original bytes |
 | `refilter_csv(clean, *, lines, validate, fmt, **read_kwargs)` | drop more lines from `@` ⇒ merge them into the same undo patch |
 | `scan(raw, *, fmt)` ⇒ `Lines` | low-level per-line flags (numpy), for diagnostics |

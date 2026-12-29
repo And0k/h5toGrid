@@ -45,13 +45,14 @@ SHEET_HEIGHT = 600
 STATE_MARKS: dict[str, str] = {"invalid": "✗", "modified": "·", "at_default": "="}
 
 #: Which check guards which field — the Tk sheet's ``check: exists|sorted`` column,
-#: restated for the flat rows (``input.coefs.path`` mirrors ``input.path``).
+#: restated for the flat rows (``coefficients.path`` mirrors
+#: ``raw.path``).
 CHECKS: dict[str, str] = {
-    "input.path": "exists",
-    "input.coefs.path": "exists",
-    "input.time_ranges": "sorted",
-    "input.calib.time_ranges_zeroing": "sorted",
-    "input.calib.time_ranges_azimuth": "sorted",
+    "raw.path": "exists",
+    "coefficients.path": "exists",
+    "raw.time_ranges": "sorted",
+    "coefficients.corrections.zeroing.time_ranges": "sorted",
+    "coefficients.corrections.azimuth.time_ranges": "sorted",
 }
 
 
@@ -66,7 +67,8 @@ def plain(cfg: Any) -> Any:
       on the workbench's own path it raised ``ValueError: Input cfg is not an OmegaConf config
       object`` — inside the rail's ``active`` watcher, which Panel logs and swallows. Nothing
       crashed, the rail switched, and the page kept its "select a configuration" placeholder.
-    - **Leaf types.** ``processing.run`` composes ``input.coefs.path``, ``out.text_path`` and
+    - **Leaf types.** ``processing.run`` composes ``coefficients.path``,
+      ``write.tsv.text_path`` and
       ``_yaml_path`` as :class:`~pathlib.Path`, and :func:`OmegaConf.to_yaml` then emits
       ``!!python/object/apply:pathlib.WindowsPath``, which ``yaml.safe_load`` refuses — so the
       sheet could not open even once the container form was right. A config that round-trips
@@ -112,7 +114,7 @@ def _path_exists(path_str: str) -> bool:
 
     Ported from ``tcm_gui.sheet.style._path_exists`` — that module's package
     ``__init__`` imports ``tksheet``, so the two-line check cannot be imported by a
-    headless workbench.  Globs are supported because ``input.path`` accepts masks.
+    headless workbench.  Globs are supported because ``raw.path`` accepts masks.
     """
     return Path(path_str).expanduser().exists() or bool(_glob_mod.glob(path_str))
 
@@ -120,7 +122,7 @@ def _path_exists(path_str: str) -> bool:
 def flatten(cfg: Any, prefix: str = "") -> list[dict[str, Any]]:
     """Config → flat rows ``{path, value}``: leaves, one list level expanded.
 
-    Paths use OmegaConf's bracket index (``input.time_ranges[0]``) because both
+    Paths use OmegaConf's bracket index (``raw.time_ranges[0]``) because both
     :func:`OmegaConf.update` and :func:`default_for_path` parse that form — one
     spelling covers reading, writing and the default lookup.  A list *inside* a
     list (the ``Ag``/``Ah`` matrices) stays one row: its default is the whole row
@@ -319,10 +321,10 @@ def _with_apply(frame: Any, verdicts: Mapping[str, str]) -> Any:
     """Add the instant-apply pair: ``trigger``/``note`` (read-only) and ``apply`` (bool).
 
     A list trigger is one checkbox, not three: the cell sits on the trigger's first
-    indexed row (``input.calib.g0xyz[0]``), which is where the value starts.  The
-    tri-state lives in the read-only ``note`` column so ``apply`` can stay a real
-    boolean — Tabulator's editor is per column, so the *state* cannot gate the
-    checkbox; the host honours it instead (only ``ready`` rows are applied).
+    indexed row (``coefficients.corrections.zeroing.g0xyz[0]``), which is where
+    the value starts.  The tri-state lives in the read-only ``note`` column so ``apply``
+    can stay a real boolean — Tabulator's editor is per column, so the *state* cannot
+    gate the checkbox; the host honours it instead (only ``ready`` rows are applied).
     """
     from mult.calib_state import KIND_PATHS
 
@@ -354,7 +356,7 @@ def build_config_sheet(
     help + undo/redo row). *on_edit/on_undo/on_redo* receive the current config
     after the transition, so the host can persist the write and re-gate Run.
 
-    With *on_apply*, the three ``input.calib.*`` trigger rows also carry an apply
+    With *on_apply*, the three one-shot trigger rows also carry an apply
     cell: a checkbox enabled only where the trigger is complete.  Ticking it calls
     ``on_apply(kind)`` and un-ticks itself — the apply is the host's business (it
     rewrites the coefficients and re-renders), and the trigger cells stay as typed

@@ -1,9 +1,10 @@
 """INFO log records for every ``_combine_probes`` outcome — skip reason, start target, completion.
 
 Regresses a GUI-visible silence: after the ``Combining N probes`` stage record
-an unconfigured ``out.db_path``, no positive ``out.dt_bins`` (noAvg-only from a
-simplified-mode auto-saved YAML) or a missing ``.proc_Avg.nc`` made combining
-exit without any completion / failure / target-file record.
+an unconfigured ``write.nc.db_path``, no positive ``processing.binning.dt_bins``
+(noAvg-only from a simplified-mode auto-saved YAML) or a missing
+``.proc_Avg.nc`` made combining exit without any completion / failure /
+target-file record.
 """
 
 from __future__ import annotations
@@ -51,28 +52,44 @@ def combine_log() -> list[str]:
     lg.setLevel(old)
 
 
-def _cfg(out: dict[str, Any]) -> dict[str, dict]:
-    """Run-cfg stub reduced to ``out`` — the only section _combine_probes reads."""
-    return {"out": {"dt_bins": [0, _BIN_S], "dt_bins_min_save_text": 1, "text_path": "", **out}}
+def _cfg(
+    nc: dict[str, Any] | None = None,
+    *,
+    binning: dict[str, Any] | None = None,
+    tsv: dict[str, Any] | None = None,
+) -> dict[str, dict]:
+    """Run-cfg stub reduced to the sections _combine_probes reads."""
+    return {
+        "processing": {"binning": {"dt_bins": [0, _BIN_S], "dt_bins_min_save_text": 1, **(binning or {})}},
+        "write": {
+            "nc": {"db_path": None, "avg_db_path": None, **(nc or {})},
+            "tsv": {"text_path": "", **(tsv or {})},
+        },
+    }
 
 
 @pytest.mark.parametrize(
-    ("out", "reason"),
+    ("nc", "binning", "reason"),
     [
-        pytest.param({"db_path": ""}, "out.db_path not configured", id="no_db_path"),
-        pytest.param({"db_path": "t.proc.nc", "dt_bins": [0]}, "no positive out.dt_bins", id="noavg_only"),
+        pytest.param({"db_path": ""}, {}, "write.nc.db_path not configured", id="no_db_path"),
+        pytest.param(
+            {"db_path": "t.proc.nc"}, {"dt_bins": [0]}, "no positive processing.binning.dt_bins", id="noavg_only"
+        ),
         pytest.param(
             {"db_path": "t.proc.nc", "avg_db_path": "t.proc_Avg.nc"},
+            {},
             "avg file t.proc_Avg.nc not found",
             id="avg_file_missing",
         ),
     ],
 )
-def test_combine_probes_skip_reason_logged(combine_log, tmp_path, out, reason):
+def test_combine_probes_skip_reason_logged(combine_log, tmp_path, nc, binning, reason):
     """Silent combine exits must log their skip reason at INFO."""
     _combine_probes(
         list(_PCIDS_2),
-        _cfg({k: str(tmp_path / v) if isinstance(v, str) and v else v for k, v in out.items()}),
+        _cfg(
+            {k: str(tmp_path / v) if isinstance(v, str) and v else v for k, v in nc.items()}, binning=binning
+        ),
     )
     assert any("Combine skipped" in t and reason in t for t in combine_log), (
         f"{reason}: combine skip reason must be logged, got {combine_log!r}"
@@ -85,7 +102,7 @@ def test_combine_probes_complete_logged(combine_log, tmp_path):
     _write_per_probes(avg, list(_PCIDS_2), _BIN_S)
     _combine_probes(
         list(_PCIDS_2),
-        _cfg({"db_path": str(comb), "avg_db_path": str(avg), "text_path": str(tmp_path)}),
+        _cfg({"db_path": str(comb), "avg_db_path": str(avg)}, tsv={"text_path": str(tmp_path)}),
     )
 
     assert f"Combine 2 probes → {comb.name}" in combine_log, (
@@ -103,10 +120,10 @@ def test_combine_probes_complete_counts_current_no_merge(combine_log, tmp_path):
     """Idempotent re-run: 0 merged + TSV-only completion record still names the file."""
     avg, comb = tmp_path / "t.proc_Avg.nc", tmp_path / "t.proc.nc"
     _write_per_probes(avg, list(_PCIDS_2), _BIN_S)
-    cfg_out = _cfg({"db_path": str(comb), "avg_db_path": str(avg), "text_path": str(tmp_path)})
-    _combine_probes(list(_PCIDS_2), cfg_out)
+    cfg = _cfg({"db_path": str(comb), "avg_db_path": str(avg)}, tsv={"text_path": str(tmp_path)})
+    _combine_probes(list(_PCIDS_2), cfg)
     combine_log.clear()  # second call is what's under test
-    _combine_probes(list(_PCIDS_2), cfg_out)
+    _combine_probes(list(_PCIDS_2), cfg)
 
     assert f"Combine complete: 0 bin group(s) merged, 1 combined TSV → {comb.name}" in combine_log, (
         f"current-skip re-run must still log completion counts, got {combine_log!r}"

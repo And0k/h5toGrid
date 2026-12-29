@@ -380,7 +380,7 @@ def _windows_shell_app(ext: str) -> str | None:
         shlwapi = ctypes.WinDLL("shlwapi", use_last_error=True)
         if shlwapi.AssocQueryStringW(0, 2, ext, None, buf, ctypes.byref(size)) == 0:
             return buf.value or None
-    except AttributeError, OSError:
+    except (AttributeError, OSError):
         pass
     return None
 
@@ -460,7 +460,7 @@ def _linux_default_app(path: Path) -> str | None:
                     command = shlex.split(line[5:])
                     return command[0] if command else None
 
-    except OSError, subprocess.SubprocessError, ValueError:
+    except (OSError, subprocess.SubprocessError, ValueError):
         pass
 
     return None
@@ -480,7 +480,7 @@ def _macos_default_app(path: Path) -> str | None:
         )
         app_path = Path(result.strip().splitlines()[-1])
         return str(app_path)
-    except OSError, subprocess.SubprocessError, IndexError:
+    except (OSError, subprocess.SubprocessError, IndexError):
         pass
 
     return None
@@ -541,7 +541,7 @@ def open_md_link(url: str, base: str | os.PathLike[str] | None = None) -> None:
         path = base_path if not file_part else base_path.parent / path
     try:
         get_documentation_browser().open(path, anchor=anchor or None)
-    except OSError, ValueError:
+    except (OSError, ValueError):
         _lf.exception("Failed to open doc link: {}", target)
 
 

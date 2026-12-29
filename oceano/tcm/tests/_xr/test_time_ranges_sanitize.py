@@ -121,7 +121,7 @@ class TestSyncInvertedMetadata:
 
         yp = dir_cfgs / f"{stem}.yaml"
         with yp.open("w", encoding="utf-8") as f:
-            _ry().dump({"input": {}}, f)
+            _ry().dump({"raw": {}}, f)
         return yp
 
     def test_inverted_metadata_kept(self, tmp_path, mocker):
@@ -143,7 +143,9 @@ class TestSyncInvertedMetadata:
         result = tcm.scan_probe.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"i_p01": [stem]})
         assert result[stem]["status"] == "written", f"verbatim write recorded — {result=!r}"
         with yp.open(encoding="utf-8") as f:
-            tr = (config_yaml._ry(write=False).load(f) or {}).get("input", {}).get("time_ranges")
+            tr = (
+                (config_yaml._ry(write=False).load(f) or {}).get("raw", {}).get("time_ranges")
+            )
         assert tr == ["2000-01-01T00:14:12", "2000-01-01T00:07:06"], f"YAML keeps pair — {tr=!r}"
 
 

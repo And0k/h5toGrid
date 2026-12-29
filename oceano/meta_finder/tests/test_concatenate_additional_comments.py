@@ -133,10 +133,7 @@ class TestConcatenateAdditionalComments:
         _concatenate_additional_comments(original_list)
 
         # Verify original list was not modified
-        assert (
-            original_list == original_copy,
-            "Original metadata_list should not be modified by the function"
-        )
+        assert original_list == original_copy, "Original metadata_list should not be modified by the function"
 
     @pytest.mark.parametrize(
         "metadata_list, comment_index, expected_bursts_t, test_description",

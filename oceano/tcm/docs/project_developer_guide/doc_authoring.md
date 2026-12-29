@@ -64,7 +64,7 @@ Same syntax as GitHub (https://docs.github.com/en/get-started/writing-on-github/
   highlighting, and they are ambiguous with list continuation. They are also the
   classic trap for pasting math — an equation indented 4 spaces silently becomes
   a monospace block instead of a display formula. Use fences or `$$`.
-- Inline identifiers in backticks: `solve_optimal_weights`, `input.path`.
+- Inline identifiers in backticks: `solve_optimal_weights`, `raw.path`.
 
 ## Links
 
@@ -190,7 +190,7 @@ General rules:
   the doc browser where MathJax typesets it.
 - Child `###`/`####` bodies stay lean: never repeat the parent `##` section's
   shared description (e.g. one-shot trigger consumption stated once under
-  `## input.calib`) — state only what is specific to the field, and link the
+  `## coefficients.corrections`) — state only what is specific to the field, and link the
   parent section when the shared context matters.
 
 ## Structure
@@ -256,7 +256,7 @@ General rules:
   click), the mode-specific verb is an interface concern that belongs in
   `[`str.yaml`](../../src/tcm_gui/str.yaml): write a single modeless ``### `` section for the field, then
   augment it at runtime with ``STR["{field}.status.{mode}"]`` (e.g.
-  ``path_field.status.dirs``, ``input.coefs.path.status.dir``).  The doc stays
+  ``path_field.status.dirs``, ``coefficients.path.status.dir``).  The doc stays
   clean; the GUI action hint is localized like any other chrome string.  The
   same pattern applies to ``time_ranges.hover.*`` on ``metadata.time_range``.
 - Parser: a `###` section does not close the parent `##` field section; the
@@ -274,7 +274,7 @@ General rules:
 |-------|---------|-------------------|
 | `<mode>dirs</mode>` (STR `path_field.status.dirs`) | Input data directory + GUI browse-dir hint | GUI path field with Shift — md general + STR suffix |
 | `<mode>files</mode>` (STR `path_field.status.files`) | Individual file selection — data files or their configs + GUI browse-files hint | GUI path field (default) — md general + STR suffix |
-| `<mode>dir</mode>` / `<mode>file</mode>` (STR `input.coefs.path.status.*`) | Coefficient source: directory vs single file | `input.coefs.path` status hints (md general + STR suffix) |
+| `<mode>dir</mode>` / `<mode>file</mode>` (STR `coefficients.path.status.*`) | Coefficient source: directory vs single file | `coefficients.path` status hints (md general + STR suffix) |
 | - | Input specification patterns — glob, regex, directory, YAML | General field information, error message, CLI help |
 
 ## parameters_reference.md
@@ -285,8 +285,8 @@ parser with their own registered section set: only `## `channels`` is scanned
 in the legend (`| `Gx` | … |`), no `<mode>` tags: raw and computed sources
 display different names for the same channel (`Ax` vs `Gx`), so each displayed
 parameter has exactly one row.  Field text is normalized on both sides by
-`_help.field_key` (identifiers verbatim; display notation folds: `Gz -1` →
-`Gz-1`, `|G| -1` → `G-1`), so rows may omit glyphs a Markdown table cannot
+`_help.field_key` (identifiers verbatim; display notation folds: `Gz - 1` →
+`Gz-1`, `|G| - 1` → `G-1`), so rows may omit glyphs a Markdown table cannot
 hold.  Both localized files (`parameters_reference[_Ru].md`) are required.
 
 Parser internals: [§Field detail sections](GUI/help_system.md#field-detail-sections-in-config_referencemd).

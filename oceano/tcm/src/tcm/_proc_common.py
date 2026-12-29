@@ -7,7 +7,9 @@ which re-exports every name here for backward compatibility.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import xarray as xr
@@ -18,6 +20,7 @@ from utils import log_init
 from tcm import _constants, format, plan, policy
 from tcm._xr import io as xr_io
 from tcm._xr import physical, storage
+from tcm.to_omegaconf import select_path
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -44,65 +47,81 @@ def _source_fs_path(path: Path) -> Path:
     """Return the real filesystem path behind a source path.
 
     Archive composites (``…/archive.7z/inner/@i_004.TXT``) are not real files;
-    their metadata (``stat``/``exists``) belongs to the archive itself.
+    their metadata (``stat``/``exists``) belongs to the archive itself.  A
+    corrected/raw spelling pair resolves to whichever file actually exists
+    (the dated ``@`` created by the first full read, or its raw sibling), so
+    metadata never stats the absent spelling.
     """
     if layout_ap.is_archive_composite(path) and (sp := layout_ap.split_archive_path(path)) is not None:
         return sp[0]
+    try:
+        from tcm.csv_load import resolve_csv_source
+
+        resolved = resolve_csv_source(path)[0]
+        if resolved.is_file():
+            return resolved
+    except Exception:
+        pass
     return path
 
 
-def _output_nc_paths(cfg_out) -> tuple[Path | None, Path | None, Path | None]:
-    """Resolve ``(noavg_path, avg_path, combined_path)`` from config.
+def _output_nc_paths(cfg: Mapping[str, Any]) -> tuple[Path | None, Path | None, Path | None]:
+    """Resolve ``(noavg_path, avg_path, combined_path)`` from the config.
 
     - ``noavg_path``: per-probe no-averaged groups (``.proc_noAvg.nc``)
     - ``avg_path``: per-probe averaged/binned groups (``.proc_Avg.nc``)
     - ``combined_path``: combined groups with probe dimension (``.proc.nc``)
     """
-    noavg = Path(p) if (p := cfg_out.get("not_joined_db_path")) else None
-    avg = Path(p) if (p := cfg_out.get("avg_db_path")) else None
-    combined = Path(p) if (p := cfg_out.get("db_path")) else None
+    nc = select_path(cfg, "write.nc") or {}
+    noavg = Path(p) if (p := nc.get("not_joined_db_path")) else None
+    avg = Path(p) if (p := nc.get("avg_db_path")) else None
+    combined = Path(p) if (p := nc.get("db_path")) else None
     return noavg, avg, combined
 
 
-def _text_date_fmt(cfg_out, bin_s: int) -> str:
-    """``text_date_format`` with ``.%f`` stripped for integer-second bins > 0."""
-    fmt = cfg_out.get("text_date_format", "%Y-%m-%d %H:%M:%S.%f")
+def _text_date_fmt(cfg_tsv: Mapping[str, Any], bin_s: int) -> str:
+    """``write.tsv.text_date_format`` with ``.%f`` stripped for integer-second bins > 0."""
+    fmt = cfg_tsv.get("text_date_format", "%Y-%m-%d %H:%M:%S.%f")
     if bin_s > 0 and isinstance(fmt, str) and fmt.endswith(".%f"):
         return fmt[: -len(".%f")]
     return fmt
 
 
-def _build_filter_params_text(cfg_in: dict, cfg_filter: dict, coefs: dict | None = None) -> str:
+#: Version of the stored parameter-span text.  Spans written by another schema
+#: (renamed config paths) are ignored with a warning instead of diffing noise.
+PARAMS_SCHEMA_VERSION = 2
+
+
+def _build_filter_params_text(cfg: Mapping[str, Any], coefs: dict | None = None) -> str:
     """Build sorted text of resolved filter + window + coefficients for re-run warning.
 
     Used as ``_run_params`` attr on processed NC groups: on skip, stored
     text is diff-compared to current — mismatch triggers a unified diff
     warning so users know filter / coefficients / window changed.
 
-    *cfg_in* is ``cfg["input"]`` (plain dict, post-:func:`main_init`).
+    *cfg* is the plain typed config (post-:func:`main_init`).
     *coefs* is the prepared coefficients dict (post-:func:`prepare_coefs`);
     keys with array values render via ``np.array2string``.
     """
-    params: dict[str, str] = {}
-    # Filter params (process-stage NaN-out)
-    if cfg_filter:
-        for lim in ("min", "max"):
-            if cfg_filter.get(lim):
-                for k, v in sorted(cfg_filter[lim].items()):
-                    params[f"filter.{lim}.{k}"] = str(v)
-        if cfg_filter.get("bad_p_at_bursts_starts_period"):
-            params["filter.bad_p_at_bursts_starts_period"] = cfg_filter["bad_p_at_bursts_starts_period"]
-    # Window params (load-stage)
-    if (tr := cfg_in.get("time_ranges")) and len(tr) >= 2:
-        params["input.time_ranges"] = f"[{tr[0]}, {tr[1]}]"
+    params: dict[str, str] = {"schema_version": str(PARAMS_SCHEMA_VERSION)}
+    # Process-stage NaN-out and pressure cleanup
+    nan_out = select_path(cfg, "processing.nan_out") or {}
     for lim in ("min", "max"):
-        if cfg_in.get(lim) and isinstance(cfg_in[lim], dict):
-            for k, v in sorted(cfg_in[lim].items()):
-                params[f"input.{lim}.{k}"] = str(v)
+        for k, v in sorted((nan_out.get(lim) or {}).items()):
+            params[f"processing.nan_out.{lim}.{k}"] = str(v)
+    if period := select_path(cfg, "processing.pressure.bad_p_at_bursts_starts_period"):
+        params["processing.pressure.bad_p_at_bursts_starts_period"] = period
+    # Load-stage window and DROP bounds
+    read = select_path(cfg, "raw") or {}
+    if (tr := read.get("time_ranges")) and len(tr) >= 2:
+        params["raw.time_ranges"] = f"[{tr[0]}, {tr[1]}]"
+    for lim in ("min", "max"):
+        for k, v in sorted((read.get(lim) or {}).items()):
+            params[f"raw.{lim}.{k}"] = str(v)
     # dt_min_binning_proc affects binning → include for reproducibility.
     # After main_init/ini2dict the '_s' suffix is stripped by type_fix.
-    if dt_bp := cfg_in.get("dt_min_binning_proc"):
-        params["input.dt_min_binning_proc"] = str(dt_bp)
+    if dt_bp := select_path(cfg, "processing.binning.dt_min_binning_proc"):
+        params["processing.binning.dt_min_binning_proc"] = str(dt_bp)
     # Coefficients (sorted keys, ndarray rendered via %g-format for stable diff
     # across magnitudes — handles very large and very small values uniformly)
     _G_FMT = "{:.8g}".format
@@ -133,11 +152,22 @@ def _build_filter_params_text(cfg_in: dict, cfg_filter: dict, coefs: dict | None
 def _read_run_params(nc_path: str | Path, tbl: str) -> str:
     """Read the latest stored param_spans entry from *tbl* in *nc_path*.
 
-    Returns ``""`` when the file/group is missing.
+    Returns ``""`` when the file/group is missing or the stored text was
+    written by another schema version (renamed config paths would produce
+    diff noise on the first re-run after a migration).
     """
     from tcm._xr.store_params import get_latest_params, read_param_spans
 
-    return get_latest_params(read_param_spans(nc_path, tbl))
+    text = get_latest_params(read_param_spans(nc_path, tbl))
+    version_line = f"schema_version={PARAMS_SCHEMA_VERSION}"
+    if text and version_line not in text.splitlines():
+        lf.warning(
+            "Ignoring parameter span written by an older config schema in {}:{}",
+            Path(nc_path).name,
+            tbl,
+        )
+        return ""
+    return text
 
 
 def _time_ranges_in_nc(nc_path: str | Path, tbl: str, time_ranges: list) -> bool:
@@ -160,7 +190,7 @@ def _time_ranges_in_nc(nc_path: str | Path, tbl: str, time_ranges: list) -> bool
             if td.shape[0] == 0:
                 return False
             ex_min, ex_max = float(td[0]), float(td[-1])
-    except OSError, KeyError:
+    except (OSError, KeyError):
         return False
     # Convert time_ranges endpoints to CF float64 seconds for comparison
     _EPOCH_NS = np.datetime64("1970-01-01", "ns").astype(np.int64)
@@ -190,7 +220,7 @@ def _source_file_in_nc_log(nc_path: Path, tbl: str, source_path: Path) -> bool:
 def _load_raw_nc_if_covered(
     raw_nc: str | Path,
     tbl: str,
-    cfg_in: dict,
+    cfg_raw: Mapping[str, Any],
     *,
     source_path: Path | None = None,
 ) -> tuple[xr.Dataset | None, dict | None] | None:
@@ -210,7 +240,8 @@ def _load_raw_nc_if_covered(
     nc_path = Path(raw_nc)
     if not nc_path.exists():
         return None
-    if not _time_ranges_in_nc(nc_path, tbl, cfg_in.get("time_ranges")):
+    read = cfg_raw or {}
+    if not _time_ranges_in_nc(nc_path, tbl, read.get("time_ranges")):
         return None
     # When source file is absent, verify NC log provenance
     if (
@@ -221,57 +252,57 @@ def _load_raw_nc_if_covered(
         lf.debug("Raw NC log has no entry for {} — skipping fast-path", source_path.name)
         return None
     lf.debug("Raw NC covers time_ranges — loading from {}", nc_path.name)
-    ds, coefs = xr_io.load_raw(path=nc_path, tbl=tbl, cfg_in=cfg_in)
+    ds, coefs = xr_io.load_raw(path=nc_path, tbl=tbl, cfg_raw=cfg_raw)
     if ds is None or ds.sizes.get("time", 0) == 0:
         lf.warning("Raw NC {} group {} is empty after time filter — falling back to text", nc_path.name, tbl)
         return None
     return ds, coefs
 
 
-def _trim_all_nc(cfg: dict, pcid: str, time_ranges: list) -> None:
+def _trim_all_nc(cfg: Mapping[str, Any], pcid: str, time_ranges: list) -> None:
     """Trim all NC output files (raw, noavg, all bins) to *time_ranges*.
 
     Operates on the same NC files that :func:`tcm.persist._process_and_persist` writes to.
     """
     tr_start = np.datetime64(time_ranges[0]) if time_ranges[0] else None
     tr_end = np.datetime64(time_ranges[-1]) if time_ranges[-1] else None
-    cfg_out = cfg["out"]
+    noavg_path, avg_path, _ = _output_nc_paths(cfg)
 
     # raw NC
-    if raw_nc := cfg_out.get("raw_db_path"):
+    if raw_nc := select_path(cfg, "raw.save.raw_db_path"):
         tbl = format.pcid_to_raw_name(pcid)
         storage.trim_group_to_range(raw_nc, tbl, tr_start, tr_end)
 
     # proc_noAvg NC
-    noavg_path, avg_path, _ = _output_nc_paths(cfg_out)
     if noavg_path:
         storage.trim_group_to_range(noavg_path, pcid, tr_start, tr_end)
 
     # proc NC (all bins)
     if avg_path:
-        for dt_bin in plan.dt_bins(cfg_out):
+        for dt_bin in plan.dt_bins(select_path(cfg, "processing.binning") or {}):
             bin_s = int(dt_bin.total_seconds())
             if bin_s > 0:
                 storage.trim_group_to_range(avg_path, f"{pcid}bin{bin_s}s", tr_start, tr_end)
 
 
-def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
+def _export_tsv_from_nc(cfg: Mapping[str, Any], pcid: str) -> None:
     """Re-export TSV files from NC data after trim fast-path.
 
     Reads each processed NC group and writes TSV — used when data was trimmed
     but not reprocessed, so the in-memory ``ds_out`` is stale.
     """
-    cfg_out = cfg["out"]
-    text_path = cfg_out.get("text_path")
+    tsv = select_path(cfg, "write.tsv") or {}
+    text_path = tsv.get("text_path")
     if not text_path:
         return
-    time_ranges = cfg.get("input", {}).get("time_ranges")
-    text_columns = cfg_out.get("text_columns") or []
-    split_period = cfg_out.get("split_period") or None
-    dt_min_save = plan.dt_min_save(cfg_out)
-    noavg_path, avg_path, _ = _output_nc_paths(cfg_out)
+    time_ranges = select_path(cfg, "raw.time_ranges")
+    text_columns = tsv.get("text_columns") or []
+    split_period = tsv.get("split_period") or None
+    binning = select_path(cfg, "processing.binning") or {}
+    dt_min_save = plan.dt_min_save(binning)
+    noavg_path, avg_path, _ = _output_nc_paths(cfg)
 
-    for dt_bin in plan.dt_bins(cfg_out):
+    for dt_bin in plan.dt_bins(binning):
         bin_s = int(dt_bin.total_seconds())
         if dt_bin < dt_min_save:
             continue
@@ -281,7 +312,7 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
         group = f"{pcid}bin{bin_s}s" if bin_s > 0 else pcid
         try:
             raw = xr.open_dataset(nc_path, group=group, engine=_constants.nc_engine)
-        except OSError, KeyError:
+        except (OSError, KeyError):
             lf.debug("Trim TSV export: group {} not found in {}", group, nc_path.name)
             continue
         with raw:
@@ -307,7 +338,7 @@ def _export_tsv_from_nc(cfg: dict, pcid: str) -> None:
                         nc_path.name,
                     )
                     ds_tsv = raw.isel(time=mask)
-            fmt = _text_date_fmt(cfg_out, bin_s)
+            fmt = _text_date_fmt(tsv, bin_s)
             suffix_csv = f"bin{bin_s}s" if bin_s else ""
             # First-sample label after range filtering: old groups cannot leak a stale TSV name.
             ts = time_corr.first_time_str(ds_tsv["time"].values[0], "%y%m%d_%H%M")

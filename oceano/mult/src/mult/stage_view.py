@@ -55,7 +55,7 @@ RANK: dict[str, int] = {
 }
 
 #: The stages every probe has, pending-gray until a mark arrives (Tk's ``_FIXED``).
-FIXED: tuple[tuple[int, str], ...] = ((1, "load"), (2, "coefs"), (3, "proc"))
+FIXED: tuple[tuple[int, str], ...] = ((1, "raw"), (2, "coefs"), (3, "proc"))
 
 #: State → the Tk ``stage_tree.*`` string key (the i18n overlay already carries them).
 STATE_KEYS: dict[str, str] = {
@@ -361,3 +361,4 @@ def segment_html(lines: Sequence[str], root: str = "") -> str:
 def show_segment(view: StagePane, html: str) -> None:
     """Write a fetched segment into the viewer (the app resolves the journal lines)."""
     view.segment.object = html
+

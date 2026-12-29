@@ -125,21 +125,21 @@ class Runtime:
     # records from GUI callbacks (main thread) AND worker tasks (background
     # thread) both reach the ScrolledText.  Worker resets dedup state per task.
     queue_handler: QueueHandler | None = field(default=None, repr=False)  # noqa: F821
-    # Simplified (non-full) GUI mode — Scan writes ``out`` binning overrides
+    # Simplified (non-full) GUI mode — Scan writes ``processing.binning`` overrides
     # (:data:`tcm_gui.cli_cfg.SIMPLE_OUT_DEFAULTS`) into generated run YAMLs
     # unless the command line overrides them.  Run and full mode keep the
-    # YAML values or the full-mode schema defaults.
+    # YAML values or the full-mode model defaults.
     full_mode: bool = False
-    # ``out`` section overrides applied only to newly generated run YAMLs
+    # Stage-section overrides applied only to newly generated run YAMLs
     # (Scan), never to the base config that existing YAMLs merge over.  Empty
     # in Run/full mode, so omitted YAML keys keep the structured defaults.
     config_gen_out: dict = field(default_factory=dict)
-    # Scan sidecars keyed by exact ``input.path``: canonical data columns for
-    # ``input.min``/``input.max`` and the pre-Run Load chunk plan.  Cleared at
+    # Scan sidecars keyed by exact ``raw.path``: canonical data columns for
+    # ``raw.min``/``raw.max`` and the pre-Run Load chunk plan.  Cleared at
     # Scan start so a failed scan cannot leave stale values.
     scan_columns: dict[str, tuple[str, ...]] = field(default_factory=dict)
     scan_chunks: dict[str, int] = field(default_factory=dict)
-    # Per-scan staged probe snapshots keyed by exact ``input.path``.  This is
+    # Per-scan staged probe snapshots keyed by exact ``raw.path``.  This is
     # the source of truth for partial GUI fill and re-probe avoidance; derived
     # scan_columns/scan_chunks are kept for existing consumers.
     scan_metadata: dict[str, object] = field(default_factory=dict)

@@ -6,18 +6,18 @@ notion of "run" of its own: every step is the pipeline's own entry point.
 ## Scan (F1)
 
 ```text
-scan(path) → cli.call_in_raw_dir(processing.run, input={"path": path}, **SCAN_KWARGS)
+scan(path) → cli.call_in_raw_dir(processing.run, raw={"path": path}, **SCAN_KWARGS)
             → [ (stem, yaml_path, cfg), … ]  → [Candidate, …]
 ```
 
-`SCAN_KWARGS` sets `program.return_ = Return.CFG_FROM_ARGS`, which makes the pipeline
+`SCAN_KWARGS` sets `control.execution.return_ = Return.CFG_FROM_ARGS`, which makes the pipeline
 compose configs and return **before any data is read**, plus `enable_file_logging=False`
 so a scan leaves no `cfg_proc/log/`. Both are load-bearing and both are asserted: swapping
 `SCAN_KWARGS` for `RUN_KWARGS` in `scan()` fails `test_scan_stops_at_config_composition`.
 
 Candidates carry a **plain dict**, resolved at scan time, so the metadata `Tabulator` binds
 without carrying `DictConfig` through every cell. `Candidate.get` is a dotted lookup with
-a default; `pcid` falls back to the stem when `input.ids` is absent.
+a default; `pcid` falls back to the stem when the override-only `ids` is absent.
 
 Errors propagate out of `scan()` on purpose: a caught failure rendered as "no candidates"
 would read as an empty data directory and hide a broken path.
@@ -26,8 +26,9 @@ would read as an empty data directory and hide a broken path.
 
 `run(path, stems)` is the same call **without** the phase stop, pointed at a composite
 `cfg_proc/run/(stem|stem).yaml`, so selection happens inside the pipeline's own filter, not in a
-second pass here. The phase stop's own contract — what `program.return_` returns and when it
-returns — is tcm's ([§`program.return_`](../../../tcm/docs/reference/config_reference.md#programreturn_));
+second pass here. The phase stop's own contract — what `control.execution.return_` returns and
+when it returns — is tcm's
+([§`control.execution.return_`](../../../tcm/docs/reference/config_reference.md#controlexecutionreturn_));
 both kwargs sets are pinned in
 [§Scan and Run are one call](../reference/decisions.md#scan-and-run-are-one-call).
 

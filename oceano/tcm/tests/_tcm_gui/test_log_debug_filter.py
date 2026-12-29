@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 import re
+import time
 import tkinter as tk
+from queue import Queue
 from types import SimpleNamespace
 
 import pytest
@@ -258,3 +261,179 @@ def test_save_log_cancel_writes_nothing(save_app, monkeypatch):
     _fake_dialog(monkeypatch, "")
     save_app._save_log_to_file()
     assert save_app.status == []
+
+
+# --------------------------------------------------------------------------- #
+# DEBUG → status-bar mirror: the latest drained DEBUG line replaces the status
+# label at most once per App._LOG_STATUS_MS window (latest-in-window wins,
+# regardless of the journal Debug elide toggle); a quiet window erases it only
+# when nothing owns the screen (idle `[# User]`, no scan/run/worker/plot load),
+# otherwise the usual mouse-motion statuses replace/remove it.
+# --------------------------------------------------------------------------- #
+
+
+@pytest.fixture()
+def mirror_app(root):
+    """Status-mirror host: real debounce/timers on a recording status label."""
+    from tcm_gui.app.engine import AppEngineMixin
+    from tcm_gui.app.status import AppStatusMixin
+
+    class _Host(AppStatusMixin, AppEngineMixin):
+        pass
+
+    ns = _Host()
+    ns.root = root
+    ns.labels: list[str] = []
+    ns._status_lbl = SimpleNamespace(
+        _tip_active=False,
+        set_text=lambda text, raw=False, base=None, link=None: ns.labels.append(text),
+    )
+    ns._LOG_STATUS_MS = 200  # shrink the 1 s production window for the test clock
+    ns._STATUS_SETTLE_MS = 10
+    ns._DWELL_MS = 10
+    ns._DWELL_HIDE_MS = 10
+    ns._tip_active = ns._dwell_active = ns._status_hovering = False
+    ns._dwell_widget = ns._dwell_job = ns._dwell_hide_job = ns._status_job = None
+    ns._status_last_text = ""
+    ns._status_lbl_f1_anchor = None
+    ns._path_hovering = ns._nb_hovering = ns._browse_hovering = False
+    ns._chrome_hovering = None
+    ns._log_status_job = None
+    ns._log_status_pending = ns._log_status_shown = ""
+    ns._scan_active = ns._run_active = False
+    ns.wk = SimpleNamespace(busy=False)
+    ns._pages = {}
+    ns._plot_stage_count = 0
+    ns._stage_tree = None
+    ns._log_index = SimpleNamespace(observe=lambda *_a: None)
+    ns._log_autoscroll, ns._log_scroll_pending = True, False
+    ns._allowed_dir = lambda: ""
+    ns.rt = SimpleNamespace(log_queue=Queue())
+    ns._log = LogText(root, height=2)
+    ns._log.pack()
+    return ns
+
+
+def _rec(level: int, msg: str) -> logging.LogRecord:
+    return logging.LogRecord("t", level, "", 0, msg, (), None, "func")
+
+
+def _pump(root, ms: float) -> None:
+    deadline = time.monotonic() + ms / 1000
+    while time.monotonic() < deadline:
+        root.update()
+        time.sleep(0.005)
+    root.update()
+
+
+def _pump_until(root, pred, timeout_ms: float = 3000) -> bool:
+    deadline = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < deadline:
+        root.update()
+        if pred():
+            return True
+        time.sleep(0.005)
+    root.update()
+    return pred()
+
+
+def test_debug_mirror_throttled_latest_in_window_wins(mirror_app):
+    """No replacement inside the window; the last DEBUG line of the window shows."""
+    ns, root = mirror_app, mirror_app.root
+    ns._note_log_status(_rec(logging.DEBUG, "first debug"))
+    ns._note_log_status(_rec(logging.DEBUG, "latest debug"))
+    _pump(root, 80)
+    assert ns.labels == [], f"replacement must wait out the window - labels={ns.labels!r}"
+    assert _pump_until(root, lambda: ns.labels), "latest DEBUG line must appear at window end"
+    assert ns.labels == ["latest debug"], f"only the latest-in-window line may show - {ns.labels!r}"
+
+
+@pytest.mark.parametrize(
+    ("level", "name"),
+    [
+        pytest.param(logging.INFO, "info", id="info_not_mirrored"),
+        pytest.param(logging.WARNING, "warning", id="warning_not_mirrored"),
+    ],
+)
+def test_non_debug_lines_not_mirrored(mirror_app, level, name):
+    """Only DEBUG records mirror — INFO+ already own the visible journal."""
+    ns, root = mirror_app, mirror_app.root
+    ns._note_log_status(_rec(level, f"{name} line"))
+    _pump(root, 3 * ns._LOG_STATUS_MS)
+    assert ns.labels == [], f"{name} must never reach the status bar - labels={ns.labels!r}"
+
+
+def test_debug_mirror_erases_after_quiet_window_when_idle(mirror_app):
+    """Idle (`[# User]`, nothing drawing): a logging-free window erases the stale line."""
+    ns, root = mirror_app, mirror_app.root
+    ns._note_log_status(_rec(logging.DEBUG, "idle debug"))
+    assert _pump_until(root, lambda: ns.labels == ["idle debug"]), "DEBUG line must be shown first"
+    assert _pump_until(root, lambda: ns.labels[-1:] == [""]), (
+        f"quiet idle window must erase the stale DEBUG line - labels={ns.labels!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "blocker",
+    [
+        pytest.param("scan", id="scan_active_keeps_line"),
+        pytest.param("run", id="run_active_keeps_line"),
+        pytest.param("worker", id="worker_busy_keeps_line"),
+        pytest.param("plot", id="plot_loading_keeps_line"),
+    ],
+)
+def test_debug_mirror_kept_while_busy(mirror_app, blocker):
+    """With a task running a quiet window must not erase — mouse motion owns removal."""
+    ns, root = mirror_app, mirror_app.root
+    ns._note_log_status(_rec(logging.DEBUG, "busy debug"))
+    assert _pump_until(root, lambda: ns.labels == ["busy debug"]), "DEBUG line must be shown first"
+    ns._scan_active = blocker == "scan"
+    ns._run_active = blocker == "run"
+    ns.wk.busy = blocker == "worker"
+    ns._pages = (
+        {"s": SimpleNamespace(_plot_loading=True, _plot_output_loading=False)} if blocker == "plot" else {}
+    )
+    _pump(root, 3 * ns._LOG_STATUS_MS)
+    assert ns.labels[-1:] == ["busy debug"], (
+        f"{blocker}: stale DEBUG line must survive a quiet window - labels={ns.labels!r}"
+    )
+
+
+def test_debug_mirror_not_erased_after_hover_takes_label(mirror_app):
+    """A hover status replacing the DEBUG line is the usual removal path — never erased."""
+    ns, root = mirror_app, mirror_app.root
+    ns._note_log_status(_rec(logging.DEBUG, "hovered debug"))
+    assert _pump_until(root, lambda: ns.labels == ["hovered debug"]), "DEBUG line must be shown first"
+    ns._set_status("hover hint", raw=True)
+    assert _pump_until(root, lambda: ns.labels[-1:] == ["hover hint"]), "hover status must take the label"
+    _pump(root, 3 * ns._LOG_STATUS_MS)
+    assert ns.labels[-1:] == ["hover hint"], (
+        f"idle erase must only target its own line - labels={ns.labels!r}"
+    )
+
+
+def test_debug_mirror_deferred_while_error_tip_active(mirror_app):
+    """An error tooltip owns the label: the mirror waits out the tip, then shows."""
+    ns, root = mirror_app, mirror_app.root
+    ns._tip_active = True
+    ns._note_log_status(_rec(logging.DEBUG, "deferred debug"))
+    _pump(root, 2 * ns._LOG_STATUS_MS)
+    assert ns.labels == [], f"error tip must suppress the mirror - labels={ns.labels!r}"
+    ns._tip_active = False
+    assert _pump_until(root, lambda: ns.labels == ["deferred debug"]), (
+        f"deferred DEBUG line must show after the tip - labels={ns.labels!r}"
+    )
+
+
+def test_poll_logs_mirrors_drained_debug_line(mirror_app):
+    """Wiring: a DEBUG record drained into `_log` also reaches the status bar (elide off)."""
+    from tcm_gui.log_bridge import QueueHandler
+    from tcm_gui.runtime import PauseGate
+
+    ns, root = mirror_app, mirror_app.root
+    QueueHandler(ns.rt.log_queue, PauseGate()).emit(_rec(logging.DEBUG, "drained debug"))
+    ns._poll_logs()
+    assert "drained debug" in ns._log.get("1.0", "end"), "journal must receive the DEBUG record"
+    assert _pump_until(root, lambda: ns.labels == ["drained debug"]), (
+        f"drained DEBUG must mirror regardless of elide - labels={ns.labels!r}"
+    )

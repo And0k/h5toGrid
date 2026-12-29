@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from dataclasses import replace
@@ -55,7 +56,7 @@ class _FakeSh:
 
 class _FakeSheet(SheetPlotMixin):
     def __init__(self, path) -> None:
-        self._cfg = {"input": {"path": str(path)}}
+        self._cfg = {"raw": {"path": str(path)}}
         self.sh = _FakeSh()
         self._init_plot()
 
@@ -346,6 +347,20 @@ def test_poll_applies_page_and_discards_stale_token(csv_path, mocker):
     assert sheet._plot_loading is False and sheet._plot_page is page, (
         f"fresh result must be applied: {sheet._plot_loading=} {sheet._plot_page=}"
     )
+
+
+def test_poll_logs_worker_failure(csv_path, caplog):
+    """A failed page load surfaces as an ERROR on the Tk thread, not as a silently blank plot."""
+    sheet = _FakeSheet(csv_path)
+    requested = PlotWindow(row_offset=5, row_count=100, page_rows=200_000)
+    sheet._plot_token = 7
+    sheet._plot_loading = True
+    sheet._plot_errors[7] = "plot page failed for probe.txt: AssertionError: boom"
+    sheet._plot_queue.put((7, requested, False, None, None, False))
+    with caplog.at_level(logging.ERROR):
+        sheet._poll_plot_load()
+    assert "plot page failed for probe.txt: AssertionError: boom" in caplog.text
+    assert sheet._plot_loading is False and 7 not in sheet._plot_errors
 
 
 def test_partial_preview_keeps_load_busy(csv_path, mocker):
@@ -996,7 +1011,10 @@ def test_missing_window_ignores_the_configured_time_range(csv_path):
     sheet = _FakeSheet(csv_path)
     t0, t1 = _epoch("2024-01-01T00:00:00"), _epoch("2024-01-01T00:10:00")
     sheet._cfg = {
-        "input": {"path": str(csv_path), "time_ranges": ["2024-01-01T00:00:00", "2024-01-01T00:10:00"]}
+        "raw": {
+            "path": str(csv_path),
+            "time_ranges": ["2024-01-01T00:00:00", "2024-01-01T00:10:00"],
+        }
     }
     sheet._plot_data = PlotData(path=csv_path, time=np.array([t0, t1]), raw={}, computed={})
     sheet._plot_page = _page(t0="2024-01-01T00:00:00", t1="2024-01-01T00:10:00")
@@ -1323,13 +1341,107 @@ def test_source_labels_name_each_source_file(csv_path, tmp_path, mocker):
     options = sheet._plot_source_options()
     assert options[sheet_plot.PlotSource.RAW].startswith(sheet_plot._S["plot.source.raw"]), f"{options=}"
     assert options[sheet_plot.PlotSource.RAW].endswith("probe.txt"), f"{options=}"
+    assert sheet_plot.PlotSource.RAW_NC not in options, "no covering raw NC: no second raw entry"
+    assert sheet_plot.PlotSource.LIVE_TXT not in options, "no split pair without a covering raw NC"
     raw_nc = tmp_path / "probe.raw.nc"
     mocker.patch.object(sheet, "_base_load_path", return_value=str(raw_nc))
+    mocker.patch.object(sheet, "_plot_pcid", return_value="i01")
     options = sheet._plot_source_options()
+    assert list(options)[:4] == [
+        sheet_plot.PlotSource.RAW,
+        sheet_plot.PlotSource.LIVE_TXT,
+        sheet_plot.PlotSource.RAW_NC,
+        sheet_plot.PlotSource.LIVE_CALC,
+    ], "raw + live-calc pairs per file, text pair first"
+    assert options[sheet_plot.PlotSource.LIVE_TXT].startswith(sheet_plot._S["plot.source.live_calc"]), (
+        f"{options=}"
+    )
+    assert options[sheet_plot.PlotSource.LIVE_TXT].endswith("probe.txt"), f"{options=}"
+    assert options[sheet_plot.PlotSource.RAW_NC].startswith(sheet_plot._S["plot.source.raw"]), f"{options=}"
+    assert options[sheet_plot.PlotSource.RAW_NC].endswith("probe.raw.nc/incl01"), f"{options=}"
     assert options[sheet_plot.PlotSource.LIVE_CALC].startswith(sheet_plot._S["plot.source.live_calc"]), (
         f"{options=}"
     )
     assert options[sheet_plot.PlotSource.LIVE_CALC].endswith("probe.raw.nc"), f"{options=}"
+    sheet._plot_live_bad = "plot.source.live_bad_no_coefs"
+    options = sheet._plot_source_options()
+    suffix = f"({sheet_plot._S['plot.source.live_bad_short_no_coefs']})"
+    assert options[sheet_plot.PlotSource.LIVE_TXT].endswith(suffix), f"txt live entry: {options=}"
+    assert options[sheet_plot.PlotSource.LIVE_CALC].endswith(suffix), f"NC live entry: {options=}"
+
+
+def test_raw_nc_option_absent_for_nc_input(tmp_path, mocker):
+    """A binary original is its own raw entry: no text/raw-NC twin is offered."""
+    nc_path = tmp_path / "probe.raw.nc"
+    nc_path.write_bytes(b"x")
+    sheet = _FakeSheet(nc_path)
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(nc_path))
+    options = sheet._plot_source_options()
+    assert sheet_plot.PlotSource.RAW_NC not in options, f"{options=}"
+    assert sheet_plot.PlotSource.LIVE_TXT not in options, f"{options=}"
+    assert options[sheet_plot.PlotSource.RAW].endswith("probe.raw.nc"), f"{options=}"
+    assert options[sheet_plot.PlotSource.LIVE_CALC].endswith("probe.raw.nc"), f"{options=}"
+    assert sheet._raw_fallback_source() is sheet_plot.PlotSource.RAW
+
+
+@pytest.mark.parametrize(
+    ("source", "expected_name"),
+    [
+        pytest.param(PlotSource.RAW, "probe.txt", id="raw-reads-the-text-original"),
+        pytest.param(PlotSource.LIVE_TXT, "probe.txt", id="live-txt-reads-the-text-original"),
+        pytest.param(PlotSource.RAW_NC, "probe.raw.nc", id="raw-nc-reads-the-archive"),
+        pytest.param(PlotSource.LIVE_CALC, "probe.raw.nc", id="live-calc-reads-the-archive"),
+    ],
+)
+def test_base_sources_read_their_labelled_file(csv_path, tmp_path, mocker, source, expected_name):
+    """Each base entry loads exactly the file its label names (NC auto-choice stays NC)."""
+    sheet = _FakeSheet(csv_path)
+    raw_nc = tmp_path / "probe.raw.nc"
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(raw_nc))
+    sheet._plot_source = source
+    loaded: list[str] = []
+    mocker.patch.object(sheet_plot.gui_threads, "spawn", side_effect=lambda fn: fn())
+    mocker.patch.object(sheet, "_schedule_plot_poll")
+    mocker.patch.object(sheet_plot, "prepare_plot_coefs", return_value=({}, None))
+    mocker.patch.object(sheet_plot, "processing_signature", return_value="sig")
+    mocker.patch.object(
+        sheet_plot, "load_plot_page", side_effect=lambda path, *_a, **_k: loaded.append(str(path))
+    )
+    sheet._request_page(PlotWindow(page_rows=100), reset_view=True)
+    assert [Path(p).name for p in loaded] == [expected_name], f"{loaded=}"
+
+
+def test_window_addressing_follows_the_active_file(csv_path, tmp_path, mocker):
+    """Text entry stays row-addressed, raw-NC entry time-addressed, on the same sheet."""
+    sheet = _FakeSheet(csv_path)
+    raw_nc = tmp_path / "probe.raw.nc"
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(raw_nc))
+    t0, t1 = "2024-01-01T00:00:00", "2024-01-01T00:01:40"
+    get_row_time_map(csv_path).seed(t0, t1, 1000)
+    view = (_epoch(t0) + 50, _epoch(t0) + 60)
+    sheet._plot_source = PlotSource.RAW
+    win = sheet._window_for_view(view)
+    assert win is not None and win.row_offset is not None, f"text entry must row-address: {win=}"
+    sheet._plot_source = PlotSource.LIVE_TXT
+    win = sheet._window_for_view(view)
+    assert win is not None and win.row_offset is not None, f"text live entry must row-address: {win=}"
+    sheet._plot_source = PlotSource.RAW_NC
+    win = sheet._window_for_view(view)
+    assert win is not None and win.row_offset is None, f"raw NC entry must time-address: {win=}"
+
+
+def test_adopting_a_base_source_requires_its_own_file(csv_path, tmp_path, mocker):
+    """A held NC page adopts as raw NC/live, never relabelled as the text original."""
+    sheet = _FakeSheet(csv_path)
+    raw_nc = tmp_path / "probe.raw.nc"
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(raw_nc))
+    sheet._plot_data = PlotData(
+        path=raw_nc, time=np.array([0.0, 1.0]), raw={"Ax": np.zeros(2)}, computed={"Vabs": np.zeros(2)}
+    )
+    assert sheet._adopt_plot_source(PlotSource.RAW) is False, "an NC page must not pass for the text file"
+    assert sheet._adopt_plot_source(PlotSource.LIVE_TXT) is False, "nor for text live calc"
+    assert sheet._adopt_plot_source(PlotSource.RAW_NC) is True
+    assert sheet._adopt_plot_source(PlotSource.LIVE_CALC) is True
 
 
 def test_plot_busy_mirrors_paging_to_stage_indicator(csv_path):
@@ -1436,9 +1548,11 @@ def _stage_app(**attrs) -> object:
     app.rt = SimpleNamespace(progress_stage=_StageBar())
     app._plot_stage_count = 0
     app._plot_stage_owned = False
+    app._plot_stage_texts = set()
     app._plot_stage_watch = None
     app._prog_stage_text = _Label()
     app._prog_stage = _StageBar()
+    app._translate_desc = lambda desc: desc
     for name, value in attrs.items():
         setattr(app, name, value)
     return app
@@ -1464,19 +1578,44 @@ def test_two_claims_then_release_clears_the_first_caption():
     """A second sheet's claim must not orphan the caption the bar actually shows.
 
     The bar keeps the FIRST claim's text, so the final release has to clear by
-    what is shown - comparing against the newest claim's text left both the
-    caption and the sweep on forever.
+    what was ever shown - comparing against the newest claim's text left both
+    the caption and the sweep on forever, and the 300 ms poll re-printed the
+    leftover caption from the bar.
     """
     from tcm_gui.app import App
 
     app = _stage_app()
     App._on_plot_loading(app, True, "Рисую по TXT…")
     App._on_plot_loading(app, True, "Рисую по TSV…")  # another sheet claims while owned
+    app._prog_stage_text.text = "stale poll caption"  # the poll may have rewritten the label
     App._on_plot_loading(app, False)
     App._on_plot_loading(app, False)
     assert app.rt.progress_stage.value == (0, 0, ""), "the shown caption must be cleared"
-    assert app._prog_stage_text.text == "", "the caption label must be cleared"
+    assert app._prog_stage_text.text == "", "the label is re-synced from the bar, not matched"
     assert app._prog_stage.sweeping is False, "the sweep must stop with the last claim"
+
+
+def test_release_keeps_a_pipeline_owned_bar_and_resyncs_the_label():
+    """The pipeline's caption on the bar is never cleared, and the label follows it."""
+    from tcm_gui.app import App
+
+    app = _stage_app()
+    App._on_plot_loading(app, True, "Рисую по TXT…")
+    app.rt.progress_stage.set(3, 10, "Velocity")
+    App._on_plot_loading(app, False)
+    assert app.rt.progress_stage.value == (3, 10, "Velocity"), "the pipeline's bar is not ours"
+    assert app._prog_stage_text.text == "Velocity", "the label shows what the bar shows"
+
+
+def test_release_clears_a_sweep_bar_even_with_an_unknown_caption():
+    """A sweep bar (total=1) is the plot's own state whatever text it shows by release time."""
+    from tcm_gui.app import App
+
+    app = _stage_app()
+    App._on_plot_loading(app, True, "Рисую по TSV…")
+    app.rt.progress_stage.set(0, 1, "renewed elsewhere")  # the caption was overwritten meanwhile
+    App._on_plot_loading(app, False)
+    assert app.rt.progress_stage.value == (0, 0, ""), "the sweep state must be released by its owner"
 
 
 def test_stranded_plot_stage_bar_self_releases():
@@ -1723,6 +1862,450 @@ def test_poll_coalesces_chunk_previews(csv_path, mocker):
     )
 
 
+def _empty_page() -> PlotPage:
+    return PlotPage(
+        time=np.array([], dtype="datetime64[ns]"),
+        raw={},
+        computed={},
+        time_bounds=("", ""),
+        decimated=False,
+        has_prev=False,
+        has_next=False,
+    )
+
+
+def _bad_output_sheet(csv_path, tmp_path):
+    """A sheet showing an output source, with a real TSV path for its cache key."""
+    tsv = tmp_path / "out.tsv"
+    tsv.write_text("Time\tv\n", encoding="utf-8")
+    sheet = _FakeSheet(csv_path)
+    source = OutputSource(kind="tsv", paths=(tsv,), tbl="", bin_s=0)
+    sheet._plot_output_sources = (source,)
+    sheet._plot_output_source = source
+    sheet._plot_output_path = tsv
+    sheet._plot_output_available = True
+    sheet._plot_source = PlotSource.OUTPUT
+    sheet._plot_output_loading = True
+    return sheet, source
+
+
+def test_empty_output_page_falls_back_to_base(csv_path, tmp_path, caplog, mocker):
+    """A TSV that yields nothing is dropped with a warning and the base plot takes over."""
+    sheet, source = _bad_output_sheet(csv_path, tmp_path)
+    sheet._plot_output_token = 3
+    request = mocker.patch.object(sheet, "_request_page")
+    window = PlotWindow(time_start="2024-01-01T00:00:00", time_end="2024-01-01T01:00:00")
+    sheet._plot_output_queue.put((3, window, _empty_page(), False))
+
+    sheet._poll_output_page()
+
+    assert sheet._plot_source is PlotSource.LIVE_CALC, "a dead output must not own the plot"
+    assert sheet._plot_output_bad[str(source.cache_key)], "the source is remembered as bad"
+    assert (str(source.cache_key), window.time_start, window.time_end) in sheet._plot_output_done, (
+        "the empty window must not be asked again"
+    )
+    assert "Output plot" in caplog.text, "the fallback must be visible in the log"
+    request.assert_called_once()
+    assert sheet._plot_legend_reason().endswith(
+        "no processed data in 2024-01-01T00:00:00..2024-01-01T01:00:00"
+    ), "the reason still names the window"
+    assert "out.tsv" in sheet._plot_legend_reason(), "the reason names the bad source"
+
+
+def test_empty_output_page_keeps_a_user_chosen_source(csv_path, tmp_path, mocker):
+    """An explicit pick is not overruled: the user sees the reason and the menu instead."""
+    sheet, source = _bad_output_sheet(csv_path, tmp_path)
+    sheet._plot_source_user = True
+    sheet._plot_output_token = 3
+    mocker.patch.object(sheet, "_request_page")
+    window = PlotWindow(time_start="2024-01-01T00:00:00", time_end="2024-01-01T01:00:00")
+    sheet._plot_output_queue.put((3, window, _empty_page(), False))
+
+    sheet._poll_output_page()
+
+    assert sheet._plot_source is PlotSource.OUTPUT, "the user's choice stays"
+    assert sheet._plot_output_bad[str(source.cache_key)], "but the source is still marked bad"
+    reason = sheet._plot_legend_reason()
+    assert "out.tsv" in reason, f"the reason must name the source: {reason!r}"
+    assert "no processed data in 2024-01-01T00:00:00..2024-01-01T01:00:00" in reason
+
+
+def test_bad_output_is_listed_with_a_marker(csv_path, tmp_path):
+    """The selector always offers the sources, the bad one marked instead of hidden."""
+    from tcm_gui._i18n import STRINGS as _S
+
+    sheet, source = _bad_output_sheet(csv_path, tmp_path)
+    sheet._plot_output_bad[str(source.cache_key)] = "no processed data in 2024-01-01..2024-01-02 - widen"
+    options = sheet._plot_source_options()
+    assert PlotSource.RAW in options and PlotSource.LIVE_CALC in options, "raw is always reachable"
+    assert options[source].endswith(f"({_S.get('plot.source.bad_short_no_data', 'no data')})"), (
+        f"the bad output stays visible, marked with its short cause: {options=}"
+    )
+
+
+def _live_page(computed: dict) -> PlotPage:
+    return PlotPage(
+        time=np.array(["2024-01-01T00:00:00", "2024-01-01T00:01:00"], dtype="datetime64[ns]"),
+        raw={"Ax": np.array([1.0, 2.0])},
+        computed=computed,
+        time_bounds=("2024-01-01T00:00:00", "2024-01-01T00:01:00"),
+        decimated=False,
+        has_prev=False,
+        has_next=False,
+        row_offset=0,
+        row_count=2,
+    )
+
+
+def test_live_without_computed_channels_is_bad_and_falls_back_to_raw(csv_path, mocker, caplog):
+    """Defaults-only coefs: live calc yields nothing — marked bad, auto-fallback to raw channels."""
+    from tcm_gui._i18n import STRINGS as _S
+
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = PlotSource.LIVE_CALC
+    calls: list = []
+
+    def fake_set(source, *, auto=False, **_kw):
+        calls.append((source, auto))
+        sheet._plot_source = source
+
+    mocker.patch.object(sheet, "_set_plot_source", fake_set)
+    with caplog.at_level("WARNING", logger="tcm_gui.sheet.plot"):
+        sheet._apply_page(_live_page({}))
+    assert "no calibration coefficients (defaults only)" in caplog.text, (
+        f"the journal warning must stay English under any locale: {caplog.text!r}"
+    )
+
+    assert sheet._live_is_bad() == "plot.source.live_bad_no_coefs", (
+        f"defaults-only live calc must be marked bad: {sheet._live_is_bad()=}"
+    )
+    assert calls == [(PlotSource.RAW, True)], f"auto fallback must leave live for raw: {calls=}"
+    options = sheet._plot_source_options()
+    assert options[PlotSource.LIVE_CALC].endswith(f"({_S.get('plot.source.live_bad_short_no_coefs')})"), (
+        f"the bad live source stays visible, marked with its short cause: {options=}"
+    )
+    detail = sheet._output_bad_details()[PlotSource.LIVE_CALC]
+    head = _S.get("plot.source.live_bad_detail", "").split("{name}")[0]
+    assert detail.startswith(head) and _S.get("plot.source.live_bad_no_coefs") in detail, (
+        f"the hover reason must explain live calc: {detail!r}"
+    )
+    assert detail in sheet._plot_legend_reason(), "the blank-panel hover must carry the same explanation"
+
+
+def test_live_txt_without_computed_is_bad_and_falls_back_to_its_raw_twin(csv_path, tmp_path, mocker):
+    """The text live entry is marked exactly like the NC one — and falls back to text raw."""
+    from tcm_gui._i18n import STRINGS as _S
+
+    sheet = _FakeSheet(csv_path)
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(tmp_path / "probe.raw.nc"))
+    sheet._plot_source = PlotSource.LIVE_TXT
+    calls: list = []
+
+    def fake_set(source, *, auto=False, **_kw):
+        calls.append((source, auto))
+        sheet._plot_source = source
+
+    mocker.patch.object(sheet, "_set_plot_source", fake_set)
+    sheet._apply_page(_live_page({}))
+
+    assert sheet._live_is_bad() == "plot.source.live_bad_no_coefs", f"{sheet._live_is_bad()=}"
+    assert calls == [(PlotSource.RAW, True)], f"txt live must fall back to its own raw twin: {calls=}"
+    options = sheet._plot_source_options()
+    suffix = f"({_S.get('plot.source.live_bad_short_no_coefs')})"
+    assert options[PlotSource.LIVE_TXT].endswith(f"probe.txt {suffix}"), f"{options=}"
+    assert options[PlotSource.LIVE_CALC].endswith(suffix), f"{options=}"
+    detail = sheet._output_bad_details()[PlotSource.LIVE_TXT]
+    assert "probe.txt" in detail and "probe.raw.nc" not in detail, f"detail names its own file: {detail!r}"
+
+
+def test_user_picked_live_txt_stays_and_manual_repick_clears_the_mark(csv_path, tmp_path, mocker):
+    """A manual text-live pick is obeyed (marked, not switched); re-picking clears for a retry."""
+    sheet = _FakeSheet(csv_path)
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(tmp_path / "probe.raw.nc"))
+    sheet._plot_source = PlotSource.LIVE_TXT
+    sheet._plot_source_user = True
+    mocker.patch.object(sheet, "_set_plot_source", lambda *a, **k: None)
+    sheet._apply_page(_live_page({}))
+
+    assert sheet._plot_source is PlotSource.LIVE_TXT, "a user pick must not be auto-switched away"
+    assert sheet._live_is_bad(), "the bad mark must land on the text live entry too"
+    sheet._set_plot_source = sheet_plot.SheetPlotMixin._set_plot_source.__get__(sheet)  # real method
+    sheet._set_plot_source(PlotSource.LIVE_TXT)
+    assert sheet._live_is_bad() == "", "a manual re-pick clears the mark so the next page can re-judge"
+
+
+def test_adopting_live_txt_respects_the_bad_mark(csv_path):
+    """A tab that knows live calc yields nothing adopts neither live entry from a copy."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_data = PlotData(
+        path=csv_path, time=np.array([0.0, 1.0]), raw={"Ax": np.zeros(2)}, computed={"Vabs": np.zeros(2)}
+    )
+    sheet._plot_live_bad = "plot.source.live_bad_no_coefs"
+    assert sheet._adopt_plot_source(PlotSource.LIVE_TXT) is False
+    sheet._plot_live_bad = ""
+    assert sheet._adopt_plot_source(PlotSource.LIVE_TXT) is True
+
+
+def test_user_picked_live_calc_stays_and_manual_repick_clears_the_mark(csv_path, mocker):
+    """A manual live pick is obeyed (marked, not switched away); re-picking clears for a retry."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = PlotSource.LIVE_CALC
+    sheet._plot_source_user = True
+    mocker.patch.object(sheet, "_set_plot_source", lambda *a, **k: None)
+    sheet._apply_page(_live_page({}))
+
+    assert sheet._plot_source is PlotSource.LIVE_CALC, "a user pick must not be auto-switched away"
+    assert sheet._live_is_bad(), "the bad mark must still explain itself"
+    sheet._set_plot_source = sheet_plot.SheetPlotMixin._set_plot_source.__get__(sheet)  # real method
+    sheet._set_plot_source(PlotSource.LIVE_CALC)
+    assert sheet._live_is_bad() == "", "a manual re-pick clears the mark so the next page can re-judge"
+
+
+def test_live_with_finite_computed_channels_stays_healthy(csv_path):
+    """Finite computed channels: live calc is neither bad nor switched."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = PlotSource.LIVE_CALC
+    sheet._apply_page(_live_page({"Ve": np.array([1.0, 2.0])}))
+    assert sheet._live_is_bad() == "", f"finite computed channels must stay healthy: {sheet._live_is_bad()=}"
+    assert sheet._plot_source is PlotSource.LIVE_CALC, "healthy live calc must not be switched away"
+
+
+def test_edited_coefficients_overlay_the_baseline(csv_path):
+    """Live sheet coef edits (values, dates, corrections) overlay the loaded baseline for paging."""
+    import dataclasses
+
+    from tcm import config
+
+    sheet = _FakeSheet(csv_path)
+    sheet._cfg = {"coefficients": dataclasses.asdict(config.ConfigCoefficients())}
+    sheet.get_edited_coefs = lambda: {
+        "Ag": [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+        "kVabs": [1.0, 2.0, 3.0],
+    }
+    sheet.get_edited_dates = lambda: {"Ag": "2026-01-01T00:00:00"}
+    sheet.get_edited_full = lambda: {
+        "coefficients": {"corrections": {"zeroing": {"time_ranges": ["2026-01-01T00:00:00"]}}}
+    }
+
+    edited = sheet._edited_coefficients()
+
+    assert edited is not None, "edited coefs must overlay the baseline"
+    assert edited["Ag"][0][0] == 2.0, f"edited Ag must win: {edited['Ag']=}"
+    assert edited["Vabs"]["k"] == [1.0, 2.0, 3.0], f"edited Vabs.k must nest: {edited['Vabs']=}"
+    assert edited["Vabs"]["switch_to_linear"] == 70.0, "untouched Vabs leaves must survive the overlay"
+    assert edited["dates"]["dates"]["Ag"] == "2026-01-01T00:00:00", (
+        f"edited dates must nest: {edited['dates']=}"
+    )
+    assert edited["corrections"]["zeroing"]["time_ranges"] == ["2026-01-01T00:00:00"], (
+        f"edited corrections must overlay: {edited['corrections']=}"
+    )
+    assert edited["Cg"] == [10, 10, 10], "untouched baseline leaves must survive"
+
+
+def test_live_heals_in_raw_mode_and_returns(csv_path, mocker):
+    """Finite computed on a later page clears the bad mark; an auto-fallback returns to live."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_source = PlotSource.RAW
+    sheet._plot_live_bad = "plot.source.live_bad_no_coefs"
+    calls: list = []
+
+    def fake_set(source, *, auto=False, **_kw):
+        calls.append((source, auto))
+        sheet._plot_source = source
+
+    mocker.patch.object(sheet, "_set_plot_source", fake_set)
+    sheet._apply_page(_live_page({"Ve": np.array([1.0, 2.0])}))
+
+    assert sheet._live_is_bad() == "", f"a healthy page must clear the mark: {sheet._live_is_bad()=}"
+    assert calls == [(PlotSource.LIVE_CALC, True)], f"auto-fallback must return to live: {calls=}"
+
+
+def test_healed_text_raw_returns_to_its_live_twin(csv_path, tmp_path, mocker):
+    """Split pairs heal per file: text raw returns to text live, not to the NC entry."""
+    sheet = _FakeSheet(csv_path)
+    mocker.patch.object(sheet, "_base_load_path", return_value=str(tmp_path / "probe.raw.nc"))
+    sheet._plot_source = PlotSource.RAW
+    sheet._plot_live_bad = "plot.source.live_bad_no_coefs"
+    calls: list = []
+
+    def fake_set(source, *, auto=False, **_kw):
+        calls.append((source, auto))
+        sheet._plot_source = source
+
+    mocker.patch.object(sheet, "_set_plot_source", fake_set)
+    sheet._apply_page(_live_page({"Ve": np.array([1.0, 2.0])}))
+    assert calls == [(PlotSource.LIVE_TXT, True)], f"healing must return to the raw entry's twin: {calls=}"
+
+
+def test_known_bad_live_calc_is_never_the_auto_default(csv_path):
+    """``_ensure_plot_source`` picks raw, not a live source already known to yield nothing."""
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_live_bad = "plot.source.live_bad_no_coefs"
+    sheet._plot_source = None
+    sheet._ensure_plot_source()
+    assert sheet._plot_source is PlotSource.RAW, (
+        f"bad live calc must not be auto-picked: {sheet._plot_source=}"
+    )
+
+
+def test_late_lazy_edges_unpin_pan_and_reset(csv_path):
+    """Log scenario: first page renders inside the crop, file edges land later via lazy fill.
+
+    Pan-left must stop clamping at the crop start once the edges arrive, the
+    missing-span top-up must see the unloaded left part, and reset must land
+    on the file edges — not on the first page.
+    """
+    from tcm_gui.app.pages import AppPagesMixin
+    from tcm_gui.plot import SheetTimePlot, Trace
+
+    full = ("2024-01-01T00:00:00", "2024-01-02T00:00:00")
+    crop = ("2024-01-01T12:00:00", "2024-01-01T13:00:00")
+    sheet = _FakeSheet(csv_path)
+    sheet._cfg = {"raw": {"path": str(csv_path), "time_ranges": [crop[0], crop[1]]}}
+    sheet._plot_source = PlotSource.RAW
+    sheet._plot_active = True
+    plot = object.__new__(SheetTimePlot)
+    plot.xlim = plot.ylim = None
+    plot._xfull = plot._yfull = (0.0, 1.0)
+    plot._is_time = True
+    plot._lines = []
+    plot._ver = 0
+    plot._home_x = None
+    plot._initial_x = None
+    plot._reset_y = False
+    plot._back = []
+    plot._fwd = []
+    plot.blocked = False
+    plot.on_view_changed = None
+    plot._request = lambda: None
+    sheet._time_plot = plot
+
+    page = replace(
+        _live_page({"Ve": np.array([1.0, 2.0])}),
+        time=np.array([crop[0], crop[1]], dtype="datetime64[ns]"),
+        time_bounds=crop,
+    )
+    sheet._apply_page(page)
+    crop_x = (_epoch(crop[0]), _epoch(crop[1]))
+    assert plot.xlim == pytest.approx(crop_x), f"premise: first page pins the view: {plot.xlim=}"
+    plot._apply_limits(xlim=(_epoch(full[0]), crop_x[0]), clamp=True)
+    assert plot.xlim[0] == pytest.approx(crop_x[0]), "premise: pan-left clamps at the crop before edges land"
+
+    app = object.__new__(AppPagesMixin)
+    app._pages = {"probe": sheet}
+    app._yaml_paths = {}
+    app._full_mode = False
+    app._apply_lazy_fill("probe", [full[0], full[1]], None, None)
+
+    full_x = (_epoch(full[0]), _epoch(full[1]))
+    assert plot._xfull == pytest.approx(full_x), f"late edges must widen the extent: {plot._xfull=}"
+    assert plot._home_x == pytest.approx(full_x), f"reset target must follow the file edges: {plot._home_x=}"
+    assert plot.xlim == pytest.approx(full_x), f"the untouched view must widen to the file: {plot.xlim=}"
+    plot._apply_limits(xlim=(full_x[0], crop_x[0]), clamp=True)
+    assert plot.xlim[0] == pytest.approx(full_x[0]), (
+        f"pan-left must no longer clamp at the crop: {plot.xlim=}"
+    )
+    assert sheet._plot_missing_view_span(plot.xlim) is not None, "the unloaded left part must be requested"
+    plot.reset_view()
+    assert plot.xlim == pytest.approx(full_x), f"reset must land on the file edges: {plot.xlim=}"
+
+
+def test_empty_output_reason_names_the_window_and_the_source_range(csv_path, tmp_path):
+    """The reason says which window is empty and whether widening can help."""
+    tsv = tmp_path / "out.tsv"
+    tsv.write_text("Time\tv\n2024-01-01 00:10:00\t1\n2024-01-01 00:20:00\t2\n", encoding="utf-8")
+    sheet = _FakeSheet(csv_path)
+    sheet._plot_output_source = OutputSource(kind="tsv", paths=(tsv,), tbl="", bin_s=0)
+    reason = lambda a, b: sheet._output_empty_reason(PlotWindow(time_start=a, time_end=b))
+    after = reason("2024-01-01T01:00:00", "2024-01-01T02:00:00")
+    assert "2024-01-01T01:00:00..2024-01-01T02:00:00" in after, "the empty window is named"
+    assert "widen the window" in after and "2024-01-01T00:10:00..2024-01-01T00:20:00" in after, (
+        f"the source's own range and the way back must be explicit: {after=}"
+    )
+    inside = reason("2024-01-01T00:12:00", "2024-01-01T00:18:00")
+    assert "pick another source or widen" in inside, (
+        f"an empty window inside the range offers both ways: {inside=}"
+    )
+    whole = reason("2024-01-01T00:00:00", "2024-01-01T00:30:00")
+    assert "pick another source" in whole, (
+        f"a window wider than the source cannot be helped by zoom: {whole=}"
+    )
+
+
+def test_settled_empty_output_window_is_not_requested_again(csv_path, tmp_path, mocker):
+    """The same window is not re-dispatched after it settled empty (the request loop)."""
+    sheet, source = _bad_output_sheet(csv_path, tmp_path)
+    window = PlotWindow(time_start="2024-01-01T00:00:00", time_end="2024-01-01T01:00:00")
+    sheet._plot_output_key = (source.cache_key, window.time_start, window.time_end)
+    sheet._plot_output_loading = False
+    sheet._plot_output_done.add(sheet._plot_output_key)
+    mocker.patch.object(sheet, "_output_window", lambda fine=False: window)
+    spawn = mocker.patch.object(sheet_plot.gui_threads, "spawn")
+
+    sheet._request_output_page()
+
+    spawn.assert_not_called()
+
+
+def test_legend_keeps_the_source_menu_without_data(mocker):
+    """No loaded data must not remove the source selector - the way back to raw."""
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    app._plot_legend = mocker.Mock()
+    app._bind_legend_events = lambda _w: None
+    app._bind_plot_hover = lambda _cs: None
+    app._sync_plot_legend_width = lambda: None
+    cs = SimpleNamespace(
+        _plot_has_data=False,
+        _plot_visible_data=lambda: None,
+        _plot_selected=set(),
+        _active_plot_source=lambda: PlotSource.LIVE_CALC,
+        _set_plot_selection=lambda *a, **k: None,
+        _set_plot_source=lambda *a, **k: None,
+        _plot_source_options=lambda: {PlotSource.RAW: "raw"},
+        _plot_legend_reason=lambda: "",
+        _output_bad_details=lambda: {},
+    )
+
+    App._update_plot_legend(app, cs)
+
+    app._plot_legend.place_forget.assert_not_called()
+    app._plot_legend.clear.assert_not_called()
+    app._plot_legend.update_legend.assert_called_once()
+
+
+def test_legend_places_without_data(mocker):
+    """Hovering must place the selector frame even when nothing can be drawn."""
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    app._current = "i90"
+    app._plot_legend_show_job = "job"
+    app._plot_legend = mocker.Mock()
+    app._log = mocker.Mock()
+    app._plot_legend_width = lambda: 300
+    app._bind_legend_events = lambda _w: None
+
+    App._show_plot_legend(app)
+
+    app._plot_legend.place.assert_called_once()
+    app._plot_legend.set_collapsed.assert_called_with(True)
+
+
+def test_legend_hover_hides_only_without_a_page(mocker):
+    """The hover handler keys on the active page, not on loaded data."""
+    from tcm_gui.app import App
+
+    app = App.__new__(App)
+    app._current = None
+    app._hide_plot_legend = mocker.Mock()
+
+    App._on_plot_legend_motion(app, SimpleNamespace(x_root=0, y_root=0))
+
+    app._hide_plot_legend.assert_called_once()
+
+
 def test_preview_renders_are_throttled(csv_path, mocker):
     """Back-to-back previews render at most once per interval; the next preview carries the data."""
     sheet = _FakeSheet(csv_path)
@@ -1904,14 +2487,14 @@ def test_source_time_bounds_reads_tsv_head_and_tail(tmp_path):
 
 
 def test_auto_source_switch_requires_full_time_range_coverage(csv_path, tmp_path):
-    """Auto pick only a source spanning input.time_ranges (within its step)."""
+    """Auto pick only a source spanning raw.time_ranges (within its step)."""
     source = _tsv_source(
         tmp_path, "a.tsv", ["2024-01-01 00:00:01\t1", "2024-01-01 00:00:02\t2", "2024-01-01 00:59:59\t3"]
     )
     sheet = _FakeSheet(csv_path)
     sheet._plot_output_sources = (source,)
     sheet._plot_output_available = True
-    sheet._cfg["input"]["time_ranges"] = ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]
+    sheet._cfg["raw"]["time_ranges"] = ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]
     sheet._ensure_plot_source()
     assert sheet._plot_source is PlotSource.OUTPUT, "a full-covering output must be picked"
     assert sheet._plot_output_source is source, "the picked source must be the covering one"
@@ -1925,7 +2508,7 @@ def test_auto_source_switch_skips_a_partial_source(csv_path, tmp_path):
     sheet = _FakeSheet(csv_path)
     sheet._plot_output_sources = (source,)
     sheet._plot_output_available = True
-    sheet._cfg["input"]["time_ranges"] = ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]
+    sheet._cfg["raw"]["time_ranges"] = ["2024-01-01T00:00:00", "2024-01-01T01:00:00"]
     sheet._ensure_plot_source()
     assert sheet._plot_source is PlotSource.LIVE_CALC, "only a fully covering source may auto-win"
 
@@ -2249,6 +2832,64 @@ def test_full_plot_xlim_uses_scan_edges(csv_path):
         _epoch("2024-01-01T00:00:00"),
         _epoch("2024-01-02T00:00:00"),
     ), f"full extent must come from scan edges: {sheet._full_plot_xlim()=}"
+
+
+def test_full_plot_xlim_unions_generated_window_with_file_edges(csv_path):
+    """A generated-config crop in ``edge_tr`` must not pin the extent inside the file."""
+    sheet = _FakeSheet(csv_path)
+    sheet._edge_time_range = ["2024-01-01T12:00:00", "2024-01-01T13:00:00"]  # generated crop window
+    sheet._data_time_ranges = ["2024-01-01T00:00:00", "2024-01-02T00:00:00"]  # scan snapshot file edges
+    assert sheet._full_plot_xlim() == (
+        _epoch("2024-01-01T00:00:00"),
+        _epoch("2024-01-02T00:00:00"),
+    ), f"extent must union to the file edges, not the crop: {sheet._full_plot_xlim()=}"
+
+
+def test_cfg_time_ranges_epoch_reads_live_cells(csv_path):
+    """Menu jump targets the live ranges cells (just-picked), not the committed ``_cfg`` window."""
+    sheet = _FakeSheet(csv_path)
+    sheet._cfg = {
+        "raw": {"path": str(csv_path), "time_ranges": ["2024-01-01T09:05:49", "2024-01-01T09:23:01"]}
+    }
+    sheet._sheet_time_ranges = lambda: ["2024-01-01 08:48:02.200000", "2024-01-01 09:04:21.600000"]  # type: ignore[method-assign]
+    got = sheet._cfg_time_ranges_epoch()
+    assert got == pytest.approx((_epoch("2024-01-01T08:48:02"), _epoch("2024-01-01T09:04:21"))), (
+        f"live cells must win over the committed cfg window: {got=}"
+    )
+
+
+def test_late_seeded_edges_widen_the_plot_extent(csv_path):
+    """Edges landing after the first page (lazy fill) must still widen home/limits."""
+    from tcm_gui.plot import SheetTimePlot, Trace
+
+    sheet = _FakeSheet(csv_path)
+    page_lo, page_hi = _epoch("2024-01-01T12:00:00"), _epoch("2024-01-01T13:00:00")
+    plot = object.__new__(SheetTimePlot)
+    plot.xlim = plot.ylim = None
+    plot._xfull = plot._yfull = (0.0, 1.0)
+    plot._is_time = True
+    plot._lines = []
+    plot._ver = 0
+    plot._home_x = None
+    plot._initial_x = None
+    plot._reset_y = False
+    plot._back = []
+    plot._fwd = []
+    plot.blocked = False
+    plot.on_view_changed = None
+    plot._request = lambda: None
+    time = np.array(["2024-01-01T12:00:00", "2024-01-01T13:00:00"], dtype="datetime64[ns]")
+    plot.set_series([Trace(time, np.array([1.0, 2.0]), "Ax")])
+    sheet._time_plot = plot
+    sheet._apply_plot_extent()  # no edges known yet: first page stands
+    assert plot._xfull == pytest.approx((page_lo, page_hi)), f"premise: page extent: {plot._xfull=}"
+
+    sheet._data_time_ranges = ["2024-01-01T00:00:00", "2024-01-02T00:00:00"]  # lazy fill lands late
+    sheet._apply_plot_extent()
+    full = (_epoch("2024-01-01T00:00:00"), _epoch("2024-01-02T00:00:00"))
+    assert plot._xfull == pytest.approx(full), f"late edges must widen the extent: {plot._xfull=}"
+    assert plot._home_x == pytest.approx(full), f"reset target must follow the source edges: {plot._home_x=}"
+    assert plot.xlim == pytest.approx(full), f"the untouched view must widen to the file edges: {plot.xlim=}"
 
 
 def test_partial_preview_skips_legend_refresh(csv_path, mocker):

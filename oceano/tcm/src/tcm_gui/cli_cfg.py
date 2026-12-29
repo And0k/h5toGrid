@@ -1,15 +1,20 @@
 import copy
 import dataclasses
-from typing import Annotated, Any, Union, get_args, get_origin, get_type_hints
+from typing import Any, Callable, Final, get_type_hints
 
 from omegaconf import OmegaConf
 
-from tcm import paths, schema, to_omegaconf
+from tcm import config, paths, to_omegaconf
+
+from ._cell_spec import resolve_dataclass_field
+
+#: Sentinel for "no value here": an absent config path or no applicable default.
+NO_DEFAULT: Final = object()
 
 
 def default_cfg() -> dict:
-    """Return a plain dict with all ``Config.input`` defaults wrapped as ``input`` section."""
-    return {"input": _structured_section("input")}
+    """Plain dict with the simplified view's sections: ``Load`` and ``Coefficients``."""
+    return {section: _structured_section(section) for section in ("raw", "coefficients")}
 
 
 def build_defaults(cls: type) -> dict[str, Any]:
@@ -24,14 +29,14 @@ def build_defaults(cls: type) -> dict[str, Any]:
     return result
 
 
-# Derive section types from Config — single import replaces five.
+# Derive section types from the unified Config - one import replaces the old flat model.
 _SECTION_TYPES: dict[str, type] = {
     name: tp
-    for name, tp in get_type_hints(schema.Config).items()
+    for name, tp in get_type_hints(config.Config).items()
     if name != "defaults" and dataclasses.is_dataclass(tp)
 }
 
-# Nested defaults for every config section — single source of truth for gray-out.
+# Nested defaults for every config section - single source of truth for gray-out.
 CFG_DEFAULTS: dict[str, dict[str, Any]] = {
     section: build_defaults(cls) for section, cls in _SECTION_TYPES.items()
 }
@@ -50,11 +55,11 @@ def full_default_cfg() -> dict:
 def ensure_full_cfg(cfg: dict) -> dict:
     """Backfill missing ``Config`` sections/leaves in *cfg* with structured defaults.
 
-    Full-mode tree (`ConfigSheet._build_full`) renders whatever keys *cfg*
-    carries — a placeholder or thin run YAML holding only ``input`` would show
-    just that section. Missing sections are added whole; present sections are
-    deep-filled leaf-wise so every option is visible (defaults render dim gray
-    via ``CFG_DEFAULTS``). Mutates and returns *cfg*.
+    Full-mode tree renders whatever keys *cfg* carries - a placeholder or thin
+    run YAML holding only one stage would show just that stage. Missing sections
+    are added whole; present sections are deep-filled leaf-wise so every option
+    is visible (defaults render dim gray via ``CFG_DEFAULTS``). Mutates and
+    returns *cfg*.
     """
     for section in _SECTION_TYPES:
         if not isinstance(cfg.get(section), dict):
@@ -73,16 +78,52 @@ def _deep_fill(target: dict, defaults: dict) -> None:
             _deep_fill(target[k], v)
 
 
+def set_path(cfg: dict, dotted: str, value: Any) -> None:
+    """Assign *value* at *dotted* in a plain nested dict, creating parents."""
+    *parents, leaf = dotted.split(".")
+    node = cfg
+    for part in parents:
+        node = node.setdefault(part, {})
+    node[leaf] = value
+
+
+def explicit_none(cfg: Any, dotted: str) -> bool:
+    """True when *dotted* is present in *cfg* and set to ``None`` (a real disable)."""
+    return to_omegaconf.select_path(cfg, dotted, NO_DEFAULT) is None
+
+
 # ── Coefficient shape inference ──────────────────────────────────────────────
 
 _COEF_META_SKIP = frozenset(("dates", "date", "path"))  # tree-level metadata, not row items
 
-# Derive ConfigInCoefs_InclProc from Config.input.coefs — no direct import.
-COEFS_TYPE: type = type(
-    to_omegaconf.get_field_default(
-        next(f for f in dataclasses.fields(_SECTION_TYPES["input"]) if f.name == "coefs")
+
+def _leaf_default(value: Any) -> Callable[[], Any]:
+    """Factory returning a fresh copy of one model default (mutable lists safe)."""
+    return lambda: copy.deepcopy(value)
+
+
+def _flat_coefs_type() -> type:
+    """Flat coefficient vocabulary of ``config.ConfigCoefficients`` as one dataclass.
+
+    The sheet iterates dataclass fields of the flat coefficient mapping while the
+    unified model nests them under ``coefficients``; this view keeps leaf
+    names, annotated types and defaults so :func:`infer_coef_shapes` is unchanged.
+    """
+    defaults = config.coef_defaults()
+    return dataclasses.make_dataclass(
+        "Coefs",
+        [
+            (
+                leaf,
+                resolve_dataclass_field(config.ConfigCoefficients, dotted),
+                dataclasses.field(default_factory=_leaf_default(defaults.get(leaf))),
+            )
+            for leaf, dotted in config.leaf_paths().items()
+        ],
     )
-)
+
+
+COEFS_TYPE: type = _flat_coefs_type()
 
 
 def _shape_of(value: Any) -> tuple[int, ...]:
@@ -93,16 +134,8 @@ def _shape_of(value: Any) -> tuple[int, ...]:
 
 
 def _shape_from_annotation(tp: Any) -> tuple[int, ...]:
-    """Extract shape from ``Annotated[T, shape]`` metadata; ``()`` if absent."""
-    # Unwrap Optional (Union[X, None])
-    if get_origin(tp) is Union:
-        tp = next((a for a in get_args(tp) if a is not type(None)), tp)
-    if get_origin(tp) is Annotated:
-        meta = get_args(tp)[1:]
-        if meta:
-            m = meta[0]
-            return m if isinstance(m, tuple) else (m,)
-    return ()
+    """Shape carried by ``Annotated[T, n]``/``Annotated[T, (n, m)]``; ``()`` if absent."""
+    return config.shape_of(tp)
 
 
 def infer_coef_shapes(coefs_type: type = COEFS_TYPE) -> dict[str, tuple[int, ...]]:
@@ -132,20 +165,17 @@ def infer_coef_shapes(coefs_type: type = COEFS_TYPE) -> dict[str, tuple[int, ...
 
 COEF_SHAPES: dict[str, tuple[int, ...]] = infer_coef_shapes()
 
-# Simplified-mode (non-full GUI) `out` binning overrides — written by Scan into
-# generated run YAMLs, explicitly overwriting the full-mode schema defaults
-# (``schema.ConfigOut_InclProc``).  Run, full mode and the CLI never apply them.
+# Simplified-mode (non-full GUI) `processing.binning` overrides - written by Scan into
+# generated run YAMLs, explicitly overwriting the full-mode model defaults
+# (``config.BinningConfig``). Run, full mode and the CLI never apply them.
 SIMPLE_OUT_DEFAULTS: dict[str, Any] = {"dt_bins": [0], "dt_bins_min_save_text": 0}
 
 
-NO_DEFAULT = object()
-
-
 def default_out_db_path(cfg: Any) -> str:
-    """Auto-resolved ``out.db_path`` (``*.proc.nc``) for *cfg*, or ``""``.
+    """Auto-resolved ``write.nc.db_path`` (``*.proc.nc``) for *cfg*, or ``""``.
 
-    Thin delegate over :func:`tcm.paths.resolve_out_default` — an absent
-    ``out.db_path`` renders as its generated default (gray, not "disabled");
+    Thin delegate over :func:`tcm.paths.resolve_out_default` - an absent
+    ``write.nc.db_path`` renders as its generated default (gray, not "disabled");
     ``None`` when the run cannot need the file (no positive ``dt_bins`` or
     binary output disabled) reads as ``""`` here.
     """
@@ -153,7 +183,7 @@ def default_out_db_path(cfg: Any) -> str:
 
 
 def default_out_avg_db_path(cfg: Any) -> str:
-    """Auto-resolved ``out.avg_db_path`` (``*.proc_Avg.nc``) for *cfg*, or ``""``."""
+    """Auto-resolved ``write.nc.avg_db_path`` (``*.proc_Avg.nc``) for *cfg*, or ``""``."""
     return paths.resolve_out_default(cfg, "avg_db") or ""
 
 
@@ -187,3 +217,4 @@ def default_for_path(path: str) -> Any:
             else:
                 return NO_DEFAULT
     return current
+

@@ -265,6 +265,7 @@ def read_csv_io(
         instrument.column_formats,
         default_parts=instrument.format_parts_select(text_type) if text_type else None,
     )
+    params["head_path"] = str(p)  # the instrument's clean_fmt may normalise the head from these bytes
     if not params:
         return (None, CsvScanStats()) if return_scan_stats else None
     cfg.setdefault("text_type", text_type)
@@ -303,15 +304,19 @@ def read_csv_io(
 
         dest = clean_dest(p)
         try:
+            fmt = clean_fmt(params, sep=cfg.get("delimiter") or ",", ncols=len(cfg["cols"]))
+            # the cleaner owns skiprows (its fmt may normalise the head ⇒ a new head height)
             df = clean.clean_csv(
-                p,
-                fmt=clean_fmt(params, sep=cfg.get("delimiter") or ",", ncols=len(cfg["cols"])),
-                dest=dest,
-                **read_args,
+                p, fmt=fmt, dest=dest, **{k: v for k, v in read_args.items() if k != "skiprows"}
             )
             loaded = None if df.empty else instrument.loaded_row(df, cfg)
             frame = loaded if isinstance(loaded, pd.DataFrame) else None
-            stats = dataclasses.replace(stats, path=dest, corrected=True)
+            stats = dataclasses.replace(
+                stats,
+                path=dest,
+                corrected=True,
+                skiprows=len(fmt.head_lines) if getattr(fmt, "head_lines", None) else stats.skiprows,
+            )
             return (frame, stats) if return_scan_stats else frame
         except Exception:
             lf.debug("read_csv_io: scan clean failed for {}; reading edges", p, exc_info=True)
@@ -335,6 +340,8 @@ def _interpolate_duplicates(time: np.ndarray) -> np.ndarray:
     The plot keeps every row of a burst recorded with one-second resolution
     (``corr_time_mode="interpolate_dup_time"``), but the xarray index must stay unique:
     each run is spread over the gap to the next distinct stamp, never crossing it.
+    The offsets are rounded and added as integers: in float64 a nanosecond is
+    below the resolution of an epoch value (≈9.5e17 ns) and would be lost.
     """
     ns = time.astype("datetime64[ns]").astype(np.int64)
     change = np.flatnonzero(np.r_[True, ns[1:] != ns[:-1], True])  # run starts + sentinel
@@ -344,10 +351,13 @@ def _interpolate_duplicates(time: np.ndarray) -> np.ndarray:
     ends = change[1:]
     first = ns[change[:-1]]
     nxt = np.where(ends < ns.size, ns[np.minimum(ends, ns.size - 1)], first + 1_000_000_000)
-    step = np.maximum(1.0, (nxt - first) / counts)
+    gap = nxt - first  # ≤ 0 when the next stamp goes backward (a damaged row)
+    step = np.maximum(1.0, gap / counts)
     gid = np.repeat(np.arange(counts.size), counts)
     pos = np.arange(ns.size) - np.repeat(change[:-1], counts)
-    return np.rint(ns + pos * step[gid]).astype(np.int64).astype("datetime64[ns]")
+    offset = np.rint(pos * step[gid]).astype(np.int64)
+    limit = np.where(gap[gid] > 1, gap[gid] - 1, offset)  # never reach the next stamp
+    return (ns + np.minimum(offset, limit)).astype("datetime64[ns]")
 
 
 def csv_process(
@@ -450,9 +460,18 @@ def csv_process(
     if cfg_in.get("corr_time_mode") == "interpolate_dup_time":  # display: equal stamps spread apart
         time_filt = _interpolate_duplicates(time_filt)
     if (dup_mask := pd.DatetimeIndex(time_filt).duplicated()).any():
-        raise ValueError(
-            f"csv_process: {int(dup_mask.sum())} duplicate time(s) after b_ok filter. "
-            f"First dup at index {int(dup_mask.argmax())}"
-        )
+        if cfg_in.get("corr_time_mode") == "interpolate_dup_time":
+            # More rows than nanoseconds in the gap: unspreadable, but display must not fail.
+            lf.warning(
+                "{} duplicate time(s) left after spreading; keeping the first",
+                int(dup_mask.sum()),
+                log_init.context_tag("file"),
+            )
+            df_filt, time_filt = df_filt[~dup_mask], time_filt[~dup_mask]
+        else:
+            raise ValueError(
+                f"csv_process: {int(dup_mask.sum())} duplicate time(s) after b_ok filter. "
+                f"First dup at index {int(dup_mask.argmax())}"
+            )
     df_filt = df_filt.set_index(time_filt).rename_axis("Time")
     return df_filt, t_prev

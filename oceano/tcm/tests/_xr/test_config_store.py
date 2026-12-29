@@ -1,4 +1,5 @@
-"""Tests for tcm/schema.py — ConfigStore registration and Config dataclass."""
+"""Tests for tcm/config/__init__.py — ConfigStore registration and Config dataclass."""
+
 from __future__ import annotations
 
 import os
@@ -8,12 +9,17 @@ from hydra import compose, initialize_config_dir
 from hydra.core.config_store import ConfigStore
 from omegaconf import DictConfig
 
-import tcm.schema  # noqa: F401 — triggers ConfigStore registration
-from tcm.schema import Config, ConfigIn_InclProc
+import tcm.config  # noqa: F401 — triggers ConfigStore registration
+from tcm.config import Config, ConfigRaw
 
 _CONFIG_YAML = (
     "defaults:\n"
-    "  - input: base\n  - out: base\n  - filter: base\n  - program: base\n  - _self_\n"
+    "  - raw: base\n"
+    "  - coefficients: base\n"
+    "  - processing: base\n"
+    "  - write: base\n"
+    "  - control: base\n"
+    "  - _self_\n"
 )
 
 
@@ -40,26 +46,36 @@ def _compose_with(cfg_dir, overrides=None):
 class TestConfigStore:
     """ConfigStore has all required groups registered."""
 
-    def test_config_store_registers_all_groups(self):
-        """ConfigStore has input, out, filter, program groups."""
-        all_keys = set(ConfigStore.instance().repo.keys())
-        for group in ("input", "out", "filter", "program"):
-            has_group = group in all_keys or any(k.startswith(f"{group}/") for k in all_keys)
-            assert has_group, (
-                f"ConfigStore missing group '{group}' — registered keys: {sorted(all_keys)}"
-            )
+    @pytest.mark.parametrize(
+        "group",
+        [
+            pytest.param("raw", id="raw"),
+            pytest.param("coefficients", id="coefficients"),
+            pytest.param("processing", id="processing"),
+            pytest.param("write", id="write"),
+            pytest.param("control", id="control"),
+            pytest.param("extensions/calibration", id="extensions-calibration"),
+            pytest.param("extensions/spectrum", id="extensions-spectrum"),
+        ],
+    )
+    def test_config_store_registers_group(self, group):
+        """Every stage group (and the linked documents) has a ConfigStore entry."""
+        node = ConfigStore.instance().repo
+        for part in group.split("/"):
+            assert part in node, f"ConfigStore missing group '{group}' at part '{part}'"
+            node = node[part]
 
     def test_config_defaults_compose(self, cfg_dir):
         """compose(config_name='config') produces valid DictConfig with all groups."""
         cfg = _compose_with(cfg_dir)
         assert isinstance(cfg, DictConfig)
-        assert {"input", "out", "filter", "program"} <= cfg.keys()
+        assert {"raw", "coefficients", "processing", "write", "control"} <= cfg.keys()
 
     def test_config_override_dt_bins(self, cfg_dir):
-        """CLI override out.dt_bins=[0,600] is reflected in composed config."""
-        cfg = _compose_with(cfg_dir, overrides=["out.dt_bins=[0,600]"])
-        assert cfg.out.dt_bins == [0, 600], (
-            f"Override not reflected: expected [0, 600], got {cfg.out.dt_bins}"
+        """CLI override processing.binning.dt_bins=[0,600] is reflected in composed config."""
+        cfg = _compose_with(cfg_dir, overrides=["processing.binning.dt_bins=[0,600]"])
+        assert cfg.processing.binning.dt_bins == [0, 600], (
+            f"Override not reflected: expected [0, 600], got {cfg.processing.binning.dt_bins}"
         )
 
 
@@ -69,8 +85,12 @@ class TestConfigDataclass:
     @pytest.mark.parametrize(
         "cls,required_fields",
         [
-            pytest.param(Config, ("input", "out", "filter", "program", "defaults"), id="Config"),
-            pytest.param(ConfigIn_InclProc, ("coefs", "path"), id="ConfigIn"),
+            pytest.param(
+                Config,
+                ("raw", "coefficients", "processing", "write", "control", "defaults"),
+                id="Config",
+            ),
+            pytest.param(ConfigRaw, ("path", "tables", "time_ranges", "time_correction", "save"), id="ConfigRaw"),
         ],
     )
     def test_has_required_fields(self, cls, required_fields):

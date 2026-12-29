@@ -7,13 +7,13 @@ color-coded layer on **one shared time axis**, and one table carries a
 ``docs/reference/decisions.md`` (multi-channel regions, epoch-milliseconds,
 the single-channel draw tool).
 
-============  ==============================  =======
-Channel       Config field                    Color
-============  ==============================  =======
-``main``      ``input.time_ranges``            blue
-``zeroing``   ``input.calib.time_ranges_zeroing``  green
-``azimuth``   ``input.calib.time_ranges_azimuth``  orange
-============  ==============================  =======
+============  ===========================================================  =======
+Channel       Config field                                               Color
+============  ===========================================================  =======
+``main``      ``raw.time_ranges``                                  blue
+``zeroing``   ``coefficients.corrections.zeroing.time_ranges``        green
+``azimuth``   ``coefficients.corrections.azimuth.time_ranges``        orange
+============  ===========================================================  =======
 
 Single source of truth per channel is its ``ColumnDataSource`` (CDS): table edits funnel through
 :meth:`Regions.set`, the one setter, so the two-way sync cannot loop.
@@ -41,9 +41,9 @@ CHANNELS: Final[tuple[str, ...]] = ("main", "zeroing", "azimuth")
 COLORS: Final[dict[str, str]] = {"main": "blue", "zeroing": "green", "azimuth": "orange"}
 #: Config path each channel writes — the lab's only channel→YAML mapping.
 CONFIG_PATHS: Final[dict[str, str]] = {
-    "main": "input.time_ranges",
-    "zeroing": "input.calib.time_ranges_zeroing",
-    "azimuth": "input.calib.time_ranges_azimuth",
+    "main": "raw.time_ranges",
+    "zeroing": "coefficients.corrections.zeroing.time_ranges",
+    "azimuth": "coefficients.corrections.azimuth.time_ranges",
 }
 EPOCH = pd.Timestamp("1970-01-01")  # naive — matches tz-naive ISO windows
 
@@ -183,8 +183,8 @@ class Regions:
         """Config patch of every non-empty channel → ``update_run_yaml`` shape.
 
         Empty channels are omitted so a patch never clears a window the user
-        did not touch (``input.calib.time_ranges_*`` default to ``[]``, and
-        writing them would wrongly mark the one-shot calib block consumed).
+        did not touch (the correction windows default to ``[]``, and
+        writing them would wrongly mark the one-shot corrections consumed).
         """
         skip = set(skip)
         return {CONFIG_PATHS[ch]: self.time_ranges(ch) for ch in CHANNELS if ch not in skip and self.get(ch)}

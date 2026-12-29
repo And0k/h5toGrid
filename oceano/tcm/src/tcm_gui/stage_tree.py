@@ -35,7 +35,7 @@ from ._i18n import fmt_status
 from .const import set_widget_meta
 from .journal import ProbeState, parse_prefix
 
-_DEFAULT_PLAN: Final = (Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.WRITE)
+_DEFAULT_PLAN: Final = (Stage.RAW, Stage.COEFS, Stage.PROC, Stage.WRITE)
 _lf = log_init.LoggingStyleAdapter(__name__)
 
 # Sticky priority: level escalation outranks state, interrupted outranks all.
@@ -120,7 +120,7 @@ class FileRoots:
     def for_path(self, stage: str | None, suffix: str) -> tuple[str, ...]:
         """Preferred roots for a logged path of *stage* and *suffix*."""
         suffix = suffix.lower()
-        if stage == Stage.LOAD:
+        if stage == Stage.RAW:
             preferred = (*self.raw, *self.input)
         elif stage == Stage.COEFS and suffix in {".nc", ".h5"}:
             # Coefficients writes the raw archive and saves coefs back into the
@@ -342,7 +342,7 @@ class StageTree(ttk.Treeview):
             for iid, count in self._count_cache.get(self.pcid, {}).items():
                 if iid in self._tag:
                     self._counts[iid] = count
-        for iid in self._items:
+        for iid in tuple(self._bare):  # every row incl. stage rows (Raw carries the chunk plan)
             self._render(iid)
         if planned is not None:
             self.planned_files, self.planned_raw_nc, self.planned_groups = planned
@@ -602,7 +602,13 @@ class StageTree(ttk.Treeview):
                 from data_layout.archive_paths import is_archive_composite, split_archive_path
 
                 split = split_archive_path(p) if is_archive_composite(p) else None
-                return bool(split and split[0].is_file())
+                if split and split[0].is_file():
+                    return True
+                # Missing ``@`` whose raw sibling exists (or vice versa) is a
+                # planned file that the first full read will create — not missing.
+                from tcm.config_yaml import input_path_exists
+
+                return input_path_exists(str(p))
             return p.suffix.lower() not in _constants.EXT_BINARY or self._table_in_file(p)
         except Exception:
             return False
@@ -705,7 +711,7 @@ class StageTree(ttk.Treeview):
         their Write rows.  Merging keeps journal-only files already on a row.
         """
         rows = {
-            "input": self.iid_for(Stage.LOAD, "read"),
+            "input": self.iid_for(Stage.RAW),
             "nc": self.iid_for(Stage.WRITE, "nc"),
             "tsv": self.iid_for(Stage.WRITE, "tsv"),
             "vsz": self.iid_for(Stage.WRITE),
@@ -713,7 +719,7 @@ class StageTree(ttk.Treeview):
         for role, iid in rows.items():
             if iid and (files := self.planned_groups.get(role)):
                 self.set_files(iid, files, source="config", merge=True)
-        if (iid := self.iid_for(Stage.COEFS, "save")) and self.planned_raw_nc:
+        if (iid := self.iid_for(Stage.RAW, "save")) and self.planned_raw_nc:
             self.set_files(iid, list(self.planned_raw_nc), source="config", merge=True)
 
     def add_planned_file(self, path) -> None:
@@ -904,7 +910,7 @@ class StageTree(ttk.Treeview):
     @classmethod
     def _roots_for_stage(cls, roots: Sequence[str], stage: str | None) -> tuple[str, ...]:
         """Legacy flat-root preference for callers without categorized roots."""
-        if stage == Stage.LOAD:
+        if stage == Stage.RAW:
             preferred = [root for root in roots if cls._is_raw_root(root)]
         elif stage == Stage.WRITE:
             preferred = [root for root in roots if not cls._is_raw_root(root)]
@@ -974,20 +980,17 @@ class StageTree(ttk.Treeview):
                 return []
 
         found: dict[str, list[str]] = {}
-        if (load := num_of(Stage.LOAD)) is not None:
+        if (raw_stage := num_of(Stage.RAW)) is not None:
             found["read"] = list(
                 dict.fromkeys(
-                    self._resolve_log_path(token, roots, Stage.LOAD) for token in tokens(lines(load))
+                    self._resolve_log_path(token, roots, Stage.RAW) for token in tokens(lines(raw_stage))
                 )
             )
-        if (coefs := num_of(Stage.COEFS)) is not None:
-            # Coefficients›Save writes the raw archive and saves coefs back into
-            # the source NC.  Skip stage-level lines: coef *sources* named before
-            # Prepare (calibration.h5, read_nc_log) are not files this stage writes.
+            # Raw›Save writes the raw archive (and saves coefs back into the source NC).
             found["raw_nc"] = list(
                 dict.fromkeys(
-                    self._resolve_log_path(token, roots, Stage.COEFS)
-                    for token in tokens(lines(coefs, ("save",), stage=False))
+                    self._resolve_log_path(token, roots, Stage.RAW)
+                    for token in tokens(lines(raw_stage, ("save",), stage=False))
                     if Path(token).suffix.lower() in _constants.EXT_BINARY
                 )
             )
@@ -1005,8 +1008,8 @@ class StageTree(ttk.Treeview):
                 self.set_expected_files(iid, vsz_paths, source="journal", merge=True)
         for want, paths in found.items():
             stage, sub = {
-                "read": (Stage.LOAD, "read"),
-                "raw_nc": (Stage.COEFS, "save"),
+                "read": (Stage.RAW, None),
+                "raw_nc": (Stage.RAW, "save"),
             }.get(want, (Stage.WRITE, want))
             if paths and (iid := self.iid_for(stage, sub)):
                 self.set_expected_files(iid, paths, source="journal", merge=True)
@@ -1088,14 +1091,14 @@ class StageTree(ttk.Treeview):
                 self._counts[child] = (total, total)
                 self._render(child)
 
-    def _load_read_iid(self) -> str | None:
+    def _raw_stage_iid(self) -> str | None:
         """The Load stage's initial ``Read`` child that owns CSV chunk counts."""
-        return self.iid_for(Stage.LOAD, "read")
+        return self.iid_for(Stage.RAW)
 
     def _planned_total(self, iid: str) -> int:
         """Planned denominator for *iid* (sub-total, or Scan's Load chunk plan)."""
         total = self._sub_totals.get(self._bare.get(iid, ""), 0)
-        return total or (self._load_work if iid == self._load_read_iid() else 0)
+        return total or (self._load_work if iid == self._raw_stage_iid() else 0)
 
     def count_hint(self, iid: str) -> tuple[str, int, int]:
         """``(bare_name, current, planned_total)`` for hover help on a row."""
@@ -1115,9 +1118,9 @@ class StageTree(ttk.Treeview):
         n, total = self._counts.get(iid, (0, 0))
         total = max(total, n) or self._planned_total(iid)
         if n <= 0:
-            if total > 0 and (self._state.get(iid) != "done" or iid == self._load_read_iid()):
-                # Journal replay may know the Load stage is done while carrying
-                # no chunk count; keep the Scan-seeded Load›Read 0/N visible.
+            if total > 0 and (self._state.get(iid) != "done" or iid == self._raw_stage_iid()):
+                # Journal replay may know the Raw stage is done while carrying
+                # no chunk count; keep the Scan-seeded Raw 0/N visible.
                 return f"0/{total}"
             return ""
         if total <= 0:
@@ -1207,7 +1210,7 @@ class StageTree(ttk.Treeview):
         if iid not in self._tag:
             return
         count_iid = (
-            self._load_read_iid() or iid if not sub and self._bare.get(iid, "").lower() == Stage.LOAD else iid
+            self._raw_stage_iid() or iid if not sub and self._bare.get(iid, "").lower() == Stage.RAW else iid
         )
         if total is not None:
             n = count or 0
@@ -1268,11 +1271,11 @@ class StageTree(ttk.Treeview):
         key = str(desc).strip().lower()
         current_iid = f"s{self._cur_num}" if self._cur_num else None
         current_bare = self._bare.get(current_iid or "", "").lower()
-        if key == "load" or (not key and current_bare == Stage.LOAD):
-            # ``set_work`` names the owning stage (``load``), but the CSV chunk
-            # sequence belongs to its initial ``Read`` sublevel.  Keeping it
-            # there also avoids a duplicate counter on the Load row.
-            iid = self._load_read_iid() or current_iid
+        if key == "raw" or (not key and current_bare == Stage.RAW):
+            # ``set_work`` names the owning stage (``raw``), but the CSV chunk
+            # sequence belongs to the stage row itself.  Keeping it
+            # there also avoids a duplicate counter on the Raw row.
+            iid = self._raw_stage_iid() or current_iid
         else:
             iid = (
                 self._live
@@ -1356,8 +1359,8 @@ class StageTree(ttk.Treeview):
         paths = [self._resolve_log_path(token, self.file_roots, stage) for token in tokens]
         if not paths:
             return
-        if stage == Stage.LOAD:
-            row = self.iid_for(Stage.LOAD, "read") or self.iid_for(Stage.LOAD)
+        if stage == Stage.RAW:
+            row = self.iid_for(Stage.RAW)
             if row:
                 self.set_expected_files(row, list(dict.fromkeys(paths)), source="config")
         elif stage == Stage.WRITE:
@@ -1628,7 +1631,7 @@ class StageTree(ttk.Treeview):
         """Plan position encoded in a stage iid (``s3`` → 3); 0 when malformed."""
         try:
             return int(stage_iid[1:])
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             return 0
 
     def fail(self) -> None:

@@ -201,7 +201,7 @@ pixi run -e noh5-tcm build-tcm-clc-txt --build-root B:\Temp
       зеркальное дерево
     - `rthook_hydra_pkg.py` — patch argparse для Python 3.14 + регистрация
       плагинов Hydra (см. § 2.4)
-    - `rthook_noh5_bins.py` — переопределение `out/base` в ConfigStore
+    - `rthook_noh5_bins.py` — переопределение `processing/base` в ConfigStore
       (см. § 2.5)
 
 ### 2.4. Runtime hook (`rthook_hydra_pkg.py`)
@@ -248,16 +248,18 @@ except ImportError:
 дистрибутиве — **только** при сборке в окружении `noh5-tcm`:
 
 ```python
-import tcm.schema  # форсирует регистрацию ConfigStore с dev-умолчаниями
+import tcm.config  # форсирует регистрацию ConfigStore с dev-умолчаниями
 from hydra.core.config_store import ConfigStore
 
 cs = ConfigStore.instance()
 cs.store(
-    group="out",
+    group="processing",
     name="base",
-    node=tcm.schema.ConfigOut_InclProc(
-        dt_bins=[0, 3600],            # без усреднения + 1 час
-        dt_bins_min_save_text=0,      # разрешить TSV для bin=0
+    node=tcm.config.ConfigProcessing(
+        binning=tcm.config.BinningConfig(
+            dt_bins=[0, 3600],            # без усреднения + 1 час
+            dt_bins_min_save_text=0,      # разрешить TSV для bin=0
+        ),
     ),
     provider="noh5-rthook",
 )

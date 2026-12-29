@@ -5,14 +5,14 @@ Companion pages: [GUI Architecture](architecture.md) · [GUI Internals](_index.m
 ## Scan
 
 ```
-Browse / Enter input.path
+Browse / Enter raw.path
   → app._clear_log (flush queue + clear tk.Text log)
   → app._scan → worker._scan (thread)
     → call_in_raw_dir(processing.run,
-        input={path: live-path-field},
-        return_="<cfg_from_args>")
+        raw={"path": live-path-field},
+        control={"execution": {"return_": "<cfg_from_args>"}})
        → processing.run:
-           if input.path.suffix == ".yaml":
+           if raw.path.suffix == ".yaml":
                yaml_path = path.stem → skip discovery → filter by stem
            else: discovery → gen_metadata → process_loading_yaml
          → run_processing: main_init → return DictConfig (early exit)
@@ -35,6 +35,20 @@ therefore skips its `csv_load.search_csv_files` probe for it and lets
 named like the config and fail before the YAML branch.  Regression:
 `tests/_tcm_gui/test_gui_scan_run.py::TestGuiScan::test_scan_yaml_trigger_skips_data_discovery`.
 
+A `.nc`/`.h5` trigger is a **scan** scoped by the file's table probes:
+`processing.run` bypasses its binary direct-dispatch branch for
+`<cfg_from_args>` and falls through to the shared sweep, which generates missing
+per-table configs and collects, per table probe, its best existing config
+(entered file > other binary > txt original, plain stem before comment-bearing) —
+so a txt-sourced config whose probe has a table in the file opens as a tab too.
+Regression: a scan on `…/_raw/261217.raw.nc` crashed the worker thread with
+`TypeError` at `ScanResult.from_raw(None)` (the direct branch returned `None`
+outside the worker try) — covered by
+`test_run_pipeline.py::TestBinaryInputSkipsDiscovery::test_scan_mode_returns_tuple_not_none`
++ `test_scan_collects_all_table_probes_best_source`, and
+`test_scan_none_pipeline_result_queues_scan_error` (`Worker._scan` also maps
+any malformed/`None` pipeline return to a queued `scan_error`).
+
 ## Run
 
 ```
@@ -46,9 +60,9 @@ Edit coefs in tabs → tab title gets "*" (dirty indicator, polled 300ms)
       → cs.mark_clean() → removes "*"
     → worker._run (thread)
       → call_in_raw_dir(processing.run,
-          input={path: "<dir>/cfg_proc/run/(stem1|stem2).yaml"})
+          raw={path: "<dir>/cfg_proc/run/(stem1|stem2).yaml"})
         → processing.run: yaml_path filter → process_loading_yaml
-          → run_processing: full pipeline (load → coefs → process → persist)
+          → run_processing: full pipeline (raw → coefs → process → persist)
           → return (processed_pcids, failed_pcids, last_cfg, collected)
       → RunResult.from_raw(result) → result_queue.put((WorkerEventKind.RUN_OK, payload))
     → app._poll_results → _on_run_done → reset bars → reload processed tabs
@@ -65,7 +79,7 @@ discovered NC/TSV `result: <file>` ranked by resolution (NC wins a tie) and an
 `other processed file…` picker; output pages read only the visible window
 lazily, and the picker searches an NC only for the current probe group.
 `_begin_run_plot`/Pause cancel both workers; `off|auto|on` and the RAM
-reserve live in `program.plot`.  With `use_h5=off`, NC discovery is skipped and
+reserve live in `control.plot`.  With `use_h5=off`, NC discovery is skipped and
 existing processed TSV remains the automatic fallback.  The canvas itself
 (rendering, fill, gestures) is [Plot Canvas Core](plot_core.md).
 
@@ -73,13 +87,13 @@ Run publishes only `RunPlotMeta(signature, noavg_path, tbl, has_noavg, n_rows,
 reason)` after the NC/TSV loop: the visible base page already exists, so the
 result is read lazily from the persisted noAvg NC instead of duplicating possibly
 millions of row trace sets in GUI memory - main-thread faster.  With
-`program.use_h5=off` (or no HDF5 support) the reason says so and the output
+`control.execution.use_h5=off` (or no HDF5 support) the reason says so and the output
 source is neither offered nor read.
 
 The `.yaml` alternation is **filter-only** — it cannot impose an order;
 processing iterates the same `cfgs` dict the tabs were built from, so Run goes
 top→bottom in tab order (`TestScanTabs`).  `is_path_valid()` gates Run on
-`input.path` only: `coefs.path` is optional (manual coef entry stays runnable)
+`raw.path` only: `coefficients.path` is optional (manual coef entry stays runnable)
 even though `_apply_validations` red-flags it when missing.
 
 The `run_processing` line expands to the per-config stage sequence in
@@ -107,7 +121,7 @@ run kinds release the search lock + reset Run.
 updated run YAML with `ConfigSheet.load(..., preserve_plot=True)`: the plot bitmap and
 `xlim`/`ylim` survive the row rebuild, and the same window reloads in the background.
 `compose_reload_cfg` merges the on-disk YAML over the scan-time sheet config
-and drops consumed `input.calib`; tabs with unsaved edits or unprocessed/failed probes are
+and drops consumed `coefficients.corrections`; tabs with unsaved edits or unprocessed/failed probes are
 skipped. Full mode backfills structured defaults and device metadata is re-resolved, while stale
 `sync_status` is omitted until the next scan.
 

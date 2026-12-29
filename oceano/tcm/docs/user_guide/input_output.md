@@ -18,9 +18,11 @@ pipeline runs identically regardless of input format. `.raw.h5` requires
 pytables (`TABLES_AVAILABLE`).
 
 Text inputs are sanitised before loading: the raw file is replaced by its `@`-prefixed sibling
-(last 3 header rows kept, malformed lines removed) and `<original stem>(@name).diff` holds the undo patch of changed
+(head normalised — last ≤2 other pre-data records, a `corrected {date}` marker replacing corrupted
+pre-data rows, then the original or a synthetic column header; malformed lines removed) and
+`<original stem>(@name).diff` holds the undo patch of changed
 lines.  A healthy file is only renamed.  Details:
-[CSV correction](../project_developer_guide/CLI.md#csv-correction).
+[CSV correction](../reference/io_formats.md#csv-correction).
 
 When a path yields no data, the scan reports the first provable cause instead of a bare
 "no input files found": missing path, NC/HDF5 unsupported in this build, processed output
@@ -66,7 +68,7 @@ The pipeline derives pcid from the filename:
 - Model letter is significant: `i_p05` ≠ `i05`
 - `@`-prefixed files match identically: `@i_01.txt` = `i_01.txt`
 
-**Verification**: run with `program.return_="<cfg_from_args>"` to see which
+**Verification**: run with `control.execution.return_="<cfg_from_args>"` to see which
 pcid/table the pipeline assigns without processing.
 
 ## Directory layout (cruises → device dirs → `_raw`)
@@ -104,9 +106,9 @@ the temperature input of the ``P_t`` pressure polynomial when present (``Temp``
 otherwise).  See
 [Auxiliary columns handling](../reference/io_formats.md#auxiliary-columns-handling).
 
-## Veusz entry-points (opt-in via `out.vsz_targets`)
+## Veusz entry-points (opt-in via `write.veusz`)
 
-`out.vsz_targets` is a boolean group (`raw`/`proc`/`diagnostics`, all `false` = off); the
+`write.veusz` is a boolean group (`raw`/`proc`/`diagnostics`, all `false` = off); the
 GUI renders it as one row of checkboxes. 449 B `*.vsz` stubs (behavior in
 `veusz_helpers` loader/drawers, names carry the options):
 
@@ -117,7 +119,7 @@ GUI renders it as one row of checkboxes. 449 B `*.vsz` stubs (behavior in
   `ImportFile*`, `N = ceil(n/500_000)`), written only when the probe exceeds 500k points.
 
 GUI-saved (large) `*.vsz` are never overwritten. Field contract:
-[Configuration Schema](../reference/config_reference.md#out--output-configuration).
+[Configuration Schema](../reference/config_reference.md#writeveusz).
 
 ## See also
 

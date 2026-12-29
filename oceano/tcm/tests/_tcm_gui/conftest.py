@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tcm import _constants, policy, schema
+from tcm import _constants, config, policy
 
 # Filename patterns → disjoint GUI subgroup marker (first match wins).  The
 # groups partition `tests/_tcm_gui/` by feature so each can run independently;
@@ -133,7 +133,7 @@ def _auto_use_h5_set():
     state leakage into tests running after this suite (e.g. root tests' H5
     discovery must not inherit a forced ``use_h5=False``).
     """
-    token = policy._io.set(policy.IOPolicy(schema.UseH5.AUTO, _constants.H5_AVAILABLE))
+    token = policy._io.set(policy.IOPolicy(config.UseH5.AUTO, _constants.H5_AVAILABLE))
     yield
     policy._io.reset(token)
     # NOTE: gc.collect() intentionally omitted — it dominated runtime (~3x

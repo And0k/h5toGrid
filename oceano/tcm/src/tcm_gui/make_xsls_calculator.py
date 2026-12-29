@@ -1,12 +1,13 @@
 """Create an advanced TCM workbook based on an auto-expanding Excel Table.
 
 Design:
-    * Data!A:P is the 16-column raw input area.
+    * Data starts with the source file's raw columns (14/15/16 by variant; see
+      ``tcm_schema``) — absent pressure columns are never drawn.
     * One Excel Table spans the raw input and calculated columns. This is the key
       to automatic formula propagation: Excel Table formulas auto-fill only
       inside the same table, not into a separate table on another worksheet.
-    * DateTime is loaded in Q; calculated intermediates R:AG are grouped and
-      hidden initially; visible final outputs follow in AH:AO. Expand the outline
+    * DateTime follows the raw columns; calculated intermediates are grouped
+      and hidden initially; visible final outputs follow. Expand the outline
       on Data to inspect the intermediates.
     * Calculations is a selected-record inspector. Set the 1-based table row in
       Calculations!B2 to inspect intermediate calculations.
@@ -54,6 +55,7 @@ from openpyxl.worksheet.datavalidation import DataValidation
 from openpyxl.worksheet.table import Table, TableFormula, TableStyleInfo
 from utils import log_init
 
+from tcm import config, config_migrate, to_omegaconf
 from tcm_gui import tcm_power_query, tcm_schema
 
 lf = log_init.LoggingStyleAdapter(__name__)
@@ -109,40 +111,53 @@ def normalize_coefficients(coefs: dict[str, Any], *, source: Any = "mapping") ->
     else:
         raise ValueError(f"Coefficient source {source} must provide kVabs switch threshold")
 
-    azimuth = coefs.get("azimuth_shift_deg", (180.0,))
+    # Optional leaves treat None (the schema default for P_t) as absent:
+    # unset P_t is the all-zero polynomial, unset Rz/azimuth their defaults.
+    azimuth = coefs.get("azimuth_shift_deg")
+    if azimuth is None:
+        azimuth = (180.0,)
     if isinstance(azimuth, (list, tuple)):
         azimuth = float(azimuth[0]) if azimuth else 180.0
     else:
         azimuth = float(azimuth)
 
-    pt_key = "P_t" if "P_t" in coefs else "PT"
+    pt_key = next((key for key in ("P_t", "PT") if coefs.get(key) is not None), "P_t")
     return {
         "Ag": _matrix("Ag"),
         "Ah": _matrix("Ah"),
         "Cg": _vector("Cg"),
         "Ch": _vector("Ch"),
-        "Rz": _matrix("Rz") if "Rz" in coefs else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+        "Rz": _matrix("Rz")
+        if coefs.get("Rz") is not None
+        else ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
         "kVabs": kvabs,
         "kVabs_switch_to_linear": threshold,
         "azimuth_shift_deg": azimuth,
-        "P_t": _matrix(pt_key) if pt_key in coefs else ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        "P_t": _matrix(pt_key)
+        if coefs.get(pt_key) is not None
+        else ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
     }
 
 
 def load_coefficients(path: Path | str | None = None) -> dict[str, Any]:
     """Load TCM calibration coefficients from a coefficient YAML file.
 
-    The YAML has the same structure as ``input.coefs`` in a TCM run config:
-    nested matrices/lists plus ``kVabs`` (5 series coefficients plus the
-    switch threshold) and ``azimuth_shift_deg``.
+    The document is a run config or coefficient export: its unified
+    ``coefficients`` section (nested matrices/lists plus ``kVabs`` and
+    ``azimuth_shift_deg``) is flattened to the native coefficient names.  A
+    legacy-wrapped document is migrated in memory first; a bare flat mapping
+    is taken as-is.
     """
     import yaml
 
     source = Path(path) if path is not None else DEFAULT_COEFFICIENTS_PATH
     with source.open(encoding="utf-8") as stream:
         document = yaml.safe_load(stream) or {}
-    coefs = document.get("input", {}).get("coefs", document) if isinstance(document, dict) else document
-    return normalize_coefficients(coefs, source=source)
+    migrated = config_migrate.migrate_mapping(document) if isinstance(document, dict) else {}
+    prepare = to_omegaconf.select_path(migrated, "coefficients")
+    return normalize_coefficients(
+        config.flatten_prepare(prepare) if prepare is not None else document, source=source
+    )
 
 
 COEFFICIENTS = load_coefficients()
@@ -157,27 +172,49 @@ azimuth_shift_deg = COEFFICIENTS["azimuth_shift_deg"]
 P_t = COEFFICIENTS["P_t"]
 
 # Keep local names readable while the canonical schema stays in one module.
+# The defaults spell the full (16-column) variant; builders pass the resolved
+# schema explicitly so a workbook only draws columns its source file has.
 RAW_HEADERS = tcm_schema.RAW_HEADERS
 LOADED_HEADERS = tcm_schema.LOADED_HEADERS
 INTERMEDIATE_HEADERS = tcm_schema.INTERMEDIATE_HEADERS
 OUTPUT_HEADERS = tcm_schema.OUTPUT_HEADERS
 CALC_HEADERS = tcm_schema.CALC_HEADERS
 TABLE_HEADERS = tcm_schema.TABLE_HEADERS
+_DEFAULT_SCHEMA = tcm_schema.SCHEMA_FULL
 
 
-def _column_letter(header: str) -> str:
+def _column_letter(header: str, schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA) -> str:
     """Return the worksheet column letter for a table header."""
-    return get_column_letter(TABLE_HEADERS.index(header) + 1)
+    return get_column_letter(schema.table.index(header) + 1)
 
 
-def _row_ref(header: str, row: int = 3) -> str:
+def _row_ref(header: str, row: int = 3, schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA) -> str:
     """Return an A1 reference to *header* in *row* of the Data table."""
-    return f"{_column_letter(header)}{row}"
+    return f"{_column_letter(header, schema)}{row}"
 
 
-def _row_range(first: str, last: str, row: int = 3) -> str:
+def _row_range(
+    first: str, last: str, row: int = 3, schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA
+) -> str:
     """Return an A1 range spanning two table headers in one row."""
-    return f"{_row_ref(first, row)}:{_row_ref(last, row)}"
+    return f"{_row_ref(first, row, schema)}:{_row_ref(last, row, schema)}"
+
+
+def resolve_schema(
+    csv_path: Path | str | None = None,
+    *,
+    coefficients: dict[str, Any] | None = None,
+    schema: tcm_schema.WorkbookSchema | None = None,
+) -> tcm_schema.WorkbookSchema:
+    """Pick the workbook variant: explicit > CSV columns > non-zero ``P_t`` > basic."""
+    if schema is not None:
+        return schema
+    if csv_path is not None and (detected := tcm_schema.schema_for_csv(csv_path)) is not None:
+        return detected
+    pt = (coefficients or {}).get("P_t")
+    if pt is not None and any(value for row in pt for value in row):
+        return tcm_schema.SCHEMA_FULL
+    return tcm_schema.SCHEMA_BASIC
 
 
 def _decode_tcm_text(csv_path: Path) -> str:
@@ -492,9 +529,14 @@ def build_coefficient_sheet(
     language: Any = None,
     lang: Any = None,
     locale: Any = None,
+    schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA,
     **kwargs: Any,
 ) -> None:
-    """Create compact coefficient blocks and one-time derived matrices."""
+    """Create compact coefficient blocks and one-time derived matrices.
+
+    The ``P_t`` block exists only in pressure variants; a basic workbook
+    never draws it.
+    """
     coeffs = coeffs or COEFFICIENTS
     lang_code = normalize_language(language, lang=lang, locale=locale, **kwargs)
     ru = lang_code == "ru"
@@ -543,31 +585,27 @@ def build_coefficient_sheet(
         threshold,
     )
     ws["B19"].number_format = "0.000000"
-    section(ws, 20, "Полином калибровки давления — P_T" if ru else "Pressure calibration polynomial — P_T", 4)
-    write_matrix(
-        ws,
-        21,
-        pt,
-        ("P_T строка 1 (u⁰)", "P_T строка 2 (u¹)", "P_T строка 3 (u²)")
-        if ru
-        else ("P_T row 1 (u⁰)", "P_T row 2 (u¹)", "P_T row 3 (u²)"),
-    )
-    ws["A24"], ws["B24"] = ("Вход P_T u (заголовок CSV)" if ru else "P_T input u (CSV header)", "P_counts")
-    ws["A25"], ws["B25"] = ("Вход P_T t (заголовок CSV)" if ru else "P_T input t (CSV header)", "TempP")
-    for address in ("B24", "B25"):
-        ws[address].fill = PatternFill("solid", fgColor=YELLOW)
-        ws[address].font = Font(bold=True)
-    validation = DataValidation(type="list", formula1='"' + ",".join(RAW_HEADERS) + '"')
-    ws.add_data_validation(validation)
-    validation.add(ws["B24"])
-    validation.add(ws["B25"])
-    ws["A27"], ws["B27"] = "Polynomial", "Pressure = sum(P_T[i,j] * u^i * t^j)"
-    ws.merge_cells("B27:F27")
-    ws["A28"], ws["B28"] = (
-        "Coefficient convention",
-        "P_T[i,j] multiplies u**i * t**j (NumPy polynomial convention).",
-    )
-    ws.merge_cells("B28:F28")
+    if schema.has_pressure:
+        section(
+            ws, 20, "Полином калибровки давления — P_T" if ru else "Pressure calibration polynomial — P_T", 4
+        )
+        write_matrix(
+            ws,
+            21,
+            pt,
+            ("P_T строка 1 (u⁰)", "P_T строка 2 (u¹)", "P_T строка 3 (u²)")
+            if ru
+            else ("P_T row 1 (u⁰)", "P_T row 2 (u¹)", "P_T row 3 (u²)"),
+        )
+        # Inputs are the raw P_counts / pt_t_header cells themselves; the
+        # formulas reference them directly, so no selector cells exist.
+        ws["A24"], ws["B24"] = "Polynomial", "Pressure = sum(P_T[i,j] * u^i * t^j)"
+        ws.merge_cells("B24:F24")
+        ws["A25"], ws["B25"] = (
+            "Coefficient convention",
+            "P_T[i,j] multiplies u**i * t**j (NumPy polynomial convention).",
+        )
+        ws.merge_cells("B25:F25")
 
     # INDEX(MMULT(...), row, col) produces scalar values without Ctrl+Shift+Enter.
     ws["G2"] = "Ag_eff = Rz × Ag" if not ru else "Ag_eff = Rz × Ag"
@@ -602,20 +640,22 @@ def build_coefficient_sheet(
     ws.freeze_panes = "B3"
 
 
-def table_formulas() -> dict[str, str]:
+def table_formulas(schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA) -> dict[str, str]:
     """Return relative A1 formulas for the Excel Table calculated columns.
 
-    A1 references are derived from ``TABLE_HEADERS`` so reordering output
-    columns cannot leave stale worksheet letters behind. Excel adjusts row
-    numbers when the Table auto-fills a newly appended record.
+    A1 references are derived from the schema so reordering output columns
+    cannot leave stale worksheet letters behind. Excel adjusts row numbers
+    when the Table auto-fills a newly appended record. ``Pressure`` exists
+    only in pressure variants and reads the raw ``P_counts`` and
+    ``TempP``/``Temp`` cells directly.
     """
     theta = "RADIANS(Coefficients!$B$19)"
 
     def cell(header: str) -> str:
-        return _row_ref(header)
+        return _row_ref(header, schema=schema)
 
     def span(first: str, last: str) -> str:
-        return _row_range(first, last)
+        return _row_range(first, last, schema=schema)
 
     def series(angle: str) -> str:
         return (
@@ -644,8 +684,59 @@ def table_formulas() -> dict[str, str]:
     v0 = vtrig(theta)
     vleft = vtrig(f"({theta}-0.01)")
     slope = f"(({v0})-({vleft}))/0.01"
-    raw_row = f"${_column_letter(RAW_HEADERS[0])}3:${_column_letter(RAW_HEADERS[-1])}3"
-    raw_header_row = f"${_column_letter(RAW_HEADERS[0])}$2:${_column_letter(RAW_HEADERS[-1])}$2"
+    raw_row = f"${_column_letter(schema.raw[0], schema)}3:${_column_letter(schema.raw[-1], schema)}3"
+    # QC checks, innermost first; the pressure-input check exists only when
+    # the source actually carries pressure columns.
+    pt_u, pt_t = (cell("P_counts"), cell(schema.pt_t_header)) if schema.has_pressure else ("", "")
+    qc_checks = [
+        (f"AND({cell('Bearing_y')}=0,{cell('Bearing_x')}=0)", '"UNDEFINED_DIRECTION"'),
+        (f"{cell('GsumMinus1')}=0", '"ZERO_GRAVITY"'),
+        *([(f'OR({pt_u}="",{pt_t}="")', '"INCOMPLETE_PRESSURE_INPUT"')] if schema.has_pressure else []),
+        (f"COUNT({span('Gx', 'Hz')})<6", '"SENSOR_CALIBRATION_ERROR"'),
+        (f'OR({cell("Mx")}="",{cell("My")}="",{cell("Mz")}="")', '"INCOMPLETE_MAGNETOMETER"'),
+        (f'OR({cell("Ax")}="",{cell("Ay")}="",{cell("Az")}="")', '"INCOMPLETE_ACCELEROMETER"'),
+        (f'{cell("DateTime")}=""', '"INCOMPLETE_TIME"'),
+    ]
+    qc_chain = '"OK"'
+    for condition, label in reversed(qc_checks):
+        qc_chain = f"IF({condition},{label},{qc_chain})"
+    # QC_detail fragments, in display order.
+    detail_fragments = (
+        f'IF({cell("DateTime")}="","Time unavailable: check Year/Month/Day/Hour/Minute/Second; ","")&'
+        f'IF(OR({cell("Ax")}="",{cell("Ay")}="",{cell("Az")}=""),"Missing accelerometer: "'
+        f'&IF({cell("Ax")}="","Ax ","")&IF({cell("Ay")}="","Ay ","")&IF({cell("Az")}="","Az ","")&"; ","")&'
+        f'IF(OR({cell("Mx")}="",{cell("My")}="",{cell("Mz")}=""),"Missing magnetometer: "'
+        f'&IF({cell("Mx")}="","Mx ","")&IF({cell("My")}="","My ","")'
+        f'&IF({cell("Mz")}="","Mz ","")&"; ","")&'
+        f"IF(AND(COUNTA({span('Ax', 'Mz')})=6,COUNT({span('Gx', 'Hz')})<6),"
+        '"Sensor transform failed: verify numeric input and Coefficients!G3:J10; ","")&'
+    )
+    if schema.has_pressure:
+        detail_fragments += (
+            f'IF(OR({pt_u}="",{pt_t}=""),'
+            f'"P_T inputs unavailable: need P_counts and {schema.pt_t_header}; ","")&'
+        )
+    ok_conditions = [
+        f'{cell("DateTime")}<>"",COUNT({span("Gx", "Hz")})=6',
+        *(
+            f'{pt_u}<>"",{pt_t}<>"",{cell("GsumMinus1")}<>0'
+            if schema.has_pressure
+            else f"{cell('GsumMinus1')}<>0",
+        ),
+    ]
+    detail_fragments += (
+        f'IF({cell("GsumMinus1")}=0,"Calibrated gravity magnitude is zero; ","")&'
+        f'IF(AND({cell("Bearing_y")}=0,{cell("Bearing_x")}=0),"Bearing geometry is degenerate; ","")&'
+        f"IF(AND({','.join(ok_conditions)},"
+        f'NOT(AND({cell("Bearing_y")}=0,{cell("Bearing_x")}=0))),"OK","")'
+    )
+    pressure_formula = (
+        f'IF(OR({pt_u}="",{pt_t}=""),"",IFERROR('
+        f"Coefficients!$B$21+Coefficients!$C$21*VALUE({pt_t})+"
+        f"Coefficients!$D$21*VALUE({pt_t})^2+Coefficients!$B$22*VALUE({pt_u})+"
+        f"Coefficients!$C$22*VALUE({pt_u})*VALUE({pt_t})+"
+        f'Coefficients!$B$23*VALUE({pt_u})^2,""))'
+    )
     return {
         "Gx": sensor_formula(("Ax", "Ay", "Az"), 3, 3),
         "Gy": sensor_formula(("Ax", "Ay", "Az"), 4, 4),
@@ -671,41 +762,15 @@ def table_formulas() -> dict[str, str]:
         f"{cell('Vtrig')},{v0}+({cell('incl_rad')}-{theta})*{cell('Linear_k')}))",
         "v": f'IF(OR({cell("Vabs")}="",{cell("Vdir")}=""),"",{cell("Vabs")}*COS(RADIANS({cell("Vdir")})))',
         "u": f'IF(OR({cell("Vabs")}="",{cell("Vdir")}=""),"",{cell("Vabs")}*SIN(RADIANS({cell("Vdir")})))',
-        "PT_u": f'IFERROR(INDEX({raw_row},1,MATCH(Coefficients!$B$24,{raw_header_row},0)),"")',
-        "PT_t": f'IFERROR(INDEX({raw_row},1,MATCH(Coefficients!$B$25,{raw_header_row},0)),"")',
-        "Pressure": f'IF(OR({cell("PT_u")}="",{cell("PT_t")}=""),"",IFERROR('
-        f"Coefficients!$B$21+Coefficients!$C$21*VALUE({cell('PT_t')})+"
-        f"Coefficients!$D$21*VALUE({cell('PT_t')})^2+Coefficients!$B$22*VALUE({cell('PT_u')})+"
-        f"Coefficients!$C$22*VALUE({cell('PT_u')})*VALUE({cell('PT_t')})+"
-        f'Coefficients!$B$23*VALUE({cell("PT_u")})^2,""))',
-        "QC": f'IF(COUNTA({raw_row})=0,"",IF({cell("DateTime")}="","INCOMPLETE_TIME",'
-        f'IF(OR({cell("Ax")}="",{cell("Ay")}="",{cell("Az")}=""),"INCOMPLETE_ACCELEROMETER",'
-        f'IF(OR({cell("Mx")}="",{cell("My")}="",{cell("Mz")}=""),"INCOMPLETE_MAGNETOMETER",'
-        f'IF(COUNT({span("Gx", "Hz")})<6,"SENSOR_CALIBRATION_ERROR",'
-        f'IF(OR({cell("PT_u")}="",{cell("PT_t")}=""),"INCOMPLETE_PRESSURE_INPUT",'
-        f'IF({cell("GsumMinus1")}=0,"ZERO_GRAVITY",'
-        f'IF(AND({cell("Bearing_y")}=0,{cell("Bearing_x")}=0),"UNDEFINED_DIRECTION","OK"))))))))',
-        "QC_detail": f'IF(COUNTA({raw_row})=0,"",'
-        f'IF({cell("DateTime")}="","Time unavailable: check Year/Month/Day/Hour/Minute/Second; ","")&'
-        f'IF(OR({cell("Ax")}="",{cell("Ay")}="",{cell("Az")}=""),"Missing accelerometer: "'
-        f'&IF({cell("Ax")}="","Ax ","")&IF({cell("Ay")}="","Ay ","")&IF({cell("Az")}="","Az ","")&"; ","")&'
-        f'IF(OR({cell("Mx")}="",{cell("My")}="",{cell("Mz")}=""),"Missing magnetometer: "'
-        f'&IF({cell("Mx")}="","Mx ","")&IF({cell("My")}="","My ","")'
-        f'&IF({cell("Mz")}="","Mz ","")&"; ","")&'
-        f"IF(AND(COUNTA({span('Ax', 'Mz')})=6,COUNT({span('Gx', 'Hz')})<6),"
-        '"Sensor transform failed: verify numeric input and Coefficients!G3:J10; ","")&'
-        f'IF(OR({cell("PT_u")}="",{cell("PT_t")}=""),"P_T inputs unavailable: check Coefficients!B24:B25; ","")&'
-        f'IF({cell("GsumMinus1")}=0,"Calibrated gravity magnitude is zero; ","")&'
-        f'IF(AND({cell("Bearing_y")}=0,{cell("Bearing_x")}=0),"Bearing geometry is degenerate; ","")&'
-        f'IF(AND({cell("DateTime")}<>"",COUNT({span("Gx", "Hz")})=6,{cell("PT_u")}<>"",'
-        f'{cell("PT_t")}<>"",{cell("GsumMinus1")}<>0,'
-        f'NOT(AND({cell("Bearing_y")}=0,{cell("Bearing_x")}=0))),"OK",""))',
+        **({"Pressure": pressure_formula} if schema.has_pressure else {}),
+        "QC": f'IF(COUNTA({raw_row})=0,"",{qc_chain})',
+        "QC_detail": f'IF(COUNTA({raw_row})=0,"",{detail_fragments})',
     }
 
 
-def inspector_formula(table_column: str) -> str:
+def inspector_formula(table_column: str, schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA) -> str:
     """Return a selected-record lookup; the Table data start on worksheet row 3."""
-    letter = _column_letter(table_column)
+    letter = _column_letter(table_column, schema)
     return f'=IFERROR(INDEX(Data!${letter}:${letter},$B$2+2),"")'
 
 
@@ -729,6 +794,7 @@ def build_workbook(
     csv_path: Path | str | None = None,
     data_path: Path | str | None = None,
     csv_file: Path | str | None = None,
+    schema: tcm_schema.WorkbookSchema | None = None,
     row_start: int | None = None,
     row_end: int | None = None,
     rows: str | None = None,
@@ -738,8 +804,10 @@ def build_workbook(
 ) -> Workbook:
     """Build the auto-expanding table-based workbook.
 
-    When *csv_path* is given, the 16-column TCM measurement rows are embedded
-    into ``Data!A3:P…`` before the workbook is saved, so the data is present
+    The table schema follows the source columns (14/15/16 raw): a basic
+    workbook has no ``P_counts``/``TempP``/``Pressure`` and no ``P_t``
+    coefficient block. When *csv_path* is given, its measurement rows are
+    embedded before the workbook is saved, so the data is present
     immediately when the file is opened.
     """
     if isinstance(coefficients, (str, Path)):
@@ -784,9 +852,19 @@ def build_workbook(
         left, right = rows.split(":", 1)
         row_start = int(left) if left.strip() else row_start
         row_end = int(right) if right.strip() else row_end
+    schema = resolve_schema(
+        csv_source, coefficients=coefficients, schema=schema or kwargs.get("workbook_schema")
+    )
+    lf.debug(
+        "Workbook schema: raw={}, pressure={}, pt_t={}",
+        len(schema.raw),
+        schema.has_pressure,
+        schema.pt_t_header if schema.has_pressure else None,
+    )
     csv_rows = (
         load_tcm_csv_rows(
             csv_source,
+            n_columns=len(schema.raw),
             row_start=row_start,
             row_end=row_end,
             time_start=time_start,
@@ -825,27 +903,29 @@ def build_workbook(
         ws.sheet_view.showGridLines = False
         ws.sheet_view.zoomScale = 85
 
-    # Data table: 16 editable fields + calculated columns in the SAME Excel Table.
+    # Data table: the source's raw fields + calculated columns in the SAME
+    # Excel Table (absent pressure columns are not drawn at all).
+    last_raw_letter = get_column_letter(len(schema.raw))
     title(
         data,
-        "ВВОД TCM — вставьте 16 сырых столбцов в A3:P; расчётные поля справа"
+        f"ВВОД TCM — вставьте {len(schema.raw)} сырых столбцов в A3:{last_raw_letter}; расчётные поля справа"
         if ru
-        else "TCM INPUT TABLE — paste 16 raw columns into A3:P; calculated fields follow to the right",
-        len(TABLE_HEADERS),
+        else f"TCM INPUT TABLE — paste {len(schema.raw)} raw columns into A3:{last_raw_letter}; calculated fields follow to the right",
+        len(schema.table),
     )
-    header_row(data, 2, TABLE_HEADERS)
-    for col in range(1, 17):
+    header_row(data, 2, schema.table)
+    for col in range(1, len(schema.raw) + 1):
         data.cell(2, col).fill = PatternFill("solid", fgColor=DARK)
-    for col in range(17, len(TABLE_HEADERS) + 1):
+    for col in range(len(schema.raw) + 1, len(schema.table) + 1):
         data.cell(2, col).fill = PatternFill("solid", fgColor="1F6B3A")
     data.freeze_panes = "G3"
     data.sheet_view.showOutlineSymbols = True
-    for col, width in zip(range(1, 17), (7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 11, 8)):
+    for col, width in zip(range(1, len(schema.raw) + 1), (7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 11, 8)):
         data.column_dimensions[get_column_letter(col)].width = width
     # Outputs stay visible after the hidden calculation chain. They remain
     # inside tblTCM, so Excel auto-fills them when the table expands.
-    visible_outputs = {TABLE_HEADERS.index(name) + 1 for name in OUTPUT_HEADERS}
-    for col in range(17, len(TABLE_HEADERS) + 1):
+    visible_outputs = {schema.table.index(name) + 1 for name in schema.outputs}
+    for col in range(len(schema.loaded) + 1, len(schema.table) + 1):
         letter = get_column_letter(col)
         data.column_dimensions[letter].width = 20 if col in visible_outputs else 18
         data.column_dimensions[letter].hidden = col not in visible_outputs
@@ -855,12 +935,14 @@ def build_workbook(
     # Populate data rows. Without a CSV this is the one blank template row;
     # with a CSV the measurement rows are written and formulas are translated
     # to every row before the table is created.
-    formulas = table_formulas()
+    formulas = table_formulas(schema)
     letter_of = get_column_letter
     for row_index in range(3, 3 + n_data_rows):
-        for col in range(1, len(TABLE_HEADERS) + 1):
-            data.cell(row_index, col).fill = PatternFill("solid", fgColor=YELLOW if col <= 16 else GREEN)
-        for offset, name in enumerate(CALC_HEADERS, start=len(LOADED_HEADERS) + 1):
+        for col in range(1, len(schema.table) + 1):
+            data.cell(row_index, col).fill = PatternFill(
+                "solid", fgColor=YELLOW if col <= len(schema.raw) else GREEN
+            )
+        for offset, name in enumerate(schema.calc, start=len(schema.loaded) + 1):
             letter = letter_of(offset)
             cell = data.cell(row_index, offset)
             cell.value = Translator("=" + formulas[name], origin=f"{letter}3").translate_formula(
@@ -872,7 +954,7 @@ def build_workbook(
             for col, value in enumerate(values, 1):
                 data.cell(row_index, col, value)
             try:
-                data.cell(row_index, len(LOADED_HEADERS)).value = datetime(
+                data.cell(row_index, len(schema.loaded)).value = datetime(
                     int(float(values[0])),
                     int(float(values[1])),
                     int(float(values[2])),
@@ -881,10 +963,13 @@ def build_workbook(
                     int(float(values[5])),
                 )
             except (TypeError, ValueError, OverflowError, IndexError):
-                data.cell(row_index, len(LOADED_HEADERS)).value = ""
-            data.cell(row_index, len(LOADED_HEADERS)).number_format = "yyyy-mm-dd hh:mm:ss"
+                data.cell(row_index, len(schema.loaded)).value = ""
+            data.cell(row_index, len(schema.loaded)).number_format = "yyyy-mm-dd hh:mm:ss"
 
-    table = Table(displayName="tblTCM", ref=f"A2:AO{2 + n_data_rows}")
+    table = Table(
+        displayName="tblTCM",
+        ref=f"A2:{get_column_letter(len(schema.table))}{2 + n_data_rows}",
+    )
     table.tableStyleInfo = TableStyleInfo(
         name="TableStyleMedium2",
         showFirstColumn=False,
@@ -893,13 +978,13 @@ def build_workbook(
         showColumnStripes=False,
     )
     table._initialise_columns()
-    for index, name in enumerate(TABLE_HEADERS):
+    for index, name in enumerate(schema.table):
         table.tableColumns[index].name = name
         if name in formulas:
             table.tableColumns[index].calculatedColumnFormula = TableFormula(attr_text=formulas[name])
     data.add_table(table)
 
-    build_coefficient_sheet(coeff, coefficients, language=lang_code)
+    build_coefficient_sheet(coeff, coefficients, language=lang_code, schema=schema)
 
     # Calculations is a compact inspector for one selected table record.
     title(calc, "ИНСПЕКТОР ПРОМЕЖУТОЧНЫХ РАСЧЁТОВ" if ru else "INTERMEDIATE CALCULATION INSPECTOR", 3)
@@ -920,10 +1005,10 @@ def build_workbook(
         if ru
         else ("Intermediate variable", "Selected value", "Meaning / calculation"),
     )
-    descriptions = DESCRIPTIONS_RU if ru else DESCRIPTIONS_EN
+    descriptions = [pair for pair in (DESCRIPTIONS_RU if ru else DESCRIPTIONS_EN) if pair[0] in schema.table]
     for row, (name, meaning) in enumerate(descriptions, 5):
         calc.cell(row, 1, name)
-        calc.cell(row, 2, inspector_formula(name))
+        calc.cell(row, 2, inspector_formula(name, schema))
         calc.cell(row, 3, meaning)
         calc.cell(row, 1).font = Font(bold=True, color=DARK)
         calc.cell(row, 2).fill = PatternFill("solid", fgColor=PALE)
@@ -952,39 +1037,57 @@ def build_workbook(
         3,
     )
     header_row(results, 2, result_headers)
-    output_map = OUTPUT_MAP_RU if ru else OUTPUT_MAP_EN
+    output_map = output_map_for(schema, ru)
     for row, (name, meaning) in enumerate(output_map, 3):
-        for col, value in enumerate((name, _column_letter(name), meaning), 1):
+        for col, value in enumerate((name, _column_letter(name, schema), meaning), 1):
             cell = results.cell(row, col, value)
             cell.border = BORDER
             cell.alignment = Alignment(wrap_text=True, vertical="top")
         results.cell(row, 1).font = Font(bold=True, color=DARK)
-    results["A12"] = (
-        "Порядок TCM TSV: Time, v, u, inclination, Temp, Pressure, Vabs, Vdir. "
-        "В книге без прямых ссылок вперёд: inclination → Vabs, затем Vabs/Vdir → v/u; "
-        "Temp остаётся входным столбцом N."
-        if ru
-        else "TCM TSV order is Time, v, u, inclination, Temp, Pressure, Vabs, Vdir. "
-        "The workbook avoids forward references: inclination → Vabs, then Vabs/Vdir → v/u; "
-        "Temp remains the raw input column N."
+    tsv_order = "Time, v, u, inclination, Temp"
+    if schema.has_pressure:
+        tsv_order += ", Pressure"
+    tsv_order += ", Vabs, Vdir"
+    temp_letter = _column_letter("Temp", schema)
+    note_row = 3 + len(output_map)
+    results.cell(
+        note_row,
+        1,
+        (
+            f"Порядок TCM TSV: {tsv_order}. "
+            "В книге без прямых ссылок вперёд: inclination → Vabs, затем Vabs/Vdir → v/u; "
+            f"Temp остаётся входным столбцом {temp_letter}."
+            if ru
+            else f"TCM TSV order is {tsv_order}. "
+            "The workbook avoids forward references: inclination → Vabs, then Vabs/Vdir → v/u; "
+            f"Temp remains the raw input column {temp_letter}."
+        ),
     )
-    results.merge_cells("A12:C13")
-    results["A12"].alignment = Alignment(wrap_text=True, vertical="top")
-    results["A12"].font = Font(italic=True, color=DARK)
-    results["A14"] = (
-        "Все измерения показаны в Data, в видимых выходных столбцах tblTCM."
-        if ru
-        else "All measurements are shown in Data, in the visible output columns of tblTCM."
+    results.merge_cells(start_row=note_row, start_column=1, end_row=note_row + 1, end_column=3)
+    results.cell(note_row, 1).alignment = Alignment(wrap_text=True, vertical="top")
+    results.cell(note_row, 1).font = Font(italic=True, color=DARK)
+    results.cell(
+        note_row + 2,
+        1,
+        (
+            "Все измерения показаны в Data, в видимых выходных столбцах tblTCM."
+            if ru
+            else "All measurements are shown in Data, in the visible output columns of tblTCM."
+        ),
     )
-    results["A14"].font = Font(bold=True, color=DARK)
-    results.merge_cells("A14:C14")
-    results["A15"] = (
-        "Вставляйте дополнительные строки ввода сразу под последней строкой таблицы; tblTCM расширяется и рассчитывает все выходы автоматически."
-        if ru
-        else "Paste additional input rows directly below the last table row; Excel expands tblTCM and calculates every output automatically."
+    results.cell(note_row + 2, 1).font = Font(bold=True, color=DARK)
+    results.merge_cells(start_row=note_row + 2, start_column=1, end_row=note_row + 2, end_column=3)
+    results.cell(
+        note_row + 3,
+        1,
+        (
+            "Вставляйте дополнительные строки ввода сразу под последней строкой таблицы; tblTCM расширяется и рассчитывает все выходы автоматически."
+            if ru
+            else "Paste additional input rows directly below the last table row; Excel expands tblTCM and calculates every output automatically."
+        ),
     )
-    results.merge_cells("A15:C15")
-    results["A15"].alignment = Alignment(wrap_text=True, vertical="top")
+    results.merge_cells(start_row=note_row + 3, start_column=1, end_row=note_row + 3, end_column=3)
+    results.cell(note_row + 3, 1).alignment = Alignment(wrap_text=True, vertical="top")
     results.column_dimensions["A"].width = 22
     results.column_dimensions["B"].width = 20
     results.column_dimensions["C"].width = 72
@@ -1001,7 +1104,7 @@ def build_workbook(
     header_row(
         summary, 3, ("Метрика", "Значение", "Определение") if ru else ("Metric", "Value", "Definition")
     )
-    metrics = METRICS_RU if ru else METRICS_EN
+    metrics = metrics_for(schema, ru)
     for row, (label, formula, definition) in enumerate(metrics, 4):
         summary.cell(row, 1, label).font = Font(bold=True, color=DARK)
         summary.cell(row, 1).border = BORDER
@@ -1050,67 +1153,69 @@ def build_workbook(
         readme.row_dimensions[row].height = height
         return row + 1
 
+    first_calc_letter = get_column_letter(len(schema.loaded) + 1)
+    last_table_letter = get_column_letter(len(schema.table))
+    last_intermediate_letter = get_column_letter(len(schema.loaded) + len(schema.intermediates))
+    visible_outputs_text = ", ".join(f"{_column_letter(name, schema)} {name}" for name in schema.outputs)
+    pressure_goal = " и давление" if schema.has_pressure else ""
+    pressure_goal_en = " and pressure" if schema.has_pressure else ""
+    pt_sentence = f"P_T переводит P_counts и {schema.pt_t_header} в давление. " if schema.has_pressure else ""
+    pt_sentence_en = (
+        f"P_T converts P_counts and {schema.pt_t_header} to pressure. " if schema.has_pressure else ""
+    )
     at_a_glance = (
         (
             "Что делает книга",
-            "Считает калиброванную скорость потока и давление по записям инклинометра TCM. Вход — сырые данные датчиков; коэффициенты калибровки — на листе Coefficients.",
+            f"Считает калиброванную скорость потока{pressure_goal} по записям инклинометра TCM. Вход — сырые данные датчиков; коэффициенты калибровки — на листе Coefficients.",
         )
         if ru
         else (
             "What this workbook does",
-            "Calculates calibrated flow velocity and pressure for TCM inclinometer records. Input is raw sensor data; calibration coefficients are on the Coefficients sheet.",
+            f"Calculates calibrated flow velocity{pressure_goal_en} for TCM inclinometer records. Input is raw sensor data; calibration coefficients are on the Coefficients sheet.",
         ),
         (
             "Куда вставлять данные",
-            "Лист Data, столбцы A:P, начиная со строки 3. Вставляйте только строки измерений: 16 значений в строке, без строки заголовков.",
+            f"Лист Data, столбцы A:{last_raw_letter}, начиная со строки 3. Вставляйте только строки измерений: {len(schema.raw)} значений в строке, без строки заголовков.",
         )
         if ru
         else (
             "Where to paste data",
-            "Data sheet, columns A:P, starting at row 3. Paste only measurement rows: 16 values per row, no header row.",
+            f"Data sheet, columns A:{last_raw_letter}, starting at row 3. Paste only measurement rows: {len(schema.raw)} values per row, no header row.",
         ),
         (
             "Где результаты",
             (
-                "Лист Data, расчётные столбцы Q:AO справа от входных. "
-                f"Видимые итоговые: {_column_letter('DateTime')} DateTime, "
-                f"{_column_letter('inclination')} inclination, {_column_letter('Pressure')} Pressure, "
-                f"{_column_letter('Vabs')} Vabs, {_column_letter('Vdir')} Vdir, "
-                f"{_column_letter('v')} v, {_column_letter('u')} u, "
-                f"{_column_letter('QC')} QC, {_column_letter('QC_detail')} QC_detail. "
-                "Промежуточные Q:AF сгруппированы и скрыты."
+                f"Лист Data, расчётные столбцы {first_calc_letter}:{last_table_letter} справа от входных. "
+                f"Видимые итоговые: {visible_outputs_text}. "
+                f"Промежуточные {first_calc_letter}:{last_intermediate_letter} сгруппированы и скрыты."
             ),
         )
         if ru
         else (
             "Where results are",
             (
-                "Data sheet, calculated columns Q:AO to the right of the input columns. "
-                f"Visible final outputs: {_column_letter('DateTime')} DateTime, "
-                f"{_column_letter('inclination')} inclination, {_column_letter('Pressure')} Pressure, "
-                f"{_column_letter('Vabs')} Vabs, {_column_letter('Vdir')} Vdir, "
-                f"{_column_letter('v')} v, {_column_letter('u')} u, "
-                f"{_column_letter('QC')} QC, {_column_letter('QC_detail')} QC_detail. "
-                "Intermediate Q:AF columns are grouped and hidden."
+                f"Data sheet, calculated columns {first_calc_letter}:{last_table_letter} to the right of the input columns. "
+                f"Visible final outputs: {visible_outputs_text}. "
+                f"Intermediate {first_calc_letter}:{last_intermediate_letter} columns are grouped and hidden."
             ),
         ),
         (
             "Что такое tblTCM",
-            "tblTCM — имя таблицы Excel на листе Data. Она занимает Data!A2:AO3: строка 2 — заголовки, строка 3 — первая строка данных. Имя видно в конструкторе таблицы и диспетчере имён; вводить его не нужно. При вставке строк ниже строки 3 таблица расширяется и автоматически копирует формулы.",
+            f"tblTCM — имя таблицы Excel на листе Data. Она занимает Data!A2:{last_table_letter}3: строка 2 — заголовки, строка 3 — первая строка данных. Имя видно в конструкторе таблицы и диспетчере имён; вводить его не нужно. При вставке строк ниже строки 3 таблица расширяется и автоматически копирует формулы.",
         )
         if ru
         else (
             "What is tblTCM",
-            "tblTCM is the name of the Excel Table on the Data sheet. It covers Data!A2:AO3: row 2 is the header row, row 3 is the first data row. The name is shown in Table Design and Name Manager; you never type it. When you paste rows below row 3, this table expands and copies all formulas automatically.",
+            f"tblTCM is the name of the Excel Table on the Data sheet. It covers Data!A2:{last_table_letter}3: row 2 is the header row, row 3 is the first data row. The name is shown in Table Design and Name Manager; you never type it. When you paste rows below row 3, this table expands and copies all formulas automatically.",
         ),
         (
             "Как используются коэффициенты",
-            "Ag/Cg калибруют акселерометр; Ah/Ch — магнитометр (сырые Mx/My/Mz сначала инвертируются); Rz поворачивает координаты; kVabs переводит наклон в скорость; P_T переводит P_counts и TempP в давление. Все коэффициенты берутся с листа Coefficients.",
+            f"Ag/Cg калибруют акселерометр; Ah/Ch — магнитометр (сырые Mx/My/Mz сначала инвертируются); Rz поворачивает координаты; kVabs переводит наклон в скорость; {pt_sentence}Все коэффициенты берутся с листа Coefficients.",
         )
         if ru
         else (
             "How coefficients are used",
-            "Ag/Cg calibrate the accelerometer; Ah/Ch calibrate the magnetometer (raw Mx/My/Mz are inverted first); Rz rotates coordinates; kVabs converts inclination to velocity; P_T converts P_counts and TempP to pressure. All are read from the Coefficients sheet.",
+            f"Ag/Cg calibrate the accelerometer; Ah/Ch calibrate the magnetometer (raw Mx/My/Mz are inverted first); Rz rotates coordinates; kVabs converts inclination to velocity; {pt_sentence_en}All are read from the Coefficients sheet.",
         ),
         (
             "Загрузка данных",
@@ -1139,18 +1244,24 @@ def build_workbook(
             "Velocity method",
             "https://github.com/And0k/h5toGrid/blob/master/oceano/tcm/docs/methodology/velocity.md",
         ),
-        (
-            "Методика давления",
-            "https://github.com/And0k/h5toGrid/blob/master/oceano/tcm/docs/methodology/pressure_Ru.md",
-        )
-        if ru
-        else (
-            "Pressure method",
-            "https://github.com/And0k/h5toGrid/blob/master/oceano/tcm/docs/methodology/pressure.md",
+        *(
+            [
+                (
+                    "Методика давления",
+                    "https://github.com/And0k/h5toGrid/blob/master/oceano/tcm/docs/methodology/pressure_Ru.md",
+                )
+                if ru
+                else (
+                    "Pressure method",
+                    "https://github.com/And0k/h5toGrid/blob/master/oceano/tcm/docs/methodology/pressure.md",
+                )
+            ]
+            if schema.has_pressure
+            else []
         ),
         ("README", "https://github.com/And0k/h5toGrid/blob/master/oceano/tcm/readme.md"),
     )
-    guide = GUIDE_RU if ru else GUIDE_EN
+    guide = guide_for(schema, ru)
 
     row = readme_heading(3, "КРАТКО" if ru else "AT A GLANCE")
     for label, detail in at_a_glance:
@@ -1196,7 +1307,7 @@ def build_workbook(
             horizontal="center", vertical="center", wrap_text=True
         )
     readme.row_dimensions[header_row_calc].height = 24
-    for index, name in enumerate(CALC_HEADERS, 1):
+    for index, name in enumerate(schema.calc, 1):
         row = header_row_calc + index
         readme.cell(row, 1, index)
         readme.cell(row, 2, name)
@@ -1211,171 +1322,39 @@ def build_workbook(
     row += 2
 
     row = readme_heading(row, "ОБОЗНАЧЕНИЯ" if ru else "VARIABLES")
+    raw_meanings = RAW_MEANINGS_RU if ru else RAW_MEANINGS_EN
     glossary = (
         (
-            "ИСХОДНЫЕ ДАННЫЕ (лист Data, A:P)" if ru else "SOURCE INPUTS (Data sheet, A:P)",
-            (
-                (
-                    "A..F",
-                    "Year, Month, Day, Hour, Minute, Second — компоненты даты и времени"
-                    if ru
-                    else "Year, Month, Day, Hour, Minute, Second — date and time components",
-                ),
-                (
-                    "G..I",
-                    "Ax, Ay, Az — сырые компоненты ускорения"
-                    if ru
-                    else "Ax, Ay, Az — raw acceleration components",
-                ),
-                (
-                    "J..L",
-                    "Mx, My, Mz — сырые компоненты магнитного поля; перед калибровкой инвертируются"
-                    if ru
-                    else "Mx, My, Mz — raw magnetic-field components; inverted before calibration",
-                ),
-                (
-                    "M",
-                    "P_counts — отсчёт АЦП, первый вход полинома давления (u)"
-                    if ru
-                    else "P_counts — pressure-counter reading, first polynomial input (u)",
-                ),
-                ("N", "Temp — сырая температура" if ru else "Temp — raw temperature"),
-                (
-                    "O",
-                    "TempP — температура датчика давления, второй вход полинома (t)"
-                    if ru
-                    else "TempP — pressure-sensor temperature, second polynomial input (t)",
-                ),
-                ("P", "Battery — напряжение батареи" if ru else "Battery — battery voltage"),
-            ),
+            f"ИСХОДНЫЕ ДАННЫЕ (лист Data, A:{last_raw_letter})"
+            if ru
+            else f"SOURCE INPUTS (Data sheet, A:{last_raw_letter})",
+            tuple((_column_letter(name, schema), f"{name} — {raw_meanings[name]}") for name in schema.raw),
         ),
         (
-            "ВЫЧИСЛЕННОЕ ВРЕМЯ (столбец Q)" if ru else "COMPUTED TIME (column Q)",
-            (("Q", "DateTime — дата и время записи" if ru else "DateTime — record timestamp"),),
+            f"ВЫЧИСЛЕННОЕ ВРЕМЯ (столбец {_column_letter('DateTime', schema)})"
+            if ru
+            else f"COMPUTED TIME (column {_column_letter('DateTime', schema)})",
+            (
+                (
+                    _column_letter("DateTime", schema),
+                    f"DateTime — {meaning_by_name['DateTime']}",
+                ),
+            ),
         ),
         (
             "ПРОМЕЖУТОЧНЫЕ ВЕЛИЧИНЫ (скрытые столбцы)" if ru else "INTERMEDIATE VALUES (hidden columns)",
-            (
-                (
-                    "R",
-                    "Gx — X-компонента калиброванного ускорения"
-                    if ru
-                    else "Gx — X component of calibrated acceleration",
-                ),
-                (
-                    "S",
-                    "Gy — Y-компонента калиброванного ускорения"
-                    if ru
-                    else "Gy — Y component of calibrated acceleration",
-                ),
-                (
-                    "T",
-                    "Gz — Z-компонента калиброванного ускорения"
-                    if ru
-                    else "Gz — Z component of calibrated acceleration",
-                ),
-                (
-                    "U",
-                    "Hx — X-компонента калиброванного магнитного поля после инверсии"
-                    if ru
-                    else "Hx — X component of calibrated magnetic field after inversion",
-                ),
-                (
-                    "V",
-                    "Hy — Y-компонента калиброванного магнитного поля после инверсии"
-                    if ru
-                    else "Hy — Y component of calibrated magnetic field after inversion",
-                ),
-                (
-                    "W",
-                    "Hz — Z-компонента калиброванного магнитного поля после инверсии"
-                    if ru
-                    else "Hz — Z component of calibrated magnetic field after inversion",
-                ),
-                (
-                    "X",
-                    "G_norm — модуль вектора калиброванного ускорения"
-                    if ru
-                    else "G_norm — magnitude of the calibrated acceleration vector",
-                ),
-                (
-                    "Y",
-                    "GsumMinus1 — G_norm − 1, отклонение модуля от единицы"
-                    if ru
-                    else "GsumMinus1 — G_norm − 1, deviation of the magnitude from unity",
-                ),
-                (
-                    "Z",
-                    "incl_rad — наклон в радианах" if ru else "incl_rad — inclination in radians",
-                ),
-                (
-                    "AA",
-                    "Bearing_y — числитель для расчёта направления"
-                    if ru
-                    else "Bearing_y — numerator of the direction expression",
-                ),
-                (
-                    "AB",
-                    "Bearing_x — знаменатель для расчёта направления"
-                    if ru
-                    else "Bearing_x — denominator of the direction expression",
-                ),
-                (
-                    "AC",
-                    "Trig_S — сумма тригонометрического ряда" if ru else "Trig_S — trigonometric series sum",
-                ),
-                (
-                    "AD",
-                    "Vtrig — скорость по тригонометрической формуле"
-                    if ru
-                    else "Vtrig — velocity from the trigonometric formula",
-                ),
-                (
-                    "AE",
-                    "Linear_k — наклон линейного продолжения у порога"
-                    if ru
-                    else "Linear_k — slope of the linear continuation at the threshold",
-                ),
-                (
-                    "AF",
-                    "PT_u — вход u полинома давления (по умолчанию P_counts)"
-                    if ru
-                    else "PT_u — pressure-polynomial input u (P_counts by default)",
-                ),
-                (
-                    "AG",
-                    "PT_t — вход t полинома давления (по умолчанию TempP)"
-                    if ru
-                    else "PT_t — pressure-polynomial input t (TempP by default)",
-                ),
+            tuple(
+                (_column_letter(name, schema), f"{name} — {meaning_by_name[name]}")
+                for name in schema.intermediates
             ),
         ),
         (
-            "ИТОГОВЫЕ ВЕЛИЧИНЫ (видимые столбцы; Temp — входной столбец N)"
+            f"ИТОГОВЫЕ ВЕЛИЧИНЫ (видимые столбцы; Temp — входной столбец {temp_letter})"
             if ru
-            else "FINAL OUTPUTS (visible columns; Temp is raw input N)",
-            (
-                ("AH", "inclination — наклон в градусах" if ru else "inclination — inclination in degrees"),
-                (
-                    "AI",
-                    "Pressure — давление по полиному P_T"
-                    if ru
-                    else "Pressure — pressure from the P_T polynomial",
-                ),
-                ("AJ", "Vabs — абсолютная скорость потока" if ru else "Vabs — absolute flow velocity"),
-                (
-                    "AK",
-                    "Vdir — направление потока в градусах" if ru else "Vdir — flow direction in degrees",
-                ),
-                ("AL", "v — северная компонента скорости" if ru else "v — northward velocity component"),
-                ("AM", "u — восточная компонента скорости" if ru else "u — eastward velocity component"),
-                ("AN", "QC — статус контроля качества" if ru else "QC — quality-control status"),
-                (
-                    "AO",
-                    "QC_detail — подробности контроля качества"
-                    if ru
-                    else "QC_detail — quality-control details",
-                ),
+            else f"FINAL OUTPUTS (visible columns; Temp is raw input {temp_letter})",
+            tuple(
+                (_column_letter(name, schema), f"{name} — {meaning_by_name[name]}")
+                for name in schema.calc_outputs
             ),
         ),
     )
@@ -1403,21 +1382,37 @@ def build_workbook(
     return wb
 
 
-def _finalize_power_query_workbook(workbook: Any, worksheet: Any, list_object: Any) -> None:
+def _workbook_schema(workbook_path: Path | str) -> tcm_schema.WorkbookSchema:
+    """Schema variant of an already-built workbook, read from its tblTCM headers."""
+    check = load_workbook(workbook_path, read_only=True)
+    try:
+        table = check["Data"].tables["tblTCM"]
+        return tcm_schema.schema_for_table_headers(tuple(col.name for col in table.tableColumns))
+    finally:
+        check.close()
+
+
+def _finalize_power_query_workbook(
+    workbook: Any,
+    worksheet: Any,
+    list_object: Any,
+    *,
+    schema: tcm_schema.WorkbookSchema = _DEFAULT_SCHEMA,
+) -> None:
     """Restore workbook presentation after Power Query replaces the table.
 
     Power Query can reset column hiding while recreating ``ListColumns``. This
     callback re-asserts header colours, hidden intermediates, and Summary
     formulas that must span the full Data columns after refresh.
     """
-    for column_index in range(1, len(RAW_HEADERS) + 1):
+    for column_index in range(1, len(schema.raw) + 1):
         worksheet.Cells(2, column_index).Interior.Color = SOURCE_HEADER_COLOR
-    for column_index in range(len(RAW_HEADERS) + 1, len(TABLE_HEADERS) + 1):
+    for column_index in range(len(schema.raw) + 1, len(schema.table) + 1):
         worksheet.Cells(2, column_index).Interior.Color = CALC_HEADER_COLOR
 
-    for column_index in range(len(LOADED_HEADERS) + 1, len(TABLE_HEADERS) + 1):
+    for column_index in range(len(schema.loaded) + 1, len(schema.table) + 1):
         column = list_object.ListColumns.Item(column_index)
-        is_hidden = str(column.Name) in INTERMEDIATE_HEADERS
+        is_hidden = str(column.Name) in schema.intermediates
         worksheet.Columns(int(column.Range.Column)).Hidden = is_hidden
 
     try:
@@ -1425,9 +1420,9 @@ def _finalize_power_query_workbook(workbook: Any, worksheet: Any, list_object: A
     except Exception:
         lf.warning("Summary sheet is unavailable; skipping its post-refresh formulas", exc_info=True)
         return
-    for offset, (_, formula, _) in enumerate(METRICS_EN, start=4):
+    for offset, (_, formula, _) in enumerate(metrics_for(schema, False), start=4):
         summary.Range(f"B{offset}").Formula = formula
-    lf.debug("Finalized Power Query presentation for {} columns", len(TABLE_HEADERS))
+    lf.debug("Finalized Power Query presentation for {} columns", len(schema.table))
 
 
 def integrate_tcm_power_query(
@@ -1446,11 +1441,15 @@ def integrate_tcm_power_query(
 
     Requires Windows desktop Excel and ``pywin32``.
     """
+    import functools
+
+    schema = _workbook_schema(workbook_path)
     return tcm_power_query.integrate_tcm_power_query(
         workbook_path,
         csv_path,
         refresh_on_open=refresh_on_open,
-        post_refresh=_finalize_power_query_workbook,
+        post_refresh=functools.partial(_finalize_power_query_workbook, schema=schema),
+        schema=schema,
         row_start=kwargs.pop("row_start", None),
         row_end=kwargs.pop("row_end", None),
         time_start=kwargs.pop("time_start", None),
@@ -1471,41 +1470,46 @@ def validate(path: Path, *, power_query: bool = False) -> None:
         data = check["Data"]
         assert len(data.tables) == 1
         table = data.tables["tblTCM"]
-        assert table.ref.startswith("A2:AO") and int(table.ref.rsplit("AO", 1)[1]) >= 3, table.ref
-        assert len(table.tableColumns) == len(TABLE_HEADERS)
-        assert tuple(column.name for column in table.tableColumns) == TABLE_HEADERS
+        headers = tuple(column.name for column in table.tableColumns)
+        schema = tcm_schema.schema_for_table_headers(headers)
+        last_letter = get_column_letter(len(schema.table))
+        ref_head, _, ref_tail = table.ref.partition(":")
+        assert ref_head == "A2" and ref_tail.startswith(last_letter), table.ref
+        assert int(ref_tail[len(last_letter) :]) >= 3, table.ref
         formula_columns = {
             col.name: col.calculatedColumnFormula
             for col in table.tableColumns
             if col.calculatedColumnFormula is not None
         }
-        assert set(formula_columns) == set(CALC_HEADERS), set(formula_columns)
-        assert len(formula_columns) == len(CALC_HEADERS)
+        assert set(formula_columns) == set(schema.calc), set(formula_columns)
+        assert len(formula_columns) == len(schema.calc)
         assert "MMULT" in check["Coefficients"]["G3"].value
         assert "$B$6" in check["Coefficients"]["J3"].value
         assert "$B$11" in check["Coefficients"]["J8"].value
+        metrics = metrics_for(schema, False)
+        qc_row = 4 + next(i for i, (label, _, _) in enumerate(metrics) if label.startswith("QC warnings"))
         if not power_query:
-            assert "tblTCM[QC]" in check["Summary"]["B11"].value
+            assert "tblTCM[QC]" in check["Summary"].cell(qc_row, 2).value
         else:
-            assert "COUNTIFS" in str(check["Summary"]["B11"].value)
+            assert "COUNTIFS" in str(check["Summary"].cell(qc_row, 2).value)
         assert check["Summary"]["B4"].data_type == "f"
-        if not power_query:
-            assert data[f"{_column_letter('Pressure')}3"].data_type == "f"
+        if not power_query and schema.has_pressure:
+            assert data[f"{_column_letter('Pressure', schema)}3"].data_type == "f"
         assert "TRANSPOSE" not in check["Coefficients"]["J3"].value + check["Coefficients"]["J8"].value
         assert check["Results"]["A3"].value == "DateTime"
-        assert check["Results"]["B3"].value == _column_letter("DateTime")
-        assert check["Results"].max_row == 15
+        assert check["Results"]["B3"].value == _column_letter("DateTime", schema)
+        assert check["Results"].max_row == len(schema.outputs) + 6
 
         def is_hidden(header: str) -> bool:
-            index = TABLE_HEADERS.index(header) + 1
+            index = schema.table.index(header) + 1
             return any(
                 dimension.hidden and (dimension.min or 0) <= index <= (dimension.max or index)
                 for dimension in data.column_dimensions.values()
             )
 
-        for name in OUTPUT_HEADERS:
+        for name in schema.outputs:
             assert not is_hidden(name), name
-        for name in INTERMEDIATE_HEADERS:
+        for name in schema.intermediates:
             assert is_hidden(name), name
     finally:
         check.close()
@@ -1550,10 +1554,12 @@ def main() -> int:
         args.time_start,
         args.time_end,
     )
+    schema = resolve_schema(args.csv_path, coefficients=coefficients)
     build_workbook(
         coefficients=coefficients,
         language=language,
         csv_path=None if power_query else args.csv_path,
+        schema=schema,
         row_start=row_start,
         row_end=row_end,
         time_start=args.time_start,
@@ -1577,6 +1583,7 @@ def main() -> int:
         else len(
             load_tcm_csv_rows(
                 args.csv_path,
+                n_columns=len(schema.raw),
                 row_start=row_start,
                 row_end=row_end,
                 time_start=args.time_start,
@@ -1587,10 +1594,10 @@ def main() -> int:
     print(f"Created and validated: {output}")
     print(f"File size: {output.stat().st_size:,} bytes")
     print(
-        f"Table: tblTCM, {len(TABLE_HEADERS)} columns, "
+        f"Table: tblTCM, {len(schema.table)} columns, "
         + (f"{embedded} embedded measurement rows" if embedded else "one blank template row")
     )
-    print(f"Calculated columns: {len(CALC_HEADERS)} formulas (auto-filled by Excel Table)")
+    print(f"Calculated columns: {len(schema.calc)} formulas (auto-filled by Excel Table)")
     print("Results: final output columns are visible inside tblTCM; no prefilled rows")
     print("Validation: XLSX integrity, table refs, MMULT formulas without TRANSPOSE, Results: PASS")
     return 0
@@ -1629,8 +1636,6 @@ DESCRIPTIONS_EN = (
     ("v", "Northward velocity component"),
     ("u", "Eastward velocity component"),
     ("Pressure", "P_T polynomial output; not applied to velocity"),
-    ("PT_u", "Selected first polynomial input; default P_counts"),
-    ("PT_t", "Selected second polynomial input; default TempP"),
     ("QC", "Input and geometry quality-control status"),
     ("QC_detail", "Specific missing or invalid fields / calculation failure"),
 )
@@ -1663,163 +1668,249 @@ DESCRIPTIONS_RU = (
     ("v", "Северная компонента скорости"),
     ("u", "Восточная компонента скорости"),
     ("Pressure", "Выход полинома P_T; не используется в скорости"),
-    ("PT_u", "Первый вход полинома; по умолчанию P_counts"),
-    ("PT_t", "Второй вход полинома; по умолчанию TempP"),
     ("QC", "Статус контроля качества ввода и геометрии"),
     ("QC_detail", "Конкретные отсутствующие/некорректные поля или сбой расчёта"),
 )
 
-OUTPUT_MAP_EN = (
-    ("DateTime", "Timestamp"),
-    ("inclination", "Inclination in degrees"),
-    ("Pressure", "Independent P_T(P_counts, TempP) polynomial output"),
-    ("Vabs", "Absolute flow velocity"),
-    ("Vdir", "Direction in degrees"),
-    ("v", "Northward velocity"),
-    ("u", "Eastward velocity"),
-    ("QC", "Quality-control status"),
-    ("QC_detail", "Specific missing or invalid fields / calculation failure"),
-)
 
-OUTPUT_MAP_RU = (
-    ("DateTime", "Временная метка"),
-    ("inclination", "Наклон в градусах"),
-    ("Pressure", "Независимый выход полинома P_T(P_counts, TempP)"),
-    ("Vabs", "Абсолютная скорость потока"),
-    ("Vdir", "Направление в градусах"),
-    ("v", "Северная компонента"),
-    ("u", "Восточная компонента"),
-    ("QC", "Статус контроля качества"),
-    ("QC_detail", "Конкретные отсутствующие/некорректные поля или сбой расчёта"),
-)
-
-METRICS_EN = (
-    ("Number of measurements", "=COUNT(tblTCM[Vabs])", "Rows with calculated Vabs."),
-    ("Mean absolute velocity", '=IFERROR(AVERAGE(tblTCM[Vabs]),"")', "Mean Vabs in calibration units."),
-    ("Mean northward velocity", '=IFERROR(AVERAGE(tblTCM[v]),"")', "Mean v; positive northward."),
-    ("Mean eastward velocity", '=IFERROR(AVERAGE(tblTCM[u]),"")', "Mean u; positive eastward."),
-    ("Mean pressure", '=IFERROR(AVERAGE(tblTCM[Pressure]),"")', "Mean Pressure calculated using P_T."),
-    (
-        "Mean direction (deg)",
-        '=IFERROR(AVERAGE(tblTCM[Vdir]),"")',
-        "Arithmetic mean; inspect circular wrap near 0°/360°.",
-    ),
-    (
-        "Mean inclination (deg)",
-        '=IFERROR(AVERAGE(tblTCM[inclination]),"")',
-        "Mean calibrated inclination.",
-    ),
-    (
-        "QC warnings",
-        '=COUNTIFS(tblTCM[QC],"<>OK",tblTCM[QC],"<>")',
-        "Non-empty rows whose QC status is not OK.",
-    ),
-)
-
-METRICS_RU = (
-    ("Количество измерений", "=COUNT(tblTCM[Vabs])", "Строки с рассчитанным Vabs."),
-    (
-        "Средняя абсолютная скорость",
-        '=IFERROR(AVERAGE(tblTCM[Vabs]),"")',
-        "Средний Vabs в единицах калибровки.",
-    ),
-    ("Средняя северная скорость", '=IFERROR(AVERAGE(tblTCM[v]),"")', "Средний v; положительно на север."),
-    ("Средняя восточная скорость", '=IFERROR(AVERAGE(tblTCM[u]),"")', "Средний u; положительно на восток."),
-    ("Среднее давление", '=IFERROR(AVERAGE(tblTCM[Pressure]),"")', "Среднее Pressure по P_T."),
-    (
-        "Среднее направление (град)",
-        '=IFERROR(AVERAGE(tblTCM[Vdir]),"")',
-        "Арифметическое среднее; проверьте перенос у 0°/360°.",
-    ),
-    (
-        "Средний наклон (град)",
-        '=IFERROR(AVERAGE(tblTCM[inclination]),"")',
-        "Средний калиброванный наклон.",
-    ),
-    (
-        "Предупреждения QC",
-        '=COUNTIFS(tblTCM[QC],"<>OK",tblTCM[QC],"<>")',
-        "Непустые строки со статусом QC не OK.",
-    ),
-)
-
-GUIDE_EN = (
-    (
-        "Paste data",
-        "Open the Data sheet. Paste only measurement rows (16 values per row, no headers) starting at A3. The table expands and calculated columns fill automatically.",
-    ),
-    (
-        "Import from CSV",
-        "Data → From Text/CSV → Transform Data. Remove the firmware-description row, promote the header row, rename the first six headers to Year, Month, Day, Hour, Minute, Second and set numeric types. Load to a temporary sheet, then copy only the 16 data columns (without headers) into Data!A3.",
-    ),
-    (
-        "Show or hide calculated columns",
+def output_map_for(schema: tcm_schema.WorkbookSchema, ru: bool) -> tuple[tuple[str, str], ...]:
+    """Visible-output explanations; ``Pressure`` only in pressure variants."""
+    pairs = (
         (
-            "Intermediate columns Q:AF are hidden by default; final outputs AG:AO stay visible. "
-            "Use the outline + above the column letters, or select Q:AF and choose "
-            "Home → Format → Hide & Unhide → Unhide Columns."
-        ),
-    ),
-    (
-        "Inspect one record",
-        "The Calculations sheet shows one data row at a time. Enter the 1-based data-row number in B2 (1 = the first data row, which is row 3 on Data); all intermediate values and QC details update.",
-    ),
-    (
-        "Coefficients sheet",
-        "All calibration coefficients are on the Coefficients sheet. Paste the whole coefficient block from the coefficient editor into cell A1; the layout matches the editor exactly.",
-    ),
-    (
-        "Results sheet",
-        "Results explains which columns are final outputs and where they are located on the Data sheet.",
-    ),
-    (
-        "Summary sheet",
-        "Summary calculates counts, means and QC warnings from the Data sheet and grows with the table.",
-    ),
-    (
-        "Units and compatibility",
-        "No unit conversion is applied: pressure and velocity keep the units of the calibration coefficients. The workbook is formula-only, for Excel 2016 or later; no macros, external links or charts.",
-    ),
-)
+            ("DateTime", "Временная метка" if ru else "Timestamp"),
+            ("inclination", "Наклон в градусах" if ru else "Inclination in degrees"),
+        )
+        + (
+            (
+                (
+                    "Pressure",
+                    f"Независимый выход полинома P_T(P_counts, {schema.pt_t_header})"
+                    if ru
+                    else f"Independent P_T(P_counts, {schema.pt_t_header}) polynomial output",
+                ),
+            )
+            if schema.has_pressure
+            else ()
+        )
+        + (
+            (
+                ("Vabs", "Абсолютная скорость потока" if ru else "Absolute flow velocity"),
+                ("Vdir", "Направление в градусах" if ru else "Direction in degrees"),
+                ("v", "Северная компонента" if ru else "Northward velocity"),
+                ("u", "Восточная компонента" if ru else "Eastward velocity"),
+                ("QC", "Статус контроля качества" if ru else "Quality-control status"),
+                (
+                    "QC_detail",
+                    "Конкретные отсутствующие/некорректные поля или сбой расчёта"
+                    if ru
+                    else "Specific missing or invalid fields / calculation failure",
+                ),
+            )
+        )
+    )
+    return pairs
 
-GUIDE_RU = (
-    (
-        "Вставка данных",
-        "Откройте лист Data. Вставляйте только строки измерений (16 значений в строке, без заголовков), начиная с A3. Таблица расширяется и расчётные столбцы заполняются автоматически.",
-    ),
-    (
-        "Импорт из CSV",
-        "Данные → Из текста/CSV → Преобразовать данные. Удалите строку описания прошивки, назначьте строку заголовков, переименуйте первые шесть заголовков в Year, Month, Day, Hour, Minute, Second и задайте числовые типы. Загрузите во временный лист, затем скопируйте только 16 столбцов данных (без заголовков) в Data!A3.",
-    ),
-    (
-        "Показать или скрыть расчётные столбцы",
+
+def metrics_for(schema: tcm_schema.WorkbookSchema, ru: bool) -> tuple[tuple[str, str, str], ...]:
+    """Summary metrics; the pressure mean exists only in pressure variants."""
+    pressure_metric = (
         (
-            "Промежуточные столбцы Q:AF скрыты по умолчанию; итоговые AG:AO остаются видимыми. "
-            "Используйте контур + над буквами столбцов или выберите Q:AF и "
-            "Главная → Формат → Скрыть и отобразить → Отобразить столбцы."
+            (
+                (
+                    "Среднее давление",
+                    '=IFERROR(AVERAGE(tblTCM[Pressure]),"")',
+                    "Среднее Pressure по P_T.",
+                )
+                if ru
+                else (
+                    "Mean pressure",
+                    '=IFERROR(AVERAGE(tblTCM[Pressure]),"")',
+                    "Mean Pressure calculated using P_T.",
+                )
+            ),
+        )
+        if schema.has_pressure
+        else ()
+    )
+    return (
+        (
+            "Количество измерений" if ru else "Number of measurements",
+            "=COUNT(tblTCM[Vabs])",
+            "Строки с рассчитанным Vabs." if ru else "Rows with calculated Vabs.",
         ),
-    ),
-    (
-        "Просмотр одной записи",
-        "Лист Calculations показывает одну строку данных. Введите номер строки данных (с 1) в B2 (1 = первая строка данных, то есть строка 3 на Data); промежуточные значения и диагностика QC обновятся.",
-    ),
-    (
-        "Лист коэффициентов",
-        "Все коэффициенты калибровки — на листе Coefficients. Вставьте весь блок коэффициентов из редактора в ячейку A1; расположение совпадает с редактором.",
-    ),
-    (
-        "Лист Results",
-        "Лист Results объясняет, какие столбцы являются итоговыми и где они находятся на листе Data.",
-    ),
-    (
-        "Лист Summary",
-        "Лист Summary считает количество, средние и предупреждения QC по листу Data и растёт вместе с таблицей.",
-    ),
-    (
-        "Единицы и совместимость",
-        "Преобразование единиц не выполняется: давление и скорость сохраняют единицы коэффициентов калибровки. Книга содержит только формулы, рассчитана на Excel 2016 или новее; без макросов, внешних ссылок и диаграмм.",
-    ),
-)
+        (
+            "Средняя абсолютная скорость" if ru else "Mean absolute velocity",
+            '=IFERROR(AVERAGE(tblTCM[Vabs]),"")',
+            "Средний Vabs в единицах калибровки." if ru else "Mean Vabs in calibration units.",
+        ),
+        (
+            "Средняя северная скорость" if ru else "Mean northward velocity",
+            '=IFERROR(AVERAGE(tblTCM[v]),"")',
+            "Средний v; положительно на север." if ru else "Mean v; positive northward.",
+        ),
+        (
+            "Средняя восточная скорость" if ru else "Mean eastward velocity",
+            '=IFERROR(AVERAGE(tblTCM[u]),"")',
+            "Средний u; положительно на восток." if ru else "Mean u; positive eastward.",
+        ),
+        *pressure_metric,
+        (
+            "Среднее направление (град)" if ru else "Mean direction (deg)",
+            '=IFERROR(AVERAGE(tblTCM[Vdir]),"")',
+            "Арифметическое среднее; проверьте перенос у 0°/360°."
+            if ru
+            else "Arithmetic mean; inspect circular wrap near 0°/360°.",
+        ),
+        (
+            "Средний наклон (град)" if ru else "Mean inclination (deg)",
+            '=IFERROR(AVERAGE(tblTCM[inclination]),"")',
+            "Средний калиброванный наклон." if ru else "Mean calibrated inclination.",
+        ),
+        (
+            "Предупреждения QC" if ru else "QC warnings",
+            '=COUNTIFS(tblTCM[QC],"<>OK",tblTCM[QC],"<>")',
+            "Непустые строки со статусом QC не OK." if ru else "Non-empty rows whose QC status is not OK.",
+        ),
+    )
+
+
+def guide_for(schema: tcm_schema.WorkbookSchema, ru: bool) -> tuple[tuple[str, str], ...]:
+    """README how-to rows with this workbook's actual letters and counts."""
+    n_raw = len(schema.raw)
+    first_calc = get_column_letter(len(schema.loaded) + 1)
+    last_calc = get_column_letter(len(schema.loaded) + len(schema.intermediates))
+    first_out = get_column_letter(len(schema.loaded) + len(schema.intermediates) + 1)
+    last_table = get_column_letter(len(schema.table))
+    units = (
+        (
+            "давление и скорость сохраняют единицы коэффициентов калибровки"
+            if schema.has_pressure
+            else "скорость сохраняет единицы коэффициентов калибровки"
+        )
+        if ru
+        else (
+            "pressure and velocity keep the units of the calibration coefficients"
+            if schema.has_pressure
+            else "velocity keeps the units of the calibration coefficients"
+        )
+    )
+    if ru:
+        return (
+            (
+                "Вставка данных",
+                f"Откройте лист Data. Вставляйте только строки измерений ({n_raw} значений в строке, без заголовков), начиная с A3. Таблица расширяется и расчётные столбцы заполняются автоматически.",
+            ),
+            (
+                "Импорт из CSV",
+                f"Данные → Из текста/CSV → Преобразовать данные. Удалите строку описания прошивки, назначьте строку заголовков, переименуйте первые шесть заголовков в Year, Month, Day, Hour, Minute, Second и задайте числовые типы. Загрузите во временный лист, затем скопируйте только {n_raw} столбцов данных (без заголовков) в Data!A3.",
+            ),
+            (
+                "Показать или скрыть расчётные столбцы",
+                (
+                    f"Промежуточные столбцы {first_calc}:{last_calc} скрыты по умолчанию; итоговые {first_out}:{last_table} остаются видимыми. "
+                    f"Используйте контур + над буквами столбцов или выберите {first_calc}:{last_calc} и "
+                    "Главная → Формат → Скрыть и отобразить → Отобразить столбцы."
+                ),
+            ),
+            (
+                "Просмотр одной записи",
+                "Лист Calculations показывает одну строку данных. Введите номер строки данных (с 1) в B2 (1 = первая строка данных, то есть строка 3 на Data); промежуточные значения и диагностика QC обновятся.",
+            ),
+            (
+                "Лист коэффициентов",
+                "Все коэффициенты калибровки — на листе Coefficients. Вставьте весь блок коэффициентов из редактора в ячейку A1; расположение совпадает с редактором.",
+            ),
+            (
+                "Лист Results",
+                "Лист Results объясняет, какие столбцы являются итоговыми и где они находятся на листе Data.",
+            ),
+            (
+                "Лист Summary",
+                "Лист Summary считает количество, средние и предупреждения QC по листу Data и растёт вместе с таблицей.",
+            ),
+            (
+                "Единицы и совместимость",
+                f"Преобразование единиц не выполняется: {units}. Книга содержит только формулы, рассчитана на Excel 2016 или новее; без макросов, внешних ссылок и диаграмм.",
+            ),
+        )
+    return (
+        (
+            "Paste data",
+            f"Open the Data sheet. Paste only measurement rows ({n_raw} values per row, no headers) starting at A3. The table expands and calculated columns fill automatically.",
+        ),
+        (
+            "Import from CSV",
+            f"Data → From Text/CSV → Transform Data. Remove the firmware-description row, promote the header row, rename the first six headers to Year, Month, Day, Hour, Minute, Second and set numeric types. Load to a temporary sheet, then copy only the {n_raw} data columns (without headers) into Data!A3.",
+        ),
+        (
+            "Show or hide calculated columns",
+            (
+                f"Intermediate columns {first_calc}:{last_calc} are hidden by default; final outputs {first_out}:{last_table} stay visible. "
+                f"Use the outline + above the column letters, or select {first_calc}:{last_calc} and choose "
+                "Home → Format → Hide & Unhide → Unhide Columns."
+            ),
+        ),
+        (
+            "Inspect one record",
+            "The Calculations sheet shows one data row at a time. Enter the 1-based data-row number in B2 (1 = the first data row, which is row 3 on Data); all intermediate values and QC details update.",
+        ),
+        (
+            "Coefficients sheet",
+            "All calibration coefficients are on the Coefficients sheet. Paste the whole coefficient block from the coefficient editor into cell A1; the layout matches the editor exactly.",
+        ),
+        (
+            "Results sheet",
+            "Results explains which columns are final outputs and where they are located on the Data sheet.",
+        ),
+        (
+            "Summary sheet",
+            "Summary calculates counts, means and QC warnings from the Data sheet and grows with the table.",
+        ),
+        (
+            "Units and compatibility",
+            f"No unit conversion is applied: {units}. The workbook is formula-only, for Excel 2016 or later; no macros, external links or charts.",
+        ),
+    )
+
+
+RAW_MEANINGS_EN: dict[str, str] = {
+    "Year": "year component of the record timestamp",
+    "Month": "month component of the record timestamp",
+    "Day": "day component of the record timestamp",
+    "Hour": "hour component of the record timestamp",
+    "Minute": "minute component of the record timestamp",
+    "Second": "second component of the record timestamp",
+    "Ax": "raw acceleration X component",
+    "Ay": "raw acceleration Y component",
+    "Az": "raw acceleration Z component",
+    "Mx": "raw magnetic-field X component; inverted before calibration",
+    "My": "raw magnetic-field Y component; inverted before calibration",
+    "Mz": "raw magnetic-field Z component; inverted before calibration",
+    "P_counts": "pressure-counter reading, first polynomial input (u)",
+    "Temp": "raw instrument temperature (second polynomial input when TempP is absent)",
+    "TempP": "pressure-sensor temperature, second polynomial input (t)",
+    "Battery": "battery voltage",
+}
+
+RAW_MEANINGS_RU: dict[str, str] = {
+    "Year": "годовая компонента метки записи",
+    "Month": "месячная компонента метки записи",
+    "Day": "дневная компонента метки записи",
+    "Hour": "часовая компонента метки записи",
+    "Minute": "минутная компонента метки записи",
+    "Second": "секундная компонента метки записи",
+    "Ax": "сырая компонента ускорения X",
+    "Ay": "сырая компонента ускорения Y",
+    "Az": "сырая компонента ускорения Z",
+    "Mx": "сырая компонента магнитного поля X; инвертируется перед калибровкой",
+    "My": "сырая компонента магнитного поля Y; инвертируется перед калибровкой",
+    "Mz": "сырая компонента магнитного поля Z; инвертируется перед калибровкой",
+    "P_counts": "отсчёт АЦП, первый вход полинома давления (u)",
+    "Temp": "сырая температура прибора (второй вход полинома при отсутствии TempP)",
+    "TempP": "температура датчика давления, второй вход полинома (t)",
+    "Battery": "напряжение батареи",
+}
+
 
 if __name__ == "__main__":
     sys.exit(main())

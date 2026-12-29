@@ -28,7 +28,7 @@ def _req(path, coefs, **kw) -> PreviewRequest:
     return PreviewRequest(
         path=path,
         pcid="i_p01",
-        cfg_in={"text_type": "p"},
+        cfg_raw={"text_type": "p"},
         window=WINDOW,
         coefs=coefs,
         **kw,
@@ -63,7 +63,7 @@ class TestLoadWindow:
         req = PreviewRequest(
             path=src,
             pcid="i_p01",
-            cfg_in={},
+            cfg_raw={},
             window=("2000-01-01T00:00:20", "2000-01-01T00:00:10"),
             coefs=identity_coefs,
             text_type="p",
@@ -87,7 +87,7 @@ class TestLoadWindow:
             PreviewRequest(
                 path=src,
                 pcid="i_p01",
-                cfg_in={},
+                cfg_raw={},
                 window=(None, None),
                 coefs=identity_coefs,
                 text_type="p",
@@ -109,7 +109,9 @@ class TestRecompute:
     def test_filter_changes_after_not_before(self, sensor_ds, identity_coefs):
         """The baseline is filter-independent — that is the point of the pair."""
         strict = {"max": {"g_minus_1": 0.0}}  # every |‖G‖−1| > 0 nulls inclination
-        after, before, *_ = recompute(sensor_ds, identity_coefs, pcid="i_p01", cfg_filter=strict)
+        after, before, *_ = recompute(
+            sensor_ds, identity_coefs, pcid="i_p01", cfg_processing={"nan_out": strict}
+        )
         assert after["inclination"].isnull().all()
         assert before["inclination"].notnull().any(), "baseline must stay unfiltered"
 
@@ -124,7 +126,7 @@ class TestRecompute:
         req = PreviewRequest(
             path=src,
             pcid="i_p01",
-            cfg_in={},
+            cfg_raw={},
             window=("2001-06-01T00:00:00", "2001-06-02T00:00:00"),
             coefs=identity_coefs,
             text_type="p",
@@ -164,3 +166,4 @@ class TestPreviewPass:
         res = preview(_req(src, identity_coefs))
         assert not ({"v", "inclination"} & set(res.ds_raw.data_vars))
         assert {"v", "inclination"} <= set(res.after.data_vars)
+

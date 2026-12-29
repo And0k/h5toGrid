@@ -2,7 +2,7 @@
 
 Parses CLI arguments, resolves data directory, and delegates to
 :func:`tcm.processing.run` via Hydra ``@hydra.main`` which composes
-the full :class:`tcm.schema.Config`.
+the full :class:`tcm.config.Config`.
 
 Usage::
 

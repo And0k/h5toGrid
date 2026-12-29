@@ -8,7 +8,7 @@ sequence these options branch is in
 
 ## Phase-stopping
 
-`program.return_` controls how far the pipeline runs before stopping:
+`control.execution.return_` controls how far the pipeline runs before stopping:
 
 | Value | Stops after | Output produced |
 |-------|-------------|-----------------|
@@ -18,11 +18,11 @@ sequence these options branch is in
 | `'<saved_raw>'` | Coef persistence + raw NC save | `*.raw.nc` with coefs + log |
 | `'<saved_noavg>'` | noAvg NC write | `*.proc_noAvg.nc` with per-probe groups |
 | `'<saved_all>'` | All binned NC writes | Per-probe groups written; combined output skipped |
-| `'<plot>'` | Load + coefs + `physical.plot_bundle` (no writes) | Raw/computed display channels for the GUI; `program.plot` selects window/budget |
+| `'<plot>'` | Raw + coefs + `physical.plot_bundle` (no writes) | Raw/computed display channels for the GUI; `control.plot` selects the output source |
 | `'<cfg_from_args>'` | Config composition | Config dict returned |
 
 **Typical use**: debug partial output without waiting for full processing.
-For example, `program.return_='<saved_raw>'` to verify raw data ingestion.
+For example, `control.execution.return_='<saved_raw>'` to verify raw data ingestion.
 
 ### Persisted-output plot source
 
@@ -34,27 +34,27 @@ unavailability reason).  The plot legend selects one source at a time:
 |--------|----------------|
 | `raw` | Raw channels of the current base page. |
 | `live calc` | Computed channels of the current base page. |
-| output file name | Processed channels from `{not_joined_db_path}` (`pcid` group), when the file exists. |
+| output file name | Processed channels from `{write.nc.not_joined_db_path}` (`pcid` group), when the file exists. |
 
-`program.plot.run_overlay` gates the output entry:
+`control.plot.run_overlay` gates the output entry:
 
-| `program.plot.run_overlay` | Behavior |
+| `control.plot.run_overlay` | Behavior |
 |----------------------------|----------|
 | `off` | Never offer the persisted output. |
-| `auto` (default) | Offer it only when available RAM ≥ estimated window + `run_overlay_min_free_mb`; otherwise show the reason. |
+| `auto` (default) | Offer it only when available RAM ≥ estimated window + `control.plot.run_overlay_min_free_mb`; otherwise show the reason. |
 | `on` | Offer it and bypass the RAM guard (explicit user choice, logged). |
 
 The output source reads only the visible time window, decimates it in a worker,
 and keeps one bounded page in a cache separate from the base pager.  Switching
 sources preserves pan/zoom and limits where the channel set allows.  When the
 processing signature is equal, the post-Run refresh does not force a source
-switch or redraw.  With `program.use_h5=off` (or a build without HDF5) no output
+switch or redraw.  With `control.execution.use_h5=off` (or a build without HDF5) no output
 is offered or read; the base CSV plot keeps working.
 
 > **When h5py is unavailable**: `<saved_raw>` persists coefs to NC when h5py is
 > available, or to the run YAML otherwise. Raw data cannot be saved to NC without
 > pytables, but coef changes ARE written regardless. Coefficients always overwrite
-> in-place; `out.overwrite_db` does NOT affect coef persistence — it only controls
+> in-place; `write.nc.overwrite_db` does NOT affect coef persistence — it only controls
 > whether processed outputs (noAvg/binned) are re-generated when the time range is
 > already covered. See [Updating Coefficients via
 > Zeroing](../user_guide/configuration.md#updating-coefficients-via-zeroing) for
@@ -62,13 +62,19 @@ is offered or read; the base CSV plot keeps working.
 
 ## Time correction modes
 
-`input.corr_time_mode` controls how the pipeline handles integer-second timestamps:
+`raw.time_correction.mode` controls how the pipeline handles integer-second timestamps:
 
-| Value | Behavior |
+| Mode | Behavior |
 |-------|----------|
-| `True` (default) | **Snap-to-grid**: detects sampling frequency from data, assigns regular sub-second timestamps (e.g. 100 ms at 10 Hz). Backward jumps and spikes are removed first; surplus samples are spread forward on the grid, and only samples that cannot be placed within 1 s of their floored label are dropped (trim + outlier steps), then the clean subset is snapped. Fractional grid rates (e.g. 5.001 Hz) are allowed and usually eliminate drops; `fs_rounding` limits the allowed frequency variants. |
-| `None` / `False` | **Mask-only**: removes backward/spike samples via `b_ok` mask but does NOT snap. For integer-second N Hz data, N-1 samples per second are removed → collapses to 1 Hz. The kept index stays unique: exact duplicate timestamps (a forward spike equal to a later good row) keep the first occurrence only. |
-| `"delete_inversions"` | Runs full outlier pipeline (trim + spike + backward removal) but timestamps unchanged. Non-monotone positions masked. |
+| `snap` (default) | **Snap-to-grid**: detects sampling frequency from data, assigns regular sub-second timestamps (e.g. 100 ms at 10 Hz). Backward jumps and spikes are removed first; surplus samples are spread forward on the grid, and only samples that cannot be placed within 1 s of their floored label are dropped (trim + outlier steps), then the clean subset is snapped. Fractional grid rates (e.g. 5.001 Hz) are allowed and usually eliminate drops; `fs_rounding` limits the allowed frequency variants. |
+| `mask` | **Mask-only**: removes backward/spike samples via `b_ok` mask but does NOT snap. For integer-second N Hz data, N-1 samples per second are removed → collapses to 1 Hz. The kept index stays unique: exact duplicate timestamps (a forward spike equal to a later good row) keep the first occurrence only. |
+| `off` | Skips time correction entirely — no mask, no snap. |
+| `cleanup` | Runs full outlier pipeline (trim + spike + backward removal) but timestamps unchanged. Non-monotone positions masked. |
+| `interpolate_dup` | Display mode: keeps every row and spreads equal timestamps. |
+
+Legacy values (`True`, `'increase'`, `None`, `False`, `"delete_inversions"`, `"interpolate_dup_time"`)
+are migrated to these names by `tcm.config_migrate`; the field definitions are in
+[§`raw.time_correction`](config_reference.md#loadtime_correction).
 
 **Cross-chunk grid.** During chunked load the first successfully estimated frequency is locked for the
 whole probe, and every chunk/segment snaps to `GRID_ORIGIN_NS` (epoch), so their grid nodes coincide.
@@ -79,19 +85,19 @@ phases and ALARM batches. A new probe re-estimates; edge scans never lock.
 
 **Determined frequency persistence.** After a probe load the per-chunk estimates are collected and a
 robust median is rounded with `fs_rounding`. It is logged (`Determined fs=...`); in the GUI it is pushed
-into the tksheet `input.fs` cell and appended to the metadata comment as
+into the tksheet `raw.time_correction.fs` cell and appended to the metadata comment as
 `Calculated fs=..., processed fs=...` (idempotent), so closing the sheet asks the user to apply it.
 Outside the GUI only the warning is emitted. If the determined value differs from the grid used in the
-run, or from an explicitly set `input.fs`, a warning is logged; the re-run then loads it and snaps on
-that grid without re-estimating.
+run, or from an explicitly set `raw.time_correction.fs`, a warning is logged; the re-run then loads it
+and snaps on that grid without re-estimating.
 
-**Config fields affecting time correction** (from `input`):
+**Config fields affecting time correction** (from `raw.time_correction`):
 
 | Field | Default | Effect on `_correct_time` |
 |-------|---------|---------------------------|
-| `corr_time_mode` | `True` | Snap-to-grid vs mask-only vs delete_inversions |
+| `mode` | `'snap'` | Snap-to-grid vs mask-only vs cleanup vs off |
 | `dt_interp_between` | `1.5s` | Minimum gap to detect a real hole (vs jitter within a segment) |
-| `corr_time_outlier_threshold_s` | `0.6s` | Spike/backward detection threshold |
+| `outlier_threshold_s` | `0.6s` | Spike/backward detection threshold |
 | `fs_rounding` | `2` | Allowed frequency precision; estimate ceils up. `>1`=decimal places, `0<v≤1`=Hz step, `0`/`None`=exact. Fractional grids are kept. |
 | `fs` | `null` | Locked frequency (Hz); overrides the estimate. The GUI offers the determined value in the tksheet; outside the GUI only a warning is logged. |
 
@@ -108,15 +114,15 @@ empty), so keeping it would silently filter 100% of the data out. Behavior:
 | Scan finds inverted extraction pair (non-monotonic file) | **Warning** + the corrected file is created (raw) or refiltered (existing `@`) once, short edge runs going into the undo diff, and the probe is repeated on it — the data is never scanned just for a span (`full_span=False`). Callers of `meta_finder` that keep the default still repair to a robust span (median ± k·MAD envelope, `csv_io.time_corr.robust_span`) from the extractor's full scan |
 | Scan finds inverted pair with no readable file (metadata sync, unreadable file) | **Warning/error**, pair kept verbatim — `main_init` strips it at Run so the probe degrades to a full load |
 | Inverted pair still reaches load (e.g. hand-edited YAML) | **Warning** (`Inverted time_ranges ... ignored ... — full-file load`) + pair dropped; actual file min/max logged after load |
-| One CSV chunk entirely outside `time_ranges` (chunked load, `input.blocksize`) | **Info** (`Skipping empty chunk (all outside time range): ...`) + chunk skipped; later chunks continue normally |
-| Every CSV chunk outside `time_ranges` | **Error** (`No time selected: all N points outside input.time_ranges[...] while file times start ...`) raised after the last chunk — the refusal is kept for a genuinely misconfigured window |
+| One CSV chunk entirely outside `time_ranges` (chunked load, `raw.blocksize`) | **Info** (`Skipping empty chunk (all outside time range): ...`) + chunk skipped; later chunks continue normally |
+| Every CSV chunk outside `time_ranges` | **Error** (`No time selected: all N points outside ...`) raised after the last chunk — the refusal is kept for a genuinely misconfigured window |
 | Full load still yields no data (`None` or 0 rows) | **Error** (`No data loaded for {pcid} — processing aborted`) → probe marked **failed**, never `ok` |
 
 Open bounds (`None`/`NaT`) are never inverted and pass through unchanged.
 
 ## Auto-filled time_ranges
 
-Edges come from the file's outermost rows, so a misread year can make the generated window exclude the real data. Before `input.time_ranges` is written at Scan:
+Edges come from the file's outermost rows, so a misread year can make the generated window exclude the real data. Before `raw.time_ranges` is written at Scan:
 
 | Condition | Behavior |
 |-----------|----------|
@@ -127,9 +133,13 @@ Edges come from the file's outermost rows, so a misread year can make the genera
 
 ## Self-correction of a generated window
 
-If a load finds the **whole input** outside `input.time_ranges` and the config is still
+Canonical correction/record-parameter contract:
+[Correction and recovered record parameters](io_formats.md#csv-correction).
+This section records only the window consequences of that contract.
+
+If a load finds the **whole input** outside `raw.time_ranges` and the config is still
 scan-generated (no `- backup`/`- original` YAML sibling), the YAML is rewritten from the data span
-(`input.time_ranges [...] excluded all data of ... ⇒ corrected to [...] (no backup)`) and the load
+(`time_ranges [...] corrected to [...] (no backup)`) and the load
 retried once.  An edited config is never rewritten: it gets a warning and the usual refusal.  A raw
 file that is split into parts (big back-shifted section) is read part by part, each with its own
 clock correction.  A short edge run outside the file's consensus span is dropped from the
@@ -141,7 +151,7 @@ inversion run longer than the `1000`-row constant, or a pandas read error); the 
 lineage record, not a precondition for trust.  A demoted file is repaired by
 `csv_io.clean.refilter_csv`, which merges the new removals into the **same** undo diff;
 `tcm.repair.commit_data_edges` then renames the `@` file and its diff from the data's own
-first row and keeps the run YAML consistent: `input.path` always follows the data, while the
+first row and keeps the run YAML consistent: `raw.path` always follows the data, while the
 stored window and the YAML's own date prefix change only when that window was still the auto
 default (a user crop is left alone) — no `@…-1` copy is created.  The trust verdict is cached per
 `(path, mtime, size)`, so a rewritten file is trusted again.  Long inversion sections are split
@@ -156,11 +166,11 @@ is dropped; a longer run is a regime change and is left intact with an error (`l
 outside the consensus span`) so the file is split into parts instead of losing data.  The corrected
 file therefore exists after Scan, and Run reads it as-is without repeating the correction.
 
-> In the GUI, ``input.time_ranges`` / ``input.calib.time_ranges_*`` date cells
+> In the GUI, ``raw.time_ranges`` / ``coefficients.corrections.*.time_ranges_*`` date cells
 > are validated live (``check: "sorted"``, same error color as a non-existent
-> ``input.path``): a cell that is **unparseable** (not ISO / dd.mm.yyyy) or
+> ``raw.path``): a cell that is **unparseable** (not ISO / dd.mm.yyyy) or
 > breaks ascending order is red-flagged — fix it before Run.  Run is gated on
-> parseable ``input.time_ranges*`` rows (`ConfigSheet.is_dates_valid`): the
+> parseable ``raw.time_ranges*`` rows (`ConfigSheet.is_dates_valid`): the
 > GUI writes every date cell in canonical ISO ``T``-form
 > (``2024-01-15T10:30:00``, see `sheet.patch.build_patch` / `iso_secs`), and
 > a row holding an unparseable cell is skipped with a warning (stored YAML
@@ -170,35 +180,35 @@ file therefore exists after Scan, and Run reads it as-is without repeating the c
 ## Config filtering
 
 Two parameters control which run YAMLs are processed, both using the same
-glob/regex auto-detection as `input.path` discovery.  The key distinction:
+glob/regex auto-detection as `raw.path` discovery.  The key distinction:
 **CLI values** may be patterns; **YAML stored values** are always resolved
 absolute paths to concrete data files.
 
 | Parameter | Source | Filters against | When set | Config generation |
 |-----------|--------|-----------------|----------|-------------------|
-| `input.path` (directory, e.g. `_raw/subdir`) | CLI/GUI search path | YAML's resolved `input.path` **location under the dir** (archive → archive file) | Only YAMLs whose data lives under the entered dir are kept (sibling `h5-old` orphans stay out) | **Runs normally** — generates configs for source files under the dir |
-| `input.path` (not directory) | CLI pattern (glob/regex/concrete) | YAML's resolved `input.path` **filename + parent-dir containment** | After generation, only YAMLs whose filename matches **and** whose data lives under the pattern parent are kept | **Runs normally** — generates configs for source files matching the pattern |
-| `input.path` ending in `.yaml` | CLI/GUI path: concrete YAML or glob/regex before `.yaml` | YAML **filename stem** (a full-name match also works) | Only existing YAMLs whose stem matches are processed; retired `-calib` configs become selectable | **Skipped entirely** — no new configs are created |
+| `raw.path` (directory, e.g. `_raw/subdir`) | CLI/GUI search path | YAML's resolved `raw.path` **location under the dir** (archive → archive file) | Only YAMLs whose data lives under the entered dir are kept (sibling `h5-old` orphans stay out) | **Runs normally** — generates configs for source files under the dir |
+| `raw.path` (not directory) | CLI pattern (glob/regex/concrete) | YAML's resolved `raw.path` **filename + parent-dir containment** | After generation, only YAMLs whose filename matches **and** whose data lives under the pattern parent are kept | **Runs normally** — generates configs for source files matching the pattern |
+| `raw.path` ending in `.yaml` | CLI/GUI path: concrete YAML or glob/regex before `.yaml` | YAML **filename stem** (a full-name match also works) | Only existing YAMLs whose stem matches are processed; retired `-calib` configs become selectable | **Skipped entirely** — no new configs are created |
 
-When `input.path` selects YAMLs, the stem filter applies on top of data-path scoping.
+When `raw.path` selects YAMLs, the stem filter applies on top of data-path scoping.
 
-**Dry-run**: combine with `program.return_=<cfg_from_args>` to list matching
+**Dry-run**: combine with `control.execution.return_=<cfg_from_args>` to list matching
 configs without processing any data:
 
 ```bash
 # List all configs (no generation, no processing)
-python scripts/tcm_proc.py "_raw" program.return_=<cfg_from_args>
+python scripts/tcm_proc.py "_raw" control.execution.return_=<cfg_from_args>
 
 # List configs matching a data file pattern (generation runs, then filter)
-python scripts/tcm_proc.py "_raw/@i_p5*.TXT" program.return_=<cfg_from_args>
+python scripts/tcm_proc.py "_raw/@i_p5*.TXT" control.execution.return_=<cfg_from_args>
 
 # List configs whose YAML stem matches a pattern (no generation)
-python scripts/tcm_proc.py "_raw/cfg_proc/run/(*@i_p5*).yaml" program.return_=<cfg_from_args>
+python scripts/tcm_proc.py "_raw/cfg_proc/run/(*@i_p5*).yaml" control.execution.return_=<cfg_from_args>
 ```
 
 ## Pattern interpretation
 
-`input.path` is automatically classified as **glob** or **regex**:
+`raw.path` is automatically classified as **glob** or **regex**:
 
 | Condition | Mode | Example input | Effective regex |
 |-----------|------|---------------|-----------------|
@@ -255,9 +265,9 @@ TSV keeps only `v` and `u` per probe.
 `Vabs = hypot(v, u)`, `Vdir = degrees(arctan2(u, v))` — exact inverse of
 `polar2dekart`.  The on-the-fly computation is in `physical.add_vabs_vdir()`.
 
-### Available `text_columns` values
+### Available `write.tsv.text_columns` values
 
-`text_columns` filters which columns appear in TSV output.  Empty (default)
+`write.tsv.text_columns` filters which columns appear in TSV output.  Empty (default)
 writes **all available** columns for the given output type.  Columns listed
 but absent from a particular output are silently skipped.
 
@@ -276,11 +286,10 @@ per-probe TSV; in combined TSV only `v` and `u` appear (Vabs/Vdir skipped).
 
 For combined multi-probe TSV, each probe's columns are interleaved per-probe:
 `v_i01, u_i01, v_i02, u_i02, ...` (axis=1 concatenation; no inclination).
-`b_all_to_one_col` is a legacy flag not read by the xr-native pipeline.
 
 ## Text type → column layout
 
-`text_type` determines which columns are read from raw CSV files:
+`raw.text_type` determines which columns are read from raw CSV files:
 
 | `text_type` | Columns read |
 |-------------|-------------|
@@ -291,7 +300,7 @@ For combined multi-probe TSV, each probe's columns are interleaved per-probe:
 Auto-detected from the file header via `csv_load.format_parts_select_raw(file_path)`;
 falls back to `format_parts_select(text_type)` when auto-detection fails.
 `text_type` is the probe type letter (first character of pcid);
-`input.text_type` only affects scan/column discovery, not loading.
+`raw.text_type` only affects scan/column discovery, not loading.
 
 ## Re-run behavior
 
@@ -360,7 +369,7 @@ Interval *i* covers `[start[i], start[i+1])` or `[start[i], ∞)` if last.
 Written **after** the data write so the NC file already exists.
 
 On re-run with data already covered, only the **latest** interval entry is
-compared to the current value (ignoring `input.time_ranges` lines) — a
+compared to the current value (ignoring `raw.time_ranges` lines) — a
 mismatch raises `ValueError` with a unified diff.
 
 The params text is built by `_build_filter_params_text()` (`_proc_common.py`)
@@ -369,40 +378,43 @@ by key:
 
 | Prefix | Source | Config section | Fields |
 |--------|--------|----------------|--------|
-| `filter.` | Process-stage NaN-out thresholds | `filter` (`ConfigFilter_InclProc`) | `min.<var>`, `max.<var>`, `bad_p_at_bursts_starts_period` |
-| `input.` | Load-stage window / thresholds | `input` (`ConfigIn_InclProc`) | `time_ranges`, `min.<var>`, `max.<var>`, `dt_min_binning_proc` |
+| `processing.nan_out.` | Process-stage NaN-out thresholds | `processing.nan_out` (`NanOutConfig`) | `min.<var>`, `max.<var>` |
+| `processing.pressure.` | Pressure burst cleanup | `processing.pressure` | `bad_p_at_bursts_starts_period` |
+| `raw.` | Raw-stage window / thresholds | `raw` (`ConfigRaw`) | `time_ranges`, `min.<var>`, `max.<var>` |
+| `processing.binning.` | Raw-binning threshold | `processing.binning` | `dt_min_binning_proc` |
 | `coef.` | Prepared coefficients | `coefs` dict (post `prepare_coefs()`) | All keys except `dates`, `Rz`; default-valued entries are filtered on write |
+| `schema_version` | Param text schema version | — | `2` |
 
-The comparison on skip strips `input.time_ranges` lines before comparing —
+The comparison on skip strips `raw.time_ranges` lines before comparing —
 so changing only the time window (e.g. narrowing `time_ranges`) does NOT
 trigger a `ValueError`; only filter or coefficient changes do.  The full
-(including `input.time_ranges`) text is still stored for diagnostic purposes.
+(including `raw.time_ranges`) text is still stored for diagnostic purposes.
 
 **Example** `/param_spans/{tbl}` with two intervals:
 
 | `start` | `params` |
 |---|---|
-| `2024-01-15T10:00:00` | `coef.Ag=[[1. 0. 0.] ...]` · `filter.max.Ax=5` · `input.time_ranges=[…]` |
-| `2024-02-01T09:30:00` | `coef.Ag=[[1. 0. 0.] ...]` · `filter.max.Ax=5` · `input.time_ranges=[…]` |
+| `2024-01-15T10:00:00` | `coef.Ag=[[1. 0. 0.] ...]` · `processing.nan_out.max.Ax=5` · `raw.time_ranges=[…]` |
+| `2024-02-01T09:30:00` | `coef.Ag=[[1. 0. 0.] ...]` · `processing.nan_out.max.Ax=5` · `raw.time_ranges=[…]` |
 
 ## `overwrite_db` behavior
 
 | `overwrite_db` | Params changed? | `time_ranges` vs existing | Behavior |
 |:---:|:---:|:---:|---|
-| `None` | No | subset | **Skip NC** — export TSV only |
-| `None` | No | extends | **Append** — append new tail only |
-| `None` | Yes | extends | **Append + warn** — keep existing, append new |
-| `None` | Yes | contained | **Error** — suggest `out.overwrite_db=splice` |
-| `"splice"` | — | subset | **Splice** — keep outside, replace inside with reprocessed |
-| `"splice"` | — | extends | **Splice** — keep outside, replace/append inside |
-| `"splice"` | — | None | **Splice** — reprocess all from source |
-| `"trim"` | — | subset | **Trim** — delete outside `time_ranges`, no reprocessing |
-| `"trim"` | — | extends | **Trim + append** — trim existing, process/append new |
-| `"export"` | — | any | **Export only** — block NC writes, export TSV |
+| `append` | No | subset | **Skip NC** — export TSV only |
+| `append` | No | extends | **Append** — append new tail only |
+| `append` | Yes | extends | **Append + warn** — keep existing, append new |
+| `append` | Yes | contained | **Error** — suggest `write.nc.overwrite_db=splice` |
+| `splice` | — | subset | **Splice** — keep outside, replace inside with reprocessed |
+| `splice` | — | extends | **Splice** — keep outside, replace/append inside |
+| `splice` | — | None | **Splice** — reprocess all from source |
+| `trim` | — | subset | **Trim** — delete outside `time_ranges`, no reprocessing |
+| `trim` | — | extends | **Trim + append** — trim existing, process/append new |
+| `export` | — | any | **Export only** — block NC writes, export TSV |
 
 ### Absent text files
 
-When the text file referenced by `input.path` no longer exists on disk, the
+When the text file referenced by `raw.path` no longer exists on disk, the
 pipeline can still load from `*.raw.nc` via the **raw NC fast-path** — provided:
 
 1. `*.raw.nc` exists and its time range covers `time_ranges`, AND
@@ -424,20 +436,22 @@ Each source file gets its own YAML at `cfg_proc/run/{source_stem}.yaml`, startin
 
 ```yaml
 # @package _global_
-input:
+raw:
   path: "/abs/path/to/@i_01.txt"
   tables: ["incl01"]
-  coefs:
-    Ag: [[1,0,0],[0,1,0],[0,0,1]]
-out:
-  dt_bins: [0, 2, 600]
-  text_path: "text_output"
-filter: {}
+coefficients:
+  Ag: [[1,0,0],[0,1,0],[0,0,1]]
+processing:
+  binning:
+    dt_bins: [0, 2, 600]
+write:
+  tsv:
+    text_path: "text_output"
 ```
 
-Override any top-level field (`input`, `out`, `filter`, `program`). The `# @package _global_`
-directive tells Hydra to merge this YAML's contents at the Config root rather than under a
-`run` namespace.
+Override any top-level section (`raw`, `coefficients`, `processing`, `write`, `control`). The
+`# @package _global_` directive tells Hydra to merge this YAML's contents at the Config root rather
+than under a `run` namespace.
 
 Minimal viable config, azimuth calibration, and filter expansion are
 documented in [the configuration guide](../user_guide/configuration.md).

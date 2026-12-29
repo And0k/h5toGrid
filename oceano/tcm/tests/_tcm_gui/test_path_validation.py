@@ -1,14 +1,15 @@
 """Tests for generalized red-fg cell validation (``_apply_validations``).
 
-Covers ``check: "exists"`` rows (``input.path``, ``input.coefs.path``): any
-cell whose committed path doesn't exist on disk gets red foreground, while
-the Run button stays gated on ``input.path`` only (``coefs_path`` is
-optional — coefficients may be entered manually).  ``check: "sorted"``
-rows (``input.time_ranges``, ``metadata.time_range``) get red foreground on
-any date cell that is unparseable or breaks the ascending order of the
-sequence; the Run button additionally gates on ``ConfigSheet.is_dates_valid``
-(unparseable ``input.time_ranges`` cells would skip the YAML row write and
-silently keep the stored window — see ``sheet.patch.build_patch``).
+Covers ``check: "exists"`` rows (``raw.path``,
+``coefficients.path``): any cell whose committed path doesn't
+exist on disk gets red foreground, while the Run button stays gated on
+``raw.path`` only (the coefs source is optional — coefficients may be
+entered manually).  ``check: "sorted"`` rows (``raw.time_ranges``,
+``metadata.time_range``) get red foreground on any date cell that is
+unparseable or breaks the ascending order of the sequence; the Run button
+additionally gates on ``ConfigSheet.is_dates_valid`` (unparseable
+``raw.time_ranges`` cells would skip the YAML row write and silently
+keep the stored window — see ``sheet.patch.build_patch``).
 """
 
 from __future__ import annotations
@@ -21,20 +22,20 @@ from tcm_gui import theme
 
 
 def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = None):
-    """ConfigSheet with the given input/coefs_path values (mocked tksheet).
+    """ConfigSheet with the given source/coefs path values (mocked tksheet).
 
     ``insert`` records per-row cell values so ``sh.item(iid).get("values")``
     (the read used by ``_apply_validations`` / ``is_path_valid``) resolves.
     """
-    from tcm.schema import Config
+    from tcm.config import Config
     from tcm_gui.sheet import ConfigSheet
 
     cfg = {
-        "input": {
-            "path": path,
-            "time_ranges": time_ranges,
-            "coefs": {"path": coefs_path, "Ag": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]},
-        }
+        "raw": {"path": path, "time_ranges": time_ranges},
+        "coefficients": {
+            "path": coefs_path,
+            "Ag": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        },
     }
     mock_sh = MagicMock()
     mock_sh.total_columns.return_value = 6
@@ -61,7 +62,7 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     cs.sh = mock_sh
     cs._meta = {}
     cs._nv = 6
-    cs._full = False
+    cs._full = True
     cs._cfg = cfg
     cs._data_time_ranges = list(time_ranges) if time_ranges else None
     cs._config_root = Config
@@ -72,7 +73,7 @@ def _make_sheet(path: str, coefs_path: str, *, time_ranges: list[str] | None = N
     cs._vis = ()
     cs._col_resize = MagicMock()
     cs.on_validity_change = None  # __new__ bypasses __init__ defaults
-    cs._build_coefs(cfg)
+    cs._build_tree(cfg)
     for m in cs._meta.values():
         m["open"] = True
     return cs, mock_sh
@@ -196,11 +197,11 @@ class TestApplyValidations:
         assert red[0].kwargs["row"] == cs._row_map()[in_iid]
 
     def test_input_path_empty_restores_loaded_default(self, tmp_path):
-        """Entering empty on input.path restores the loaded run-YAML path.
+        """Entering empty on raw.path restores the loaded run-YAML path.
 
-        input.path has no schema default (None); its "default" is the value the
-        config was loaded with.  Pressing Enter on the emptied cell restores that
-        value; click-away keeps it empty (explicit disable).
+        raw.path has no schema default (None); its "default" is the value
+        the config was loaded with.  Pressing Enter on the emptied cell restores
+        that value; click-away keeps it empty (explicit disable).
         """
         data_file = tmp_path / "i_p05.TXT"
         data_file.write_text("dummy")
@@ -255,7 +256,7 @@ class TestDateChecks:
     """``check: "sorted"`` — format (parseable) + ascending order, same error fg."""
 
     def test_sorted_marker_on_time_ranges_row(self, tmp_path):
-        """``check: "sorted"`` lands on the input.time_ranges row."""
+        """``check: "sorted"`` lands on the raw.time_ranges row."""
         cs, _ = _make_sheet(str(tmp_path), str(tmp_path))
         assert cs._meta[_iid(cs, label="time_ranges")].get("check") == "sorted"
 
@@ -391,7 +392,7 @@ class TestDateChecks:
         assert _red_calls(mock_sh) == []
 
     def test_is_dates_valid_gates_unparseable_window(self, tmp_path):
-        """Run gate: unparseable input.time_ranges cell → False; metadata stays visual-only."""
+        """Run gate: unparseable raw.time_ranges cell → False; metadata stays visual-only."""
         cs, _ = _make_sheet(str(tmp_path), str(tmp_path), time_ranges=["2024-01-01T00:00:00", "oops"])
         assert cs.is_dates_valid() is False
 
@@ -424,12 +425,12 @@ class TestNodeLabelPropagation:
             str(tmp_path), str(tmp_path), time_ranges=["2024-01-02T00:00:00", "2024-01-01T00:00:00"]
         )
         self._isolate_validation(cs)
-        tr, inp = _iid(cs, label="time_ranges"), _iid(cs, type="input")
+        tr, read = _iid(cs, label="time_ranges"), _iid(cs, path="raw.path")
         cs._apply_validations(tr)
         row_of = cs._row_map()
-        assert row_of[inp] in _label_rows(mock_sh, theme.INVALID_FG), (
-            f"invalid time_ranges child must redden input header; red rows="
-            f"{_label_rows(mock_sh, theme.INVALID_FG)}, input row={row_of[inp]}"
+        assert row_of[read] in _label_rows(mock_sh, theme.INVALID_FG), (
+            f"invalid time_ranges child must redden its read header; red rows="
+            f"{_label_rows(mock_sh, theme.INVALID_FG)}, read row={row_of[read]}"
         )
 
     def test_valid_time_ranges_clears_input_header(self, tmp_path):
@@ -437,10 +438,10 @@ class TestNodeLabelPropagation:
             str(tmp_path), str(tmp_path), time_ranges=["2024-01-02T00:00:00", "2024-01-01T00:00:00"]
         )
         self._isolate_validation(cs)
-        tr, inp = _iid(cs, label="time_ranges"), _iid(cs, type="input")
+        tr, read = _iid(cs, label="time_ranges"), _iid(cs, path="raw.path")
         row_of = cs._row_map()
         cs._apply_validations(tr)
-        assert row_of[inp] in _label_rows(mock_sh, theme.INVALID_FG), "precondition: header red"
+        assert row_of[read] in _label_rows(mock_sh, theme.INVALID_FG), "precondition: header red"
 
         # Simulate the edit fixing the pair: sorted values now satisfy the row.
         mock_sh.item.side_effect = lambda iid: {
@@ -448,8 +449,8 @@ class TestNodeLabelPropagation:
         }
         mock_sh.reset_mock()
         cs._apply_validations(tr)
-        assert row_of[inp] not in _label_rows(mock_sh, theme.INVALID_FG), (
-            f"fixed time_ranges must clear input header error; red rows="
+        assert row_of[read] not in _label_rows(mock_sh, theme.INVALID_FG), (
+            f"fixed time_ranges must clear read header error; red rows="
             f"{_label_rows(mock_sh, theme.INVALID_FG)}"
         )
 
@@ -458,11 +459,11 @@ class TestNodeLabelPropagation:
             str(tmp_path), str(tmp_path), time_ranges=["2024-01-03T00:00:00", "2024-01-01T00:00:00"]
         )
         self._isolate_validation(cs)
-        tr, inp = _iid(cs, label="time_ranges"), _iid(cs, type="input")
+        tr, read = _iid(cs, label="time_ranges"), _iid(cs, path="raw.path")
         # Stored window later than the live start → the live (unsorted) window is "broader".
         cs._sync_status = {"meta_tr": ["2024-01-04T00:00:00", "2024-01-04T00:00:00"]}
         cs._apply_validations(tr)
-        assert cs._node_has_warning(inp) is True, "precondition: parent also warns"
-        assert cs._node_label_fg(inp) == theme.INVALID_FG, (
-            f"error must beat warning on the parent header, got {cs._node_label_fg(inp)!r}"
+        assert cs._node_has_warning(read) is True, "precondition: parent also warns"
+        assert cs._node_label_fg(read) == theme.INVALID_FG, (
+            f"error must beat warning on the parent header, got {cs._node_label_fg(read)!r}"
         )

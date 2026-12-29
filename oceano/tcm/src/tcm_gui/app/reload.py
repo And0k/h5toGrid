@@ -9,7 +9,7 @@ from typing import Any
 
 from utils import log_init
 
-from tcm import config_yaml, format, schema
+from tcm import config, config_yaml, format, to_omegaconf
 from tcm_gui import cli_cfg
 from tcm_gui._i18n import STRINGS as _S
 from tcm_gui._i18n import fmt_status
@@ -97,16 +97,16 @@ def _set_cell(sheet: Any, iid: Any, col: int, value: Any) -> None:
 
 
 def _set_input_path(sheet: Any, path: str) -> None:
-    """Point the sheet's ``input.path`` cell and loaded cfg at *path*."""
+    """Point the sheet's ``raw.path`` cell and loaded cfg at *path*."""
     if isinstance(getattr(sheet, "_cfg", None), dict):
-        sheet._cfg.setdefault("input", {})["path"] = path
+        cli_cfg.set_path(sheet._cfg, "raw.path", path)
     iid = next((i for i, m in sheet._meta.items() if m.get("type") == "input"), None)
     if iid is not None:
         _set_cell(sheet, iid, 0, path)
 
 
 def _replace_auto_time_ranges(sheet: Any, old: list[str], new: list[str]) -> bool:
-    """Replace ``input.time_ranges`` cells only while they still mirror *old* (auto value).
+    """Replace ``raw.time_ranges`` cells only while they still mirror *old* (auto value).
 
     Hand-edited cells (a real crop) never match and stay untouched; empty cells keep
     their ghost default, which follows the new held window.
@@ -129,8 +129,8 @@ def apply_data_edges(app: Any, sheet: Any, data: Path, edges: list[str] | None) 
 
     Called on the Tk main thread with the result of a durable repair.  The tab
     maps follow the run YAML (which :func:`tcm.repair.commit_data_edges` may
-    have retargeted), the ``input.path`` cell and cfg point at the new data file,
-    the held data window is updated, and an auto-written ``input.time_ranges``
+    have retargeted), the ``raw.path`` cell and cfg point at the new data file,
+    the held data window is updated, and an auto-written ``raw.time_ranges``
     (still equal to the old window) is replaced by the new default while a user
     crop survives.  Tint, ghost defaults, validations and the plot then follow
     the same holders; the old path's row-time map is dropped and the current view
@@ -142,7 +142,7 @@ def apply_data_edges(app: Any, sheet: Any, data: Path, edges: list[str] | None) 
         str(v)
         for v in (getattr(sheet, "_edge_time_range", None) or getattr(sheet, "_data_time_ranges", None) or [])
     ]
-    old_path = str(((getattr(sheet, "_cfg", {}) or {}).get("input") or {}).get("path") or "")
+    old_path = str(to_omegaconf.select_path(getattr(sheet, "_cfg", {}) or {}, "raw.path") or "")
     stem = getattr(sheet, "_page_stem", "")
     yp = (getattr(app, "_yaml_paths", {}) or {}).get(stem)
     if (new_yp := yp if yp and Path(yp).is_file() else config_yaml.find_run_yaml(data)) is not None:
@@ -177,6 +177,7 @@ def apply_data_edges(app: Any, sheet: Any, data: Path, edges: list[str] | None) 
     if old_path and old_path != str(data):
         with suppress(Exception):
             from meta_finder.data_proc_funcs import forget_burst_times
+
             from tcm._xr.plot import forget_row_time_map
 
             forget_row_time_map(old_path)
@@ -217,7 +218,7 @@ def reload_tab_after_run(app: Any, stem: str, sheet: Any, processed: set[str]) -
         sheet.load(
             disk,
             full=getattr(app, "_full_mode", False),
-            config_root=schema.Config,
+            config_root=config.Config,
             metadata=meta_for_stem(stem, device_meta),
             metadata_path=str(metadata_path) if metadata_path else None,
             preserve_plot=True,
@@ -235,4 +236,3 @@ def reload_tabs_after_run(
     _rebind_tabs(app, rebinds)
     processed_pcids = set(processed or [])
     return sum(reload_tab_after_run(app, stem, sheet, processed_pcids) for stem, sheet in app._pages.items())
-

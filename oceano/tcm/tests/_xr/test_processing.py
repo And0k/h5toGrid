@@ -14,71 +14,99 @@ from omegaconf import DictConfig
 import tcm.cli as _cli
 import tcm.processing as _processing
 import tcm.recovery as _recovery
-from tcm import format as _format
+from tcm import config, format as _format
 from tcm.incl_calc import coefs as _coefs
-from tcm.schema import ConfigInCoefs_InclProc, Return
+
+#: Bundled coefficient library location (explicit-use only; schema default is None).
+_COEFS_DEFAULT_PATH = Path(_processing.__file__).parent / "cfg" / "coef" / "calibration.h5"
+_YAML_EXPORT_DIR = _COEFS_DEFAULT_PATH.parent / "yaml_export"
 
 
 class TestGetCoefsFromCfg:
-    """get_coefs_from_cfg: coefs.path fallback, override merge, list→ndarray."""
+    """get_coefs_from_cfg: path fallback, override merge, list→ndarray."""
 
-    def test_fallback_to_class_default_path(self, mocker):
-        """When cfg_in has no coefs.path, falls back to ConfigInCoefs_InclProc.path."""
+    def test_no_path_no_search(self, mocker):
+        """Without coefficients.path nothing is searched — no bundled-library fallback."""
         mock_get = mocker.patch.object(_coefs, "get_coefs", return_value={"Ag": np.eye(3)})
         _coefs.get_coefs_from_cfg({}, "i_01")
         args, _ = mock_get.call_args
-        assert ConfigInCoefs_InclProc.path in args[0]
+        assert args[0] == []
 
-    def test_explicit_path_used_first(self, mocker):
-        """When cfg_in.coefs has path, it appears before the class default."""
+    def test_explicit_path_used_alone(self, mocker):
+        """When coefficients.path is set, it is the only searched document."""
         mock_get = mocker.patch.object(_coefs, "get_coefs", return_value={"Ag": np.eye(3)})
-        _coefs.get_coefs_from_cfg({"coefs": {"path": "/custom/path.h5"}}, "i_01")
+        _coefs.get_coefs_from_cfg({"path": "/custom/path.h5"}, "i_01")
         args, _ = mock_get.call_args
-        assert Path(args[0][0]) == Path("/custom/path.h5")
-        assert ConfigInCoefs_InclProc.path in args[0]
+        assert args[0] == [Path("/custom/path.h5")]
 
     def test_coefs_paths_is_list(self, mocker):
         """coefs_paths passed to get_coefs must always be a list, not a scalar."""
         mock_get = mocker.patch.object(_coefs, "get_coefs", return_value={})
-        _coefs.get_coefs_from_cfg({"coefs": {"path": "/some/path.h5"}}, "i_01")
+        _coefs.get_coefs_from_cfg({"path": "/some/path.h5"}, "i_01")
         args, _ = mock_get.call_args
         assert isinstance(args[0], list)
 
     def test_override_passed_as_coefs_ovr(self, mocker):
-        """cfg_in.coefs is forwarded as coefs_ovr to get_coefs."""
+        """Coefficient leaves are forwarded as coefs_ovr to get_coefs."""
         override = {"azimuth_shift_deg": 195.0}
         mock_get = mocker.patch.object(_coefs, "get_coefs", return_value=override)
-        _coefs.get_coefs_from_cfg({"coefs": override}, "i_01")
+        _coefs.get_coefs_from_cfg(override, "i_01")
         _, kwargs = mock_get.call_args
         assert kwargs["coefs_ovr"] == override
 
     def test_override_replaces_value(self, mocker):
         """Override values replace loaded coefs (delegated to get_coefs)."""
         mocker.patch.object(_coefs, "get_coefs", return_value={"azimuth_shift_deg": 195.0, "Ag": np.eye(3)})
-        coefs = _coefs.get_coefs_from_cfg({"coefs": {"azimuth_shift_deg": 195.0}}, "i_01")
+        coefs = _coefs.get_coefs_from_cfg({"azimuth_shift_deg": 195.0}, "i_01")
         assert coefs["azimuth_shift_deg"] == 195.0
 
     def test_empty_coefs_returns_dict(self, mocker):
-        """Empty coefs still returns a dict (not None)."""
+        """Empty coefficients still returns a dict (not None)."""
         mocker.patch.object(_coefs, "get_coefs", return_value={})
         assert isinstance(_coefs.get_coefs_from_cfg({}, "i_01"), dict)
 
-    def test_yaml_export_dir_added_as_final_fallback(self, mocker):
-        """yaml_export dir of the class-default coefs is appended as final fallback."""
+    def test_bundled_library_never_searched_implicitly(self, mocker):
+        """Neither bundled calibration.h5 nor yaml_export is appended implicitly."""
         mock_get = mocker.patch.object(_coefs, "get_coefs", return_value={})
         _coefs.get_coefs_from_cfg({}, "i_01")
-        args, _ = mock_get.call_args
-        expected_yaml_dir = ConfigInCoefs_InclProc.path.parent / "yaml_export"
-        assert expected_yaml_dir in args[0]
-        assert args[0][-1] == expected_yaml_dir
+        paths = mock_get.call_args.args[0]
+        assert _COEFS_DEFAULT_PATH not in paths
+        assert _YAML_EXPORT_DIR not in paths
 
-    def test_yaml_export_not_duplicated_with_explicit_path(self, mocker):
-        """Explicit ``coefs.path`` already pointing at ``yaml_export`` dir → no duplicate append."""
+    def test_explicit_yaml_export_path_searched_once(self, mocker):
+        """Explicit ``path`` pointing at ``yaml_export`` is searched exactly once."""
         mock_get = mocker.patch.object(_coefs, "get_coefs", return_value={})
-        yaml_dir = ConfigInCoefs_InclProc.path.parent / "yaml_export"
-        _coefs.get_coefs_from_cfg({"coefs": {"path": str(yaml_dir)}}, "i_01")
+        _coefs.get_coefs_from_cfg({"path": str(_YAML_EXPORT_DIR)}, "i_01")
         args, _ = mock_get.call_args
-        assert args[0].count(yaml_dir) == 1
+        assert args[0].count(_YAML_EXPORT_DIR) == 1
+
+
+class TestCoefFileDrift:
+    """_coef_file_drift: config-layer edits vs the raw-NC coef layer."""
+
+    def test_user_rz_absent_from_file_drifts(self, mocker):
+        """Instant-calibrate Rz (non-default, absent in NC group) must drift → written back."""
+        user_rz = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+        merged = {"Ag": np.eye(3) * 0.00173, "Rz": user_rz}
+        file_coefs = {"Ag": np.eye(3) * 0.00173, "dates": {"Ag": "2024-01-01"}}
+        assert _processing._coef_file_drift(merged, file_coefs) == {"Rz"}
+
+    def test_default_valued_absent_key_does_not_drift(self, mocker):
+        """Defaults-filled leaves absent from the file are not perpetual drift."""
+        merged = {"Ag": np.eye(3) * 0.00173, "Rz": np.eye(3)}
+        file_coefs = {"Ag": np.eye(3) * 0.00173}
+        assert _processing._coef_file_drift(merged, file_coefs) == set()
+
+    def test_changed_file_key_drifts(self, mocker):
+        """A prepared value differing from the file copy drifts."""
+        merged = {"Ag": np.eye(3) * 2.0}
+        file_coefs = {"Ag": np.eye(3)}
+        assert _processing._coef_file_drift(merged, file_coefs) == {"Ag"}
+
+    def test_identical_dicts_no_drift(self, mocker):
+        """Identical merged/file layers → no drift (meta keys ignored)."""
+        same = {"Ag": np.eye(3), "date": "2024-01-01", "dates": {"Ag": "2024-01-01"}}
+        assert _processing._coef_file_drift(dict(same), dict(same)) == set()
 
 
 class TestGetCoefsArrayConversion:
@@ -187,21 +215,23 @@ class TestRunProcessingDispatch:
     def _cfg(tmp_path: Path) -> DictConfig:
         return DictConfig(
             {
-                "input": {"path": "/dummy.txt"},
-                "out": {"dt_bins": [0], "dir": str(tmp_path / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
-                "files": [{"path": "/f1.txt", "coefs": {}}, {"path": "/f2.txt", "coefs": {}}],
+                "raw": {"path": "/dummy.txt"},
+                "coefficients": {},
+                "processing": {},
+                "write": {},
+                "control": {},
+                "files": [{"path": "/f1.txt"}, {"path": "/f2.txt"}],
             }
         )
 
     @staticmethod
     def _main_init_cfg(tmp_path: Path) -> dict:
         return {
-            "input": {"path": Path("/dummy.txt"), "tables": ["incl*"]},
-            "out": {"dt_bins": [timedelta(0)], "dir": str(tmp_path / "out")},
-            "filter": {},
-            "program": {"return_": Return.END, "verbose": "INFO"},
+            "raw": {"path": Path("/dummy.txt"), "tables": ["incl*"], "time_correction": {}},
+            "coefficients": {},
+            "processing": {"binning": {"dt_bins": [timedelta(0)]}},
+            "write": {"nc": {"db_path": None}, "tsv": {"text_path": None}},
+            "control": {"execution": {"return_": config.Return.END}},
             "files": [{"path": Path("/f1.txt")}, {"path": Path("/f2.txt")}],
         }
 
@@ -245,9 +275,11 @@ class TestRunProcessingDispatch:
         ds_raw = xr.Dataset({"time": ("time", [0, 1])})
         mocker.patch.object(_cli, "main_init", return_value=self._main_init_cfg(tmp_path))
         mocker.patch.object(_format, "to_pcid_from_name", return_value="i_01")
-        mocker.patch.object(_processing, "get_coefs_from_cfg", return_value={})
+        # Non-default coefs: empty/defaults would stop the probe before persist.
+        _coefs = {"Ag": np.eye(3) * 2.0}
+        mocker.patch.object(_processing, "get_coefs_from_cfg", return_value=_coefs)
         mocker.patch.object(_processing, "_load_batch", return_value=(ds_raw, None))
-        mocker.patch.object(_processing.xr_coefs, "prepare_coefs", return_value=({}, None, {}, "ok"))
+        mocker.patch.object(_processing.xr_coefs, "prepare_coefs", return_value=(_coefs, None, {}, "ok"))
         mock_process = mocker.patch.object(
             _processing,
             "_process_and_persist",
@@ -267,26 +299,23 @@ class TestBuildFilterParamsText:
     """_build_filter_params_text produces sorted key=value lines for _run_params attr."""
 
     @pytest.mark.parametrize(
-        ("cfg_in", "cfg_filter", "coefs", "expected_lines", "forbidden_substrings"),
+        ("cfg", "coefs", "expected_lines", "forbidden_substrings"),
         [
             pytest.param(
-                {},
-                {"min": {"g_minus_1": 0.01}, "max": {"h_minus_1": 8.0}},
+                {"processing": {"nan_out": {"min": {"g_minus_1": 0.01}, "max": {"h_minus_1": 8.0}}}},
                 None,
-                ["filter.max.h_minus_1=8.0", "filter.min.g_minus_1=0.01"],
+                ["processing.nan_out.max.h_minus_1=8.0", "processing.nan_out.min.g_minus_1=0.01"],
                 [],
                 id="filter_min_max",
             ),
             pytest.param(
-                {"time_ranges": ["2024-01-01", "2024-06-01"]},
-                {},
+                {"raw": {"time_ranges": ["2024-01-01", "2024-06-01"]}},
                 None,
-                ["input.time_ranges=[2024-01-01, 2024-06-01]"],
+                ["raw.time_ranges=[2024-01-01, 2024-06-01]"],
                 [],
                 id="time_ranges",
             ),
             pytest.param(
-                {},
                 {},
                 {"azimuth_shift_deg": 180.0, "kVabs": 1.5, "dates": {}},
                 ["coef.azimuth_shift_deg=180", "coef.kVabs=1.5"],
@@ -295,7 +324,6 @@ class TestBuildFilterParamsText:
             ),
             pytest.param(
                 {},
-                {},
                 {"Ag": np.eye(2) * 0.00173, "Cg": np.array([1.0, 2.0, 3.0]), "dates": {}},
                 ["coef.Ag=", "coef.Cg=", "0.00173"],
                 [],
@@ -303,41 +331,51 @@ class TestBuildFilterParamsText:
             ),
             pytest.param(
                 {},
-                {},
                 {"Rz": np.eye(3), "dates": {}},
                 [],
                 ["Rz"],
                 id="coef_rz_skipped",
             ),
             pytest.param(
-                {"time_ranges": ["2024-01-01", "2024-06-01"]},
-                {"max": {"h_minus_1": 8.0}},
+                {
+                    "raw": {"time_ranges": ["2024-01-01", "2024-06-01"]},
+                    "processing": {"nan_out": {"max": {"h_minus_1": 8.0}}},
+                },
                 {"azimuth_shift_deg": 180.0, "dates": {}},
-                ["input.time_ranges=", "filter.max.h_minus_1=8.0", "coef.azimuth_shift_deg=180"],
+                [
+                    "raw.time_ranges=",
+                    "processing.nan_out.max.h_minus_1=8.0",
+                    "coef.azimuth_shift_deg=180",
+                ],
                 ["coef.dates"],
                 id="sorted_output_mixed",
             ),
-            pytest.param({}, {}, None, [], [], id="empty_inputs"),
+            pytest.param({}, None, [], [], id="empty_inputs"),
             pytest.param(
-                {"dt_min_binning_proc": 120},
-                {},
+                {"processing": {"binning": {"dt_min_binning_proc": 120}}},
                 None,
-                ["input.dt_min_binning_proc=120"],
+                ["processing.binning.dt_min_binning_proc=120"],
                 [],
                 id="dt_min_binning_proc",
+            ),
+            pytest.param(
+                {"processing": {"pressure": {"bad_p_at_bursts_starts_period": "1h"}}},
+                None,
+                ["processing.pressure.bad_p_at_bursts_starts_period=1h"],
+                [],
+                id="bad_p_period",
             ),
         ],
     )
     def test_build_filter_params_text(
         self,
-        cfg_in: dict,
-        cfg_filter: dict,
+        cfg: dict,
         coefs: dict | None,
         expected_lines: list[str],
         forbidden_substrings: list[str],
     ):
         """Parametrized validation of _build_filter_params_text output."""
-        result = _processing._build_filter_params_text(cfg_in, cfg_filter, coefs=coefs)
+        result = _processing._build_filter_params_text(cfg, coefs=coefs)
         lines = result.splitlines()
 
         assert all(any(exp in ln for ln in lines) for exp in expected_lines)
@@ -370,18 +408,16 @@ class TestLoadBatchReal:
         d = _cli.main_init(
             DictConfig(
                 {
-                    "input": {
+                    "raw": {
                         "path": str(first),
-                        "coefs": {},
                         "tables": ["incl*"],
                         "text_type": None,
-                        "text_line_regex": None,
-                        "prefix": None,
-                        "dt_from_utc": 0,
+                        "time_correction": {},
                     },
-                    "out": {"dt_bins": [0], "dir": str(first.parent.parent)},
-                    "filter": {},
-                    "program": {"return_": Return.END, "verbose": "INFO"},
+                    "coefficients": {},
+                    "processing": {"nan_out": {}, "binning": {}, "pressure": {}},
+                    "write": {"nc": {}, "tsv": {}, "veusz": {}},
+                    "control": {"execution": {"return_": config.Return.END}, "plot": {}},
                 }
             )
         )

@@ -43,7 +43,7 @@ read, so the session comes first and the bar comes last.
   Composition only, plus `on_change` (a drawn region takes the one edit path) and `set_extent`
   (the `t0`/`t1` args were accepted and ignored, leaving the axis at 1970).
 - [x] I0e Filter pane — **built** — [`filter_panel.md`](filter_panel.md#the-pane).  One widget
-  per editable leaf, writing `cfg["filter"]` and taking the same edit path as a typed field;
+  per editable leaf, writing `cfg["processing"]` and taking the same edit path as a typed field;
   lists render as indexed leaves, matching the config sheet.
 - [x] I0f Per-instrument tab bar — **built** — [`tab_bar.md`](tab_bar.md).  Extends the
   existing `pn.Tabs`; the set is pure, an instrument adds panes and cannot replace one, and no

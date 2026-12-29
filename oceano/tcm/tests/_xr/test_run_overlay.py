@@ -11,7 +11,7 @@ import pytest
 import xarray as xr
 
 import tcm.persist as persist_mod
-from tcm import schema
+from tcm import config
 from tcm._xr import physical, storage
 from tcm._xr.plot import (
     PlotWindow,
@@ -32,8 +32,14 @@ _COEFS = {
     "azimuth_shift_deg": 0.0,
     "calc_version": "trigonometric(incl)",
 }
-_CFG_IN = {"min": {"M": -5}, "max": {"M": 5}, "dt_min_binning_proc": "2s"}
-_CFG_FILTER = {"min": {"M": -1}, "max": {"M": 1}, "bad_p_at_bursts_starts_period": ""}
+_CFG = {
+    "load": {"read": {"min": {"M": -5}, "max": {"M": 5}}},
+    "processing": {
+        "nan_out": {"min": {"M": -1}, "max": {"M": 1}},
+        "pressure": {"bad_p_at_bursts_starts_period": ""},
+        "binning": {"dt_min_binning_proc": "2s"},
+    },
+}
 
 
 def _time(n: int, step_s: int = 1) -> np.ndarray:
@@ -41,27 +47,33 @@ def _time(n: int, step_s: int = 1) -> np.ndarray:
 
 
 def test_processing_signature_is_stable_and_change_sensitive():
-    base = processing_signature(_COEFS, None, _CFG_FILTER, _CFG_IN)
-    assert base == processing_signature(_COEFS, None, _CFG_FILTER, _CFG_IN), (
+    base = processing_signature(_COEFS, None, _CFG)
+    assert base == processing_signature(_COEFS, None, _CFG), (
         "identical processing inputs must produce the same signature"
     )
     changed_coefs = {**_COEFS, "Ag": np.eye(3) * 2}
-    changed_filter = {**_CFG_FILTER, "max": {"M": 2}}
+    changed_filter = {
+        **_CFG,
+        "processing": {**_CFG["processing"], "nan_out": {"min": {"M": -1}, "max": {"M": 2}}},
+    }
     changed_matrix = np.eye(3) * 2
-    assert processing_signature(changed_coefs, None, _CFG_FILTER, _CFG_IN) != base, (
-        "a coefs change must change the signature"
-    )
-    assert processing_signature(_COEFS, changed_matrix, _CFG_FILTER, _CFG_IN) != base, (
+    assert processing_signature(changed_coefs, None, _CFG) != base, "a coefs change must change the signature"
+    assert processing_signature(_COEFS, changed_matrix, _CFG) != base, (
         "a zeroing-matrix change must change the signature"
     )
-    assert processing_signature(_COEFS, None, changed_filter, _CFG_IN) != base, (
+    assert processing_signature(_COEFS, None, changed_filter) != base, (
         "a filter-limit change must change the signature"
     )
-    ignored_window = {**_CFG_IN, "time_ranges": ["2024-01-01T00:00:00", "2024-01-01T00:01:00"]}
-    assert processing_signature(_COEFS, None, _CFG_FILTER, ignored_window) == base, (
-        "input.time_ranges must not matter for an unchanged noAvg output"
+    ignored_window = {
+        **_CFG,
+        "load": {
+            "read": {**_CFG["load"]["read"], "time_ranges": ["2024-01-01T00:00:00", "2024-01-01T00:01:00"]}
+        },
+    }
+    assert processing_signature(_COEFS, None, ignored_window) == base, (
+        "load.read.time_ranges must not matter for an unchanged noAvg output"
     )
-    assert processing_signature(_COEFS, None, _CFG_FILTER, ignored_window, include_window=True) != base, (
+    assert processing_signature(_COEFS, None, ignored_window, include_window=True) != base, (
         "include_window=True must include the configured window"
     )
 
@@ -145,7 +157,7 @@ def test_load_processed_plot_page_keeps_base_cache_separate(tmp_path):
     )
     base = load_plot_page(
         raw_path,
-        {"coefs": _COEFS},
+        {"coefficients": {"prepare": config.nest_prepare(_COEFS)}},
         PlotWindow(page_rows=100),
         pcid="i_01",
         coefs=_COEFS,
@@ -166,7 +178,7 @@ def test_load_processed_plot_page_keeps_base_cache_separate(tmp_path):
     )
     again = load_plot_page(
         raw_path,
-        {"coefs": _COEFS},
+        {"coefficients": {"prepare": config.nest_prepare(_COEFS)}},
         PlotWindow(page_rows=100),
         pcid="i_01",
         coefs=_COEFS,
@@ -206,13 +218,14 @@ def test_persist_publishes_only_meta_after_write(tmp_path, mocker):
     )
     path = tmp_path / "probe.proc_noAvg.nc"
     cfg = {
-        "input": {
-            "dt_min_binning_proc": timedelta(seconds=2),
-            "coefs": {"calc_version": "trigonometric(incl)"},
+        "load": {"read": {"path": tmp_path / "probe.txt"}},
+        "coefficients": {
+            "prepare": config.nest_prepare(_COEFS),
+            "save": {"raw_db_path": tmp_path / "probe.raw.nc"},
         },
-        "out": {"dt_bins": [0], "not_joined_db_path": str(path), "text_path": None},
-        "filter": {},
-        "program": {"return_": schema.Return.END},
+        "processing": {"binning": {"dt_bins": [0], "dt_min_binning_proc": timedelta(seconds=2)}},
+        "write": {"nc": {"not_joined_db_path": str(path)}, "tsv": {"text_path": None}},
+        "control": {"execution": {"return_": config.Return.END}},
     }
     fake_rt = SimpleNamespace(run_plot_meta=None)
     mocker.patch.object(persist_mod.progress_bridge, "get_runtime", return_value=fake_rt)
@@ -243,11 +256,9 @@ def test_persist_publishes_only_meta_after_write(tmp_path, mocker):
     persist_mod._publish_run_plot_meta(
         raw,
         [processed],
-        cfg["input"],
-        cfg["filter"],
+        cfg,
         _COEFS,
         None,
-        cfg["out"],
         [timedelta(0)],
         "i01",
         has_nc=False,

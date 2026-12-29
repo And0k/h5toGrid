@@ -11,7 +11,7 @@ from pathlib import Path
 from utils import log_init
 from utils import paths as upaths
 
-from tcm import format, paths
+from tcm import format, paths, to_omegaconf
 
 from ..results import DeviceMeta
 
@@ -65,7 +65,7 @@ class AppMetadataMixin:
     def _allowed_dir(self) -> str:
         """Allowed dir at call time — cached per field value.
 
-        Device_dir changes with re-browse / ``input.path`` edits, so the cache
+        Device_dir changes with re-browse / ``raw.path`` edits, so the cache
         key is the field value itself; per-poll callers stay cheap.
         """
         p = self._path_field.get()
@@ -164,7 +164,9 @@ class AppMetadataMixin:
             for cs in self._pages.values():
                 # Only mark clean for stems that contributed to this group
                 try:
-                    dp = cs._cfg.get("input", {}).get("path", "") if hasattr(cs, "_cfg") else ""
+                    dp = (
+                        to_omegaconf.select_path(cs._cfg, "raw.path", "") if hasattr(cs, "_cfg") else ""
+                    )
                     ad = paths.anchor_for_fs_path(Path(dp).parent) if dp else None
                     dd = ad.parent if ad and ad.name.lower() == "_raw" else None
                     if hasattr(cs, "get_metadata_path"):
@@ -188,14 +190,14 @@ class AppMetadataMixin:
 
         Single discovery for both write modes: a browsed ``info_devices.yaml``
         pins every page to its parent; otherwise each page resolves its own
-        anchor from ``input.path``, falling back to the scan's first anchor /
+        anchor from ``raw.path``, falling back to the scan's first anchor /
         ``_raw`` lookup and finally to the device-meta probe.
         """
         if browsed is not None:
             return browsed.parent
         anchor: Path | None = None
         try:
-            data_path = cs._cfg.get("input", {}).get("path", "") if hasattr(cs, "_cfg") else ""
+            data_path = to_omegaconf.select_path(cs._cfg, "raw.path", "") if hasattr(cs, "_cfg") else ""
             anchor = paths.anchor_for_fs_path(Path(data_path).parent) if data_path else None
         except Exception:
             anchor = None

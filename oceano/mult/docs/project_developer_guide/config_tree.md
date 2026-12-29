@@ -18,17 +18,19 @@ undo/redo buttons and help Markdown in one column:
 | `can_undo` / `can_redo` / `depth` | what the buttons show |
 
 Rows are `{path, value, state, default}`: `flatten` expands one list level to
-indexed leaves (`input.time_ranges[0]`) because `OmegaConf.select`,
+indexed leaves (`raw.time_ranges[0]`) because `OmegaConf.select`,
 `OmegaConf.update` and `default_for_path` all parse `[i]` — one spelling covers
-reading, writing and the default lookup. A matrix row (`coefs.Ag[0]`) stays one
-row: its default is the whole row. Containers are not rows.
+reading, writing and the default lookup. A matrix row
+(`coefficients.Ag[0]`) stays one row: its default is the whole
+row. Containers are not rows.
 
 `field_state` is `invalid` > `modified` > `at_default`, rendered as text marks
 (`✗`/`·`/`=` — Tabulator has no per-cell colour API). A `None` default reads as
 `""` (a cleared row is at-default, not modified); a `dict` default is
 `NO_DEFAULT` (the container's state is its children's). `violations()` runs the
-`CHECKS` table (`exists` for `input.path`/`input.coefs.path`, `sorted` for
-`input.time_ranges` and both calib windows) and is the list the Run gate reads.
+`CHECKS` table (`exists` for `raw.path`/`coefficients.path`,
+`sorted` for `raw.time_ranges` and both correction windows) and is the list
+the Run gate reads.
 
 - **A new edit after an undo discards the redo tail.** Undo then typing is a *branch*;
   replaying the abandoned future would contradict what the user just did.
@@ -83,8 +85,8 @@ failure the other did not:
   watcher. Panel *logs and swallows* a failing watcher, so nothing crashed: the
   rail switched configuration and the page kept its "select a configuration"
   placeholder. The report was "the configurations are empty".
-- **leaf types** — `processing.run` composes `input.coefs.path`, `out.text_path`
-  and `_yaml_path` as `Path` (measured on a real cruise: three per row).
+- **leaf types** — `processing.run` composes `coefficients.path`,
+  `write.tsv.text_path` and `_yaml_path` as `Path` (measured on a real cruise: three per row).
   `OmegaConf.to_yaml` emits `!!python/object/apply:pathlib.WindowsPath` for one,
   and `yaml.safe_load` — which `current()` uses to re-read every snapshot —
   refuses it. A config that round-trips through YAML can only hold scalars.
@@ -188,7 +190,7 @@ the host rebuilds the bar on a language change (`app._rebuild_tabs` is registere
 no-op ends, the redo-tail discard, the identical-state suppression, the bound, a
 YAML round trip, dotted-path reads, and the JSON-tree editor. [`tests/test_config_sheet.py`](testing.md#suite-map)
 covers the surface: flatten/defaults/states, the `CHECKS` violations (missing
-path, `<…>` sentinels, glob zero-match, descending/unparseable dates, calib
+path, `<…>` sentinels, glob zero-match, descending/unparseable dates, correction
 windows), doc-driven help, the `run_ready` gate, **both config forms**
 (`TestConfigForm`, plus the sheet built from a plain `dict`) and the `Path`-leaf
 round trip, and the widget (history + host notify, state recompute, undo/redo

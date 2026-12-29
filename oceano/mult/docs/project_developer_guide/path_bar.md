@@ -77,7 +77,7 @@ showing](../reference/decisions.md#the-browser-answers-with-the-directory-it-is-
 ## The two paths, named
 
 The bar's field is **Directory** (`workbench.directory`) — where `_raw` and the generated
-`cfg_proc` live, used by both scan and Run; the config sheet's `input.path` row is the
+`cfg_proc` live, used by both scan and Run; the config sheet's `raw.path` row is the
 **per-probe data file**, set by the scan and shown in the tab header
 (`workbench.directory_hint`) beside the probe's stem. They are not two ways to say the same
 thing: [two paths, one owner](../reference/decisions.md#two-paths-one-owner).

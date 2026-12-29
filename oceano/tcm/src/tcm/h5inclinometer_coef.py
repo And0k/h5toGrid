@@ -348,9 +348,9 @@ def dict_matrices_for_h5(coefs=None, tbl=None, channels=None, msg="Saving coeffi
         - A: M 3x3 scale and rotation matrix
         - C: U_B0 3x1 channels shifts
         - azimuth_shift_deg: Psi0 magnetometer direction shift to the North, radians
-    - Vabs0: for calculation of velocity magnitude from inclination - 6 element vector:
-        - 5 coefs of trigonometric approx fun
-        - its linear extrapolation start, degrees
+    - Vabs0: for calculation of velocity magnitude from inclination - 5 element vector
+        (a legacy 6th element, the linear extrapolation start in degrees, is split
+        into the separate ``kVabs_switch_to_linear`` dataset)
 
     :param coefs: fields from: {
     'M': {'A', 'b', 'azimuth_shift_deg'},
@@ -375,9 +375,9 @@ def dict_matrices_for_h5(coefs=None, tbl=None, channels=None, msg="Saving coeffi
     for channel in channels:
         if not coefs.get(channel):
             coefs[channel] = (
-                {"A": np.identity(3) * 0.00173, "b": np.zeros((3, 1))}
+                {"A": np.identity(3) * 0.00173, "b": np.zeros(3)}
                 if channel == "M"
-                else {"A": np.identity(3) * 6.103e-5, "b": np.zeros((3, 1))}
+                else {"A": np.identity(3) * 6.103e-5, "b": np.zeros(3)}
             )
             if b_have_coefs:
                 dummies.append(channel)
@@ -407,14 +407,23 @@ def dict_matrices_for_h5(coefs=None, tbl=None, channels=None, msg="Saving coeffi
                 dict_matrices["//coef//i"] = int(i_search.group(0))
             except Exception:
                 pass
-        dict_matrices["//coef//Vabs0"] = coefs["Vabs0"]
+        # Canonical Vabs0 is 5-elem; a legacy 6th element is the linear-switch
+        # threshold and lives in its own dataset (readers split it back).
+        vabs0 = np.asarray(coefs["Vabs0"], dtype=np.float64).ravel()
+        if vabs0.size == 6:
+            dict_matrices["//coef//kVabs_switch_to_linear"] = np.atleast_1d(vabs0[5])
+            vabs0 = vabs0[:5]
+        dict_matrices["//coef//Vabs0"] = vabs0
 
     for channel in channels:
         (col_str, coef_str) = channel_cols(channel)
+        # Calibration math yields bias columns (3, 1) — datasets store flat (3,).
+        gain = np.asarray(coefs[channel]["A"], dtype=np.float64)
+        bias = np.asarray(coefs[channel]["b"], dtype=np.float64)
         dict_matrices.update(
             {
-                f"//coef//{coef_str}//A": coefs[channel]["A"],
-                f"//coef//{coef_str}//C": coefs[channel]["b"],
+                f"//coef//{coef_str}//A": gain.reshape(3, 3) if gain.size == 9 else gain,
+                f"//coef//{coef_str}//C": bias.ravel() if bias.size == 3 else bias,
             }
         )
         if channel == "M":

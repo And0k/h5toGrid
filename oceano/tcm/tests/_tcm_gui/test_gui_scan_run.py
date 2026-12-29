@@ -24,7 +24,7 @@ import pytest
 
 from tcm import cli, config_yaml, processing
 from tcm._constants import RAW_DIR_NAME
-from tcm.schema import Return
+from tcm.config import Return
 from tcm_gui.app.pages import AppPagesMixin
 from tcm_gui.results import ScanList, ScanResult
 from tcm_gui.runtime import Runtime
@@ -61,7 +61,7 @@ def gui_project(tmp_path):
     run_dir = raw_dir / "cfg_proc" / "run"
     run_dir.mkdir(parents=True)
     (run_dir / "@i_01.yaml").write_text(
-        f"# @package _global_\ninput:\n  path: '{csv_file}'\nout:\n  dt_bins: [0]\n",
+        f"# @package _global_\nraw:\n    path: '{csv_file}'\nprocessing:\n  binning:\n    dt_bins: [0]\n",
         encoding="utf-8",
     )
     return tmp_path, raw_dir, csv_file, run_dir
@@ -71,15 +71,25 @@ class _FakeSheet:
     """Minimal ``ConfigSheet`` stand-in for ``_write_coefs`` tests."""
 
     def __init__(
-        self, coefs: dict | None = None, dates: dict | None = None, path: str = "", dirty: bool = True
+        self,
+        coefs: dict | None = None,
+        dates: dict | None = None,
+        path: str = "",
+        dirty: bool = True,
+        coefs_path: str = "",
     ):
         self._coefs = coefs or {}
         self._dates = dates or {}
         self._path = path
+        self._coefs_path = coefs_path
+        self._cfg: dict = {}
         self.is_dirty = dirty
 
     def _current_state(self):
         return self._coefs, self._dates, self._path
+
+    def get_edited_coefs_path(self):
+        return self._coefs_path
 
     def mark_clean(self) -> None:
         self.is_dirty = False
@@ -106,7 +116,7 @@ class TestGuiScan:
         monkeypatch.setattr(
             sys,
             "argv",
-            ["prog", path_str, f'program.return_="{Return.CFG_FROM_ARGS}"'],
+            ["prog", path_str, f'control.execution.return_="{Return.CFG_FROM_ARGS}"'],
         )
         mock_proc = mocker.patch.object(processing, "run_processing")
         result = cli.call_in_raw_dir(processing.run, exit_on_error=False)
@@ -124,7 +134,7 @@ class TestGuiScan:
         monkeypatch.setattr(
             sys,
             "argv",
-            ["prog", path_str, f'program.return_="{Return.CFG_FROM_ARGS}"'],
+            ["prog", path_str, f'control.execution.return_="{Return.CFG_FROM_ARGS}"'],
         )
         mocker.patch.object(processing, "run_processing")
         result = cli.call_in_raw_dir(processing.run, exit_on_error=False)
@@ -134,8 +144,8 @@ class TestGuiScan:
         stem, yp, cfg_dc = collected[0]
         assert "@i_01" in stem
         assert Path(yp).exists()
-        # cfg_dc is a DictConfig with input.path
-        assert cfg_dc.input.path is not None
+        # cfg_dc is a DictConfig with raw.path
+        assert cfg_dc.raw.path is not None
 
     def test_scan_via_overrides_dict(self, gui_project, monkeypatch, mocker):
         """Worker-style call: overrides dict (not sys.argv) with str path."""
@@ -149,8 +159,8 @@ class TestGuiScan:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": path_str},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": path_str},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -181,8 +191,8 @@ class TestGuiScan:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(archive)},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(archive)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -222,7 +232,7 @@ class TestGuiScan:
         second_csv.write_text(csv_file.read_text(encoding="utf-8"), encoding="utf-8")
         second_yaml = run_dir / "@i_02.yaml"
         second_yaml.write_text(
-            f"# @package _global_\ninput:\n  path: '{second_csv}'\nout:\n  dt_bins: [0]\n",
+            f"# @package _global_\nraw:\n    path: '{second_csv}'\nprocessing:\n  binning:\n    dt_bins: [0]\n",
             encoding="utf-8",
         )
         trigger = AppPagesMixin._fmt_multi((str(run_dir / "@i_01.yaml"), str(second_yaml)))
@@ -242,6 +252,25 @@ class TestGuiScan:
         assert kind == "scan_ok", f"multi-YAML scan failed: {payload!r}"
         assert sorted(stem for stem, _yp, _cfg in payload[3]) == ["@i_01", "@i_02"]
         discovery.assert_not_called()
+
+    def test_scan_none_pipeline_result_queues_scan_error(self, gui_project, monkeypatch, mocker):
+        """``processing.run`` returning ``None`` → queued ``scan_error``, no thread crash.
+
+        Regression: the binary scan path returned ``None`` and
+        ``ScanResult.from_raw(None)`` raised ``TypeError`` outside the try —
+        no event was queued and the GUI stayed in the scan phase forever.
+        """
+        _tmp_path, _raw_dir, _csv_file, run_dir = gui_project
+        monkeypatch.setattr(sys, "argv", ["prog"])
+        monkeypatch.setattr(Worker, "_setup", lambda self, _argv: None)
+        mocker.patch("tcm.cli.call_in_raw_dir", return_value=None)
+
+        rt = Runtime()
+        Worker(rt)._scan(["prog"], str(run_dir / "@i_01.yaml"))  # must not raise
+
+        kind, payload = rt.result_queue.get_nowait()
+        assert kind == "scan_error", f"expected scan_error, got {kind}: {payload!r}"
+        assert isinstance(payload, ValueError)
 
     @pytest.mark.parametrize(
         ("exit_on_error", "expected_exc"),
@@ -268,7 +297,7 @@ class TestGuiScan:
         with pytest.raises(expected_exc) as ei:
             cli.call_in_raw_dir(
                 processing.run,
-                overrides={"input": {"path": str(raw_dir / "*i*.txt")}},
+                overrides={"raw": {"path": str(raw_dir / "*i*.txt")}},
                 exit_on_error=exit_on_error,
             )
         if exit_on_error:
@@ -301,7 +330,7 @@ class TestGuiCoefWriteBack:
         assert backups[0].read_text(encoding="utf-8") == original_content
 
     def test_update_coefs_merges_into_yaml(self, gui_project, monkeypatch):
-        """Changed coefs are written under ``input.coefs`` in the YAML."""
+        """Changed coefs are written under ``coefficients`` in the YAML."""
         tmp_path, raw_dir, csv_file, run_dir = gui_project
         yaml_path = run_dir / "@i_01.yaml"
 
@@ -318,8 +347,9 @@ class TestGuiCoefWriteBack:
         ry = config_yaml._ry(write=False)
         with yaml_path.open(encoding="utf-8") as f:
             updated = ry.load(f)
-        assert updated["input"]["coefs"]["Ag"] == [[0.002, 0, 0], [0, 0.002, 0], [0, 0, 0.002]]
-        assert updated["input"]["coefs"]["dates"]["Ag"] == "2024-06-15"
+        prepare = updated["coefficients"]
+        assert prepare["Ag"] == [[0.002, 0, 0], [0, 0.002, 0], [0, 0, 0.002]]
+        assert prepare["dates"]["dates"]["Ag"] == "2024-06-15"
 
     def test_write_coefs_delegates_to_update_run_yaml(self, gui_project, monkeypatch, mocker):
         """``App._write_coefs`` merges edits via ``config_yaml.update_run_yaml``."""
@@ -339,7 +369,7 @@ class TestGuiCoefWriteBack:
         app._write_coefs("@i_01", cs)
         mock_update.assert_called_once_with(
             yaml_path,
-            {"input": {"coefs": {"Ag": [[0.003, 0, 0], [0, 0.003, 0], [0, 0, 0.003]]}}},
+            {"coefficients": {"Ag": [[0.003, 0, 0], [0, 0.003, 0], [0, 0, 0.003]]}},
         )
 
     def test_write_coefs_with_dates(self, gui_project, monkeypatch, mocker):
@@ -361,7 +391,31 @@ class TestGuiCoefWriteBack:
         app._write_coefs("@i_01", cs)
         mock_update.assert_called_once_with(
             yaml_path,
-            {"input": {"coefs": {"Ah": [[1, 0, 0], [0, 1, 0], [0, 0, 1]], "dates": {"Ah": "2024-06-20"}}}},
+            {
+                "coefficients": {
+                    "Ah": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    "dates": {"dates": {"Ah": "2024-06-20"}},
+                }
+            },
+        )
+
+    def test_write_coefs_persists_coefs_path(self, gui_project, monkeypatch, mocker):
+        """A typed ``coefficients.path`` reaches the YAML via the dedicated write path."""
+        tmp_path, raw_dir, csv_file, run_dir = gui_project
+        yaml_path = run_dir / "@i_01.yaml"
+
+        mock_update = mocker.patch.object(config_yaml, "update_run_yaml")
+
+        from tcm_gui.app import App
+
+        app = App.__new__(App)
+        app._yaml_paths = {"@i_01": yaml_path}
+
+        cs = _FakeSheet(coefs_path=str(tmp_path / "calibration.h5"))
+        app._write_coefs("@i_01", cs)
+        mock_update.assert_called_once_with(
+            yaml_path,
+            {"coefficients": {"path": str(tmp_path / "calibration.h5")}},
         )
 
     def test_write_coefs_no_edits_skips(self, gui_project, mocker):
@@ -377,12 +431,12 @@ class TestGuiCoefWriteBack:
         mock_update.assert_not_called()
 
     def test_write_coefs_persists_input_time_ranges(self, gui_project, _session_tk_root):
-        """A sheet edit of ``input.time_ranges`` reaches the run YAML on Run."""
+        """A sheet edit of ``raw.time_ranges`` reaches the run YAML on Run."""
         if _session_tk_root is None:
             pytest.skip("Tk not available")
         import tkinter as tk
 
-        from tcm.schema import Config
+        from tcm.config import Config
         from tcm_gui.app import App
         from tcm_gui.sheet import ConfigSheet
 
@@ -394,17 +448,17 @@ class TestGuiCoefWriteBack:
         yp = run_dir / "@i_01.yaml"
         old = ["2023-08-11T16:22:33", "2023-08-11T17:50:35"]
         new = ["2024-06-13T12:00:00", "2024-06-13T12:00:01"]
-        config_yaml.update_run_yaml(yp, {"input": {"time_ranges": old}})
+        config_yaml.update_run_yaml(yp, {"raw": {"time_ranges": old}})
         cfg = config_yaml.load_run_cfg(yp)
         sheet = ConfigSheet(_session_tk_root)
         sheet.sh.pack(fill="both", expand=True)
         try:
             sheet.load(cfg, full=False, config_root=Config)
-            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "input.time_ranges")
+            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "raw.time_ranges")
             row = sheet._internal_row(iid)
             sheet.sh.set_cell_data(row, 0, new[0].replace("T", " "), redraw=False)
             sheet.sh.set_cell_data(row, 1, new[1].replace("T", " "), redraw=True)
-            test_description = "Run must persist an edited input.time_ranges window"
+            test_description = "Run must persist an edited raw.time_ranges window"
             assert sheet.is_dirty, f"{test_description}: edit did not mark the sheet dirty"
             app = App.__new__(App)
             app._yaml_paths = {"@i_01": yp}
@@ -412,8 +466,8 @@ class TestGuiCoefWriteBack:
             app._full_mode = False
             app._write_coefs("@i_01", sheet)
             data = config_yaml.load_run_cfg(yp)
-            assert data["input"]["time_ranges"] == new, (
-                f"{test_description}: YAML carries {data['input']['time_ranges']!r}, expected {new!r}"
+            assert data["raw"]["time_ranges"] == new, (
+                f"{test_description}: YAML carries {data['load']['read']['time_ranges']!r}, expected {new!r}"
             )
             assert not sheet.is_dirty, f"{test_description}: sheet stayed dirty after write"
             # A lazy fill queued before the edit may land after Run marked the
@@ -445,7 +499,7 @@ class TestGuiRun:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / "(@i_01).yaml")},
+                "raw": {"path": str(run_dir / "(@i_01).yaml")},
             },
             exit_on_error=False,
         )
@@ -468,7 +522,7 @@ class TestGuiRun:
         cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / "(@i_01).yaml")},
+                "raw": {"path": str(run_dir / "(@i_01).yaml")},
             },
             exit_on_error=False,
         )
@@ -513,8 +567,8 @@ class TestScanTabs:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(raw_dir)},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(raw_dir)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -534,7 +588,10 @@ class TestScanTabs:
         mocker.patch.object(processing, "run_processing")  # scan early-exit
         scan = cli.call_in_raw_dir(
             processing.run,
-            overrides={"input": {"path": str(raw_dir)}, "program": {"return_": Return.CFG_FROM_ARGS}},
+            overrides={
+                "raw": {"path": str(raw_dir)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
+            },
             exit_on_error=False,
         )
         collected_stems = [stem for stem, _, _ in scan[3]]
@@ -543,7 +600,7 @@ class TestScanTabs:
         mocker.patch.object(processing, "run_processing", return_value=None)
         run = cli.call_in_raw_dir(
             processing.run,
-            overrides={"input": {"path": str(run_dir / f"({'|'.join(collected_stems)}).yaml")}},
+            overrides={"raw": {"path": str(run_dir / f"({'|'.join(collected_stems)}).yaml")}},
             exit_on_error=False,
         )
         processed, _, _, _, _rebinds = run
@@ -594,7 +651,7 @@ class TestScanTabs:
 
         app._select_tab = _fake_select
 
-        cfg = OmegaConf.create({"input": {"path": "x"}, "program": {"return_": str(Return.END)}})
+        cfg = OmegaConf.create({"raw": {"path": "x"}, "control": {"execution": {"return_": str(Return.END)}}})
         result = ScanResult(["p"], [], None, [(s, f"{s}.yaml", cfg) for s in ("b", "a", "c")])
         app._on_scan_ok(result)
 
@@ -665,6 +722,12 @@ class TestScanTabs:
         app._apply_scan_result(result)
 
         app._on_scan_error.assert_called_once()
+        exc = app._on_scan_error.call_args.args[0]
+        from utils import errors
+
+        assert isinstance(exc, errors.UserInputError), f"empty scan must explain, got {exc!r}"
+        assert "INKL_P01.TXT" in str(exc), f"error must name the scanned path: {exc!r}"
+        assert not isinstance(exc, RuntimeError), f"generic RuntimeError hides the cause: {exc!r}"
         assert "existing" in app._tab_of, "tabs must survive an empty scan"
         assert "existing" in app._pages, "pages must survive an empty scan"
         app._path_field.set_error.assert_not_called()  # _on_scan_error (mocked) owns this
@@ -690,6 +753,32 @@ class TestScanTabs:
         app._path_field.set_error.assert_called_once_with(True)
         app._surface_error.assert_called_once()
         app._set_cfg_ui_disabled.assert_called_once_with(True)
+
+    def test_scan_error_shows_no_sticky_tip(self):
+        """Scan errors surface via log + stage text only — no sticky generic-help tip.
+
+        Regression: a scan failure armed the ``path_field`` help as an
+        Esc-only floater that described the field, not the error.
+        """
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+
+        from tcm_gui.app import App
+
+        app = App.__new__(App)
+        app._path_field = MagicMock()
+        app._surface_error = MagicMock()
+        app._cfg_detail = ""
+        app.rt = SimpleNamespace(progress_overall=MagicMock())
+        app._overall_lbl = MagicMock()
+        app._default_stage_text = lambda: ""
+        app._full_mode = False
+        app._yaml_paths = {}
+        app._set_cfg_ui_disabled = MagicMock()
+        app._run_forced_during_scan = False
+        app._on_scan_error(FileNotFoundError("nope"))
+        _args, kwargs = app._surface_error.call_args
+        assert "tip_path" not in kwargs, f"scan error must not arm a sticky tip, got kwargs={kwargs!r}"
 
     def test_scan_empty_path_forwards_to_worker(self):
         """Empty search path is forwarded to the pipeline — no GUI short-circuit.
@@ -733,7 +822,7 @@ class TestScanTabs:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / "(@i_01).yaml")},
+                "raw": {"path": str(run_dir / "(@i_01).yaml")},
             },
             exit_on_error=False,
         )
@@ -761,8 +850,8 @@ class TestGuiFullCycle:
         scan_result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(raw_dir / "*i*.txt")},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(raw_dir / "*i*.txt")},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -781,14 +870,14 @@ class TestGuiFullCycle:
         ry = config_yaml._ry(write=False)
         with yaml_path.open(encoding="utf-8") as f:
             updated = ry.load(f)
-        assert updated["input"]["coefs"]["Ag"][0][0] == 0.005
+        assert updated["coefficients"]["Ag"][0][0] == 0.005
 
         # --- Step 2b: Run with the stem ---
         mock_proc.reset_mock()
         run_result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / f"({stem}).yaml")},
+                "raw": {"path": str(run_dir / f"({stem}).yaml")},
             },
             exit_on_error=False,
         )
@@ -833,7 +922,7 @@ class TestGuiFullCycle:
         monkeypatch.setattr(sys, "argv", ["prog"])
         result = cli.call_in_raw_dir(
             processing.run,
-            overrides={"input": {"path": str(run_dir / "(@i_01).yaml")}},
+            overrides={"raw": {"path": str(run_dir / "(@i_01).yaml")}},
             exit_on_error=False,
         )
         assert result is not None
@@ -847,15 +936,16 @@ class TestGuiFullCycle:
         ry = config_yaml._ry(write=False)
         with normal.open(encoding="utf-8") as f:
             data = ry.load(f) or {}
-        coefs = (data.get("input") or {}).get("coefs") or {}
-        assert coefs.get("azimuth_shift_deg") == _pytest.approx(280.0), (
-            f"{test_description}: azimuth not shifted 180→280, got {coefs.get('azimuth_shift_deg')!r}"
+        prepare = data.get("coefficients") or {}
+        azimuth = prepare.get("azimuth_shift_deg")
+        assert azimuth == _pytest.approx(280.0), (
+            f"{test_description}: azimuth not shifted 180→280, got {azimuth!r}"
         )
-        assert "T" in (coefs.get("dates") or {}).get("azimuth_shift_deg", ""), (
-            f"{test_description}: azimuth change not timestamped, got {coefs.get('dates')!r}"
+        assert "T" in ((prepare.get("dates") or {}).get("dates") or {}).get("azimuth_shift_deg", ""), (
+            f"{test_description}: azimuth change not timestamped, got {prepare.get('dates')!r}"
         )
-        assert "calib" not in (data.get("input") or {}), (
-            f"{test_description}: one-shot calib not consumed, got {(data.get('input') or {}).get('calib')!r}"
+        assert "corrections" not in prepare, (
+            f"{test_description}: one-shot calib not consumed, got {prepare.get('corrections')!r}"
         )
         assert list(run_dir.glob("* - original*.yaml")), (
             f"{test_description}: no original backup created for the newly generated config"
@@ -887,8 +977,8 @@ class TestGuiSysArgvIsolation:
         cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(raw_dir / "*i*.txt")},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(raw_dir / "*i*.txt")},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -908,8 +998,8 @@ class TestGuiSysArgvIsolation:
         cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(raw_dir / "*i*.txt")},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(raw_dir / "*i*.txt")},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -919,7 +1009,7 @@ class TestGuiSysArgvIsolation:
         cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / "(@i_01).yaml")},
+                "raw": {"path": str(run_dir / "(@i_01).yaml")},
             },
             exit_on_error=False,
         )
@@ -942,8 +1032,8 @@ class TestGuiSysArgvIsolation:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(raw_dir / "*i*.txt")},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(raw_dir / "*i*.txt")},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -981,8 +1071,8 @@ class TestGuiAtSignFilename:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(csv_file)},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(csv_file)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -1003,8 +1093,8 @@ class TestGuiAtSignFilename:
         cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(csv_file)},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(csv_file)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -1018,7 +1108,7 @@ class TestGuiAtSignFilename:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / f"({stem}).yaml")},
+                "raw": {"path": str(run_dir / f"({stem}).yaml")},
             },
             exit_on_error=False,
         )
@@ -1042,8 +1132,8 @@ class TestGuiCfgProcAutoCreation:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(csv_file)},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(csv_file)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -1075,8 +1165,8 @@ class TestGuiGlobalHydraClear:
         result1 = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(raw_dir / "*i*.txt")},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(raw_dir / "*i*.txt")},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -1088,7 +1178,7 @@ class TestGuiGlobalHydraClear:
         result2 = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / "(@i_01).yaml")},
+                "raw": {"path": str(run_dir / "(@i_01).yaml")},
             },
             exit_on_error=False,
         )
@@ -1113,8 +1203,8 @@ class TestGuiCwdStability:
         cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(csv_file)},
-                "program": {"return_": Return.CFG_FROM_ARGS},
+                "raw": {"path": str(csv_file)},
+                "control": {"execution": {"return_": Return.CFG_FROM_ARGS}},
             },
             exit_on_error=False,
         )
@@ -1134,7 +1224,7 @@ class TestGuiRunWithNoConfigs:
         result = cli.call_in_raw_dir(
             processing.run,
             overrides={
-                "input": {"path": str(run_dir / "(@nonexistent_stem).yaml")},
+                "raw": {"path": str(run_dir / "(@nonexistent_stem).yaml")},
             },
             exit_on_error=False,
         )
@@ -1166,7 +1256,7 @@ class TestGuiWriteCoefsIdempotent:
         ry = config_yaml._ry(write=False)
         with yaml_path.open(encoding="utf-8") as f:
             updated = ry.load(f)
-        assert updated["input"]["coefs"]["Ag"][0][0] == 0.003
+        assert updated["coefficients"]["Ag"][0][0] == 0.003
 
     def test_write_coefs_preserves_package_header(self, gui_project, monkeypatch):
         """YAML still has ``# @package _global_`` after coef write."""
@@ -1204,14 +1294,14 @@ class TestGuiCliArgs:
             [
                 "prog",
                 "D:/data/_raw",
-                "input.time_ranges=['2024-01-01','2024-01-02']",
-                "filter.max.g_minus_1=2.0",
+                "raw.time_ranges=['2024-01-01','2024-01-02']",
+                "processing.nan_out.max.g_minus_1=2.0",
             ]
         )
         assert str(path_in) == "D:\\data\\_raw"
         # remaining still has the override args
-        assert "input.time_ranges=['2024-01-01','2024-01-02']" in remaining
-        assert "filter.max.g_minus_1=2.0" in remaining
+        assert "raw.time_ranges=['2024-01-01','2024-01-02']" in remaining
+        assert "processing.nan_out.max.g_minus_1=2.0" in remaining
 
     def test_parse_cli_args_bare_identifiers(self):
         """``input.ids=[i90, i67]`` stays in argv for Hydra."""
@@ -1221,17 +1311,19 @@ class TestGuiCliArgs:
             [
                 "prog",
                 "B:/Cruises/_raw",
-                "input.ids=[i90, i67]",
+                "+ids=[i90, i67]",
             ]
         )
-        assert "input.ids=[i90, i67]" in remaining
+        assert "+ids=[i90, i67]" in remaining
 
     def test_hydra_args_propagate_to_processing(self, gui_project, monkeypatch, mocker):
         """Original argv with Hydra overrides is passed through to call_in_raw_dir."""
         tmp_path, raw_dir, csv_file, run_dir = gui_project
         monkeypatch.chdir(tmp_path)
         # Simulate: Worker._setup resets sys.argv to original_argv
-        monkeypatch.setattr(sys, "argv", ["__main__.py", str(csv_file), "filter.max.g_minus_1=5.0"])
+        monkeypatch.setattr(
+            sys, "argv", ["__main__.py", str(csv_file), "processing.nan_out.max.g_minus_1=5.0"]
+        )
 
         from hydra.core.global_hydra import GlobalHydra
 
@@ -1242,7 +1334,7 @@ class TestGuiCliArgs:
         result = cli.call_in_raw_dir(
             processing.run,
             config_name="config",
-            program={"return_": Return.CFG_FROM_ARGS},
+            control={"execution": {"return_": Return.CFG_FROM_ARGS}},
             exit_on_error=False,
         )
         assert result is not None
@@ -1262,7 +1354,7 @@ class TestGuiCliArgs:
         monkeypatch.setattr(sys, "argv", ["__main__.py", str(raw_dir / "*i*.txt")])
         result = cli.call_in_raw_dir(
             processing.run,
-            program={"return_": Return.CFG_FROM_ARGS},
+            control={"execution": {"return_": Return.CFG_FROM_ARGS}},
             exit_on_error=False,
         )
         assert result is not None
@@ -1275,7 +1367,7 @@ class TestGuiCliArgs:
         monkeypatch.setattr(sys, "argv", ["__main__.py"])
         result2 = cli.call_in_raw_dir(
             processing.run,
-            input={"path": str(run_dir / f"({stem}).yaml")},
+            raw={"path": str(run_dir / f"({stem}).yaml")},
             exit_on_error=False,
         )
         assert result2 is not None

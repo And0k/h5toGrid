@@ -25,7 +25,7 @@ _STATE_FNS = {
     ("kind", "cells", "expected"),
     [
         pytest.param("g0xyz", ["", "", ""], "empty", id="g0xyz-blank"),
-        pytest.param("g0xyz", ["0", "0", "0"], "ready", id="g0xyz-zero-vector"),
+        pytest.param("g0xyz", ["0", "0", "0"], "empty", id="g0xyz-zero-vector"),
         pytest.param("g0xyz", ["1", "2", "3"], "ready", id="g0xyz-ready"),
         pytest.param("g0xyz", ["1", "", "3"], "incomplete", id="g0xyz-partial"),
         pytest.param("g0xyz", ["1", "abc", "3"], "incomplete", id="g0xyz-text"),
@@ -68,12 +68,37 @@ def test_parse_valid(parser, cells, expected):
 @pytest.mark.parametrize(
     ("parser", "cells", "match"),
     [
-        pytest.param(ic.parse_g0xyz, ["1", "", "3"], "input.calib.g0xyz", id="g0xyz-partial"),
-        pytest.param(ic.parse_g0xyz, ["nan", "0", "0"], "input.calib.g0xyz", id="g0xyz-nan"),
+        pytest.param(
+            ic.parse_g0xyz,
+            ["1", "", "3"],
+            "coefficients.corrections.zeroing.g0xyz",
+            id="g0xyz-partial",
+        ),
+        pytest.param(
+            ic.parse_g0xyz,
+            ["nan", "0", "0"],
+            "coefficients.corrections.zeroing.g0xyz",
+            id="g0xyz-nan",
+        ),
         pytest.param(ic.parse_coords, ["", "1"], "lat='' lon='1'", id="coords-partial"),
-        pytest.param(ic.parse_coords, ["nan", "20.5"], "input.calib.coordinates", id="coords-nan"),
-        pytest.param(ic.parse_add, "abc", "input.calib.azimuth_add", id="add-text"),
-        pytest.param(ic.parse_add, "inf", "input.calib.azimuth_add", id="add-inf"),
+        pytest.param(
+            ic.parse_coords,
+            ["nan", "20.5"],
+            "coefficients.corrections.azimuth.coordinates",
+            id="coords-nan",
+        ),
+        pytest.param(
+            ic.parse_add,
+            "abc",
+            "coefficients.corrections.azimuth.azimuth_add",
+            id="add-text",
+        ),
+        pytest.param(
+            ic.parse_add,
+            "inf",
+            "coefficients.corrections.azimuth.azimuth_add",
+            id="add-inf",
+        ),
     ],
 )
 def test_parse_rejects(parser, cells, match):

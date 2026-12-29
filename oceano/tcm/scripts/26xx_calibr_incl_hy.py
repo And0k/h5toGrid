@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-# coding:utf-8
 """
 Author:  Andrey Korzh <ao.korzh@gmail.com>
 Purpose: Calibrate AB SIO RAS inclinometers.
@@ -13,17 +12,18 @@ Note: if st.end >= st.start then one step will be processed.
 Modified: 08.07.2026
 Requirement: source raw data loaded to HDF5/NC table
 """
-from datetime import datetime
-from pathlib import Path,
-import sys
 import re
+import sys
+from datetime import datetime
+from pathlib import Path
 
-from tcm import cli, format, h5inclinometer_coef, processing
 from utils.init import st
-from tcm.calibration import run
 from utils.log_init import init_logging
 
-st.start = 11  # 10 15 20 35
+from tcm import cli, format, h5inclinometer_coef, processing
+from tcm.calibration import run
+
+st.start = 10  # 10 15 20 35
 st.end = 10
 
 ## Source calibration lab/tank data path
@@ -43,7 +43,8 @@ def path_on_drive_d(path_str: str = "/mnt/D", drive_win32: str = "D:", drive_lin
     return Path(path_str)
 
 path_db_raw = path_on_drive_d(
-    r"B:\WorkData\experiment\inclinometer\260624@ip05-Press\_raw\260624.raw.nc"
+    r"B:\WorkData\experiment\inclinometer\261217@ip7,11-18-stand\_raw\261217.raw.nc"
+    # r"B:\WorkData\experiment\inclinometer\260624@ip05-Press\_raw\260624.raw.nc"
     # r"D:\WorkData\_experiment\inclinometer\250610tank@i63,64,67,68,78,86,87\_raw\250610tank.raw.h5"
     # r"D:\WorkData\_experiment\inclinometer\250505_tube\_raw\250505.raw.h5"
     # r"F:\_\copy\AB_SIO_RAS\240527_stand,tank,tube@i61-90\_raw\240604tube.raw.h5"
@@ -61,23 +62,27 @@ path_db_raw = path_on_drive_d(
 )
 
 # Probe list and table prefix — shared across all steps
-probes = ["p05"]
+probes = ["p19"]  # | "p07", "p11", "p15", "p18", "p12", "p13", "p16", "p17", "p19" ["p05"]
 tables_raw = [f"{format.pcid_to_raw_name(p)}" for p in format.normalize_probes(set(probes))]
 
 # ───────────────────────────────────────────────────────────────────────────── #
 # Step 10: Magnetometer and accelerometer calibration
 # ───────────────────────────────────────────────────────────────────────────── #
 
-if st(10, "Magnetometer and accelerometer calibration of devices listed in cfg_proc/defaults"):
-
+if st(10, "Magnetometer and accelerometer calibration (devices listed in cfg_proc/defaults)"):
     db_in = str(path_db_raw).replace('\\', '/')
     cli.call_in_raw_dir(
         run.run_calibration,
         config_name="config",
-        yaml_path=path_db_raw.parent / "cfg_proc" / "run" / "230811_1622@i_p5-маг.yaml",
-        input={"path": path_db_raw, "tables": tables_raw, "channels": ["M", "A"]},
-        out={"db_paths": [db_in]},
-        proc={"coverage_projection": "sphere"},
+        # # if need overwrite config in yaml
+        # yaml_path=path_db_raw.parent / "cfg_proc" / "run" / "230811_1622@i_p5-маг.yaml",
+        raw={"path": path_db_raw, "tables": tables_raw, "save": {"db_paths": [db_in]}},
+        extensions={
+            "calibration": {
+                "channels": ["M", "A"],
+                "fit": {"plots": {"coverage_projection": "sphere"}},
+            }
+        },
     )
 
     # run._hydra_main
@@ -88,16 +93,16 @@ if st(10, "Magnetometer and accelerometer calibration of devices listed in cfg_p
     #     channels=["M", "A"],
     #     db_paths=[db_in],
     # )
-if st(11, "Magnetometer and accelerometer calibration of devices listed in cfg_proc/defaults"):
-    time_ranges_zeroing = ["2026-06-25T17:23:30", "2026-06-25T17:25:00"]
+if st(11, "Magnetometer and accelerometer zeroing (devices listed in cfg_proc/defaults)"):
+    time_ranges_zeroing = []  # | ["2026-06-25T17:23:30", "2026-06-25T17:25:00"]
     cli.call_in_raw_dir(
         processing.run,
-        input={
+        raw={
             "path": path_db_raw,
             "tables": tables_raw,
             "time_ranges": time_ranges_zeroing,
-            "calib": {"time_ranges_zeroing": time_ranges_zeroing},
         },
+        coefficients={"corrections": {"zeroing": {"time_ranges": time_ranges_zeroing}}},
     )
 
 

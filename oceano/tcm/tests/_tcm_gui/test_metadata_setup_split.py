@@ -22,7 +22,7 @@ from unittest.mock import MagicMock
 import pytest
 
 import tcm_gui.sheet as sheet_mod
-from tcm.schema import Config, Return
+from tcm.config import Config
 
 _PAIRS_REF = [
     "point, symbol",

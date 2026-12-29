@@ -102,7 +102,8 @@ benefits automatically.  ``help_for_path`` returns a ``HelpEntry(short, body)``
 parsed once from the tables in ``config_reference.md``:
 
 1. Parser walks lines, tracking code-fence state and ``## `section` `` headings
-   (``input``, ``input.coefs``, ``out``, ``filter``, ``program``).
+   (``raw``, ``coefficients``, ``processing``, ``write``, ``control``,
+   ``extensions.*``).
 2. Inside a config-group section, every markdown table row whose first cell is
    a backtick-quoted identifier (``| `field` = default | … | description |`` —
    the joined ``Field = Default`` column) emits
@@ -149,14 +150,14 @@ paragraphs, section subtitles) so all display paths benefit:
 The tree column renders on tksheet's RI (Row
 Index) canvas, which is separate from the MT canvas.  ``_on_tree_motion``
 (bound to ``RI``) always resolves the section-level path as-is (e.g.
-``help_for_path("input")`` → "Data source & parameters").  ``_publish_status``
+``help_for_path("raw")`` → the ``raw`` section short).  ``_publish_status``
 (bound to ``MT``) tries relocated-field paths FIRST for parent rows:
 
 | Row | Candidate order (first match wins) | Result |
 |---|---|---|
-| ``input`` node (data cell) | ``input.path``, ``input`` | "File path, glob, or regex pattern…" |
-| ``input.coefs`` parent (date cell) | ``input.coefs.date``, ``input.coefs.path``, ``input.coefs`` | "Overall calibration date" |
-| ``input.coefs.Ag`` | ``input.coefs.Ag.path``, ``input.coefs.Ag`` | "Accelerometer scale matrix…" |
+| ``raw.path`` (data cell) | ``raw.path`` | "Absolute path to the data file. Determines probe identity (pcid)" |
+| coef parent date cell (e.g. ``Ag``) | ``coefficients.Ag.date``, ``…Ag.dates``, ``coefficients.dates.dates``, ``…dates.date``, ``…Ag`` | component date label (``coefficients.dates.accelerometer``) |
+| ``coefficients.Ag`` (matrix cell) | ``coefficients.Ag`` (array indices stripped) | "Accelerometer scale matrix (3×3)" |
 | ``metadata`` burst pair (``burst_dt/t``) | ``metadata.burst_dt``, ``metadata.bursts_t`` | both cells fan like ``,``-pairs — ``/`` splits too, shortened ``t`` maps to the ``bursts_t`` key |
 
 ``_status_source`` (``"tree"`` / ``"data"`` / ``None``) tracks which canvas owns
@@ -210,7 +211,7 @@ Its child detail uses ``#####`` (one level deeper):
   arms only the mode body, so status and dwell never share text (identical
   texts would make the dwell firing imperceptible).  A non-mode heading
   at or above
-  the open mode's level closes the mode — otherwise the `input.coefs` table
+  the open mode's level closes the mode — otherwise the `coefficients` table
   counts as the `Detailed` dwell body and the `Detailed` label prefixes the
   section short.
 - **Citation blockquote** (`>`): a line starting with `>` finalizes the current
@@ -234,11 +235,11 @@ Its child detail uses ``#####`` (one level deeper):
 
 | Call | Return |
 |------|--------|
-| ``help_for_path("input.path")`` | ``HelpEntry(body={"detail": _ModeBody(...)})`` — modeless section |
+| ``help_for_path("raw.path")`` | ``HelpEntry(body={"detail": _ModeBody(...)})`` — modeless section |
 | ``help_for_path("path_field")`` | ``HelpEntry(body={"detail": _ModeBody(short="Search path...", details={"Detailed": "...", "Important": "..."})})`` — non-Hydra, modeless only; STR ``path_field.status.dirs/files`` supplies GUI dirs/files variants |
 | ``help_for_path("path_field", mode="dirs")`` | ``HelpEntry(body="...")`` — general short (fallback to ``_NO_MODE``) — GUI appends ``STR["path_field.status.dirs"]`` via ``_path_field._status_body`` for hover status |
 | ``help_for_path("path_field", mode="dirs", detail="Detailed")`` | ``HelpEntry(body="...")`` — the ``#### Detailed`` (general) block body — dwell tooltip (both dirs/files fallback to same) |
-| ``help_for_path("program.return_", mode=_NO_MODE, detail="Detailed")`` | ``HelpEntry(body="...")`` — a modeless section's Detailed block |
+| ``help_for_path("control.execution.return_", mode=_NO_MODE, detail="Detailed")`` | ``HelpEntry(body="...")`` — a modeless section's Detailed block |
 | ``help_for_path("path_field", detail="Unknown")`` | ``HelpEntry(body="")`` — unknown detail → empty (caller no-ops) |
 
 ### Non-Hydra sections
@@ -251,17 +252,16 @@ Its child detail uses ``#####`` (one level deeper):
 only to existing entries).  Its general short (``_NO_MODE``) plus STR suffixes
 ``path_field.status.dirs/files`` feed the PathField hover statuses
 (``_path_field._status_body``) and the ``path_lbl`` chrome status (same concat);
-the scan/run error hint shows the ``#### Important`` detail of the general
-section (via ``help_general_for_path``), while ``#### Detailed`` feeds the
-dwell tooltip.
+scan/run errors show **no** sticky tip (log + stage text carry the cause),
+while ``#### Detailed`` feeds the dwell tooltip.
 
 ### New API
 
 ``help_general_for_path(path)`` returns the general (modeless)
 description for a config path — the ``### `field` `` short body before any
 ``#### <mode>`` or ``### `field` <mode>mode</mode>`` section.  Used for
-field-associated error messages (e.g. ``FileNotFoundError`` on a failed
-data/config search) where the mode-specific body is irrelevant.
+explicit field-associated error tips (instant-apply on the edited field)
+where the mode-specific body is irrelevant; scan/run errors arm no tip.
 
 Likewise ``##`` section headings accept plain titles (backticks optional):
 a heading registers a field section iff its name is in ``_FIELD_SECTIONS``,
@@ -313,7 +313,7 @@ keeps `_FIELD_SECTIONS` as default), cached per language in `_PARAMS_CACHE`
 of `help_for_path`.
 
 Field names are normalized on both sides by `_help.field_key`: identifiers stay
-verbatim, display names fold without losing case (`Gz -1` → `Gz-1`, `|G| -1` →
+verbatim, display names fold without losing case (`Gz - 1` → `Gz-1`, `|G| - 1` →
 `G-1`), so table-hostile notation is writable and `|V|` ≠ `v`.
 
 Consumer: `PlotLegend._channel_hint` = `channel_help(<displayed label>)` +
@@ -371,7 +371,7 @@ callback.  Subsequent motion within the same widget does NOT reset the timer
 |---|---|
 | Chrome widgets | ``widget_meta[w]["tooltip"]`` (``STR["{role}.tooltip"]``) |
 | PathField | ``help_for_path("path_field", detail="Detailed")`` (``mode="dirs"/"files"`` fallback to same) — ``#### Detailed`` (general) (fallback to ``STR["path_field.tooltip"]``) |
-| ConfigSheet cells | :meth:`ConfigSheet._resolve_detail` — ``####/##### Detailed`` blocks only from ``config_reference.md`` (mode ``probe`` → mode ``search`` → field-level).  Mode short bodies and parent-group prose never arm the dwell — a tooltip exists ⟺ the field carries a ``Detailed`` block (otherwise every coef row would show the ``input.coefs`` group text) |
+| ConfigSheet cells | :meth:`ConfigSheet._resolve_detail` — ``####/##### Detailed`` blocks only from ``config_reference.md`` (mode ``probe`` → mode ``search`` → field-level).  Mode short bodies and parent-group prose never arm the dwell — a tooltip exists ⟺ the field carries a ``Detailed`` block (otherwise every coef row would show the ``coefficients`` group text) |
 | Log | ``STR["log.tooltip"]`` (if defined) |
 
 ### Suppression
@@ -462,10 +462,10 @@ bindings fired once per opened tab).  Resolution order:
    the readme.  Anchors resolve through the same
    ``_help_candidates`` fan-out as hover status (paired metadata rows try
    every split label), then walk ``meta["parent"]`` — child rows of an
-   undocumented node inherit their ancestor's section (``Ag[0]`` →
-   ``input.coefs.Ag`` → the ``input.coefs`` group).
+   undocumented node inherit their ancestor's section
+   (``raw.min.Ax`` → the ``raw.min`` section).
    ``_f1_help_candidates`` reorders the fan-out for F1: a metadata row's own
-   path (``input.time_ranges``) is tried before ``metadata.time_ranges`` so
+   path (``raw.time_ranges``) is tried before ``metadata.time_ranges`` so
    F1 opens the field's section, while status text still prefers
    ``metadata.*`` first.
 4. **nothing is selected/tooltip-hovered or nothing documents
@@ -482,3 +482,4 @@ link there (e.g.
 [Pressure computation from the `P_t` polynomial](../../methodology/pressure.md)) because the Tk
 ``MarkdownLabel`` tooltip renders plain text only — the browser typesets them
 with MathJax.
+thJax.

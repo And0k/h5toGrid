@@ -593,6 +593,43 @@ class TestHoverHide:
         ns._poll_progress()
         assert ns._prog_stage_text.cget("text") == "Error: boom", "an active error owns the caption"
 
+    def test_scan_ok_applies_rewritten_search_path(self):
+        """A repair-replaced search pattern lands in the search field on scan-ok."""
+        from tcm_gui.app.pages import AppPagesMixin
+
+        ns = _build_app_minimal(_mod._root)
+        applied = []
+        ns._apply_scan_result = lambda result: applied.append(result)
+        ns._end_scan = lambda: None
+        ns._on_scan_ok = AppPagesMixin._on_scan_ok.__get__(ns)
+        field = {"text": r"B:/x/(I_019\.TXT|INKL_B28\.txt)", "set": None}
+        ns._path_field = type(
+            "F",
+            (),
+            {"get": lambda self: field["text"], "set": lambda self, v: field.update(set=v, text=v)},
+        )()
+        new_search = r"B:/x/(I_019\.TXT|221103_0752@i_b28\.txt)"
+        ns.rt.search_path = new_search
+
+        ns._on_scan_ok(None)
+
+        assert field["set"] == new_search, "the search field must show the corrected pattern"
+        assert ns.rt.search_path is None, "the one-shot rewrite is consumed"
+        assert applied == [None], "the scan result is still applied"
+
+    def test_repair_captions_name_the_file(self):
+        """Repair is a sub-stage: the stage caption names file + chunk; overall stays global."""
+        ns = _build_app_minimal(_mod._root)
+        ns._scan_active = True
+        ns.rt.probe_file = "INKL_B28.txt"
+        ns.rt.progress_stage._snap = (5000, 20000, "stage.file_repair")
+        ns._poll_progress()
+        caption = ns._prog_stage_text.cget("text")
+        assert "INKL_B28.txt" in caption, f"stage caption must name the repaired file, got {caption!r}"
+        assert "Генерация" not in caption and "Generating" not in caption
+        overall = ns._overall_lbl.cget("text")
+        assert "INKL_B28" not in overall, f"the global overall line carries no sub-stage detail: {overall!r}"
+
     def test_motion_elsewhere_keeps_row(self):
         """<Motion> anywhere NOT over the stage widgets leaves the row shown."""
         ns = _build_app_minimal(_mod._root)

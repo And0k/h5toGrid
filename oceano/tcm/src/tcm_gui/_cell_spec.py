@@ -6,7 +6,7 @@ dropdown, ``str``/``Path`` → left-aligned text, ``int``/``float`` →
 right-aligned number, ``date``/``datetime`` → right-aligned date.
 
 Resolution walks the dataclass tree along a dotted path (e.g.
-``"program.return_"``) via :func:`resolve_dataclass_field`.  An all-bool
+``"control.execution.return_"``) via :func:`resolve_dataclass_field`.  An all-bool
 dataclass is detected by :func:`bool_fields_for_path` and rendered as one row
 of sequential checkboxes instead of child rows.
 """
@@ -133,7 +133,7 @@ def classify_type(tp: Any) -> CellSpec:
 
 
 def resolve_dataclass_field(root: Any, path: str) -> Any:
-    """Walk the dataclass tree along *path* (e.g. ``"program.return_"``) and return the leaf type."""
+    """Walk the dataclass tree along *path* (e.g. ``"control.execution.return_"``) and return the leaf type."""
     tp = root
     for part in filter(None, path.split(".")):
         tp = _unwrap(tp)
@@ -202,6 +202,22 @@ def as_bool(value: Any) -> bool:
     return bool(value)
 
 
+def unwrap_singleton(v: Any) -> Any:
+    """Collapse ``[x]`` / ``[[x]]`` / 1-elem arrays to ``x`` (recursively).
+
+    Array nesting in tksheet is expressed by child rows / extra columns,
+    never by ``[]`` inside a cell: a column-vector element ``[x]`` reaching a
+    scalar cell must unwrap to ``x`` instead of stringifying as ``[x]``.
+    """
+    while True:
+        if isinstance(v, np.ndarray) and v.size == 1:
+            v = v.item()
+        elif isinstance(v, (list, tuple)) and len(v) == 1:
+            v = v[0]
+        else:
+            return v
+
+
 def any2str(v: Any) -> str:
     """
     String formatting for cell display: :g for floats, str for other types.
@@ -211,18 +227,26 @@ def any2str(v: Any) -> str:
     """
     if v is None:
         return ""
+    v = unwrap_singleton(v)
     if isinstance(v, (float, np.floating)):
         return f"{v:g}"
     return str(v)
 
 
 def edit_text(v: Any) -> str:
-    """Full-precision editor text (shortest float64 repr), unlike display :func:`any2str`."""
+    """Full-precision editor text (shortest float64 repr), unlike display :func:`any2str`.
+
+    Datetime fractions are preserved but trailing zeros trimmed (``.600000`` →
+    ``.6`` — same instant, shortest spelling); whole seconds stay plain.
+    """
     if v is None:
         return ""
     if isinstance(v, (float, np.floating)):
         return repr(float(v))
-    return str(v)
+    if isinstance(v, datetime) and v.microsecond:
+        return str(v).rstrip("0").rstrip(".")
+    s = str(v)
+    return s.rstrip("0").rstrip(".") if isinstance(v, np.datetime64) and "." in s else s
 
 
 def parse_float(v: str) -> float | None:
@@ -246,24 +270,37 @@ def as_date(s: str) -> datetime | None:
 
 
 def display_date(value: Any) -> str | None:
-    """Return *value* in the GUI's canonical date form, ``YYYY-MM-DD HH:MM:SS``.
+    """Return *value* in the GUI's canonical date form, ``YYYY-MM-DD HH:MM:SS[.ffffff]``.
 
     Parsing is deliberately delegated to :func:`as_date`, so every accepted input
     spelling (ISO with ``T``, ISO with a space, or ``dd.mm.yyyy``) converges here.
+    A sub-second fraction is preserved at microsecond width (the ``str(datetime)``
+    spelling, so normalization stays idempotent); whole seconds stay plain.
     Unparseable values return ``None`` and must be preserved by the caller for the
     validation path to mark them invalid.
     """
-    return d.strftime(DATE_DISPLAY_FMT) if (d := as_date(str(value))) else None
+    if not (d := as_date(str(value))):
+        return None
+    base = d.strftime(DATE_DISPLAY_FMT)
+    return f"{base}.{d.microsecond:06d}" if d.microsecond else base
 
 
 def iso_secs(s: str) -> str | None:
-    """Canonical YAML timestamp: *s* via :func:`as_date` → ISO ``T``-separated seconds.
+    """Canonical YAML timestamp: *s* via :func:`as_date` → ISO ``T``-separated.
 
-    Single format contract for every date write-back (``input.time_ranges``,
-    ``input.calib.time_ranges_*``, ``metadata.time_range``): cells display
+    Single format contract for every date write-back (``raw.time_ranges``,
+    ``coefficients.corrections.*.time_ranges_*``, ``metadata.time_range``): cells display
     ``str(datetime)`` (space-separated), while a space/``T`` mix inside one
     stored list makes ``pd.to_datetime`` fail wholesale (pandas 2 format
-    inference) — so stored values normalize here.  ``None`` = unparseable;
-    empties pass through via ``iso_secs(s) or s``.
+    inference) — so stored values normalize to one ``T`` separator here, and the
+    parse boundary (``csv_io.time_corr.parse_time_ranges``) reads with
+    ``format="ISO8601"``, which accepts a whole/fractional mix per element.
+    A sub-second fraction is preserved (trailing zeros trimmed, ``.600000`` →
+    ``.6``) — never silently truncated; whole seconds stay plain.  ``None`` =
+    unparseable; empties pass through via ``iso_secs(s) or s``.
     """
-    return d.isoformat(sep="T", timespec="seconds") if (d := as_date(s)) else None
+    if not (d := as_date(s)):
+        return None
+    if d.microsecond:
+        return d.isoformat(sep="T", timespec="microseconds").rstrip("0").rstrip(".")
+    return d.isoformat(sep="T", timespec="seconds")

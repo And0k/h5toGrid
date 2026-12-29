@@ -1,9 +1,10 @@
 """Tests for CLI argument parsing, return_ modes, and duplicate YAML behaviour.
 
 Verifies that:
-- Hydra list overrides (time_ranges, input.calib.time_ranges_zeroing) parse from CLI args
-- ``program.return_="<cfg_from_args>"`` stops processing inside main_init
-- ``program.return_="<saved_raw>"`` dispatches run_processing for coef save
+- Hydra list overrides (raw.time_ranges, coefficients.corrections.zeroing.time_ranges)
+  parse from CLI args
+- ``control.execution.return_="<cfg_from_args>"`` stops processing inside main_init
+- ``control.execution.return_="<saved_raw>"`` dispatches run_processing for coef save
 - Duplicate YAMLs (same pcid, multiple stems) are both processed, but data is
   not duplicated (incremental NC writes skip overlapping time ranges)
 """
@@ -18,9 +19,8 @@ import pytest
 
 from hydra.core.hydra_config import HydraConfig
 
-from tcm import cli, processing
+from tcm import cli, config, processing
 from tcm._constants import RAW_DIR_NAME
-from tcm.schema import Return
 
 
 # --------------------------------------------------------------------------- #
@@ -35,28 +35,31 @@ class TestCliOverrideParsing:
     On the real command line, wrap each override in single quotes to protect
     ``[""]`` and ``<>`` from the shell::
 
-        'program.return_="<cfg_from_args>"'
-        'input.calib.time_ranges_zeroing=["2026-06-25T17:23:30","2026-06-25T17:25:00"]'
+        'control.execution.return_="<cfg_from_args>"'
+        'coefficients.corrections.zeroing.time_ranges=["2026-06-25T17:23:30","2026-06-25T17:25:00"]'
     """
 
     @pytest.mark.parametrize(
         ("extra_args", "check"),
         [
             pytest.param(
-                ['input.calib.time_ranges_zeroing=["2026-06-25T17:23:30","2026-06-25T17:25:00"]'],
+                [
+                    "coefficients.corrections.zeroing.time_ranges="
+                    '["2026-06-25T17:23:30","2026-06-25T17:25:00"]'
+                ],
                 lambda cfg: (
-                    list(cfg.input.calib.time_ranges_zeroing)
+                    list(cfg.coefficients.corrections.zeroing.time_ranges)
                     == [
                         "2026-06-25T17:23:30",
                         "2026-06-25T17:25:00",
                     ]
                 ),
-                id="list-override-time_ranges_zeroing",
+                id="list-override-time_ranges",
             ),
             pytest.param(
-                ['input.time_ranges=["2024-01-01T00:00:00","2024-01-02T00:00:00"]'],
+                ['raw.time_ranges=["2024-01-01T00:00:00","2024-01-02T00:00:00"]'],
                 lambda cfg: (
-                    list(cfg.input.time_ranges)
+                    list(cfg.raw.time_ranges)
                     == [
                         "2024-01-01T00:00:00",
                         "2024-01-02T00:00:00",
@@ -65,23 +68,23 @@ class TestCliOverrideParsing:
                 id="list-override-time_ranges",
             ),
             pytest.param(
-                [f'program.return_="{Return.CFG_FROM_ARGS}"'],
-                lambda cfg: cfg.program.return_ == Return.CFG_FROM_ARGS,
+                [f'control.execution.return_="{config.Return.CFG_FROM_ARGS}"'],
+                lambda cfg: cfg.control.execution.return_ == config.Return.CFG_FROM_ARGS,
                 id="return-cfg-from-args",
             ),
             pytest.param(
-                [f'program.return_="{Return.SAVED_RAW}"'],
-                lambda cfg: cfg.program.return_ == Return.SAVED_RAW,
+                [f'control.execution.return_="{config.Return.SAVED_RAW}"'],
+                lambda cfg: cfg.control.execution.return_ == config.Return.SAVED_RAW,
                 id="return-saved-raw",
             ),
             pytest.param(
-                ["input.ids=[i01,i_p02]"],
-                lambda cfg: list(cfg.input.ids) == ["i01", "i_p02"],
+                ["+ids=[i01,i_p02]"],
+                lambda cfg: list(cfg.ids) == ["i01", "i_p02"],
                 id="list-override-ids",
             ),
             pytest.param(
-                ["out.overwrite_db=splice"],
-                lambda cfg: cfg.out.overwrite_db == "splice",
+                ["write.nc.overwrite_db=splice"],
+                lambda cfg: cfg.write.nc.overwrite_db == "splice",
                 id="overwrite-db-splice",
             ),
         ],
@@ -114,14 +117,14 @@ class TestCliOverrideFullPropagation:
         ("extra_args", "check"),
         [
             pytest.param(
-                ["out.overwrite_db=splice"],
-                lambda cfg: cfg["out"].get("overwrite_db") == "splice",
+                ["write.nc.overwrite_db=splice"],
+                lambda cfg: cfg["write"]["nc"].get("overwrite_db") == "splice",
                 id="overwrite-db-splice",
             ),
             pytest.param(
-                ["out.overwrite_db=null"],
-                lambda cfg: cfg["out"].get("overwrite_db") is None,
-                id="overwrite-db-null",
+                ["write.nc.overwrite_db=trim"],
+                lambda cfg: cfg["write"]["nc"].get("overwrite_db") == "trim",
+                id="overwrite-db-trim",
             ),
         ],
     )
@@ -149,7 +152,8 @@ class TestCliOverrideFullPropagation:
         cfg_dc = mock_proc.call_args[0][0]
         assert check(cfg_dc), (
             f"Override {extra_args} did not reach run_processing: "
-            f"cfg['out'].get('overwrite_db') = {cfg_dc.get('out', {}).get('overwrite_db')!r}"
+            f"cfg['write']['nc'].get('overwrite_db') = "
+            f"{cfg_dc.get('write', {}).get('nc', {}).get('overwrite_db')!r}"
         )
 
 
@@ -158,17 +162,25 @@ class TestMainInitPreservesExtraKeys:
 
     Regression: ``ini2dict`` pre-allocates ``cfg = {key: {} for key in config}``
     then skips non-dict values via ``hasattr(sec, 'items')`` → ``continue``.
-    Now ``out.overwrite_db`` is a structured config field (no ``+`` prefix needed).
+    Now ``write.nc.overwrite_db`` is a structured config field (no ``+`` prefix needed).
     """
 
     def test_overwrite_db_survives_main_init(self, _raw_with_csv, monkeypatch, mocker):
-        """out.overwrite_db=splice from CLI must be 'splice' AFTER main_init converts cfg to dict."""
+        """write.nc.overwrite_db=splice from CLI must be 'splice' AFTER main_init converts cfg to dict."""
         project_dir, raw_dir = _raw_with_csv
+        # A defaults-only probe stops after Raw (no persist) by design — give
+        # it a non-default Ag so the run reaches _process_and_persist.
+        yamlp = raw_dir / "cfg_proc" / "run" / "@i_01.yaml"
+        yamlp.write_text(
+            yamlp.read_text(encoding="utf-8")
+            + "coefficients:\n    Ag: [[0.003, 0, 0], [0, 0.003, 0], [0, 0, 0.003]]\n",
+            encoding="utf-8",
+        )
         monkeypatch.chdir(project_dir)
         monkeypatch.setattr(
             sys,
             "argv",
-            ["prog", str(raw_dir / "*i*.txt"), "out.overwrite_db=splice"],
+            ["prog", str(raw_dir / "*i*.txt"), "write.nc.overwrite_db=splice"],
         )
 
         # Capture cfg AFTER main_init by patching _process_and_persist
@@ -208,14 +220,14 @@ def _raw_with_csv(tmp_path):
     run_dir = raw_dir / "cfg_proc" / "run"
     run_dir.mkdir(parents=True)
     (run_dir / "@i_01.yaml").write_text(
-        f"# @package _global_\ninput:\n  path: '{csv_file}'\nout:\n  dt_bins: [0]\n",
+        f"# @package _global_\nraw:\n    path: '{csv_file}'\nprocessing:\n  binning:\n    dt_bins: [0]\n",
         encoding="utf-8",
     )
     return tmp_path, raw_dir
 
 
 class TestReturnCfgFromArgs:
-    """``program.return_="<cfg_from_args>"`` — config composition only.
+    """``control.execution.return_="<cfg_from_args>"`` — config composition only.
 
     ``processing.run()`` checks ``return_`` before dispatching to
     ``run_processing`` — so no data is loaded and no coefs are computed.
@@ -237,7 +249,7 @@ class TestReturnCfgFromArgs:
             [
                 "prog",
                 str(raw_dir / "*i*.txt"),
-                f'program.return_="{Return.CFG_FROM_ARGS}"',
+                f'control.execution.return_="{config.Return.CFG_FROM_ARGS}"',
             ],
         )
 
@@ -245,9 +257,11 @@ class TestReturnCfgFromArgs:
         result = cli.call_in_raw_dir(processing.run)
 
         mock_proc.assert_called_once()
-        # result is a 4-tuple: (processed_pcids, failed_pcids, last_cfg, collected)
+        # Scan result keeps its documented 4/5/6 shapes: the core 4-tuple
+        # (processed_pcids, failed_pcids, last_cfg, collected) plus optional
+        # sync_result and bursts tails.
         assert result is not None
-        assert len(result) == 4
+        assert 4 <= len(result) <= 6, f"scan tuple outside its 4/5/6 shapes: {len(result)}"
         collected = result[3]
         assert len(collected) == 1  # one probe
         stem, yp, cfg_dc = collected[0]
@@ -278,7 +292,7 @@ class TestReturnCfgFromArgs:
             [
                 "prog",
                 str(raw_dir / "*i*.txt"),
-                f'program.return_="{Return.CFG_FROM_ARGS}"',
+                f'control.execution.return_="{config.Return.CFG_FROM_ARGS}"',
             ],
         )
 
@@ -288,12 +302,12 @@ class TestReturnCfgFromArgs:
         # Config was NOT regenerated — user marker preserved
         content = yaml_path.read_text(encoding="utf-8")
         assert "USER_MARKER" in content, (
-            f"Existing config was overwritten by {Return.CFG_FROM_ARGS} — user edits lost"
+            f"Existing config was overwritten by {config.Return.CFG_FROM_ARGS} — user edits lost"
         )
 
 
 class TestReturnSavedRaw:
-    """``program.return_="<saved_raw>"`` saves coefs, then stops."""
+    """``control.execution.return_="<saved_raw>"`` saves coefs, then stops."""
 
     def test_run_processing_called(self, _raw_with_csv, monkeypatch, mocker):
         """With <saved_raw>, run_processing IS called (to load + save coefs)."""
@@ -305,7 +319,7 @@ class TestReturnSavedRaw:
             [
                 "prog",
                 str(raw_dir / "*i*.txt"),
-                f'program.return_="{Return.SAVED_RAW}"',
+                f'control.execution.return_="{config.Return.SAVED_RAW}"',
             ],
         )
 
@@ -331,7 +345,7 @@ class TestDuplicateYamlBehaviour:
         real_input = raw_dir / "@i_01.txt"
         # Second config for the same probe — simulates rename creating a duplicate
         (run_dir / "260613_1200@i_01.yaml").write_text(
-            f"# @package _global_\ninput:\n  path: '{real_input}'\nout:\n  dt_bins: [0]\n",
+            f"# @package _global_\nraw:\n    path: '{real_input}'\nprocessing:\n  binning:\n    dt_bins: [0]\n",
             encoding="utf-8",
         )
 
@@ -354,7 +368,7 @@ class TestDuplicateYamlBehaviour:
         )
 
     def test_ghost_yaml_skipped(self, _raw_with_csv, monkeypatch, mocker):
-        """YAML with stem not matching input.path core → skipped (manual copy).
+        """YAML with stem not matching raw.path core → skipped (manual copy).
 
         The skipping message is logged by process_loading_yaml (tcm.cli logger)
         which uses LoggingStyleAdapter (outputs to console, not standard caplog).
@@ -366,7 +380,7 @@ class TestDuplicateYamlBehaviour:
         real_input = raw_dir / "@i_01.txt"
         # Ghost: manually copied YAML with different core
         (run_dir / "@i_01_backup.yaml").write_text(
-            f"# @package _global_\ninput:\n  path: '{real_input}'\nout:\n  dt_bins: [0]\n",
+            f"# @package _global_\nraw:\n    path: '{real_input}'\nprocessing:\n  binning:\n    dt_bins: [0]\n",
             encoding="utf-8",
         )
 
@@ -393,7 +407,7 @@ class TestDuplicateYamlBehaviour:
 
 
 class TestLogFileNaming:
-    """Log file name is derived from ``program.return_`` via ``_setup_file_handler``.
+    """Log file name is derived from ``control.execution.return_`` via ``_setup_file_handler``.
 
     Default (``return_`` = ``<end>``): ``processing.log``.
     Non-default: ``processing-{sanitized_return_}.log`` (e.g. ``processing-cfg_from_args.log``).
@@ -434,7 +448,7 @@ class TestLogFileNaming:
         mock_hydra_cfg.job.name = "processing"
         mocker.patch.object(HydraConfig, "get", return_value=mock_hydra_cfg)
 
-        cfg = {"program": {"return_": "<end>"}}
+        cfg = {"control": {"execution": {"return_": "<end>"}}}
         cli._setup_file_handler(cfg)
 
         root = logging.getLogger()
@@ -458,7 +472,7 @@ class TestLogFileNaming:
         mock_hydra_cfg.job.name = "processing"
         mocker.patch.object(HydraConfig, "get", return_value=mock_hydra_cfg)
 
-        cfg = {"program": {"return_": "<cfg_from_args>"}}
+        cfg = {"control": {"execution": {"return_": "<cfg_from_args>"}}}
         cli._setup_file_handler(cfg)
 
         root = logging.getLogger()
@@ -486,7 +500,7 @@ class TestLogFileNaming:
         stale = logging.FileHandler(str(run_dir / "stale.log"), encoding="utf-8")
         root.addHandler(stale)
 
-        cfg = {"program": {"return_": "<end>"}}
+        cfg = {"control": {"execution": {"return_": "<end>"}}}
         cli._setup_file_handler(cfg)
 
         file_handlers = [h for h in root.handlers if isinstance(h, logging.FileHandler)]

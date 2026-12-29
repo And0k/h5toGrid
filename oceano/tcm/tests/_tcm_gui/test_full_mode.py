@@ -1,9 +1,10 @@
 """Full (non-simplified) GUI mode — all Config sections visible, editable, persisted.
 
-Regression: a Shift-started GUI showed only ``input`` — the placeholder page used
-``default_cfg()`` (input-only) and ``_build_full`` rendered whatever keys the
-dict carried, leaking internal keys (``_page_stem``) as rows. Edits to
-``out``/``filter``/``program`` additionally never reached the run YAML.
+Regression: a Shift-started GUI showed only ``load``/``coefficients`` — the
+placeholder page used ``default_cfg()`` and the bespoke builders rendered
+whatever keys the dict carried, leaking internal keys (``_page_stem``) as rows.
+Edits to ``write``/``processing``/``control`` additionally never reached the run
+YAML.
 """
 
 from __future__ import annotations
@@ -15,12 +16,12 @@ from pathlib import Path
 
 import pytest
 
-from tcm import _constants, config_yaml, schema
+from tcm import _constants, config, config_yaml
 from tcm_gui.cli_cfg import SIMPLE_OUT_DEFAULTS, default_cfg, ensure_full_cfg, full_default_cfg
 from tcm_gui.runtime import Runtime
 from tcm_gui.worker import Worker
 
-_ALL_SECTIONS = ("input", "out", "filter", "program")
+_ALL_SECTIONS = ("raw", "coefficients", "processing", "write", "control")
 
 
 class TestFullDefaults:
@@ -29,9 +30,9 @@ class TestFullDefaults:
         [
             pytest.param(
                 default_cfg,
-                ["input"],
-                "simple-mode placeholder stays input-only",
-                id="simple-stays-input-only",
+                ["coefficients", "raw"],
+                "simple-mode placeholder stays raw+coefficients",
+                id="simple-stays-raw-and-coefficients",
             ),
             pytest.param(
                 full_default_cfg,
@@ -48,18 +49,20 @@ class TestFullDefaults:
         )
 
     def test_ensure_full_cfg_backfills_thin_dict(self):
-        """Input-only dict gains all sections; existing values are preserved."""
-        cfg = {"input": {"path": "D:/data/_raw/i_01.txt"}}
+        """Load-only dict gains all sections; existing values are preserved."""
+        cfg = {"raw": {"path": "D:/data/_raw/i_01.txt"}}
         out = ensure_full_cfg(cfg)
         assert sorted(out) == sorted(_ALL_SECTIONS), f"sections={sorted(out)}"
-        assert out["input"]["path"] == "D:/data/_raw/i_01.txt", "input.path must survive backfill"
-        assert out["out"].get("text_path") is not None, "out leaves must be filled with defaults"
+        assert out["raw"]["path"] == "D:/data/_raw/i_01.txt", "raw.path must survive backfill"
+        assert out["write"]["tsv"].get("text_path") is not None, "write leaves must be filled with defaults"
 
     def test_ensure_full_cfg_keeps_overrides(self):
         """Pre-set values win over structured defaults."""
-        cfg = {"input": {"path": "p"}, "out": {"text_path": "custom"}}
+        cfg = {"raw": {"path": "p"}, "write": {"tsv": {"text_path": "custom"}}}
         out = ensure_full_cfg(cfg)
-        assert out["out"]["text_path"] == "custom", f"text_path={out['out']['text_path']!r} overwritten"
+        assert out["write"]["tsv"]["text_path"] == "custom", (
+            f"text_path={out['write']['tsv']['text_path']!r} overwritten"
+        )
 
 
 class TestSimplifiedOutDefaults:
@@ -82,13 +85,15 @@ class TestSimplifiedOutDefaults:
 
     def test_injected_when_simplified(self, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["tcm_gui"])
-        assert self._overrides(False) == {"out": SIMPLE_OUT_DEFAULTS}
+        assert self._overrides(False) == {"processing": {"binning": SIMPLE_OUT_DEFAULTS}}
 
     def test_skipped_when_full_mode(self, monkeypatch):
         monkeypatch.setattr(sys, "argv", ["tcm_gui"])
         assert self._overrides(True) == {}, "full mode must keep schema defaults"
 
-    @pytest.mark.parametrize("argv", [["out.dt_bins=[0,2,600]"], ["+out.dt_bins_min_save_text=2"]])
+    @pytest.mark.parametrize(
+        "argv", [["processing.binning.dt_bins=[0,2,600]"], ["+processing.binning.dt_bins_min_save_text=2"]]
+    )
     def test_skipped_when_cli_overrides(self, monkeypatch, argv):
         monkeypatch.setattr(sys, "argv", ["tcm_gui", *argv])
         assert self._overrides(False) == {}, f"CLI override must win: {argv}"
@@ -112,7 +117,7 @@ class TestSimplifiedOutDefaults:
         monkeypatch.setattr(tcm_cli, "call_in_raw_dir", fake_call)
         monkeypatch.setattr(tcm_paths, "find_dir_raw_absolute", lambda _p: tmp_path)
         worker._run("D:/data/_raw", ["i_01"])
-        assert "out" not in captured, f"Run must not inject out overrides: {captured}"
+        assert "processing" not in captured, f"Run must not inject binning overrides: {captured}"
         assert not rt.config_gen_out, "Run must leave no generation overrides behind"
 
     def test_scan_keeps_base_defaults_and_sets_generation_overrides(self, monkeypatch, tmp_path):
@@ -134,8 +139,8 @@ class TestSimplifiedOutDefaults:
         monkeypatch.setattr(tcm_cli, "call_in_raw_dir", fake_call)
         monkeypatch.setattr(tcm_csv_load, "search_csv_files", lambda *_a, **_k: {})
         worker._scan(["tcm_gui"], str(tmp_path))
-        assert "out" not in captured, f"Scan base composition must keep full defaults: {captured}"
-        assert rt.config_gen_out == SIMPLE_OUT_DEFAULTS, (
+        assert "processing" not in captured, f"Scan base composition must keep full defaults: {captured}"
+        assert rt.config_gen_out == {"processing": {"binning": SIMPLE_OUT_DEFAULTS}}, (
             f"Scan generation overrides lost: {rt.config_gen_out!r}"
         )
 
@@ -146,14 +151,14 @@ def _load_full_sheet(root, cfg):
 
     sheet = ConfigSheet(root)
     sheet.sh.pack(fill="both", expand=True)
-    sheet.load(cfg, full=True, config_root=schema.Config)
+    sheet.load(cfg, full=True, config_root=config.Config)
     root.update_idletasks()
     return sheet
 
 
 class TestFullTree:
     def test_all_sections_rendered(self, _session_tk_root):
-        """Full tree contains input/out/filter/program rows — {stem} placeholder."""
+        """Full tree contains raw/coefficients/processing/write/control rows."""
         import tkinter as tk
 
         if _session_tk_root is None:
@@ -172,7 +177,7 @@ class TestFullTree:
             sheet.sh.destroy()
 
     def test_thin_cfg_renders_all_sections(self, _session_tk_root):
-        """Backfilled input-only cfg still renders every section (scan-thin-YAML path)."""
+        """Backfilled thin cfg still renders every section (scan-thin-YAML path)."""
         import tkinter as tk
 
         if _session_tk_root is None:
@@ -235,7 +240,7 @@ class TestFullTree:
             sheet.sh.destroy()
 
     def test_edited_out_cell_in_patch(self, _session_tk_root):
-        """Edited ``out.text_path`` cell lands in the patch; untouched sections stay out."""
+        """Edited ``write.tsv.text_path`` cell lands in the patch; untouched sections stay out."""
         import tkinter as tk
 
         if _session_tk_root is None:
@@ -247,10 +252,10 @@ class TestFullTree:
             pytest.skip("Tk not available")
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
-            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "out.text_path")
+            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "write.tsv.text_path")
             sheet.sh.set_cell_data(sheet._internal_row(iid), 0, "custom_out", redraw=False)
             patch = sheet.get_edited_full()
-            assert patch == {"out": {"text_path": "custom_out"}}, f"unexpected patch: {patch}"
+            assert patch == {"write": {"tsv": {"text_path": "custom_out"}}}, f"unexpected patch: {patch}"
         finally:
             sheet.sh.destroy()
 
@@ -265,11 +270,11 @@ class TestDefaultOnlyOpenState:
     @pytest.mark.parametrize(
         ("section", "test_description"),
         [
-            pytest.param("input", "all-default input root", id="input-default-only"),
+            pytest.param("raw.path", "all-default raw root", id="raw-default-only"),
             pytest.param("metadata", "all-default metadata root", id="metadata-default-only"),
-            pytest.param("out", "all-default out section", id="out-default-only"),
-            pytest.param("filter", "all-default filter section", id="filter-default-only"),
-            pytest.param("program", "all-default program section", id="program-default-only"),
+            pytest.param("processing", "all-default processing section", id="processing-default-only"),
+            pytest.param("write", "all-default write section", id="write-default-only"),
+            pytest.param("control", "all-default control section", id="control-default-only"),
         ],
     )
     def test_default_only_sections_start_contracted(self, _session_tk_root, section, test_description):
@@ -304,16 +309,16 @@ class TestDefaultOnlyOpenState:
         except tk.TclError:
             pytest.skip("Tk not available")
         cfg = full_default_cfg()
-        cfg["out"]["text_path"] = "custom_out"
+        cfg["write"]["tsv"]["text_path"] = "custom_out"
         sheet = _load_full_sheet(root, cfg)
         try:
-            iid = self._iid(sheet, "out")
-            assert sheet._is_open(iid), "out section with a non-default value must start expanded"
+            iid = self._iid(sheet, "write")
+            assert sheet._is_open(iid), "write section with a non-default value must start expanded"
         finally:
             sheet.sh.destroy()
 
-    def test_second_level_contracts_while_deeper_override_stays_expanded(self, _session_tk_root):
-        """A deep override expands its own container but leaves level two contracted."""
+    def test_stage_root_expands_when_deep_override(self, _session_tk_root):
+        """A deep override expands its stage root; the Vabs group stays contracted but non-default."""
         import tkinter as tk
 
         if _session_tk_root is None:
@@ -324,22 +329,24 @@ class TestDefaultOnlyOpenState:
         except tk.TclError:
             pytest.skip("Tk not available")
         cfg = full_default_cfg()
-        cfg["input"]["coefs"]["kVabs"][0] = 99.0
+        cfg["coefficients"]["Vabs"]["k"][0] = 99.0
         sheet = _load_full_sheet(root, cfg)
         try:
-            coefs = self._iid(sheet, "input.coefs")
+            coefs_row = self._iid(sheet, "coefficients.path")
             kvabs = next(
-                iid for iid, m in sheet._meta.items() if m.get("type") == "1d" and m.get("key") == "kVabs"
+                iid
+                for iid, m in sheet._meta.items()
+                if m.get("type") == "1d_flat" and m.get("key") == "kVabs"
             )
-            assert not sheet._is_open(coefs), (
-                "second-level coefs must stay contracted even when a deep value is non-default"
+            assert sheet._is_open(coefs_row), "coefficients stage root must expand for a non-default subtree"
+            # Vabs is a second-level container: contracted on load by policy, but
+            # its subtree is non-default (blue label) so expanding reveals the row.
+            vabs_row = sheet._meta[kvabs]["parent"]
+            assert sheet._meta[vabs_row]["path"] == "coefficients.Vabs", (
+                f"Vabs group row: {sheet._meta[vabs_row]!r}"
             )
-            assert sheet._is_open(kvabs), (
-                "third-level kVabs must stay expanded so expanding coefs reveals the override"
-            )
-            assert kvabs not in sheet._vis, "contracted coefs must hide its subtree"
-            sheet.sh.item(coefs, open_=True, undo=False)
-            assert kvabs in sheet._vis, "expanding coefs must reveal the already-expanded override"
+            assert not sheet._is_open(vabs_row), "second-level Vabs container must stay contracted"
+            assert sheet._node_at_default(vabs_row) is False, "Vabs subtree must read as non-default"
         finally:
             sheet.sh.destroy()
 
@@ -356,20 +363,20 @@ class TestDefaultOnlyOpenState:
             pytest.skip("Tk not available")
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
-            out = self._iid(sheet, "out")
-            assert not sheet._is_open(out), "default out section must start contracted"
+            write = self._iid(sheet, "write")
+            assert not sheet._is_open(write), "default write section must start contracted"
 
             cfg = full_default_cfg()
-            cfg["out"]["text_path"] = "custom_out"
-            sheet.load(cfg, full=True, config_root=schema.Config)
+            cfg["write"]["tsv"]["text_path"] = "custom_out"
+            sheet.load(cfg, full=True, config_root=config.Config)
             root.update_idletasks()
-            out = self._iid(sheet, "out")
-            assert sheet._is_open(out), "out section must expand after a non-default reload"
+            write = self._iid(sheet, "write")
+            assert sheet._is_open(write), "write section must expand after a non-default reload"
 
-            sheet.load(full_default_cfg(), full=True, config_root=schema.Config)
+            sheet.load(full_default_cfg(), full=True, config_root=config.Config)
             root.update_idletasks()
-            out = self._iid(sheet, "out")
-            assert not sheet._is_open(out), "out section must contract after returning to defaults"
+            write = self._iid(sheet, "write")
+            assert not sheet._is_open(write), "write section must contract after returning to defaults"
         finally:
             sheet.sh.destroy()
 
@@ -398,12 +405,12 @@ class TestRebuildRobustness:
         sheet = ConfigSheet(root)
         sheet.sh.pack(fill="both", expand=True)
         try:
-            sheet.load(default_cfg(), full=False, config_root=schema.Config)
+            sheet.load(default_cfg(), full=False, config_root=config.Config)
             root.update_idletasks()
             # Simulate a stale/phantom data row left by a prior mutation.
             sheet.sh.MT.data.append(["phantom"] + [""] * (sheet._nv - 1))
             cfg = ensure_full_cfg(copy.deepcopy(sheet._cfg))
-            sheet.load(cfg, full=True, config_root=schema.Config)
+            sheet.load(cfg, full=True, config_root=config.Config)
             root.update_idletasks()
             assert sheet.sh.total_rows() > 0
         finally:
@@ -425,7 +432,7 @@ class TestRebuildRobustness:
         sheet = ConfigSheet(root)
         sheet.sh.pack(fill="both", expand=True)
         try:
-            sheet.load(default_cfg(), full=False, config_root=schema.Config)
+            sheet.load(default_cfg(), full=False, config_root=config.Config)
             root.update_idletasks()
             before = sheet.sh.total_rows()
             # Force a metadata iid that is not present in _row_map.
@@ -445,26 +452,42 @@ class TestFullWriteBack:
         """Generic patch merges; untouched sections and the header survive."""
         yp = tmp_path / "run.yaml"
         yp.write_text(
-            "# @package _global_\ninput:\n  path: 'D:/d/_raw/i_01.txt'\nout:\n  text_path: 'text_output'\n",
+            "# @package _global_\n"
+            "raw:\n"
+            "    path: 'D:/d/_raw/i_01.txt'\n"
+            "write:\n"
+            "  tsv:\n"
+            "    text_path: 'text_output'\n",
             encoding="utf-8",
         )
-        config_yaml.update_run_yaml(yp, {"filter": {"max": {"g_minus_1": 2}}, "out": {"text_path": "custom"}})
+        config_yaml.update_run_yaml(
+            yp,
+            {
+                "processing": {"nan_out": {"max": {"g_minus_1": 2}}},
+                "write": {"tsv": {"text_path": "custom"}},
+            },
+        )
         with yp.open(encoding="utf-8") as f:
             data = config_yaml._ry(write=False).load(f)
-        assert data["input"]["path"] == "D:/d/_raw/i_01.txt", "input.path must be preserved"
-        assert data["out"]["text_path"] == "custom", f"out not merged: {data['out']}"
-        assert data["filter"]["max"]["g_minus_1"] == 2, f"filter not merged: {data.get('filter')}"
+        assert data["raw"]["path"] == "D:/d/_raw/i_01.txt", "raw.path must be preserved"
+        assert data["write"]["tsv"]["text_path"] == "custom", f"write not merged: {data['write']}"
+        assert data["processing"]["nan_out"]["max"]["g_minus_1"] == 2, (
+            f"processing not merged: {data.get('processing')}"
+        )
         assert yp.read_text(encoding="utf-8").startswith("# @package _global_"), "package header lost"
 
     def test_update_coefs_keeps_flat_contract(self, tmp_path):
-        """Flat coefs mapping still lands under ``input.coefs`` (no ``input`` nesting)."""
+        """Flat coefs mapping still lands under ``coefficients`` (no extra nesting)."""
         yp = tmp_path / "run.yaml"
-        yp.write_text("# @package _global_\ninput:\n  path: 'p'\n", encoding="utf-8")
+        yp.write_text("# @package _global_\nraw:\n    path: 'p'\n", encoding="utf-8")
         config_yaml.update_coefs_in_run_yaml(yp, {"Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]})
         with yp.open(encoding="utf-8") as f:
             data = config_yaml._ry(write=False).load(f)
-        assert data["input"]["coefs"]["Ag"][0][0] == 1, f"coefs misplaced: {data['input'].get('coefs')}"
-        assert "input" not in (data["input"].get("coefs") or {}), "nested input.input.coefs regression"
+        coefs = data["coefficients"]
+        assert coefs["Ag"][0][0] == 1, f"coefs misplaced: {coefs}"
+        assert not {"raw", "processing", "write"} & set(coefs), (
+            "stage sections must not nest under coefficients"
+        )
 
     def test_app_write_coefs_persists_full_sections(self, _session_tk_root, tmp_path):
         """``App._write_coefs`` in full mode persists out edits alongside coefs."""
@@ -480,10 +503,10 @@ class TestFullWriteBack:
         from tcm_gui.app import App
 
         yp = tmp_path / "i_01.yaml"
-        yp.write_text("# @package _global_\ninput:\n  path: 'D:/d/_raw/i_01.txt'\n", encoding="utf-8")
+        yp.write_text("# @package _global_\nraw:\n    path: 'D:/d/_raw/i_01.txt'\n", encoding="utf-8")
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
-            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "out.text_path")
+            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "write.tsv.text_path")
             sheet.sh.set_cell_data(sheet._internal_row(iid), 0, "custom_out", redraw=False)
             assert sheet.is_dirty, "edited sheet must be dirty"
             app = App.__new__(App)
@@ -492,13 +515,13 @@ class TestFullWriteBack:
             app._write_coefs("i_01", sheet)
             with yp.open(encoding="utf-8") as f:
                 data = config_yaml._ry(write=False).load(f)
-            assert data["out"]["text_path"] == "custom_out", f"out edit lost: {data.get('out')}"
+            assert data["write"]["tsv"]["text_path"] == "custom_out", f"write edit lost: {data.get('write')}"
             assert not sheet.is_dirty, "sheet must be clean after write"
         finally:
             sheet.sh.destroy()
 
     def test_dt_bins_roundtrip_stays_int(self, _session_tk_root):
-        """``out.dt_bins: list[int]`` sheet edit lands in the patch as ``int`` (not ``float``)."""
+        """``processing.binning.dt_bins: list[int]`` sheet edit lands in the patch as ``int``."""
         import tkinter as tk
 
         if _session_tk_root is None:
@@ -510,8 +533,8 @@ class TestFullWriteBack:
             pytest.skip("Tk not available")
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
-            rows = [(i, m) for i, m in sheet._meta.items() if m.get("path") == "out.dt_bins"]
-            assert rows, "out.dt_bins row missing from full tree"
+            rows = [(i, m) for i, m in sheet._meta.items() if m.get("path") == "processing.binning.dt_bins"]
+            assert rows, "processing.binning.dt_bins row missing from full tree"
             iid, m = rows[0]
             r = sheet._internal_row(iid)
             for j, v in enumerate(["0", "600"]):
@@ -519,13 +542,15 @@ class TestFullWriteBack:
             for j in range(2, int(m.get("max_col") or 6)):
                 sheet.sh.set_cell_data(r, j, "", redraw=False)
             patch = sheet.get_edited_full()
-            assert patch["out"]["dt_bins"] == [0, 600], f"unexpected patch: {patch}"
-            assert all(type(x) is int for x in patch["out"]["dt_bins"]), f"int lost: {patch}"
+            assert patch["processing"]["binning"]["dt_bins"] == [0, 600], f"unexpected patch: {patch}"
+            assert all(type(x) is int for x in patch["processing"]["binning"]["dt_bins"]), (
+                f"int lost: {patch}"
+            )
         finally:
             sheet.sh.destroy()
 
     def test_calib_roundtrip_via_generic(self, _session_tk_root):
-        """``input.calib.*`` rows go through the generic reader with ``sections=None``."""
+        """``coefficients.corrections.*`` rows go through the generic reader (``sections=None``)."""
         import tkinter as tk
 
         if _session_tk_root is None:
@@ -536,15 +561,19 @@ class TestFullWriteBack:
         except tk.TclError:
             pytest.skip("Tk not available")
         cfg = full_default_cfg()
-        cfg["input"]["calib"] = {"g0xyz": [1.0, 2.0, 3.0], "azimuth_add": 1.5}
+        corr = cfg["coefficients"]["corrections"]
+        corr["zeroing"]["g0xyz"] = [1.0, 2.0, 3.0]
+        corr["azimuth"]["azimuth_add"] = 1.5
         sheet = _load_full_sheet(root, cfg)
         try:
             by_path = {m.get("path"): i for i, m in sheet._meta.items() if m.get("path")}
-            assert "input.calib.g0xyz" in by_path, "calib g0xyz row missing"
-            iid = by_path["input.calib.azimuth_add"]
+            assert "coefficients.corrections.zeroing.g0xyz" in by_path, "calib g0xyz row missing"
+            iid = by_path["coefficients.corrections.azimuth.azimuth_add"]
             sheet.sh.set_cell_data(sheet._internal_row(iid), 0, "5", redraw=False)
             patch = sheet.get_edited_full(None)
-            assert patch["input"]["calib"]["azimuth_add"] == 5.0, f"unexpected patch: {patch}"
+            assert patch["coefficients"]["corrections"]["azimuth"]["azimuth_add"] == 5.0, (
+                f"unexpected patch: {patch}"
+            )
         finally:
             sheet.sh.destroy()
 
@@ -552,7 +581,7 @@ class TestFullWriteBack:
 class TestContainerNotEditable:
     """Container rows (section roots, dict parents) reject edits at every gate."""
 
-    _ROOTS = ("out", "filter", "program")
+    _ROOTS = ("write", "processing", "control")
 
     def test_container_meta_max_col_zero(self, _session_tk_root):
         """Full-mode section roots render as non-editable rows (max_col=0)."""
@@ -631,8 +660,8 @@ class TestContainerNotEditable:
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
             by_path = {m.get("path"): i for i, m in sheet._meta.items() if m.get("path")}
-            assert sheet._is_container_row(sheet._meta[by_path["out"]]), "section root is a container"
-            assert sheet._is_container_row(sheet._meta[by_path["filter"]]), "section root is a container"
+            assert sheet._is_container_row(sheet._meta[by_path["write"]]), "section root is a container"
+            assert sheet._is_container_row(sheet._meta[by_path["processing"]]), "section root is a container"
             browse = next(m for m in sheet._meta.values() if m.get("browse"))
             assert not sheet._is_container_row(browse), "browse row edits"
             ag_parent = next(m for m in sheet._meta.values() if m.get("key") == "Ag")
@@ -654,7 +683,7 @@ class TestContainerNotEditable:
             pytest.skip("Tk not available")
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
-            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "out")
+            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "write")
             mt = sheet.sh.MT
             r = sheet._vis.index(iid)  # row_positions is DISPLAY-row indexed
             assert not sheet._is_open(iid), "section root starts collapsed"
@@ -687,7 +716,7 @@ class TestContainerNotEditable:
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
             ri = sheet.sh.RI
-            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "out")
+            iid = next(i for i, m in sheet._meta.items() if m.get("path") == "write")
             assert list(sheet.sh.get_children(iid)), "section root must have children"
             r = sheet._vis.index(iid)
             # Click on the label area (right of the arrow glyph) — same y band.
@@ -718,11 +747,13 @@ class TestContainerNotEditable:
         sheet = _load_full_sheet(root, full_default_cfg())
         try:
             ri = sheet.sh.RI
-            # Expand `out` first so its leaf children are reachable & visible.
-            parent = next(i for i, m in sheet._meta.items() if m.get("path") == "out")
-            sheet.sh.item(parent, open_=True, undo=False)
+            # Expand the leaf's ancestors first so it is reachable & visible.
+            leaf = next(i for i, m in sheet._meta.items() if m.get("path") == "write.tsv.text_path")
+            node = sheet._meta[leaf].get("parent")
+            while node:
+                sheet.sh.item(node, open_=True, undo=False)
+                node = sheet._meta[node].get("parent")
             sheet._rebuild_row_caches()
-            leaf = next(i for i, m in sheet._meta.items() if m.get("path") == "out.text_path")
             assert not list(sheet.sh.get_children(leaf)), "text_path is a leaf"
             r = sheet._vis.index(leaf)
             ev = SimpleNamespace(
@@ -809,8 +840,12 @@ class TestInstantApplyBoxes:
     )
     def test_box_state_matrix(self, instant_sheet, calib, expected):
         """Each trigger owns its box state: empty | ready | incomplete."""
+        from tcm_gui.cli_cfg import set_path
+        from tcm_gui.sheet.instant_calib import TRIGGER_PATHS
+
         cfg = full_default_cfg()
-        cfg["input"]["calib"] = {**cfg["input"]["calib"], **calib}
+        for key, value in calib.items():
+            set_path(cfg["coefficients"], TRIGGER_PATHS[key].removeprefix("coefficients."), value)
         sheet = instant_sheet(cfg)
         actual = {kind: (box["state"], box["pending"]) for kind, box in sheet._apply_boxes.items()}
         assert actual == expected, f"box state mismatch: {actual!r} != {expected!r}"
@@ -818,28 +853,29 @@ class TestInstantApplyBoxes:
         assert sheet.calib_blocking() is blocking, f"blocking should be {blocking}"
         for kind, (state, _) in expected.items():
             if state == "incomplete":
-                iid = sheet._calib_iid(f"input.calib.{kind}")
+                iid = sheet._calib_iid(TRIGGER_PATHS[kind])
                 assert sheet._node_has_error(iid) is True, f"{kind} trigger row must flag error"
-                assert sheet._node_has_error(sheet._calib_iid("input.calib")) is True, (
-                    "error must propagate to input.calib"
+                assert sheet._node_has_error(sheet._calib_iid("coefficients.corrections")) is True, (
+                    "error must propagate to coefficients.corrections"
                 )
 
     def test_boxes_render_without_calib_key(self, instant_sheet):
-        """Consumed YAML (no input.calib) still renders triggers + synced boxes."""
+        """Consumed YAML (no corrections) still renders triggers + synced boxes."""
+        from tcm_gui.sheet.instant_calib import TRIGGER_PATHS
+
         cfg = full_default_cfg()
-        cfg["input"].pop("calib", None)
+        cfg["coefficients"].pop("corrections", None)
         sheet = instant_sheet(cfg)
-        assert sheet._calib_iid("input.calib.g0xyz") is not None, "g0xyz row must render"
+        assert sheet._calib_iid(TRIGGER_PATHS["g0xyz"]) is not None, "g0xyz row must render"
         assert set(sheet._apply_boxes) == {"g0xyz", "coordinates", "azimuth_add"}, "boxes must exist"
 
     def test_each_box_anchors_on_own_row(self, instant_sheet):
         """Every apply box lives on its own trigger row."""
+        from tcm_gui.sheet.instant_calib import TRIGGER_PATHS
+
         sheet = instant_sheet(full_default_cfg())
-        for kind, path in (
-            ("g0xyz", "input.calib.g0xyz"),
-            ("coordinates", "input.calib.coordinates"),
-            ("azimuth_add", "input.calib.azimuth_add"),
-        ):
+        for kind in ("g0xyz", "coordinates", "azimuth_add"):
+            path = TRIGGER_PATHS[kind]
             iid = sheet._calib_iid(path)
             assert iid is not None, f"{path} row must render"
             assert sheet._apply_boxes[kind]["iid"] == iid, f"{kind} box must anchor on own row"
@@ -855,12 +891,17 @@ class TestFillGeneratedOutPaths:
     """
 
     @staticmethod
-    def _cfg(tmp_path, out):
+    def _cfg(tmp_path, binning=None, nc=None):
         raw = tmp_path / "_raw"
         raw.mkdir(parents=True, exist_ok=True)
         src = raw / "i_01.txt"
         src.touch()
-        return {"input": {"path": str(src)}, "out": dict(out)}
+        cfg = ensure_full_cfg({"raw": {"path": str(src)}})
+        if binning is not None:
+            cfg["processing"]["binning"].update(binning)
+        if nc is not None:
+            cfg["write"]["nc"].update(nc)
+        return cfg
 
     @staticmethod
     def _write_yaml(tmp_path, payload) -> Path:
@@ -876,12 +917,13 @@ class TestFillGeneratedOutPaths:
 
         cfg = self._cfg(tmp_path, {"dt_bins": [0, 600]})
         _fill_generated_out_paths(cfg)
-        assert str(cfg["out"]["db_path"]).endswith(".proc.nc"), f"db not filled: {cfg['out']!r}"
-        assert str(cfg["out"]["avg_db_path"]).endswith(".proc_Avg.nc"), f"avg not filled: {cfg['out']!r}"
-        assert str(cfg["out"]["not_joined_db_path"]).endswith(".proc_noAvg.nc"), (
-            f"noavg not filled: {cfg['out']!r}"
+        nc = cfg["write"]["nc"]
+        assert str(nc["db_path"]).endswith(".proc.nc"), f"db not filled: {nc!r}"
+        assert str(nc["avg_db_path"]).endswith(".proc_Avg.nc"), f"avg not filled: {nc!r}"
+        assert str(nc["not_joined_db_path"]).endswith(".proc_noAvg.nc"), f"noavg not filled: {nc!r}"
+        assert str(cfg["raw"]["save"]["raw_db_path"]).endswith(".raw.nc"), (
+            f"raw not filled: {cfg.get('coefficients')!r}"
         )
-        assert str(cfg["out"]["raw_db_path"]).endswith(".raw.nc"), f"raw not filled: {cfg['out']!r}"
 
     def test_no_positive_bins_fill_nothing(self, tmp_path):
         """``dt_bins=[0]`` → db/avg stay empty (correctly unneeded), noavg still fills."""
@@ -889,42 +931,44 @@ class TestFillGeneratedOutPaths:
 
         cfg = self._cfg(tmp_path, {"dt_bins": [0]})
         _fill_generated_out_paths(cfg)
-        assert cfg["out"].get("db_path") is None, f"db must stay empty: {cfg['out']!r}"
-        assert cfg["out"].get("avg_db_path") is None, f"avg must stay empty: {cfg['out']!r}"
-        assert str(cfg["out"]["not_joined_db_path"]).endswith(".proc_noAvg.nc"), (
-            f"bin 0 still needs noavg: {cfg['out']!r}"
-        )
+        nc = cfg["write"]["nc"]
+        assert nc.get("db_path") is None, f"db must stay empty: {nc!r}"
+        assert nc.get("avg_db_path") is None, f"avg must stay empty: {nc!r}"
+        assert str(nc["not_joined_db_path"]).endswith(".proc_noAvg.nc"), f"bin 0 still needs noavg: {nc!r}"
 
     def test_explicit_null_never_filled(self, tmp_path):
         """Keys named in *explicitly_disabled* survive the fill untouched."""
         from tcm_gui.app.pages import _fill_generated_out_paths
 
-        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600], "db_path": None, "avg_db_path": None})
-        _fill_generated_out_paths(cfg, explicitly_disabled={"db_path", "avg_db_path"})
-        assert cfg["out"]["db_path"] is None, f"explicit disable must survive: {cfg['out']!r}"
-        assert cfg["out"]["avg_db_path"] is None, f"explicit disable must survive: {cfg['out']!r}"
+        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600]}, {"db_path": None, "avg_db_path": None})
+        _fill_generated_out_paths(
+            cfg,
+            explicitly_disabled={"write.nc.db_path", "write.nc.avg_db_path"},
+        )
+        assert cfg["write"]["nc"]["db_path"] is None, f"explicit disable must survive: {cfg['write']!r}"
+        assert cfg["write"]["nc"]["avg_db_path"] is None, f"explicit disable must survive: {cfg['write']!r}"
 
     def test_existing_value_kept(self, tmp_path):
         """A configured path is never overwritten by generation."""
         from tcm_gui.app.pages import _fill_generated_out_paths
 
-        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600], "db_path": "custom.proc.nc"})
+        cfg = self._cfg(tmp_path, {"dt_bins": [0, 600]}, {"db_path": "custom.proc.nc"})
         _fill_generated_out_paths(cfg)
-        assert cfg["out"]["db_path"] == "custom.proc.nc", f"custom value lost: {cfg['out']!r}"
+        assert cfg["write"]["nc"]["db_path"] == "custom.proc.nc", f"custom value lost: {cfg['write']!r}"
 
     def test_raw_yaml_out_empty_reports_nothing_disabled(self, tmp_path):
-        """Thin ``out: {}`` YAML has no explicit nulls → nothing is disabled."""
+        """Thin ``write.nc: {}`` YAML has no explicit nulls → nothing is disabled."""
         from tcm_gui.app.pages import _explicit_out_path_disables
 
-        yp = self._write_yaml(tmp_path, {"out": {}})
-        assert _explicit_out_path_disables(yp) == set(), "empty out must disable nothing"
+        yp = self._write_yaml(tmp_path, {"write": {"nc": {}}})
+        assert _explicit_out_path_disables(yp) == set(), "empty write.nc must disable nothing"
 
     def test_raw_yaml_null_keys_reported_disabled(self, tmp_path):
-        """``out: {db_path: null}`` YAML → that key is reported as user-disabled."""
+        """``write.nc: {db_path: null}`` YAML → those model paths are reported as user-disabled."""
         from tcm_gui.app.pages import _explicit_out_path_disables
 
-        yp = self._write_yaml(tmp_path, {"out": {"db_path": None, "avg_db_path": None}})
-        assert _explicit_out_path_disables(yp) == {"db_path", "avg_db_path"}, (
+        yp = self._write_yaml(tmp_path, {"write": {"nc": {"db_path": None, "avg_db_path": None}}})
+        assert _explicit_out_path_disables(yp) == {"write.nc.db_path", "write.nc.avg_db_path"}, (
             f"explicit nulls not detected: {_explicit_out_path_disables(yp)!r}"
         )
 
@@ -948,12 +992,12 @@ class TestFillGeneratedOutPaths:
         from tcm_gui.app.pages import _explicit_out_path_disables, _fill_generated_out_paths
         from tcm_gui.cli_cfg import ensure_full_cfg
 
-        cfg = self._cfg(tmp_path, {})
+        cfg = self._cfg(tmp_path)
         ensure_full_cfg(cfg)  # simulate the merged full config (db_path=None present)
-        yp = self._write_yaml(tmp_path, {"out": {}})
+        yp = self._write_yaml(tmp_path, {"write": {"nc": {}}})
         _fill_generated_out_paths(cfg, explicitly_disabled=_explicit_out_path_disables(yp))
-        assert str(cfg["out"]["db_path"]).endswith(".proc.nc"), (
-            f"schema-default None masked the fill: {cfg['out']!r}"
+        assert str(cfg["write"]["nc"]["db_path"]).endswith(".proc.nc"), (
+            f"schema-default None masked the fill: {cfg['write']!r}"
         )
 
     def test_full_cfg_explicit_null_stays_disabled(self, tmp_path):
@@ -961,8 +1005,8 @@ class TestFillGeneratedOutPaths:
         from tcm_gui.app.pages import _explicit_out_path_disables, _fill_generated_out_paths
         from tcm_gui.cli_cfg import ensure_full_cfg
 
-        cfg = self._cfg(tmp_path, {})
+        cfg = self._cfg(tmp_path)
         ensure_full_cfg(cfg)
-        yp = self._write_yaml(tmp_path, {"out": {"db_path": None}})
+        yp = self._write_yaml(tmp_path, {"write": {"nc": {"db_path": None}}})
         _fill_generated_out_paths(cfg, explicitly_disabled=_explicit_out_path_disables(yp))
-        assert cfg["out"]["db_path"] is None, f"explicit null must stay disabled: {cfg['out']!r}"
+        assert cfg["write"]["nc"]["db_path"] is None, f"explicit null must stay disabled: {cfg['write']!r}"

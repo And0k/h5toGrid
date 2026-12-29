@@ -5,9 +5,15 @@ from __future__ import annotations
 from datetime import timedelta
 
 import pytest
+from omegaconf import OmegaConf
 
 from tcm import plan
 from tcm.states import Stage
+
+_BASE_CFG = {
+    "control": {"execution": {"use_h5": "auto"}},
+    "processing": {"binning": {"dt_bins": [0], "dt_bins_min_save_text": 1}},
+}
 
 
 @pytest.mark.parametrize(
@@ -15,11 +21,17 @@ from tcm.states import Stage
     [
         ({}, {"steps": 4, "write": (Stage.WRITE,)}),
         (
-            {"text_path": "C:/out", "dt_bins_min_save_text": 0},
+            {
+                "write": {"tsv": {"text_path": "C:/out"}},
+                "processing": {"binning": {"dt_bins_min_save_text": 0}},
+            },
             {"steps": 5, "write": (Stage.WRITE,)},
         ),
         (
-            {"db_path": "C:/out/all.nc", "dt_bins": [0, 60]},
+            {
+                "write": {"nc": {"db_path": "C:/out/all.nc"}},
+                "processing": {"binning": {"dt_bins": [0, 60]}},
+            },
             {"steps": 5, "write": (Stage.WRITE,)},
         ),
     ],
@@ -28,10 +40,7 @@ from tcm.states import Stage
 def test_resolve_stages(overrides, expected, monkeypatch):
     """Derived stages follow the output switches for each configuration."""
     monkeypatch.setattr(plan._constants, "H5_AVAILABLE", True)
-    cfg = {
-        "program": {"use_h5": "auto"},
-        "out": {"dt_bins": [0], "dt_bins_min_save_text": 1, **overrides},
-    }
+    cfg = OmegaConf.merge(_BASE_CFG, overrides)
 
     resolved = plan.resolve(cfg)
 
@@ -46,9 +55,11 @@ def test_resolve_stages(overrides, expected, monkeypatch):
 def test_plan_off_has_no_write_stage(monkeypatch):
     """When binary output is off and no text path is set, no write stage exists."""
     monkeypatch.setattr(plan._constants, "H5_AVAILABLE", True)
-    resolved = plan.resolve({"program": {"use_h5": "off"}, "out": {"dt_bins": [0]}})
+    resolved = plan.resolve(
+        {"control": {"execution": {"use_h5": "off"}}, "processing": {"binning": {"dt_bins": [0]}}}
+    )
 
-    assert resolved.logical_stages == (Stage.LOAD, Stage.COEFS, Stage.PROC), (
+    assert resolved.logical_stages == (Stage.RAW, Stage.COEFS, Stage.PROC), (
         f"write must disappear without any persistence pass - {resolved.logical_stages!r}"
     )
     assert resolved.write_subplan == (), "no output switches must yield an empty write subplan"
@@ -59,13 +70,14 @@ def test_write_subplan_filters_unavailable_passes(monkeypatch):
     monkeypatch.setattr(plan._constants, "H5_AVAILABLE", True)
     resolved = plan.resolve(
         {
-            "program": {"use_h5": "auto"},
-            "out": {
-                "dt_bins": [timedelta(0), timedelta(minutes=1)],
-                "dt_bins_min_save_text": timedelta(seconds=30),
-                "text_path": "C:/out",
-                "db_path": "C:/out/all.nc",
+            "control": {"execution": {"use_h5": "auto"}},
+            "processing": {
+                "binning": {
+                    "dt_bins": [timedelta(0), timedelta(minutes=1)],
+                    "dt_bins_min_save_text": timedelta(seconds=30),
+                }
             },
+            "write": {"nc": {"db_path": "C:/out/all.nc"}, "tsv": {"text_path": "C:/out"}},
         }
     )
 
@@ -82,14 +94,14 @@ def test_write_subplan_filters_unavailable_passes(monkeypatch):
             [0, 2, 600],
             timedelta(seconds=2),
             1,
-            ("filter_nan_out", "binning_raw", "velocity", "pressure"),
+            ("filter_nan_out", "binning_raw", "velocity", "pressure", "binning_calc"),
             id="one-raw-bin",
         ),
         pytest.param(
             [0, 60, 600],
             timedelta(seconds=10),
             0,
-            ("filter_nan_out", "velocity", "pressure"),
+            ("filter_nan_out", "velocity", "pressure", "binning_calc"),
             id="no-raw-bin",
         ),
         pytest.param(
@@ -105,8 +117,7 @@ def test_proc_plan_splits_raw_and_calc_bins(bins, dt_min, n_raw, proc_subplan):
     """Only bins at/below the threshold get a raw-binning row."""
     resolved = plan.resolve(
         {
-            "input": {"dt_min_binning_proc": dt_min},
-            "out": {"dt_bins": bins},
+            "processing": {"binning": {"dt_min_binning_proc": dt_min, "dt_bins": bins}},
         }
     )
 
@@ -125,7 +136,11 @@ def test_combine_requires_positive_bin(monkeypatch):
     """NoAvg-only runs never plan a combine pass."""
     monkeypatch.setattr(plan._constants, "H5_AVAILABLE", True)
     resolved = plan.resolve(
-        {"program": {"use_h5": "auto"}, "out": {"dt_bins": [0], "db_path": "C:/out/all.nc"}}
+        {
+            "control": {"execution": {"use_h5": "auto"}},
+            "processing": {"binning": {"dt_bins": [0]}},
+            "write": {"nc": {"db_path": "C:/out/all.nc"}},
+        }
     )
 
     assert resolved.has_combine is False, "combine needs at least one positive dt_bins entry"

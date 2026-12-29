@@ -147,9 +147,13 @@ def window_color(i, *, dark):
 
 
 def format_x(value):
-    """Original X sample → cell text."""
+    """Original X sample → cell text (whole seconds always spelled; fraction kept trimmed)."""
     if isinstance(value, np.datetime64):
-        return np.datetime_as_string(value, unit="auto").replace("T", " ")
+        s = np.datetime_as_string(value, unit="s").replace("T", " ")
+        if np.isnat(value):
+            return s
+        frac = int(value.astype("datetime64[ns]").astype(np.int64) % 1_000_000_000)
+        return s + (f".{frac:09d}".rstrip("0") if frac else "")
     return str(value.item())
 
 
@@ -160,18 +164,23 @@ def parse_cell(value, *, is_time):
             value = value.strip().replace(" ", "T", 1)
             value = (np.datetime64(value) if is_time else float(value)) if value else None
         x = np.nan if value is None else np.asarray(x_float(value)[1]).item()
-    except ValueError, TypeError:
+    except (ValueError, TypeError):
         return None
     return x if np.isfinite(x) else None
 
 
 def encode_cell(xo, like=None):
-    """Original sample X → cell of the kind of *like*."""
+    """Original sample X → cell of the kind of *like* (datetime fraction preserved).
+
+    A ``datetime64`` sample is always spelled by :func:`format_x` (fraction
+    kept, trailing zeros trimmed: ``.600000`` → ``.6``, exact seconds stay
+    plain): returning the raw sample (or one cast to *like*'s unit) would leak
+    the unit's zero fraction (``.000``/``.000000``) into the sheet cell and its
+    editor, and truncating would silently move the boundary the user clicked.
+    """
     match like:
-        case str():
+        case str() | np.datetime64():
             return format_x(xo)
-        case np.datetime64():
-            return xo.astype(like.dtype)
         case datetime():
             dt = xo.astype("datetime64[us]").item()
             try:
@@ -179,7 +188,7 @@ def encode_cell(xo, like=None):
             except TypeError:
                 return dt
         case _:
-            return xo
+            return format_x(xo) if isinstance(xo, np.datetime64) else xo
 
 
 def nearest(line, xd):
@@ -204,19 +213,34 @@ def _trials(sub, t):
     )
 
 
-def place_value(entries, t, obj, *, slots=None):
-    """Insert ``(t, obj)`` keeping defined values sorted → ``(entries', index)``."""
+def place_value(entries, t, obj, *, slots=None, prefer=None):
+    """Insert ``(t, obj)`` keeping defined values sorted → ``(entries', index)``.
+
+    ``prefer`` (one of *slots*) is tried first as a direct in-place replacement
+    — no shuffle — so a run of clicks fills the selected cells in the caller's
+    slot order; when that would invert the order the sorted trials below win.
+    """
     new = list(entries)
     idx = list(range(len(new))) if slots is None else sorted(slots)
     if slots is None and all(new):
         new.append(None)
         idx.append(len(new) - 1)
-    for q, cand in _trials([new[i] for i in idx], t):
-        cand[q] = (t, obj)
+    sub = [new[i] for i in idx]
+
+    def _placed(cand):
         trial = list(new)
         for i, e in zip(idx, cand, strict=True):
             trial[i] = e
-        if (np.ediff1d([e[0] for e in trial if e]) >= 0).all():
+        return trial if (np.ediff1d([e[0] for e in trial if e]) >= 0).all() else None
+
+    if prefer is not None and prefer in idx:
+        cand = [*sub]
+        cand[idx.index(prefer)] = (t, obj)
+        if (trial := _placed(cand)) is not None:
+            return trial, prefer
+    for q, cand in _trials(sub, t):
+        cand[q] = (t, obj)
+        if (trial := _placed(cand)) is not None:
             return trial, idx[q]
     return None
 

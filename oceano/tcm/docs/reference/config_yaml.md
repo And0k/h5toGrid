@@ -35,7 +35,8 @@ every non-calibration edit.
 
 | Property | Behavior |
 |---|---|
-| Merge | `_deep_merge` on the parsed YAML, so **untouched keys survive** — hand-written comments, `input.coefs.path`, unrelated sections |
+| Merge | `_deep_merge` on the parsed YAML, so **untouched keys survive** — hand-written comments, `coefficients.path`, unrelated sections |
+| Legacy prune | Known pre-stage spellings (`input.time_ranges`, …) are deleted from the parsed document before merging (`config_migrate.prune_legacy`, one INFO log) — a replacement never sits next to its old spelling in a saved file; unknown hand-edited extras survive. Same pruning in `update_coefs_in_run_yaml` (shared `_load_run_yaml_doc`) |
 | Unreadable file | `WARNING` `Could not read … — creating fresh`; the backup holds the unparsable content |
 | Delete | A `RESET` patch value removes the key; an absent key is a no-op |
 | No-op | A patch that leaves the serialized text unchanged does not rewrite and does not back up |
@@ -46,14 +47,15 @@ every non-calibration edit.
 ## `update_coefs_in_run_yaml(yaml_path, coefs_changed, dates=None, date=None, *, consume_calib=True, backup=True, newly_generated=False)` {#update-coefs-in-run-yaml}
 
 The coefficient variant and the only writer that can **consume a trigger**. It wraps the patch as
-`{"input": {"coefs": …}}`, filters default-valued coefficients, and optionally drops `input.calib`.
+`{"coefficients": …}` (nested through the flat coefficient vocabulary), filters
+default-valued coefficients, and optionally drops `coefficients.corrections`.
 
 | Property | Behavior |
 |---|---|
-| `coefs_changed` empty | No coefficient write; with `consume_calib=True` an existing `input.calib` is still cleared (calibration retirement needs this) |
-| Trigger consumption | `input.calib` is removed in full and logged at INFO `Consumed input.calib in <file>`. `g0xyz` / `time_ranges_*` recompute idempotently; `azimuth_add` / `coordinates` re-add on top of stored `azimuth_shift_deg` — see [§Coefficient persistence](../user_guide/processing.md#coefficient-persistence) |
-| `dates` | Per-coefficient markers through `stamp_coef_dates`: non-empty strings preserved, other truthy markers become *now* at full-second resolution, falsy entries dropped |
-| `date` | Sets `input.coefs.date`, the overall calibration timestamp |
+| `coefs_changed` empty | No coefficient write; with `consume_calib=True` an existing `coefficients.corrections` is still cleared (calibration retirement needs this) |
+| Trigger consumption | `coefficients.corrections` is removed in full and logged at INFO `Consumed coefficients.corrections in <file>`. `g0xyz` / `time_ranges_*` recompute idempotently; `azimuth_add` / `coordinates` re-add on top of stored `azimuth_shift_deg` — see [§Coefficient persistence](../user_guide/processing.md#coefficient-persistence) |
+| `dates` | Per-coefficient markers through `stamp_coef_dates` → `coefficients.dates.dates`: non-empty strings preserved, other truthy markers become *now* at full-second resolution, falsy entries dropped |
+| `date` | Sets `coefficients.dates.date`, the overall calibration timestamp |
 | Defaults | `dates` empty/`None`, `date` `None`, `P_t` all-zero and schema-default coefs are omitted; date markers of dropped coefs are dropped with them |
 | Unchanged coefficients | Keep their existing entries and dates — only the supplied patch is merged |
 | Backup label | `newly_generated=True` (calibration retirement's freshly created normal config) → ` - original…`; otherwise ` - backup…` |
@@ -63,9 +65,9 @@ The coefficient variant and the only writer that can **consume a trigger**. It w
 Recurses into mappings only; **lists and scalars overwrite wholesale**.
 
 ```text
-patch {"input": {"coefs": {"Rz": [...]}}}  ×  {"input": {"coefs": {"Ag": [[…]], "Rz": [[…]]}, "path": …}}
-  → input.coefs.Rz replaced, input.coefs.Ag and input.path preserved
-patch {"filter": {"max": [1, 2, 3]}}  →  filter.max replaced entirely, never appended to
+patch {"coefficients": {"Rz": [...]}}  ×  {"coefficients": {"Ag": [[…]], "Rz": [[…]]}, "raw": {"path": …}}
+  → coefficients.Rz replaced; Ag and raw.path preserved
+patch {"processing": {"nan_out": {"max": [1, 2, 3]}}}  →  processing.nan_out.max replaced entirely, never appended to
 ```
 
 Consequently a caller that means *append* must pass the concatenation itself. `RESET` deletes a key;
@@ -73,15 +75,15 @@ Consequently a caller that means *append* must pass the concatenation itself. `R
 
 ## Calibration retirement {#calibration-retirement}
 
-A config with active `input.calib` is a one-shot calibration config. After a successful coefficient
-computation the pipeline:
+A config with active `coefficients.corrections` is a one-shot calibration config. After a
+successful coefficient computation the pipeline:
 
 1. finds valid non-`-calib` configs of the same identity pointing at the same source; if none exist,
    moves the calibration config aside (`…-calib.yaml`), generates the normal config from full data
    edges, and records the calibrated coefficients there;
 2. writes only the changed coefficients when a normal config already exists, or the full coefficient
    set when it was just generated;
-3. clears `input.calib` from the retired calibration copy and logs
+3. clears `coefficients.corrections` from the retired calibration copy and logs
    `Calibration config <old> retired as <new>; coefs written to <normal>`;
 4. returns a rebind map `{old_stem: normal_yaml_path}` from the run pipeline so the GUI moves its tab.
 
@@ -103,7 +105,7 @@ Before writing an existing file, the pre-write text is compared with the latest
 Two distinct pre-write states therefore produce two backups, while rewriting the same state adds
 none. A new backup is a pure rename of the original file, so its modification/creation timestamps
 survive; when Windows blocks the rename, the content is copied and the modification time restored.
-A generated config's filename date prefix comes from its new `input.time_ranges[0]`: on the first
+A generated config's filename date prefix comes from its new `raw.time_ranges[0]`: on the first
 persistence the live config is written directly to that prefix (no second rename of the freshly
 written file), while the pre-write `- original` backup keeps the old stem (and therefore the old
 prefix). The backup marker is load-bearing: the normalized comment becomes `original…`, which is an

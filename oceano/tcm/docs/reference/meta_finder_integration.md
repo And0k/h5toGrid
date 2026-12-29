@@ -10,7 +10,7 @@ xarray loading, coefficient-array parsing, and persistence.
 - TCM NC discovery uses the same filename categories and NC-before-H5 ranking as
   [Binary Functionality (HDF5/MAT/NC)](../../../meta_finder/docs/project_developer_guide/binary_functionality.md).
 - `_discover_tables()` lists binary root groups through the shared reader.
-- Binary config generation sets `input.time_ranges` from shared binary edges, so
+- Binary config generation sets `raw.time_ranges` from shared binary edges, so
   the later device-metadata sync leaves complete generated configs untouched.
 - NC coef-date resolution uses the shared binary coef reader.
 - `h5py` is the primary reader and is optional for the core package; `pytables`

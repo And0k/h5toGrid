@@ -93,10 +93,12 @@ def test_tcm_scan_delegates_to_the_pipeline_scan(tmp_path, monkeypatch) -> None:
     from mult.shell import Candidate
 
     seen: list[str] = []
-    monkeypatch.setattr(
-        "mult.shell.cli.call_in_raw_dir",
-        lambda fun, **kw: seen.append(kw["input"]["path"]) or [("i_p01", "y", {"input": {"ids": ["i_p01"]}})],
-    )
+
+    def fake(_fun, **kw):
+        seen.append(kw["raw"]["path"])
+        return [("i_p01", "y", {"raw": {"path": "x"}})]
+
+    monkeypatch.setattr("mult.shell.cli.call_in_raw_dir", fake)
     out = registry.load("tcm").scan(tmp_path)
     assert seen == [str(tmp_path)]
     assert isinstance(out, list) and isinstance(out[0], Candidate)

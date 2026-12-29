@@ -203,7 +203,7 @@ class AppEngineMixin:
             if callable(motion):
                 motion()
         try:
-            self._surface_error(exc, _S.get("error.scan", "Scan: {p}"), tip_path="path_field")
+            self._surface_error(exc, _S.get("error.scan", "Scan: {p}"))
         except Exception:
             _lf.exception("Failed to surface the aborted scan")
 
@@ -290,7 +290,11 @@ class AppEngineMixin:
         st = getattr(self, "_stage_tree", None)
 
         def _on_record(rec) -> None:
-            # Follow first: the new config's tree must be in place before its
+            # Mirror first (independent of the tree): the latest DEBUG line
+            # reaches the status bar even while the journal elides it.
+            if (note := getattr(self, "_note_log_status", None)) is not None:
+                note(rec)
+            # Follow next: the new config's tree must be in place before its
             # boundary records are observed.
             self._follow_run_record(rec)
             if (tree := getattr(self, "_stage_tree", None)) is not None:
@@ -536,7 +540,7 @@ class AppEngineMixin:
         *full=None* toggles the current mode (rail context menu).  Full mode
         backfills thin configs with structured defaults exactly like
         :meth:`_add_page`; simplified mode keeps the loaded config but renders
-        only the ``input`` tree.  Returns ``True`` iff the mode changed.
+        only the simple-visibility tree.  Returns ``True`` iff the mode changed.
         """
         target = not bool(getattr(self, "_full_mode", False)) if full is None else bool(full)
         if target == bool(getattr(self, "_full_mode", False)):
@@ -566,9 +570,9 @@ class AppEngineMixin:
         """
         import copy
 
-        from tcm import schema
+        from tcm import config
         from tcm.config_yaml import _deep_merge
-        from tcm_gui.cli_cfg import ensure_full_cfg
+        from tcm_gui.cli_cfg import ensure_full_cfg, set_path
 
         from .pages import _explicit_out_path_disables, _fill_generated_out_paths
 
@@ -583,14 +587,14 @@ class AppEngineMixin:
             with suppress(Exception):
                 _deep_merge(cfg, cs.get_edited_full(None))
             with suppress(Exception):
-                coefs = cfg.setdefault("input", {}).setdefault("coefs", {})
-                _deep_merge(coefs, cs.get_edited_coefs())
+                coefficients = cfg.setdefault("coefficients", {})
+                _deep_merge(coefficients, config.nest_prepare(cs.get_edited_coefs()))
                 if dates := cs.get_edited_dates():
-                    _deep_merge(coefs.setdefault("dates", {}), dates)
+                    _deep_merge(coefficients.setdefault("dates", {}).setdefault("dates", {}), dates)
             with suppress(Exception):
                 path_text = cs.get_edited_input_path()
                 if path_text:
-                    cfg.setdefault("input", {})["path"] = path_text
+                    set_path(cfg, "raw.path", path_text)
             # Metadata edits live in cells until read-back — preserve them too.
             metadata = getattr(cs, "_setups", None)
             with suppress(Exception):
@@ -616,7 +620,7 @@ class AppEngineMixin:
                 cs.load(
                     cfg,
                     full=self._full_mode,
-                    config_root=schema.Config,
+                    config_root=config.Config,
                     metadata=metadata,
                     sync_status=getattr(cs, "_sync_status", None),
                     metadata_path=getattr(cs, "_metadata_path", None),
@@ -692,10 +696,18 @@ class AppEngineMixin:
             # owns the text until the next clean run.
             if not self._error_active:
                 if desc == "stage.file_repair" and tot > 0:
+                    # Sub-stage caption: the file being repaired + its chunk
+                    # counter (the overall line stays the global Scan state).
                     n_chunks = -(-tot // _REPAIR_CHUNK_LINES)
                     n = min(cur // _REPAIR_CHUNK_LINES + 1, n_chunks)
-                    text = fmt_status(
+                    chunk = fmt_status(
                         _S.get("stage.file_repair_chunk", "Chunk {n}/{total}"), n=n, total=n_chunks
+                    )
+                    fname = getattr(self.rt, "probe_file", "") or getattr(self.rt, "probe_id", "")
+                    text = (
+                        f"{fmt_status(_S.get('stage.file_repair_file', 'Repair {file}'), file=fname)} ({chunk})"
+                        if fname
+                        else chunk
                     )
                 else:
                     text = self._translate_desc(desc) if desc else ""
@@ -722,12 +734,11 @@ class AppEngineMixin:
             if not self._any_hovering and self.rt.progress_stage.consume_clear():
                 self._set_status("", raw=True)
         # Overall line: one sentence per global state; Scan keeps its own text.
+        # The overall line is the global state only: a repair is a sub-stage,
+        # named in the stage caption above — never duplicated here.
         scan_active = bool(getattr(self, "_scan_active", False))
         if scan_active:
-            text = _S.get("scan_stage.scan", "")
-            if repairing:
-                text += f" ({_S.get('stage.file_repair', 'repair')})"
-            _put_overall(self, text)
+            _put_overall(self, _S.get("scan_stage.scan", ""))
         elif tot_o > 0:
             # desc_o carries the full formatted hierarchy or a ScanStage key.
             _put_overall(self, self._translate_desc(desc_o) or "")

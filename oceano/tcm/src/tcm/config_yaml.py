@@ -19,26 +19,28 @@ from typing import Any
 from csv_io import time_corr
 from meta_finder import discovery as meta_discovery
 from meta_finder.instruments import tcm as tcm_instrument
-from omegaconf import OmegaConf
 from tcm.scan_probe import (
     _SCAN_PROBES,
     _apply_corrected_input_path,
     _set_binary_time_ranges,
     extracted_time_ranges,
+    keep_explicit_only_fields,
     prep_cfg_for_probe,
     probe_loose_cfgs,
+    set_generated_binning,
 )
 from utils import log_init
 from utils import paths as upaths
 
 from tcm import (
     _constants,
+    config,
+    config_migrate,
     csv_load,
     format,
     incl_calc,
     paths,
     policy,
-    schema,
     to_omegaconf,
 )
 
@@ -92,6 +94,9 @@ class _ResetSentinel:
 
 
 RESET = _ResetSentinel()
+
+#: Marker for "no schema default" in coefficient lookups.
+_MISSING_COEF = object()
 
 
 def _sorted_mapping(value: Any) -> Any:
@@ -270,13 +275,14 @@ def load_run_cfg(
 
     The whole on-disk document is the source of truth: keys absent on disk
     disappear instead of surviving from *base_cfg* (faithful post-Run reload).
-    ``input.coefs`` is resolved through the same fallback chain used at run
-    time, so the GUI/CLI sees effective coefficients rather than raw overrides.
+    ``coefficients`` is resolved through the same fallback chain used at
+    run time, so the GUI/CLI sees effective coefficients rather than raw overrides.
 
     :param yaml_path: run YAML to read.
     :param base_cfg: optional base config; disk values win where present.
-    :param resolve_coefs: resolve ``input.coefs`` with :func:`get_coefs_from_cfg`.
-    :raises ValueError: when the document has no usable ``input.path``.
+    :param resolve_coefs: resolve ``coefficients`` via
+        :func:`tcm.incl_calc.coefs.get_coefs_from_cfg`.
+    :raises ValueError: when the document has no usable ``raw.path``.
     """
     path = Path(yaml_path)
     with path.open(encoding="utf-8") as fp:
@@ -284,34 +290,35 @@ def load_run_cfg(
     if not isinstance(disk, Mapping):
         raise ValueError(f"{path.name}: top-level YAML must be a mapping")
     disk = {k: v for k, v in disk.items()}
+    disk = config_migrate.migrate_if_legacy(disk, source=path.name)
     merged: dict[str, Any] = copy.deepcopy(dict(base_cfg)) if base_cfg else {}
     _deep_merge(merged, disk)
-    cfg_in = merged.get("input")
-    if not isinstance(cfg_in, Mapping) or not cfg_in.get("path"):
-        raise ValueError(f"{path.name}: input.path is missing or empty")
-    cfg_in = dict(cfg_in)
+    read = to_omegaconf.select_path(merged, "raw")
+    if not isinstance(read, Mapping) or not read.get("path"):
+        raise ValueError(f"{path.name}: raw.path is missing or empty")
+    prepare = to_omegaconf.section(merged, "coefficients")
     if resolve_coefs:
         try:
             pcid = format.to_pcid_from_name(format.stem_to_pcid(path.stem))
         except Exception:
             pcid = format.pcid_key(path.stem)[0]
-        cfg_in["coefs"] = incl_calc.coefs.get_coefs_from_cfg(cfg_in, pcid)
+        merged.setdefault("coefficients", {}).update(
+            config.nest_prepare(incl_calc.coefs.get_coefs_from_cfg(prepare, pcid))
+        )
 
     # ruamel round-trip resolves unquoted timestamps to datetime; keep the GUI
     # and CLI contract (ISO strings) for windows and calibration dates.
     def _iso(value: Any) -> Any:
         return value.isoformat() if isinstance(value, datetime) else value
 
-    if tr_in := cfg_in.get("time_ranges"):
-        cfg_in["time_ranges"] = [_iso(value) for value in tr_in]
-    if isinstance(coefs := cfg_in.get("coefs"), Mapping):
-        coefs = dict(coefs)
-        if isinstance(coefs.get("date"), datetime):
-            coefs["date"] = coefs["date"].isoformat()
-        if isinstance(coefs.get("dates"), Mapping):
-            coefs["dates"] = {key: _iso(value) for key, value in coefs["dates"].items()}
-        cfg_in["coefs"] = coefs
-    merged["input"] = cfg_in
+    if tr_in := read.get("time_ranges"):
+        merged["raw"]["time_ranges"] = [_iso(value) for value in tr_in]
+    if isinstance(dates := prepare.get("dates"), Mapping):
+        merged["coefficients"]["dates"]["dates"] = {
+            key: _iso(value) for key, value in (dates.get("dates") or {}).items()
+        }
+        if isinstance(dates.get("date"), datetime):
+            merged["coefficients"]["dates"]["date"] = dates["date"].isoformat()
     for issue in validate_run_cfg(merged, path):
         lf.warning("{}: {}", path.name, issue)
     return merged
@@ -320,32 +327,33 @@ def load_run_cfg(
 def validate_run_cfg(data: Mapping[str, Any], path: Path) -> list[str]:
     """Lightweight run-YAML validation issues (WARNING-level, never raises).
 
-    Checks the top-level mapping shape, ``input.path``, ``input.time_ranges``
-    pair sanity, and unknown top-level schema keys.  Hand-edited manual fields
-    are preserved by writes; this is a diagnostic, not a schema rejection.
+    Checks the top-level mapping shape, ``raw.path``,
+    ``raw.time_ranges`` pair sanity, and unknown top-level schema keys.
+    Hand-edited manual fields are preserved by writes; this is a diagnostic, not
+    a schema rejection.
     """
     issues: list[str] = []
     if not isinstance(data, Mapping):
         return [f"{path.name}: top-level YAML must be a mapping"]
-    cfg_in = data.get("input")
-    if not isinstance(cfg_in, Mapping):
-        issues.append("input must be a mapping")
-    elif not cfg_in.get("path"):
-        issues.append("input.path is missing or empty")
-    if isinstance(cfg_in, Mapping) and (tr := cfg_in.get("time_ranges")) is not None:
+    read = to_omegaconf.select_path(data, "raw")
+    if not isinstance(read, Mapping):
+        issues.append("raw must be a mapping")
+    elif not read.get("path"):
+        issues.append("raw.path is missing or empty")
+    if isinstance(read, Mapping) and (tr := read.get("time_ranges")) is not None:
         if not isinstance(tr, (list, tuple)):
-            issues.append("input.time_ranges must be a list")
+            issues.append("raw.time_ranges must be a list")
         else:
             try:
                 _valid, dropped = time_corr.drop_inverted_pairs(list(tr))
                 if dropped:
-                    issues.append(f"inverted input.time_ranges pairs {dropped}")
+                    issues.append(f"inverted raw.time_ranges pairs {dropped}")
             except Exception:
-                issues.append("input.time_ranges is not a parseable list of date pairs")
-    allowed_top = {fld.name for fld in dataclasses.fields(schema.Config)} | {
+                issues.append("raw.time_ranges is not a parseable list of date pairs")
+    allowed_top = {fld.name for fld in dataclasses.fields(config.Config)} | {
         "defaults",
         "hydra",
-        "proc",
+        "extensions",
         "metadata",
     }
     unknown = sorted(str(key) for key in data if str(key) not in allowed_top and not str(key).startswith("_"))
@@ -355,7 +363,7 @@ def validate_run_cfg(data: Mapping[str, Any], path: Path) -> list[str]:
 
 
 def input_path_exists(p_str: str) -> bool:
-    """Whether a stored ``input.path`` resolves to an existing source file.
+    """Whether a stored ``raw.path`` resolves to an existing source file.
 
     Archive composites are valid when the archive file itself exists.  Correction
     happens on read, so a config may point at ``@`` while only the raw exists (or at
@@ -380,18 +388,25 @@ def input_path_exists(p_str: str) -> bool:
             return False
 
 
-def calib_is_active(cfg: Any) -> bool:
-    """True when ``input.calib`` carries any one-shot calibration trigger."""
-    inp = cfg.get("input") if hasattr(cfg, "get") else None
-    calib = (inp or {}).get("calib") if hasattr(inp, "get") else None
-    if not calib:
-        return False
-    if any(calib.get(key) for key in ("g0xyz", "time_ranges_zeroing", "time_ranges_azimuth", "coordinates")):
-        return True
+def _generatable_raw(p_str: str) -> Path | None:
+    """Existing raw sibling a missing corrected ``raw.path`` will be generated from.
+
+    The specified name must correspond to that raw file (resolver pair or the
+    unique core sibling); otherwise the config is stale, not generatable.
+    """
+    path = Path(p_str)
     try:
-        return float(calib.get("azimuth_add") or 0) != 0.0
-    except TypeError, ValueError:
-        return bool(calib.get("azimuth_add"))
+        source, _, _ = csv_load.resolve_csv_source(path)
+        if Path(source).is_file():
+            return Path(source)
+    except Exception:
+        pass
+    return tcm_instrument.raw_for(path)
+
+
+def calib_is_active(cfg: Any) -> bool:
+    """True when ``coefficients.corrections`` carries any one-shot trigger."""
+    return config.has_triggers(to_omegaconf.select_path(cfg, "coefficients.corrections"))
 
 
 def find_normal_cfgs(
@@ -417,7 +432,7 @@ def find_normal_cfgs(
             continue
         try:
             with yaml_file.open(encoding="utf-8") as fp:
-                stored = ((ry.load(fp) or {}).get("input", {}) or {}).get("path")
+                stored = to_omegaconf.select_path(ry.load(fp), "raw.path")
         except Exception:
             continue
         if stored and Path(str(stored)).as_posix() == target:
@@ -509,7 +524,11 @@ def get_existed_cfgs(
         if is_ignored_config_stem(stem):
             continue  # non-config name / trigger artifact
         # `@{probe}` must name a real probe/group per meta_finder's grammar.
-        if not extract_device_ids_from_prefixed_name(stem):
+        # A "-comment" tail (``i_p11-1``) is not a range — file context, so
+        # ranges are off.  Warn: a silently skipped generated config looks
+        # exactly like "no configs exist" downstream.
+        if not extract_device_ids_from_prefixed_name(stem, allow_ranges=False):
+            lf.warning("Skipping config stem {}: name yields no probe per device grammar", stem)
             continue
         if not include_temporary and is_explicit_only_stem(stem):
             continue  # -calib / -backup… / -original… are explicit-only
@@ -584,31 +603,24 @@ def _gen_metadata(
 
     Per-file overrides come from the run YAML itself (``@package _global_``)
 
-    :param cfg: top-level configuration dict.  ``cfg["input"]`` must contain ``path``,
-        ``tables``, etc.  ``cfg["out"]["dt_bins"]`` and ``cfg["filter"]`` are also read.
+    :param cfg: top-level configuration dict.  ``cfg["raw"]`` must
+        contain ``path``, ``tables``, etc.; ``cfg["processing"]["binning"]`` is
+        also read.
     :param input_paths: concrete paths or ``(root, rel_pattern)`` selections.
     :param discovered: precomputed :func:`csv_load.search_csv_files` mapping;
         when supplied, the second discovery scan is skipped.
-    :param incl_calc_kwargs: forwarded (unused in metadata-only mode).
-    :param cfg_in_for_probes: per-probe overrides if need
+    :param cfg_in_for_probes: per-probe overrides of the ``raw`` section.
     :yields: ``(cfg1, (False, pcid, None))`` where ``cfg1`` is a probe-specific config dict
         with coefficients and optional ``time_ranges`` from edge data rows.
 
     :raises FileNotFoundError: when no probe files match any input path.
     """
-    # Convert to plain dict — cfg["input"] may be a DictConfig backed by ConfigIn_InclProc
-    # schema, which rejects extra keys like corr_time_mode.  A plain dict accepts them.
-    cfg_in_input = cfg["input"]
-    cfg_in_common: dict = (
-        OmegaConf.to_container(cfg_in_input, resolve=True)
-        if OmegaConf.is_config(cfg_in_input)
-        else dict(cfg_in_input)
-    )
+    # Plain dict of the read section: per-probe code copies and mutates it.
+    cfg_in_common: dict = to_omegaconf.section(cfg, "raw")
 
     # HDF5/NC mode: discover table groups in the file
-    if Path(cfg["input"]["path"]).suffix.lower() in _constants.EXT_HDF5 | _constants.EXT_NC:
-        cfg_in_common["corr_time_mode"] = cfg["input"].get("corr_time_mode", True)
-        table_patterns = cfg["input"].get("tables", ["incl*"])
+    if Path(cfg_in_common["path"]).suffix.lower() in _constants.EXT_HDF5 | _constants.EXT_NC:
+        table_patterns = cfg_in_common.get("tables", ["incl*"])
         discovered: list[tuple[Path, str]] = [
             (path, table)
             for path in map(Path, input_paths)
@@ -624,22 +636,10 @@ def _gen_metadata(
             try:
                 pcid = format.to_pcid_from_name(tbl)
                 cfg1 = prep_cfg_for_probe(pcid, cfg_in_for_probes, cfg_in_common, cfg)
-                cfg1["input"]["tables"] = [tbl]
+                cfg1["raw"]["tables"] = [tbl]
                 _set_binary_time_ranges(cfg1, path, tbl, pcid)
-                cfg1["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-                for del_field in [
-                    "tables",
-                    "nfiles",
-                    "temp_db_path",
-                    "overwrite_db",
-                    "b_del_temp_db",
-                    "b_incremental_update",
-                ]:
-                    cfg1["out"].pop(del_field, None)
-                cfg1["input"].pop("dt_min_binning_proc", None)
-                cfg1["input"].pop("b_insert_separator", None)
-                cfg1["input"].pop("corr_time_mode", None)
-                cfg1["input"].pop("cfgFile", None)
+                set_generated_binning(cfg1, cfg)
+                keep_explicit_only_fields(cfg1)
                 yield cfg1, (False, pcid, None)
             except Exception:
                 lf.warning(
@@ -649,14 +649,7 @@ def _gen_metadata(
                 )
         return
 
-    # CSV mode: locate corrected CSV files across input_paths
-    cfg_in_common["corr_time_mode"] = cfg["input"].get("corr_time_mode", True)
-
-    _prog_return = (
-        OmegaConf.select(cfg, "program.return_")
-        if OmegaConf.is_config(cfg)
-        else (cfg.get("program") or {}).get("return_")
-    )
+    _prog_return = to_omegaconf.select_path(cfg, "control.execution.return_")
     # ``processing.run`` already discovered these files to detect new sources;
     # reuse that mapping instead of scanning the same tree twice.
     merged: dict[tuple, list[Path]] = (
@@ -726,19 +719,8 @@ def _gen_metadata(
                         cfg1_h5 = prep_cfg_for_probe(
                             pcid_h5, cfg_in_for_probes, cfg_in_common, cfg, path_csv=path_h5
                         )
-                        cfg1_h5["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-                        for del_field in [
-                            "tables",
-                            "nfiles",
-                            "temp_db_path",
-                            "overwrite_db",
-                            "b_del_temp_db",
-                            "b_incremental_update",
-                        ]:
-                            cfg1_h5["out"].pop(del_field, None)
-                        cfg1_h5["input"].pop("dt_min_binning_proc", None)
-                        cfg1_h5["input"].pop("b_insert_separator", None)
-                        cfg1_h5["input"].pop("cfgFile", None)
+                        set_generated_binning(cfg1_h5, cfg)
+                        keep_explicit_only_fields(cfg1_h5)
                         yield cfg1_h5, (False, pcid_h5, None)
                     except Exception:
                         lf.warning(
@@ -747,7 +729,7 @@ def _gen_metadata(
                             exc_info=True,
                         )
         else:
-            table_patterns = cfg["input"].get("tables", ["incl*"])
+            table_patterns = cfg_in_common.get("tables", ["incl*"])
             for _key, _files in merged_h5.items():
                 for path_h5 in _files:
                     try:
@@ -762,21 +744,10 @@ def _gen_metadata(
                             cfg1_h5 = prep_cfg_for_probe(
                                 pcid_h5, cfg_in_for_probes, cfg_in_common, cfg, path_csv=path_h5
                             )
-                            cfg1_h5["input"]["tables"] = [tbl]
+                            cfg1_h5["raw"]["tables"] = [tbl]
                             _set_binary_time_ranges(cfg1_h5, path_h5, tbl, pcid_h5)
-                            cfg1_h5["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-                            for del_field in [
-                                "tables",
-                                "nfiles",
-                                "temp_db_path",
-                                "overwrite_db",
-                                "b_del_temp_db",
-                                "b_incremental_update",
-                            ]:
-                                cfg1_h5["out"].pop(del_field, None)
-                            cfg1_h5["input"].pop("dt_min_binning_proc", None)
-                            cfg1_h5["input"].pop("b_insert_separator", None)
-                            cfg1_h5["input"].pop("cfgFile", None)
+                            set_generated_binning(cfg1_h5, cfg)
+                            keep_explicit_only_fields(cfg1_h5)
                             yield cfg1_h5, (False, pcid_h5, None)
                     except Exception:
                         lf.warning(
@@ -796,21 +767,10 @@ def _gen_metadata(
                         cfg1_arc = prep_cfg_for_probe(
                             pcid_arc, cfg_in_for_probes, cfg_in_common, cfg, path_csv=path_csv
                         )
-                        if cfg["out"]["table"]:
-                            pcid_arc = format.to_pcid_from_name(cfg["out"]["table"])
-                        cfg1_arc["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-                        for del_field in [
-                            "tables",
-                            "nfiles",
-                            "temp_db_path",
-                            "overwrite_db",
-                            "b_del_temp_db",
-                            "b_incremental_update",
-                        ]:
-                            cfg1_arc["out"].pop(del_field, None)
-                        cfg1_arc["input"].pop("dt_min_binning_proc", None)
-                        cfg1_arc["input"].pop("b_insert_separator", None)
-                        cfg1_arc["input"].pop("cfgFile", None)
+                        if pcid_override := cfg_in_common.get("pcid_override"):
+                            pcid_arc = format.to_pcid_from_name(pcid_override)
+                        set_generated_binning(cfg1_arc, cfg)
+                        keep_explicit_only_fields(cfg1_arc)
                         yield cfg1_arc, (False, pcid_arc, None)
                     except Exception:
                         lf.warning(
@@ -850,8 +810,8 @@ def _gen_metadata(
                                 if hasattr(path_csv, "name")
                                 else str(path_csv).rsplit("/", 1)[-1],
                             ):
-                                if not cfg1_arc["input"].get("time_ranges"):
-                                    cfg1_arc["input"]["time_ranges"] = tr
+                                if not cfg1_arc["raw"].get("time_ranges"):
+                                    cfg1_arc["raw"]["time_ranges"] = tr
                             if burst_dt != "-" or bursts_t != "-":
                                 lf.info(
                                     "Burst for {}: burst_dt={} bursts_t={} (from {})",
@@ -868,21 +828,10 @@ def _gen_metadata(
                             lf.warning(
                                 "Time extraction failed for {} from {} (unified reader)", pcid_arc, path_csv
                             )
-                        if cfg["out"]["table"]:
-                            pcid_arc = format.to_pcid_from_name(cfg["out"]["table"])
-                        cfg1_arc["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-                        for del_field in [
-                            "tables",
-                            "nfiles",
-                            "temp_db_path",
-                            "overwrite_db",
-                            "b_del_temp_db",
-                            "b_incremental_update",
-                        ]:
-                            cfg1_arc["out"].pop(del_field, None)
-                        cfg1_arc["input"].pop("dt_min_binning_proc", None)
-                        cfg1_arc["input"].pop("b_insert_separator", None)
-                        cfg1_arc["input"].pop("cfgFile", None)
+                        if pcid_override := cfg_in_common.get("pcid_override"):
+                            pcid_arc = format.to_pcid_from_name(pcid_override)
+                        set_generated_binning(cfg1_arc, cfg)
+                        keep_explicit_only_fields(cfg1_arc)
                         yield cfg1_arc, (False, pcid_arc, None)
                     except Exception:
                         lf.warning(
@@ -907,19 +856,8 @@ def _gen_metadata(
                 try:
                     pcid = format.pcid_from_parts(model=_key[0], number=_key[1])
                     cfg1 = prep_cfg_for_probe(pcid, cfg_in_for_probes, cfg_in_common, cfg, path_csv=path_csv)
-                    cfg1["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-                    for del_field in [
-                        "tables",
-                        "nfiles",
-                        "temp_db_path",
-                        "overwrite_db",
-                        "b_del_temp_db",
-                        "b_incremental_update",
-                    ]:
-                        cfg1["out"].pop(del_field, None)
-                    cfg1["input"].pop("dt_min_binning_proc", None)
-                    cfg1["input"].pop("b_insert_separator", None)
-                    cfg1["input"].pop("cfgFile", None)
+                    set_generated_binning(cfg1, cfg)
+                    keep_explicit_only_fields(cfg1)
                     yield cfg1, (False, pcid, None)
                 except Exception:
                     lf.warning(
@@ -942,7 +880,7 @@ def gen_metadata(
     eager: bool = True,
     discovered: Mapping[tuple, Sequence[Path]] | None = None,
 ) -> Iterator[tuple[dict[str, dict[str, Any]], tuple[bool, str, None]]]:
-    """Yield per-probe metadata with ``input.path`` resolved to the corrected text file.
+    """Yield per-probe metadata with ``raw.path`` resolved to the corrected text file.
 
     Thin wrapper over :func:`_gen_metadata`; see that function for parameters and
     yield shape.  Resolving here keeps the corrected-path policy identical across
@@ -951,13 +889,11 @@ def gen_metadata(
     for cfg1, meta in _gen_metadata(
         cfg, input_paths, cfg_in_for_probes or {}, eager=eager, discovered=discovered
     ):
-        original = (cfg1.get("input") or {}).get("path") if isinstance(cfg1, MutableMapping) else None
+        original = to_omegaconf.select_path(cfg1, "raw.path")
         resolved = _apply_corrected_input_path(cfg1, meta[1])
         if original is not None and resolved is not None:
             probe = _SCAN_PROBES.get(Path(str(original)))
-            corrected = (
-                (resolved.get("input") or {}).get("path") if isinstance(resolved, MutableMapping) else None
-            )
+            corrected = to_omegaconf.select_path(resolved, "raw.path")
             if probe is not None and corrected is not None:
                 _SCAN_PROBES[Path(str(corrected))] = probe
         yield resolved, meta
@@ -973,7 +909,7 @@ def save_config_to_yaml(
     """Save per-file YAML configs from gen_metadata() to ``cfg_proc/run/``.
 
     Each source file gets one YAML named ``{yymmdd_hhmm}@{pcid}[-{comment}].yaml``
-    when ``input.time_ranges[0]`` is determined from data; otherwise just
+    when ``raw.time_ranges[0]`` is determined from data; otherwise just
     ``@{pcid}[-{comment}].yaml``.  The ``@`` delimiter isolates the date prefix
     (metadata) from the pcid stem — see :func:`format.stem_to_pcid`.  The
     ``comment`` is the source-name part after the pcid with ``-``/``_``
@@ -981,11 +917,11 @@ def save_config_to_yaml(
     probe therefore get distinct, collision-free names.
     Each YAML starts with ``# @package _global_`` so it merges into the
     top-level :class:`Config`.  Text sources store the precorrected
-    ``@``-prefixed sibling in ``input.path`` when correction succeeds.
+    ``@``-prefixed sibling in ``raw.path`` when correction succeeds.
 
     **Deduplication**: before writing, checks if an existing YAML of the same
     canonical identity (:func:`format.pcid_key` of its stem) already
-    references a valid (existing) ``input.path`` file — if so, the new config
+    references a valid (existing) ``raw.path`` file — if so, the new config
     is skipped, avoiding duplicates that only differ in pid formatting (e.g.
     ``i_090`` vs ``i90``) or date prefix.  An existing config of a different
     identity pointing at the same file (manual copy, comment-less stem after
@@ -996,16 +932,16 @@ def save_config_to_yaml(
     generation proceeds for a probe that already has a valid config of the same
     identity and exactly one such config is valid, the new YAML inherits **all**
     of its settings (existing values are first priority) while file-specific keys
-    (``input.path``, ``input.tables``, ``out.table``) stay generated and
-    ``input.calib``/``program.return_`` are never inherited.  Two or more valid
+    (``raw.path``, ``input.tables``, ``out.table``) stay generated and
+    ``coefficients.corrections``/``control.execution.return_`` are never inherited.  Two or more valid
     same-identity configs are an ambiguity: generated values are kept and a
     warning names every template.  Valid binary-sourced configs with undated
     stems (``@pcid.yaml``, from before binary time edges) are renamed in place
-    to ``{yymmdd_hhmm}@pcid.yaml`` from their stored ``input.time_ranges[0]`` —
+    to ``{yymmdd_hhmm}@pcid.yaml`` from their stored ``raw.time_ranges[0]`` —
     identity-preserving, byte-identical, no backup.  **Stale configs are never
     deleted**:
     a regenerated config overwrites only a file of exactly the same name
-    (``open(mode="w")``); stale YAMLs (``input.path`` missing) of other names
+    (``open(mode="w")``); stale YAMLs (``raw.path`` missing) of other names
     stay on disk and are ignored for processing with a warning (orphan check
     in :func:`tcm.processing.run`).
 
@@ -1020,7 +956,7 @@ def save_config_to_yaml(
     """
     out_dicts: dict[str, dict[str, Any]] = {}
     # Single-anchor: dir_cfg_proc derived from trigger (processing.run enforces one _raw)
-    in_path, _ = upaths.split_user_path_pattern(cfg["input"]["path"])
+    in_path, _ = upaths.split_user_path_pattern(to_omegaconf.select_path(cfg, "raw.path"))
     lf.debug(
         "save_config_to_yaml trigger={} input_paths={}",
         in_path,
@@ -1032,7 +968,7 @@ def save_config_to_yaml(
     # _write_run_yaml (header, comments, no-op and backup policy in one place).
     ry = _ry(write=False)
 
-    # Build set of input.path strings that already have a valid config.
+    # Build set of raw.path strings that already have a valid config.
     # Per-file dedup (not per-pcid) so multiple files of same probe with
     # different dates each get a YAML tab.  Archive composites are valid when
     # the archive file itself exists.
@@ -1055,7 +991,8 @@ def save_config_to_yaml(
                 continue  # -calib / -backup… / -original… configs are explicit-only
             try:
                 with yaml_file.open(encoding="utf-8") as fp:
-                    _inp = (ry.load(fp) or {}).get("input", {}) or {}
+                    _doc = config_migrate.migrate_if_legacy(ry.load(fp), source=yaml_file.name)
+                _inp = to_omegaconf.section(_doc, "raw")
                 cfg_path = _inp.get("path")
                 if cfg_path and _is_valid_input_path(str(cfg_path)):
                     valid_idents.add(format.pcid_key(yaml_file.stem))
@@ -1111,8 +1048,8 @@ def save_config_to_yaml(
         cfg, input_paths, eager=eager, discovered=discovered
     ):
         _apply_corrected_input_path(cfg1, pcid)
-        src_path = Path(str(cfg1["input"]["path"]))
-        out_dicts[str(cfg1["input"]["path"])] = cfg1
+        src_path = Path(str(to_omegaconf.select_path(cfg1, "raw.path")))
+        out_dicts[str(to_omegaconf.select_path(cfg1, "raw.path"))] = cfg1
         if any(part.lower() == "diagnostics" for part in src_path.parts):
             lf.debug("{}: skipping config generation — {} is a diagnostics output", pcid, src_path)
             continue
@@ -1143,23 +1080,26 @@ def save_config_to_yaml(
                 pcid,
                 len(group) - 1,
                 format.ident_str(identity),
-                ", ".join(str(item[1]["input"]["path"]) for item in group[1:]),
+                ", ".join(str(to_omegaconf.select_path(item[1], "raw.path")) for item in group[1:]),
             )
         _stem = f"{pcid}{'-' + comment if comment else ''}"
-        _prefix = tcm_instrument.date_prefix(cfg1["input"].get("time_ranges") or [])
+        _prefix = tcm_instrument.date_prefix(to_omegaconf.select_path(cfg1, "raw.time_ranges") or [])
         file_name = f"{_prefix + '@' if _prefix else '@'}{_stem}.yaml"
 
         # OmegaConf schema expects str for path — convert Path (posix for archive composites)
-        if isinstance(cfg1["input"].get("path"), Path):
-            cfg1["input"]["path"] = cfg1["input"]["path"].as_posix()
+        if isinstance(source_path := to_omegaconf.select_path(cfg1, "raw.path"), Path):
+            cfg1["raw"]["path"] = source_path.as_posix()
         # Default-valued / P_t-zero coefficients are semantically unset.
-        if isinstance(cfg1["input"].get("coefs"), Mapping):
-            cfg1["input"]["coefs"] = filter_default_coefs(cfg1["input"]["coefs"])
-        # Generation-only ``out`` overrides (GUI simplified Scan) affect the
-        # written document only; existing YAMLs above never reach this point.
+        coefficients = to_omegaconf.section(cfg1, "coefficients")
+        filtered_coefficients = config.nest_prepare(
+            filter_default_coefs(config.flatten_prepare(coefficients))
+        )
+        cfg1.setdefault("coefficients", {}).update(filtered_coefficients)
+        # Generation-only overrides (GUI simplified Scan) affect the written
+        # document only; existing YAMLs above never reach this point.
         if out_overrides:
-            cfg1["out"] = {**dict(cfg1["out"]), **out_overrides}
-        conf_, ignored_keys = to_omegaconf.to_omegaconf_merge_compatible(cfg1, schema.Config)
+            _deep_merge(cfg1, out_overrides)
+        conf_, ignored_keys = to_omegaconf.to_omegaconf_merge_compatible(cfg1, config.Config)
         conf_ = _sorted_mapping(conf_)
         lf.debug("Saving {} config: {} to {}", pcid, file_name, dir_cfg_proc)
         if ignored_keys:
@@ -1177,7 +1117,7 @@ def find_stale_cfgs(
     cfgs_existed: dict[str, list[str]],
     dir_cfgs: Path,
 ) -> dict[str, list[str]]:
-    """Return pcids → stale YAML stems whose ``input.path`` file is missing.
+    """Return pcids → stale YAML stems whose ``raw.path`` file is missing.
 
     A config is **not** marked stale when the raw NC log has a ``fileName``
     entry matching the missing source file — the data can still be loaded
@@ -1203,19 +1143,48 @@ def find_stale_cfgs(
                 continue
             try:
                 with yaml_path.open(encoding="utf-8") as fp:
-                    cfg_yaml = ry.load(fp)
-                cfg_in = (cfg_yaml or {}).get("input") if isinstance(cfg_yaml, Mapping) else None
-                cfg_path = cfg_in.get("path") if isinstance(cfg_in, Mapping) else None
+                    cfg_yaml = config_migrate.migrate_if_legacy(ry.load(fp), source=stem)
+                cfg_path = to_omegaconf.select_path(cfg_yaml, "raw.path")
                 if not cfg_path:
-                    lf.warning("Config {} for {}: missing input.path — treated as stale", stem, pcid)
+                    lf.warning("Config {} for {}: missing raw.path — treated as stale", stem, pcid)
                     stale.setdefault(pcid, []).append(stem)
                     continue
                 if not _path_exists(str(cfg_path)):
                     if _raw_nc_has_source(Path(str(cfg_path).split(".zip/")[0].split(".7z/")[0]), pcid):
                         lf.debug("Config {} for {}: text absent but raw NC has log entry", stem, pcid)
                         continue
-                    lf.debug("Config {} for {} references non-existent {}", stem, pcid, cfg_path)
+                    lf.warning(
+                        "Config {}: {} matches no existing raw data — stale config (kept, excluded)",
+                        stem,
+                        cfg_path,
+                    )
                     stale.setdefault(pcid, []).append(stem)
+                elif (
+                    not Path(str(cfg_path)).is_file()
+                    and tcm_instrument.is_corrected_name(Path(str(cfg_path)).name)
+                    and ".zip/" not in str(cfg_path)
+                    and ".7z/" not in str(cfg_path)
+                    and (raw := _generatable_raw(str(cfg_path))) is not None
+                ):
+                    # The resolver found the raw sibling: same fact, said out loud.
+                    # Creation happens on the first FULL (cleaning) read — guarded
+                    # previews never create the file; an undated specified name
+                    # becomes the dated canonical name on that read.
+                    if tcm_instrument.split_corrected_stem(Path(str(cfg_path)).stem)[0] is not None:
+                        lf.info(
+                            "Config {}: {} does not exist yet — will be generated from {} on first full read",
+                            stem,
+                            cfg_path,
+                            raw,
+                        )
+                    else:
+                        lf.info(
+                            "Config {}: {} does not exist — dated file with this suffix will be "
+                            "generated from {} on first full read (config updated)",
+                            stem,
+                            cfg_path,
+                            raw,
+                        )
             except Exception:
                 lf.debug("Skipping stale check for {} (load error)", stem, exc_info=True)
     return stale
@@ -1241,7 +1210,7 @@ def raw_nc_for_source(source_path: Path, pcid: str) -> Path | None:
     """Existing raw NC for *source_path* holding the current *pcid* probe."""
     try:
         raw_nc = paths.PathLayout(source_path).raw_db
-    except ValueError, OSError:
+    except (ValueError, OSError):
         return None
     return raw_nc_for_probe(raw_nc, pcid) if raw_nc else None
 
@@ -1252,32 +1221,32 @@ def _raw_nc_has_source(source_path: Path, pcid: str) -> bool:
 
 
 def apply_user_window(cfg: MutableMapping[str, Any], window: Sequence[Any]) -> None:
-    """Set ``input.time_ranges`` from a user edit (GUI cell commit / save).
+    """Set ``raw.time_ranges`` from a user edit (GUI cell commit / save).
 
     The window is the user's crop: it is written verbatim (normalized to text)
     and drives Run row selection and the YAML date prefix.  An empty window
     clears the field.
     """
-    inp = cfg.setdefault("input", {})
-    inp["time_ranges"] = [str(v) for v in window] if window else None
+    read = cfg.setdefault("raw", {})
+    read["time_ranges"] = [str(v) for v in window] if window else None
 
 
 def replace_auto_window(
     cfg: MutableMapping[str, Any], old_edges: Sequence[Any], new_edges: Sequence[Any]
 ) -> bool:
-    """Set ``input.time_ranges`` to *new_edges* when it still equals *old_edges* (auto value).
+    """Set ``raw.time_ranges`` to *new_edges* when it still equals *old_edges*.
 
-    The default data window is written into ``input.time_ranges`` when empty so
-    the user has something to trim; after a repair it must follow the data only
-    while it was never edited.  A real user crop (any other value) is kept.
+    The default data window is written into ``raw.time_ranges`` when empty
+    so the user has something to trim; after a repair it must follow the data
+    only while it was never edited.  A real user crop (any other value) is kept.
     Returns True when the field was replaced.
     """
-    inp = cfg.get("input") or {}
-    cur = [str(v) for v in (inp.get("time_ranges") or [])]
+    read = to_omegaconf.select_path(cfg, "raw") or {}
+    cur = [str(v) for v in (read.get("time_ranges") or [])]
     old = [str(v) for v in (old_edges or [])]
     if not new_edges or cur != old:
         return False
-    inp["time_ranges"] = [str(v) for v in new_edges]
+    read["time_ranges"] = [str(v) for v in new_edges]
     return True
 
 
@@ -1306,8 +1275,7 @@ def _plain_coef_value(value: Any) -> Any:
 
 def coef_default(key: str) -> Any:
     """Schema default for a coefficient key (``None`` for unknown keys)."""
-    fld = schema.ConfigInCoefs_InclProc.__dataclass_fields__.get(key)
-    return to_omegaconf.get_field_default(fld) if fld is not None else None
+    return config.coef_defaults().get(key)
 
 
 def _is_zero_matrix(value: Any) -> bool:
@@ -1325,9 +1293,8 @@ def is_default_coef(key: str, value: Any) -> bool:
     """Whether *key*/*value* is semantically unset and can be omitted.
 
     ``dates`` is empty, ``date`` is ``None``, ``P_t`` is ``None`` or an all-zero
-    3×3 matrix (so legacy ``P``/``PBattery``/``PTemp`` stay effective); other
-    keys compare against :class:`ConfigInCoefs_InclProc` defaults with numpy
-    values normalized to plain Python.
+    3×3 matrix; other keys compare against the unified model defaults
+    (:func:`tcm.config.coef_defaults`) with numpy values normalized to plain Python.
     """
     if key == "dates":
         return not value
@@ -1335,10 +1302,9 @@ def is_default_coef(key: str, value: Any) -> bool:
         return value is None
     if key == "P_t":
         return value is None or _is_zero_matrix(value)
-    fld = schema.ConfigInCoefs_InclProc.__dataclass_fields__.get(key)
-    if fld is None:
+    if (default := config.coef_defaults().get(key, _MISSING_COEF)) is _MISSING_COEF:
         return False
-    return _plain_coef_value(value) == _plain_coef_value(to_omegaconf.get_field_default(fld))
+    return _plain_coef_value(value) == _plain_coef_value(default)
 
 
 def filter_default_coefs(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -1368,6 +1334,27 @@ def filter_default_coefs(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
     return result
 
 
+def _load_run_yaml_doc(yaml_path: Path) -> dict[str, Any]:
+    """Parsed run YAML at *yaml_path* (``{}`` when missing/unreadable), legacy pruned.
+
+    Pruning matters on the merge path: a deep merge only adds/replaces, so
+    pre-stage spellings in the file (``input.time_ranges``, …) would survive
+    next to their replacements forever.  Unknown hand-edited extras survive.
+    """
+    if not yaml_path.exists():
+        return {}
+    ry = _ry(write=False)
+    try:
+        with yaml_path.open("r", encoding="utf-8") as f:
+            existing = ry.load(f) or {}
+    except Exception:
+        lf.warning("Could not read {} — creating fresh", yaml_path.name)
+        return {}
+    if pruned := config_migrate.prune_legacy(existing):
+        lf.info("Pruned legacy keys {} from {}", pruned, yaml_path.name)
+    return existing
+
+
 def update_run_yaml(
     yaml_path: Path,
     patch: dict[str, object],
@@ -1384,7 +1371,8 @@ def update_run_yaml(
     A :data:`RESET` patch value removes the corresponding key.
 
     :param yaml_path: Path to existing run YAML (created if missing).
-    :param patch: Nested mapping, e.g. ``{"input": {"coefs": {...}}, "out": {...}}``.
+    :param patch: Nested mapping, e.g.
+        ``{"coefficients": {"prepare": {...}}, "write": {...}}``.
     :param backup: Whether to back up the pre-write state on an actual change;
         a string selects the backup suffix word (see :func:`_write_run_yaml`).
     :param newly_generated: Newly generated configs use the ``- original``
@@ -1400,19 +1388,19 @@ def update_run_yaml(
     if target_path != yaml_path and target_path.exists():
         lf.warning("Retarget target {} exists — keeping {}", target_path.name, yaml_path.name)
         return False
-    ry = _ry(write=False)
-    existing: dict[str, Any] = {}
-    if yaml_path.exists():
-        try:
-            with yaml_path.open("r", encoding="utf-8") as f:
-                existing = ry.load(f) or {}
-        except Exception:
-            lf.warning("Could not read {} — creating fresh", yaml_path.name)
+    existing = _load_run_yaml_doc(yaml_path)
 
     patch = dict(patch)
-    if isinstance(patch.get("input"), dict) and isinstance(patch["input"].get("coefs"), dict):
-        patch["input"] = dict(patch["input"])
-        patch["input"]["coefs"] = filter_default_coefs(patch["input"]["coefs"])
+    coefficients_patch = patch.get("coefficients")
+    if isinstance(coefficients_patch, dict):
+        # Default-valued coefficients are omitted; the flat vocabulary is the
+        # coefficient contract shared with NC groups and the GUI date cells.
+        filtered_coefficients = config.nest_prepare(
+            filter_default_coefs(config.flatten_prepare(coefficients_patch))
+        )
+        if (corrections := coefficients_patch.get("corrections")) is not None:
+            filtered_coefficients["corrections"] = corrections  # one-shot trigger block
+        patch["coefficients"] = filtered_coefficients
     _deep_merge(existing, _compat_with_reset(patch))
 
     if target_path == yaml_path:
@@ -1449,17 +1437,17 @@ def update_run_yaml(
 
 
 def _yaml_input_path(yaml_file: Path) -> Path | None:
-    """``input.path`` stored in *yaml_file*, or None when unreadable/absent."""
+    """``raw.path`` stored in *yaml_file*, or None when unreadable/absent."""
     try:
         with Path(yaml_file).open(encoding="utf-8") as fp:
-            inp = (_ry(write=False).load(fp) or {}).get("input") or {}
-        return Path(str(inp["path"])) if inp.get("path") else None
+            stored = to_omegaconf.select_path(_ry(write=False).load(fp), "raw.path")
+        return Path(str(stored)) if stored else None
     except Exception:
         return None
 
 
 def find_run_yaml(data_path: str | Path, dir_run: Path | None = None) -> Path | None:
-    """Unique run YAML whose ``input.path`` has the same corrected identity as *data_path*.
+    """Unique run YAML whose ``raw.path`` has the same corrected identity as *data_path*.
 
     Identity = the corrected core (``i_b28`` + comment), so the date prefix and
     ``.partN`` suffix do not matter.  Several matching YAMLs (different comments or
@@ -1487,7 +1475,7 @@ def find_run_yaml(data_path: str | Path, dir_run: Path | None = None) -> Path | 
 def self_correct_time_ranges(
     data_path: str | Path, yaml_path: Path, pcid: str | None = None
 ) -> tuple[Any, list[str]] | None:
-    """Rewrite *yaml_path*'s ``input.time_ranges`` from the data span when it excludes everything.
+    """Rewrite *yaml_path*'s ``raw.time_ranges`` from the data span when it excludes everything.
 
     Only scan-generated configs are corrected: a ``- backup``/``- original`` sibling
     means the YAML was written by an edit and is left alone (warning only).  The
@@ -1498,8 +1486,14 @@ def self_correct_time_ranges(
     if not yaml_path.is_file():
         return None
     with yaml_path.open(encoding="utf-8") as fp:
-        inp = (_ry(write=False).load(fp) or {}).get("input") or {}
-    stored = inp.get("time_ranges") or []
+        read = (
+            to_omegaconf.select_path(
+                config_migrate.migrate_if_legacy(_ry(write=False).load(fp), source=yaml_path.stem),
+                "raw",
+            )
+            or {}
+        )
+    stored = read.get("time_ranges") or []
     if not stored:
         return None
     if siblings := sorted(yaml_path.parent.glob(f"{yaml_path.stem} - *.yaml")):
@@ -1517,7 +1511,7 @@ def self_correct_time_ranges(
     new = extracted_time_ranges(info[0], info[1], pcid or "", Path(str(data_path)).name)
     if new is None or [str(v) for v in stored] == new:
         return None
-    update_run_yaml(yaml_path, {"input": {"time_ranges": new}}, backup=False)
+    update_run_yaml(yaml_path, {"raw": {"time_ranges": new}}, backup=False)
     lf.warning(
         "{}: time_ranges {} corrected to {} (no backup)",
         Path(str(data_path)).name,
@@ -1551,23 +1545,24 @@ def update_coefs_in_run_yaml(
 ) -> bool:
     """Merge changed coefficients into run YAML and consume one-shot calib.
 
-    Writes only the supplied (non-default-filtered) coefficients, then drops
-    ``input.calib`` when *consume_calib* is True — even for an otherwise empty
-    change set, so calibration retirement can clear triggers without coefs.
-    All calib fields are one-shot: ``g0xyz``/``time_ranges_*`` recompute
+    Writes only the supplied (non-default-filtered) coefficients under
+    ``coefficients``, then drops ``coefficients.corrections``
+    when *consume_calib* is True — even for an otherwise empty change set, so
+    calibration retirement can clear triggers without coefs.
+    All trigger fields are one-shot: ``g0xyz``/``time_ranges_*`` recompute
     ``Rz``/``azimuth_shift_deg`` idempotently, while ``azimuth_add``/
     ``coordinates`` re-add on top of stored ``azimuth_shift_deg`` every run
     (accumulation).  Clearing the whole block after a successful write prevents
     both staleness and double-apply; failed runs keep triggers.
 
-    Changed coefficients are timestamped through ``input.coefs.dates``, and
-    ``input.coefs.date`` records the latest calibration timestamp.
+    Changed coefficients are timestamped through ``coefficients.dates.dates``,
+    and ``coefficients.dates.date`` records the latest calibration timestamp.
 
     :param yaml_path: Path to existing run YAML (created if missing).
     :param coefs_changed: Mapping of coef_name → numpy array/scalar values.
     :param dates: Optional per-coefficient date markers; ``True`` becomes now.
     :param date: Optional overall calibration timestamp.
-    :param consume_calib: Drop ``input.calib`` after the write (default True).
+    :param consume_calib: Drop the corrections block after the write (default True).
     :param backup: Backup policy or suffix word (see :func:`_write_run_yaml`).
     :param newly_generated: Newly generated configs use the ``- original``
         backup suffix by default.
@@ -1585,27 +1580,27 @@ def update_coefs_in_run_yaml(
     merged_coefs = filter_default_coefs(merged_coefs)
 
     yaml_path = Path(yaml_path)
-    ry = _ry(write=False)
-    existing: dict[str, Any] = {}
-    if yaml_path.exists():
-        try:
-            with yaml_path.open("r", encoding="utf-8") as f:
-                existing = ry.load(f) or {}
-        except Exception:
-            lf.warning("Could not read {} — creating fresh", yaml_path.name)
+    existing = _load_run_yaml_doc(yaml_path)
 
     if merged_coefs:
-        _deep_merge(existing, _compat_with_reset({"input": {"coefs": merged_coefs}}))
-    consumed = bool(
-        consume_calib
-        and isinstance(existing.get("input"), Mapping)
-        and existing["input"].pop("calib", None) is not None
-    )
+        coefficients_patch = config.nest_prepare(
+            {k: v for k, v in merged_coefs.items() if k not in ("dates", "date")}
+        )
+        if "dates" in merged_coefs:
+            coefficients_patch.setdefault("dates", {})["dates"] = merged_coefs["dates"]
+        if "date" in merged_coefs:
+            coefficients_patch.setdefault("dates", {})["date"] = merged_coefs["date"]
+        _deep_merge(existing, _compat_with_reset({"coefficients": coefficients_patch}))
+    consumed = False
+    if consume_calib and isinstance(
+        coefficients := to_omegaconf.select_path(existing, "coefficients"), Mapping
+    ):
+        consumed = coefficients.pop("corrections", None) is not None
     if not merged_coefs and not consumed:
         return False
     written = _write_run_yaml(yaml_path, existing, backup=backup, newly_generated=newly_generated)
     if consumed:
-        lf.info("Consumed input.calib in {}", yaml_path.name)
+        lf.info("Consumed coefficients.corrections in {}", yaml_path.name)
     if written:
-        lf.info("Updated input in {}", yaml_path.name)
+        lf.info("Updated coefficients in {}", yaml_path.name)
     return written

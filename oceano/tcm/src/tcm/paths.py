@@ -25,7 +25,8 @@ from data_layout import constants as dlc
 from data_layout import dates as dld
 from omegaconf import DictConfig, OmegaConf
 
-from tcm import _constants, schema
+from tcm import _constants, config
+from tcm.to_omegaconf import select_path as _select
 
 
 class PathLayout:
@@ -55,7 +56,7 @@ class PathLayout:
     """
 
     # Schema Definition: entity_name -> (base_anchor_attribute, suffix, use_stem)
-    # Entity name equal to an `config.out` name with "_path" suffix stripped
+    # Entity name equal to a `config.out` name with "_path" suffix stripped
     SCHEMA: dict[str, tuple[str, str, bool]] = {
         "raw_db": ("raw_dir", f".{dlc.TCM_DB_SUFFIX_RAW}.nc", True),
         "not_joined_db": ("proc_dir", f".{dlc.TCM_DB_SUFFIX_PROC_NOAVG}.nc", True),
@@ -63,6 +64,17 @@ class PathLayout:
         "db": ("proc_dir", f".{dlc.TCM_DB_SUFFIX_PROC}.nc", True),
         "text": ("proc_dir", "", False),  # Directory
     }
+
+    #: Where each entity's user value lives in the unified config model.
+    ENTITY_CFG_PATH: dict[str, str] = {
+        "raw_db": "raw.save.raw_db_path",
+        "not_joined_db": "write.nc.not_joined_db_path",
+        "avg_db": "write.nc.avg_db_path",
+        "db": "write.nc.db_path",
+        "text": "write.tsv.text_path",
+    }
+    #: Data source path in the unified config model.
+    INPUT_CFG_PATH: str = "raw.path"
 
     def __init__(self, path_in: Path | str, **user_paths: Any):
         self._path_in = Path(path_in)
@@ -72,36 +84,33 @@ class PathLayout:
         self._resolve_anchors()
 
     @classmethod
-    def from_cfg(
-        cls, cfg_in: DictConfig | Mapping[str, Any], cfg_out: DictConfig | Mapping[str, Any]
-    ) -> PathLayout:
-        """
-        Extracting the source paths of the Hydra structured config available in SCHEMA for deferred processing
-        """
-        path_in = cfg_in.get("path") if isinstance(cfg_in, Mapping) else cfg_in.path
-
-        # 2. Собираем user_paths только для ключей из SCHEMA
-        def _select(out: DictConfig | Mapping[str, Any], key_path: str) -> Any:
-            return out.get(key_path) if isinstance(out, Mapping) else OmegaConf.select(out, key_path)
-
+    def from_cfg(cls, cfg: DictConfig | Mapping[str, Any]) -> PathLayout:
+        """Build the layout from the unified config: source path plus output entities."""
         user_paths = {
             key_path: val_path
-            for key in cls.SCHEMA.keys()
-            if (val_path := _select(cfg_out, key_path := f"{key}_path")) is not None
+            for entity, dotted in cls.ENTITY_CFG_PATH.items()
+            if (val_path := _select(cfg, dotted)) is not None and (key_path := f"{entity}_path")
         }
+        return cls(path_in=_select(cfg, cls.INPUT_CFG_PATH), **user_paths)
 
-        return cls(path_in=path_in, **user_paths)
-
-    def apply_to_cfg(self, cfg_out: DictConfig):
-        """
-        Разрешает все ленивые пути и записывает их обратно в OmegaConf.
-        """
-        OmegaConf.set_struct(cfg_out, False)  # Разрешаем модификацию конфига
-        for entity_name in self.SCHEMA.keys():
-            resolved_path = self.resolve(entity_name)
-            if resolved_path is not None:
-                setattr(cfg_out, f"{entity_name}_path", resolved_path)
-        OmegaConf.set_struct(cfg_out, True)  # Возвращаем строгий режим
+    def apply_to_cfg(self, cfg: DictConfig | dict[str, Any]) -> None:
+        """Resolve every lazy path and write it back into the config at its model path."""
+        is_node = not isinstance(cfg, dict)
+        if is_node:
+            OmegaConf.set_struct(cfg, False)  # allow modification
+        for entity, dotted in self.ENTITY_CFG_PATH.items():
+            if (resolved_path := self.resolve(entity)) is None:
+                continue
+            if is_node:
+                OmegaConf.update(cfg, dotted, resolved_path, force_add=True)
+            else:
+                section, _, leaf = dotted.rpartition(".")
+                node = cfg
+                for part in section.split("."):
+                    node = node.setdefault(part, {})
+                node[leaf] = resolved_path
+        if is_node:
+            OmegaConf.set_struct(cfg, True)  # restore strict mode
 
     def _resolve_anchors(self):
         """Determines the absolute layout anchors (``proc_dir`` and ``raw_dir``).
@@ -353,7 +362,7 @@ def common_root(paths: Sequence[str | Path]) -> Path | None:
         return None
     try:
         common = os.path.commonpath([str(Path(p)) for p in paths])
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return None
     return Path(common) if common else Path(".")
 
@@ -371,7 +380,7 @@ NC_DEFAULT_ENTITIES: Final = ("db", "avg_db", "not_joined_db", RAW_NC_ENTITY)
 
 
 def _bin_seconds(value: Any) -> float | None:
-    """Bin width in seconds for an ``out.dt_bins`` entry, or ``None`` when blank."""
+    """Bin width in seconds for an ``processing.binning.dt_bins`` entry, or ``None`` when blank."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, timedelta):
@@ -406,41 +415,31 @@ def nc_enabled_for_cfg(cfg: Mapping[str, Any] | DictConfig) -> bool:
     """True when binary (NC/HDF5) output is enabled for *cfg* — ``use_h5`` × libs.
 
     Pure-dict mirror of :class:`tcm.policy.IOPolicy` resolution (no ContextVar):
-    ``program.use_h5=off`` or missing HDF5 libs → ``False``.
+    ``control.execution.use_h5=off`` or missing HDF5 libs → ``False``.
     """
-    prog = cfg.get("program") if isinstance(cfg, Mapping) else OmegaConf.select(cfg, "program")
-    if isinstance(prog, Mapping):
-        raw = prog.get("use_h5")
-    elif prog is None:
-        raw = None
-    else:
-        raw = OmegaConf.select(prog, "use_h5")
+    raw = _select(cfg, "control.execution.use_h5")
     try:
-        request = schema.UseH5(raw if raw is not None else schema.UseH5.AUTO)
+        request = config.UseH5(raw if raw is not None else config.UseH5.AUTO)
     except ValueError:
         return False
-    return bool(_constants.H5_AVAILABLE) and request is not schema.UseH5.OFF
+    return bool(_constants.H5_AVAILABLE) and request is not config.UseH5.OFF
 
 
 def resolve_out_default(cfg: Mapping[str, Any] | DictConfig, entity: str) -> str | None:
-    """Generated default for one ``out.<entity>_path`` — explicit value wins.
+    """Generated default for one output entity path — explicit value wins.
 
     Returns the configured value as-is when the YAML sets one (including an
     explicit ``None`` disable, which the caller must detect beforehand), else
     ``None`` when the run cannot need the file (binary output disabled, or the
     bins that would produce it are absent), else the :class:`PathLayout`
-    resolution, or ``None`` when it fails (e.g. no ``input.path`` yet).
+    resolution, or ``None`` when it fails (e.g. no source path yet).
     """
-    out = cfg.get("out") if isinstance(cfg, Mapping) else OmegaConf.select(cfg, "out")
-    if not isinstance(out, Mapping):
-        out = {}
-    key = f"{entity}_path"
-    cur = out.get(key) if isinstance(out, Mapping) else OmegaConf.select(out, key)
+    cur = _select(cfg, PathLayout.ENTITY_CFG_PATH[entity])
     if cur is not None:
         return str(cur)
     if not nc_enabled_for_cfg(cfg):
         return None
-    bins = out.get("dt_bins") if isinstance(out, Mapping) else OmegaConf.select(out, "dt_bins")
+    bins = _select(cfg, "processing.binning.dt_bins")
     need = (
         _has_zero_bin(bins)
         if entity == "not_joined_db"
@@ -451,11 +450,7 @@ def resolve_out_default(cfg: Mapping[str, Any] | DictConfig, entity: str) -> str
     if not need:
         return None
     try:
-        cfg_in = cfg.get("input") if isinstance(cfg, Mapping) else OmegaConf.select(cfg, "input")
-        if not isinstance(cfg_in, Mapping):
-            cfg_in = OmegaConf.to_container(cfg_in, resolve=True) if cfg_in is not None else {}
-        layout = PathLayout.from_cfg(cfg_in, dict(out))
-        resolved = layout.resolve(entity)
+        resolved = PathLayout.from_cfg(cfg).resolve(entity)
         return str(resolved) if resolved else None
     except Exception:
         return None

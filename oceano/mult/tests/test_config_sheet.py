@@ -26,10 +26,10 @@ from mult.config_tree import NO_DEFAULT
 
 @pytest.fixture
 def cfg(tmp_path):
-    """A config whose ``input.path`` exists — so its state is *modified*, not invalid."""
+    """A config whose ``raw.path`` exists — so its state is *modified*, not invalid."""
     src = tmp_path / "a.txt"
     src.write_text("", encoding="utf-8")
-    return OmegaConf.create({"input": {"path": str(src), "time_ranges": ["2000-01-01T00:00:00", None]}})
+    return OmegaConf.create({"raw": {"path": str(src), "time_ranges": ["2000-01-01T00:00:00", None]}})
 
 
 #: One config, two forms: ``tcm_gui`` passes a ``DictConfig``, and the workbench's own caller
@@ -38,8 +38,8 @@ def cfg(tmp_path):
 CONFIG_FORMS = pytest.mark.parametrize(
     "cfg",
     [
-        pytest.param(OmegaConf.create({"input": {"path": "x"}}), id="DictConfig"),
-        pytest.param({"input": {"path": "x"}}, id="dict"),
+        pytest.param(OmegaConf.create({"raw": {"path": "x"}}), id="DictConfig"),
+        pytest.param({"raw": {"path": "x"}}, id="dict"),
     ],
 )
 
@@ -59,8 +59,8 @@ class TestConfigForm:
     def test_the_undo_history_takes_both_forms(self, cfg) -> None:
         history = ct.ConfigHistory(cfg)
         assert (history.depth, history.can_undo) == (1, False), "a fresh history holds one state"
-        assert history.record({"input": {"path": "y"}}) is True, "an edit must be recordable"
-        assert history.can_undo and str(history.current().input.path) == "y"
+        assert history.record({"raw": {"path": "y"}}) is True, "an edit must be recordable"
+        assert history.can_undo and str(history.current().raw.path) == "y"
 
     def test_the_rows_do_not_depend_on_the_form(self, cfg) -> None:
         """The flat rows are what the user reads; they cannot differ because of the container type."""
@@ -70,8 +70,9 @@ class TestConfigForm:
 def test_a_path_leaf_survives_the_yaml_round_trip(tmp_path) -> None:
     """A ``Path`` leaf is the other half of the same defect, and it fails *later*.
 
-    ``processing.run`` composes ``input.coefs.path`` / ``out.text_path`` / ``_yaml_path`` as
-    :class:`~pathlib.Path` (measured on a real cruise: three per row). ``OmegaConf.to_yaml`` emits
+    ``processing.run`` composes ``coefficients.path`` /
+    ``write.tsv.text_path`` / ``_yaml_path`` as :class:`~pathlib.Path` (measured on a real
+    cruise: three per row). ``OmegaConf.to_yaml`` emits
     ``!!python/object/apply:pathlib.WindowsPath`` for one, and ``yaml.safe_load`` — which
     :meth:`ConfigHistory.current` uses to re-read every snapshot — refuses it. So fixing the
     container form alone left the sheet unable to open; only a leaf that has been through YAML is
@@ -79,53 +80,59 @@ def test_a_path_leaf_survives_the_yaml_round_trip(tmp_path) -> None:
     """
     src = tmp_path / "coefs.yaml"
     src.write_text("", encoding="utf-8")
-    cfg = {"input": {"coefs": {"path": src}}, "out": {"text_path": Path("text_output")}}
+    cfg = {
+        "coefficients": {"path": src},
+        "write": {"tsv": {"text_path": Path("text_output")}},
+    }
     restored = OmegaConf.create(yaml.safe_load(ct.snapshot(cfg)))
-    assert restored.input.coefs.path == str(src)
-    assert restored.out.text_path == "text_output"
+    assert restored.coefficients.path == str(src)
+    assert restored.write.tsv.text_path == "text_output"
 
 
 class TestFlatten:
     def test_leaves_only_with_dotted_paths(self, cfg) -> None:
         paths = [r["path"] for r in ct.flatten(cfg)]
-        assert "input.path" in paths and "input" not in paths  # containers are not rows
-        assert [p for p in paths if p.startswith("input.time_ranges")] == [
-            "input.time_ranges[0]",
-            "input.time_ranges[1]",
+        assert "raw.path" in paths and "raw" not in paths  # containers are not rows
+        assert [p for p in paths if p.startswith("raw.time_ranges")] == [
+            "raw.time_ranges[0]",
+            "raw.time_ranges[1]",
         ]
 
     def test_nested_list_stays_one_row(self) -> None:
         """One list level expands: a matrix row is a value, not further indices."""
-        rows = ct.flatten(OmegaConf.create({"input": {"coefs": {"Ag": [[1.0, 0.0], [0.0, 2.0]]}}}))
-        assert [r["path"] for r in rows] == ["input.coefs.Ag[0]", "input.coefs.Ag[1]"]
+        rows = ct.flatten(OmegaConf.create({"coefficients": {"Ag": [[1.0, 0.0], [0.0, 2.0]]}}))
+        assert [r["path"] for r in rows] == [
+            "coefficients.Ag[0]",
+            "coefficients.Ag[1]",
+        ]
         assert rows[0]["value"] == [1.0, 0.0]
 
     def test_empty_list_is_not_a_row(self) -> None:
-        assert [r["path"] for r in ct.flatten(OmegaConf.create({"input": {"time_ranges": []}}))] == []
+        assert [r["path"] for r in ct.flatten(OmegaConf.create({"raw": {"time_ranges": []}}))] == []
 
 
 class TestDefaults:
     def test_none_default_reads_as_empty_so_cleared_row_is_at_default(self, cfg) -> None:
-        assert ct.cell_default("input.time_ranges[0]") == ""
-        assert ct.cell_default("input.time_ranges[1]") == ""
+        assert ct.cell_default("raw.time_ranges[0]") == ""
+        assert ct.cell_default("raw.time_ranges[1]") == ""
 
     def test_container_has_no_own_default(self) -> None:
         """``NO_DEFAULT`` = state is delegated to children (Tk container rule)."""
-        assert ct.cell_default("input") is NO_DEFAULT
+        assert ct.cell_default("raw") is NO_DEFAULT
 
     def test_matrix_row_default_is_the_row(self) -> None:
-        assert ct.cell_default("input.coefs.Ag[0]") == [0.00173, 0, 0]
+        assert ct.cell_default("coefficients.Ag[0]") == [0.00173, 0, 0]
 
 
 class TestFieldState:
     def test_at_default_vs_modified(self, cfg) -> None:
-        assert ct.field_state(cfg, "input.time_ranges[1]") == "at_default"  # None == "" default
-        assert ct.field_state(cfg, "input.path") == "modified"  # differs from the "" default
+        assert ct.field_state(cfg, "raw.time_ranges[1]") == "at_default"  # None == "" default
+        assert ct.field_state(cfg, "raw.path") == "modified"  # differs from the "" default
 
     def test_invalid_wins_over_modified(self, tmp_path) -> None:
         """A failing check is reported as invalid even though the value differs."""
-        bad = OmegaConf.create({"input": {"path": str(tmp_path / "ghost.txt")}})
-        assert ct.field_state(bad, "input.path") == "invalid"
+        bad = OmegaConf.create({"raw": {"path": str(tmp_path / "ghost.txt")}})
+        assert ct.field_state(bad, "raw.path") == "invalid"
 
     def test_state_marks_are_stable(self) -> None:
         assert [ct.STATE_MARKS[k] for k in ("invalid", "modified", "at_default")] == ["✗", "·", "="]
@@ -134,40 +141,44 @@ class TestFieldState:
 class TestViolations:
     def test_missing_input_path_is_one_violation(self, tmp_path) -> None:
         missing = tmp_path / "ghost.txt"
-        assert ct.violations(OmegaConf.create({"input": {"path": str(missing)}})) == ["input.path"]
+        assert ct.violations(OmegaConf.create({"raw": {"path": str(missing)}})) == ["raw.path"]
 
     def test_sentinel_and_empty_are_never_violations(self, tmp_path) -> None:
         """``<…>`` sentinels and empty cells are skipped, not validated (Tk rule)."""
         for value in ("<default>", "", None):
-            assert ct.violations(OmegaConf.create({"input": {"path": value}})) == []
+            assert ct.violations(OmegaConf.create({"raw": {"path": value}})) == []
 
     def test_glob_violates_only_at_zero_matches(self, tmp_path) -> None:
         (tmp_path / "i_01.txt").write_text("", encoding="utf-8")
-        hit = OmegaConf.create({"input": {"path": str(tmp_path / "i_*.txt")}})
-        miss = OmegaConf.create({"input": {"path": str(tmp_path / "zz_*.txt")}})
-        assert ct.violations(hit) == [] and ct.violations(miss) == ["input.path"]
+        hit = OmegaConf.create({"raw": {"path": str(tmp_path / "i_*.txt")}})
+        miss = OmegaConf.create({"raw": {"path": str(tmp_path / "zz_*.txt")}})
+        assert ct.violations(hit) == [] and ct.violations(miss) == ["raw.path"]
 
     def test_existing_path_passes(self, tmp_path) -> None:
-        assert ct.violations(OmegaConf.create({"input": {"path": str(tmp_path)}})) == []
+        assert ct.violations(OmegaConf.create({"raw": {"path": str(tmp_path)}})) == []
 
     def test_descending_time_ranges_violate(self) -> None:
-        cfg = OmegaConf.create({"input": {"time_ranges": ["2000-01-02T00:00:00", "2000-01-01T00:00:00"]}})
-        assert ct.violations(cfg) == ["input.time_ranges"]
+        cfg = OmegaConf.create({"raw": {"time_ranges": ["2000-01-02T00:00:00", "2000-01-01T00:00:00"]}})
+        assert ct.violations(cfg) == ["raw.time_ranges"]
 
     def test_unparseable_date_violates(self) -> None:
-        assert ct.violations(OmegaConf.create({"input": {"time_ranges": ["zzz", None]}})) == [
-            "input.time_ranges"
-        ]
+        assert ct.violations(OmegaConf.create({"raw": {"time_ranges": ["zzz", None]}})) == ["raw.time_ranges"]
 
     def test_ascending_and_open_bounds_pass(self) -> None:
-        cfg = OmegaConf.create({"input": {"time_ranges": ["2000-01-01T00:00:00", None]}})
+        cfg = OmegaConf.create({"raw": {"time_ranges": ["2000-01-01T00:00:00", None]}})
         assert ct.violations(cfg) == []
 
     def test_calib_windows_are_validated_too(self) -> None:
         cfg = OmegaConf.create(
-            {"input": {"calib": {"time_ranges_zeroing": ["2000-01-02T00:00:00", "2000-01-01T00:00:00"]}}}
+            {
+                "coefficients": {
+                    "corrections": {
+                        "zeroing": {"time_ranges": ["2000-01-02T00:00:00", "2000-01-01T00:00:00"]}
+                    }
+                }
+            }
         )
-        assert ct.violations(cfg) == ["input.calib.time_ranges_zeroing"]
+        assert ct.violations(cfg) == ["coefficients.corrections.zeroing.time_ranges"]
 
 
 class TestHelp:
@@ -179,7 +190,7 @@ class TestHelp:
         """
         from mult import help_view
 
-        short, _body = help_view.entry_in("input.path")
+        short, _body = help_view.entry_in("raw.path")
         assert short
 
     def test_unknown_field_is_empty_not_raising(self) -> None:
@@ -188,10 +199,10 @@ class TestHelp:
         assert help_view.entry_in("nope.missing") == ("", "")
 
     def test_an_indexed_row_resolves_to_its_field(self) -> None:
-        """The sheet shows ``input.coefs.Ag[0]``; the reference documents ``input.coefs.Ag``."""
+        """The sheet shows ``raw.time_ranges[0]``; the reference documents the field."""
         from mult import help_view
 
-        assert help_view.entry_in("input.coefs.Ag[0]") == help_view.entry_in("input.coefs.Ag")
+        assert help_view.entry_in("raw.time_ranges[0]") == help_view.entry_in("raw.time_ranges")
 
     def test_apply_column_marks_the_trigger_rows(self) -> None:
         pytest.importorskip("panel", reason="panel is not in this environment")
@@ -202,7 +213,16 @@ class TestHelp:
         """
         seen: list = []
         table, _hist, _pane = ct.build_config_sheet(
-            OmegaConf.create({"input": {"calib": {"g0xyz": [0.0, 0.0, 1.0], "azimuth_add": 0.0}}}),
+            OmegaConf.create(
+                {
+                    "coefficients": {
+                        "corrections": {
+                            "zeroing": {"g0xyz": [0.0, 0.0, 1.0]},
+                            "azimuth": {"azimuth_add": 0.0},
+                        }
+                    }
+                }
+            ),
             on_apply=seen.append,
         )
         assert "apply" in table.value.columns
@@ -214,7 +234,8 @@ class TestHelp:
         pytest.importorskip("panel", reason="panel is not in this environment")
         seen: list = []
         table, _hist, _pane = ct.build_config_sheet(
-            OmegaConf.create({"input": {"calib": {"g0xyz": [0.0, 0.0, 1.0]}}}), on_apply=seen.append
+            OmegaConf.create({"coefficients": {"corrections": {"zeroing": {"g0xyz": [0.0, 0.0, 1.0]}}}}),
+            on_apply=seen.append,
         )
         frame = table.value
         frame.loc[list(frame["trigger"]).index("g0xyz"), "apply"] = True
@@ -225,7 +246,8 @@ class TestHelp:
         pytest.importorskip("panel", reason="panel is not in this environment")
         seen: list = []
         table, _hist, _pane = ct.build_config_sheet(
-            OmegaConf.create({"input": {"calib": {"g0xyz": [0.0, None]}}}), on_apply=seen.append
+            OmegaConf.create({"coefficients": {"corrections": {"zeroing": {"g0xyz": [0.0, None]}}}}),
+            on_apply=seen.append,
         )
         frame = table.value
         frame.loc[list(frame["trigger"]).index("g0xyz"), "apply"] = True
@@ -253,7 +275,7 @@ class TestFieldTable:
         src.write_text("", encoding="utf-8")
         coefs = tmp_path / "calibration.h5"
         coefs.write_bytes(b"")
-        return {"input.path": src, "input.coefs.path": coefs}
+        return {"raw.path": src, "coefficients.path": coefs}
 
     @pytest.fixture
     def sheet(self, files):
@@ -261,19 +283,21 @@ class TestFieldTable:
         pytest.importorskip("panel", reason="panel is not in this environment")
         config = OmegaConf.create(
             {
-                "input": {
-                    "path": str(files["input.path"]),
-                    "raw": True,
+                "raw": {
+                    "path": str(files["raw.path"]),
                     "time_ranges": ["2000-01-01T00:00:10", None],
-                    "calib": {
-                        "g0xyz": [100.5, 50.2, 980.1],
-                        "coordinates": [54.7, None],
-                        "azimuth_add": 0.0,
-                    },
-                    "coefs": {"Ag": [[0.00173, 0.0, 0.0]], "path": str(files["input.coefs.path"])},
                 },
-                "out": {"dt_beg": "2000-01-01T00:00:00", "nc": True},
-                "proc": {"averaging_s": 5},
+                "coefficients": {
+                    "path": str(files["coefficients.path"]),
+                    "Ag": [[0.00173, 0.0, 0.0]],
+                    "corrections": {
+                        "auto_fit": True,
+                        "zeroing": {"g0xyz": [100.5, 50.2, 980.1]},
+                        "azimuth": {"coordinates": [54.7, None], "azimuth_add": 0.0},
+                    },
+                },
+                "write": {"custom_date": "2000-01-01T00:00:00", "custom_bool": True, "notes": "hello"},
+                "control": {"custom_int": 5},
             }
         )
         table, _hist, _pane = ct.build_config_sheet(config)
@@ -283,23 +307,22 @@ class TestFieldTable:
         ("path", "expected_value", "expected_state"),
         [
             # a float cell: any2str's ``:g``, so 100.5 and not 100.500000
-            pytest.param("input.calib.g0xyz[0]", "100.5", "·", id="g0xyz-float"),
+            pytest.param("coefficients.corrections.zeroing.g0xyz[0]", "100.5", "·", id="g0xyz-float"),
             # 0.0 must read as the schema default ``0`` — at-default, not "modified"
-            pytest.param("input.calib.azimuth_add", "0", "=", id="azimuth-add-zero"),
+            pytest.param("coefficients.corrections.azimuth.azimuth_add", "0", "=", id="azimuth-add-zero"),
             # an unfilled date cell is empty *and* at-default (None == "" default rule)
-            pytest.param("input.time_ranges[1]", "", "=", id="empty-date-cell"),
+            pytest.param("raw.time_ranges[1]", "", "=", id="empty-date-cell"),
             # a filled date cell: the ISO text the user typed, verbatim
-            pytest.param("input.time_ranges[0]", "2000-01-01T00:00:10", "·", id="date-cell"),
+            pytest.param("raw.time_ranges[0]", "2000-01-01T00:00:10", "·", id="date-cell"),
             # a half-filled pair: the second coordinate is still empty
-            pytest.param("input.calib.coordinates[1]", "", "=", id="half-filled-pair"),
+            pytest.param("coefficients.corrections.azimuth.coordinates[1]", "", "=", id="half-filled-pair"),
             # a matrix row is one cell, stringified; equal to its default → at-default
-            pytest.param("input.coefs.Ag[0]", "[0.00173, 0.0, 0.0]", "=", id="matrix-row"),
-            # a bool from the schema renders as "True"; NO_DEFAULT fields are *never* gray
-            # (there is no default to equal), which is the Tk rule — gray means "at default"
-            pytest.param("input.raw", "True", "·", id="bool"),
-            pytest.param("out.dt_beg", "2000-01-01T00:00:00", "·", id="out-date"),
-            pytest.param("out.nc", "True", "·", id="out-nc-modified"),
-            pytest.param("proc.averaging_s", "5", "·", id="int"),
+            pytest.param("coefficients.Ag[0]", "[0.00173, 0.0, 0.0]", "=", id="matrix-row"),
+            # a bool from the schema renders as "True" and differs from its False default
+            pytest.param("coefficients.corrections.auto_fit", "True", "·", id="bool"),
+            pytest.param("write.custom_date", "2000-01-01T00:00:00", "·", id="out-date"),
+            pytest.param("write.custom_bool", "True", "·", id="out-bool"),
+            pytest.param("control.custom_int", "5", "·", id="int"),
         ],
     )
     def test_field_renders_the_expected_cell(self, sheet, path, expected_value, expected_state) -> None:
@@ -309,22 +332,26 @@ class TestFieldTable:
     @pytest.mark.parametrize(
         ("path", "state"),
         [
-            pytest.param("input.calib.azimuth_add", "=", id="zero-is-the-default"),
-            pytest.param("input.calib.g0xyz[0]", "·", id="float-differs-from-empty-default"),
-            pytest.param("input.raw", "·", id="no-default-field-is-never-gray"),
-            pytest.param("input.coefs.Ag[0]", "=", id="matrix-equals-its-default"),
+            pytest.param("coefficients.corrections.azimuth.azimuth_add", "=", id="zero-is-the-default"),
+            pytest.param(
+                "coefficients.corrections.zeroing.g0xyz[0]",
+                "·",
+                id="float-differs-from-empty-default",
+            ),
+            pytest.param("write.notes", "·", id="no-default-field-is-never-gray"),
+            pytest.param("coefficients.Ag[0]", "=", id="matrix-equals-its-default"),
         ],
     )
     def test_gray_means_exactly_at_the_default(self, sheet, path, state) -> None:
         """``=`` says "identical to the schema default" and nothing else.
 
         ``NO_DEFAULT`` fields can never be gray — there is no value to be equal to — so
-        a user reading ``·`` on ``input.raw`` is being told "differs", not "unknown".
+        a user reading ``·`` on ``write.notes`` is being told "differs", not "unknown".
         """
         assert ct.cell_default(path) is not ct.NO_DEFAULT or state == "·"
         assert sheet.loc[path, "state"] == state
 
-    @pytest.mark.parametrize("path", ["input.path", "input.coefs.path"])
+    @pytest.mark.parametrize("path", ["raw.path", "coefficients.path"])
     def test_path_fields_render_the_configured_file(self, sheet, files, path) -> None:
         """The two fields whose cell is a filesystem path — value echoed, check passed."""
         assert sheet.loc[path, "value"] == str(files[path])
@@ -333,9 +360,9 @@ class TestFieldTable:
     @pytest.mark.parametrize(
         ("path", "cell"),
         [
-            pytest.param("input.path", "i_p01 - (tube).txt", id="data-file"),
-            pytest.param("input.calib.g0xyz[1]", "50.2", id="second-float"),
-            pytest.param("input.calib.coordinates[0]", "54.7", id="first-coordinate"),
+            pytest.param("raw.path", "i_p01 - (tube).txt", id="data-file"),
+            pytest.param("coefficients.corrections.zeroing.g0xyz[1]", "50.2", id="second-float"),
+            pytest.param("coefficients.corrections.azimuth.coordinates[0]", "54.7", id="first-coordinate"),
         ],
     )
     def test_field_keeps_the_filename_intact(self, sheet, path, cell) -> None:
@@ -360,8 +387,8 @@ class TestFieldTable:
         ],
     )
     def test_time_ranges_window_validation(self, value, expected_valid) -> None:
-        """The ``sorted`` check on ``input.time_ranges`` — Run's second gate."""
-        config = OmegaConf.create({"input": {"time_ranges": value}})
+        """The ``sorted`` check on ``raw.time_ranges`` — Run's second gate."""
+        config = OmegaConf.create({"raw": {"time_ranges": value}})
         assert (ct.violations(config) == []) is expected_valid
 
 
@@ -372,7 +399,7 @@ class TestRunGate:
 
         frame = pd.DataFrame([{"select": True, "stem": "a", "tab": "a"}])
         assert views.run_ready(frame, [TabState(stem="a")], []) is True
-        assert views.run_ready(frame, [TabState(stem="a")], ["input.path"]) is False
+        assert views.run_ready(frame, [TabState(stem="a")], ["raw.path"]) is False
         assert views.run_ready(frame, [TabState(stem="a", muted=True)], []) is False
         assert views.run_ready(frame.assign(select=[False]), [TabState(stem="a")], []) is False
 
@@ -390,8 +417,8 @@ class TestConfigSheetWidget:
         sheet raised inside the rail's ``active`` watcher, Panel logged and swallowed it, and the
         rail switched configurations while the page kept its placeholder.
         """
-        table, history, _pane = ct.build_config_sheet({"input": {"path": "x"}})
-        assert "input.path" in list(table.value["path"]), "the dict form produced no rows"
+        table, history, _pane = ct.build_config_sheet({"raw": {"path": "x"}})
+        assert "raw.path" in list(table.value["path"]), "the dict form produced no rows"
         assert history.depth == 1
 
     def test_build_config_sheet_constructs_table_and_history(self, cfg) -> None:
@@ -409,8 +436,8 @@ class TestConfigSheetWidget:
         """Tabulator selection drives help_pane without hover gesture."""
         table, _history, pane = ct.build_config_sheet(cfg)
         help_pane = pane[2]
-        # Select row corresponding to input.path
-        path_idx = list(table.value["path"]).index("input.path")
+        # Select row corresponding to raw.path
+        path_idx = list(table.value["path"]).index("raw.path")
         table.selection = [path_idx + 1]  # 1-based index in Panel
         assert len(help_pane.object) > 0
 
@@ -420,15 +447,15 @@ class TestConfigSheetWidget:
         new_file = tmp_path / "new_file.txt"
         new_file.write_text("dummy", encoding="utf-8")
 
-        # Simulate cell edit on input.path
-        path_idx = list(table.value["path"]).index("input.path")
+        # Simulate cell edit on raw.path
+        path_idx = list(table.value["path"]).index("raw.path")
         df = table.value.copy()
         df.loc[path_idx, "value"] = str(new_file)
         table.value = df
 
         assert history.can_undo
-        assert history.current().input.path == str(new_file)
-        assert seen and seen[0].input.path == str(new_file)  # host was told
+        assert history.current().raw.path == str(new_file)
+        assert seen and seen[0].raw.path == str(new_file)  # host was told
         # The row state should reflect non-default value
         assert table.value.loc[path_idx, "state"] in (
             ct.STATE_MARKS["modified"],
@@ -445,13 +472,13 @@ class TestConfigSheetWidget:
         new_file = tmp_path / "new_file.txt"
         new_file.write_text("dummy", encoding="utf-8")
         df = table.value.copy()
-        df.loc[list(table.value["path"]).index("input.path"), "value"] = str(new_file)
+        df.loc[list(table.value["path"]).index("raw.path"), "value"] = str(new_file)
         table.value = df
         assert not undo_btn.disabled  # an edit enables undo
 
         undo_btn.clicks += 1
         assert not history.can_undo
-        assert str(history.current().input.path).endswith("a.txt")  # back to the fixture
-        assert seen and seen[-1].input.path == history.current().input.path  # undo told the host
+        assert str(history.current().raw.path).endswith("a.txt")  # back to the fixture
+        assert seen and seen[-1].raw.path == history.current().raw.path  # undo told the host
         redo_btn.clicks += 1
-        assert history.current().input.path == str(new_file)
+        assert history.current().raw.path == str(new_file)

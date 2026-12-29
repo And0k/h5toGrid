@@ -146,6 +146,54 @@ def test_corrected_source_path_does_not_create(tmp_path):
     assert not out.exists() and src.exists(), "name is returned without touching the filesystem"
 
 
+def test_apply_corrected_input_path_uses_probe_date_prefix(tmp_path, monkeypatch):
+    """Generation writes the dated corrected name from the probe's first row, not bare ``@``."""
+    from types import SimpleNamespace
+
+    src = _raw(tmp_path, "preamble", "units")
+    probe = SimpleNamespace(time_info=("2026-12-16 09:27:26", "2026-12-17 15:10:21", "-", "-"))
+    monkeypatch.setitem(tcm.scan_probe._SCAN_PROBES, src, probe)
+    cfg1 = {"raw": {"path": str(src)}}
+    tcm.scan_probe._apply_corrected_input_path(cfg1)
+    got = Path(cfg1["raw"]["path"])
+    assert got.name == "261216_0927@i_1.txt", (
+        f"generated config must name the expected corrected file: {got=}"
+    )
+    assert not got.exists() and src.exists(), "the corrected file is still created only on first read"
+
+
+def test_first_full_read_repoints_config_to_created_dated_file(tmp_path):
+    """Undated ``@`` in the YAML: the first full read creates the dated file and repoints the config."""
+    import yaml
+
+    src = _raw(tmp_path, rows=3)
+    at_undated = tmp_path / "@i_1.txt"
+    yp = _run_yaml(tmp_path, at_undated, ["2024-01-01T00:00:00", "2024-01-01T00:00:02"])
+    chunks = list(
+        csv_load.load_from_csv_gen(
+            {("i", 1): [at_undated]},
+            {"path": at_undated, "_yaml_path": yp, "blocksize": 2},
+        )
+    )
+    assert _rows(chunks) == 3, "the full read serves the raw rows through the created corrected file"
+    stored = yaml.safe_load(yp.read_text(encoding="utf-8")) or {}
+    final = Path(stored["raw"]["path"])
+    assert final.name == "240101_0000@i_1.txt", f"config must carry the exact final path: {stored=}"
+    assert final.is_file(), "the dated corrected file the config names must exist"
+
+
+def test_source_fs_path_resolves_to_created_dated_file(tmp_path):
+    """After the first full read, stat metadata follows the created dated file, not the absent spelling."""
+    from tcm._proc_common import _source_fs_path
+
+    src = _raw(tmp_path, rows=3)
+    _load(src)  # first full read creates the dated corrected file
+    dated = _corrected(src)
+    assert dated.is_file(), "premise: the full read created the dated corrected file"
+    assert _source_fs_path(tmp_path / "@i_1.txt") == dated, "undated @ must resolve to the created dated file"
+    assert _source_fs_path(src) == dated, "raw spelling must resolve to the created corrected file"
+
+
 def test_gui_path_validity_accepts_at_with_raw(tmp_path):
     """The sheet's ``exists`` check accepts a missing ``@`` when its raw counterpart exists."""
     from tcm_gui.sheet.style import _path_exists
@@ -229,9 +277,9 @@ def _run_yaml(tmp_path: Path, data_path: Path, time_ranges: list[str], stem: str
     run_dir = tmp_path / "cfg_proc" / "run"
     run_dir.mkdir(parents=True)
     yp = run_dir / f"{stem}.yaml"
-    tr = "".join(f"  - '{v}'\n" for v in time_ranges)
+    tr = "".join(f"      - '{v}'\n" for v in time_ranges)
     yp.write_text(
-        f"# @package _global_\ninput:\n  path: {data_path.as_posix()}\n  time_ranges:\n{tr}",
+        f"# @package _global_\nraw:\n    path: {data_path.as_posix()}\n    time_ranges:\n{tr}",
         encoding="utf-8",
     )
     return yp
@@ -260,7 +308,7 @@ def test_self_correction_leaves_edited_config_alone(tmp_path):
     at = _corrected(src)
     bad = ["1905-07-14T00:00:00", "1905-07-15T00:00:00"]
     yp = _run_yaml(tmp_path, at, bad)
-    (yp.parent / f"{yp.stem} - backup260101_0000.yaml").write_text("input: {}\n", encoding="utf-8")
+    (yp.parent / f"{yp.stem} - backup260101_0000.yaml").write_text("raw: {}\n", encoding="utf-8")
     before = yp.read_bytes()
 
     with pytest.raises(csv_read.NoTimeSelectedError):
@@ -340,7 +388,7 @@ def test_probe_repair_is_written_back(tmp_path, monkeypatch):
         return "probe"
 
     monkeypatch.setattr(dpf, "probe_text_file", fake_probe)
-    monkeypatch.setattr(csv_load, "_repair_after_probe", lambda p, probe=None: calls.append(p))
+    monkeypatch.setattr(csv_load, "_repair_after_probe", lambda p, probe=None, on_stage=None: calls.append(p))
     at = tmp_path / "@x.txt"
     at.write_text("x", encoding="utf-8")
     assert csv_load.probe_text_file(at) == "probe"
@@ -358,7 +406,7 @@ def test_probe_without_repair_does_not_touch_the_file(tmp_path, monkeypatch):
         return "probe"
 
     monkeypatch.setattr(dpf, "probe_text_file", fake_probe)
-    monkeypatch.setattr(csv_load, "_repair_after_probe", lambda p, probe=None: calls.append(p))
+    monkeypatch.setattr(csv_load, "_repair_after_probe", lambda p, probe=None, on_stage=None: calls.append(p))
     at = tmp_path / "@x.txt"
     at.write_text("x", encoding="utf-8")
     assert csv_load.probe_text_file(at) == "probe"
@@ -425,8 +473,15 @@ def test_repair_after_probe_creates_corrected_from_raw(tmp_path):
         sep=",", skiprows=3, header_line=None, first_data_line="2024,01,01,00,00,00,1,2,3,4,5,6,12.5,25.0"
     )
 
-    result = csv_load._repair_after_probe(raw, probe)
+    stages = []
+    result = csv_load._repair_after_probe(raw, probe, on_stage=lambda d, a=0, b=0: stages.append((d, a, b)))
 
+    # The long clean phase must publish live stage.file_repair progress, so the
+    # GUI captions name the repair instead of the stale generating stage.
+    assert stages and stages[0] == ("stage.file_repair", 0, stages[0][2]) and stages[0][2] > 0
+    assert all(d == "stage.file_repair" for d, _, _ in stages)
+    assert [a for _, a, _ in stages] == sorted(a for _, a, _ in stages), "progress is monotonic"
+    assert stages[-1][1] == stages[-1][2], "progress reaches 100%"
     assert result is not None, "the corrected file is created for the probe to reread"
     new_at = result[0]
     assert tcm_instrument.is_corrected_name(new_at.name), f"not a corrected name: {new_at.name}"
@@ -462,4 +517,3 @@ def test_needs_repair_corrected_file_is_refiltered_into_same_diff(tmp_path):
     assert not list(tmp_path.glob("*@*-1*")), "no numbered @ copy"
     assert (lineage := repair.has_undo_diff(at)) is not None and lineage.is_file(), "one merged lineage"
     assert csv_load.verdict_for(at) is csv_load.Verdict.OK
-

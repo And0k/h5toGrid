@@ -41,7 +41,7 @@ def candidate_frame(candidates: Sequence[shell.Candidate], states: Sequence[Any]
                 "tab": labels.get(c.stem, c.stem),
                 "stem": c.stem,
                 "pcid": c.pcid,
-                "path": c.get("input.path", ""),
+                "path": c.get("raw.path", ""),
             }
             for c in candidates
         ],

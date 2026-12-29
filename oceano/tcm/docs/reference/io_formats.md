@@ -8,14 +8,14 @@ Implementation: [`_xr/io.py`](../../src/tcm/_xr/io.py) (`load_raw`),
 ## Input formats
 
 `load_raw()` is the single entry point for all input. Format is auto-detected
-from `input.path` suffix. Extension sets are sourced from the shared data-layout
+from the `raw.path` suffix. Extension sets are sourced from the shared data-layout
 constants (see [`_constants.py`](../../src/tcm/_constants.py) and
 [Binary extensions and TCM DB suffixes](../../../../shared/data_layout/docs/layout.md#binary-extensions-and-tcm-db-suffixes)).
 
 
 | Extension | Backend | Coefs source | Notes |
 |-----------|---------|-------------|-------|
-| `.txt`, `.csv`, `.dat` | `open_csv_chunks()` | `None` (separate `coefs.path`) | Chunked `pd.read_csv`; progressive concat |
+| `.txt`, `.csv`, `.dat` | `open_csv_chunks()` | `None` (separate `coefficients.path`) | Chunked `pd.read_csv`; progressive concat |
 | `.raw.nc`, `.nc`, `.nc4` | `open_nc()` | `/{tbl}/coef/` group | `xr.open_dataset(group=tbl)` — native xarray |
 | `.raw.h5`, `.h5`, `.hdf5` | `open_hdf5()` | `/{tbl}/coef/` group | `pd.HDFStore` → `DataFrame` → `xr.Dataset.from_dataframe()`; requires `TABLES_AVAILABLE` |
 
@@ -67,7 +67,7 @@ by `open_csv_chunks()` and progressively concatenated in `load_raw()` — each
 chunk is released after merge.
 
 Header auto-detection via `csv_load.format_parts_select_raw(file_path)`;
-falls back to `format_parts_select(text_type)`. Override via `input.text_type`.
+falls back to `format_parts_select(text_type)`. Override via `raw.text_type`.
 
 #### Required columns
 
@@ -84,6 +84,97 @@ falls back to `format_parts_select(text_type)`. Override via `input.text_type`.
 | `i`, `b`, `""` | `[Ax, Ay, Az, Mx, My, Mz, Battery, Temp]` |
 | `p`, `d` | `[Ax, Ay, Az, Mx, My, Mz, P_counts, Battery, Temp]` |
 | `w` | `[Battery, Temp]` (no inertial sensors) |
+
+#### Correction and recovered record parameters {#csv-correction}
+
+This section is the canonical contract for text correction and for the two
+different things called “metadata”:
+
+- **Record parameters recovered from the file** — probe statistics restored by
+  reading the data file itself: detected header, `skiprows`, column count and
+  dtype layout, first/last timestamps (time edges / min–max span), burst
+  estimates and the 1 MB density sample. They are the source of the default
+  `raw.time_ranges` written at Scan.
+- **Setup metadata** — `info_devices.yaml/.json` for the deployment. It is a
+  fallback for absent `raw.time_ranges` ends only: explicit run-YAML values and
+  values edited directly in the sheet are never overwritten by sync. For a
+  newly generated identity the sheet may overlay setup endpoints on the held
+  record-parameter default; ordinary sync fills only missing ends.
+
+The cleaner itself is specified in
+[csv_io.clean](../../../../shared/csv_io/docs/clean.md); corrected names are
+specified under [Corrected file naming](#corrected-file-naming) below.
+
+Correction is a property of reading (`csv_load.resolve_csv_source()`):
+
+```text
+resolve_csv_source(path)
+  @ exists                     -> (@, @, read_as_is=True): parse as-is
+  @ missing, raw sibling       -> (raw, canonical @, False): clean on read
+  archive composite + flat     -> read flat corrected member
+  archive composite + zero diff-> read packed member as-is (already processed)
+  archive composite, neither   -> clean composite, materialise flat + diff
+```
+
+The probe (`probe_text_file` → `read_csv_io`) recovers record parameters and
+may perform correction in the same pass:
+
+```text
+probe loose text file
+  corrected @ exists           -> read @ as-is; no ordinary re-clean
+  no @ and size <= 1 MB sample -> clean_csv commits @ once;
+                                  CsvScanStats(path=@, corrected=True);
+                                  burst detection continues on @
+  no @ and size > 1 MB         -> edge read only; correction deferred
+  probe edges inverted/unusable-> repair once (see below), then re-probe
+```
+
+Probe-triggered repair is the same correction as the Run read: a raw source is
+cleaned with edge drops/parts, an existing `@` is refiltered into the same
+undo diff (`csv_io.clean.refilter_csv` +
+`tcm.repair.commit_data_edges`). The probe is then repeated on the result; a
+file version whose repair changed nothing is remembered, so the loop does not
+repeat. If the scan-time clean itself fails, the probe falls back to the edge
+read and correction is retried by the later guarded/full read.
+
+At Run/plot time `csv_read_gen` applies the resolved source:
+
+- `Mode.FULL` (Run): `clean_chunks` parses and commits `@` + diff in one
+  stream; the raw is removed. `Fmt` is built from recovered record parameters
+  (`n_head` = first data line, head replacement/`keep_head`, `ncols`, allowed
+  numeric bytes, row regex).
+- `Mode.GUARDED` (plot paging): one caller-shaped read; a clean slice writes
+  nothing, parse damage triggers one full clean and the read repeats on `@`.
+- Existing `@`: ordinary reads take the read-only fast path and are never
+  rewritten. Only a detected defect (inverted edges, a long inversion run, or
+  a read error) demotes that exact `(path, mtime, size)` version to
+  `Verdict.NEEDS_REPAIR`; the next read refilters it into the same diff.
+
+Setup metadata never feeds correction: it does not determine header, `ncols`
+or `Fmt`. Record parameters do feed correction, and a correction performed by
+the probe feeds the remaining probe steps (burst detection reads the created
+`@`). The header guard truncates a detected header that is wider than the
+first data row; when no header matches, the `text_type` default layout is
+used as-is, so a wrong default still yields a wrong `ncols`.
+
+Head normalisation at correction (`meta_finder.instruments.tcm.clean_head`,
+mechanism [`Fmt.head_lines`](../../../../shared/csv_io/docs/clean.md#replacing-the-head-fmthead_lines)):
+the lines before the first row matching the load regex are classified —
+`HEADER` (data-row width, every field letter-led), `DATA_LIKE` (≥6 fields,
+first not letter-led, majority of fields not letter-led — corrupted data
+rows; width may differ when separators themselves are corrupted), `OTHER`
+(the rest).
+The clean head is the last ≤2 `OTHER` lines plus a `corrected {correction
+date}` line (iff a `DATA_LIKE` row existed or `OTHER`+header would be a
+single line, so ≥2 head lines always) plus the original `HEADER` (earlier
+identical copies of it dropped; a different earlier header counts as
+`OTHER`) — or a synthetic header built from the load layout (`(text)`
+stripped) when none matched, refused with a WARNING when the layout width
+disagrees with the data row. A corrected file therefore detects its own header on the next load
+instead of repeating the `text_type` default-columns fallback. An existing
+`@` is never rewritten for this: a defective head there is fixed by
+restoring the raw from its diff (`patch -R` / `restore_csv`) and re-reading
+it.
 
 ### Raw NC
 
@@ -149,7 +240,7 @@ probe identity parts. Three regex steps (first match wins):
 
 [`corrected_name()`](../../../meta_finder/src/meta_finder/instruments/tcm.py) normalizes raw filenames to
 `{yymmdd_HHMM}@{type}_{model}{number}-{comment}.{ext}` where the prefix is the start of the file's first
-kept row (the run YAML prefix instead follows its `input.time_ranges[0]`: the data default when
+kept row (the run YAML prefix instead follows its `raw.time_ranges[0]`: the data default when
 untouched, the user's crop after an edit) — leading zeros stripped
 (`INKL_090` → `240715_1012@i_90.TXT`), trailing suffix preserved as `-comment`
 (`INKL_P05_0_v_trube` → `240715_1012@i_p5-0_v_trube.TXT`).  A legacy `@i_90.txt`
@@ -182,7 +273,8 @@ The corrected stem is **not** the canonical pcid (`i_90`, `i_p5` vs `i90`,
 `to_pcid_from_name(stem_to_pcid(stem))` before comparing.
 
 Correction ([`csv_io.clean`](../../../../shared/csv_io/docs/clean.md)) replaces the raw text file
-with its `@` sibling: only the last 3 header rows are kept, and changed lines leave
+with its `@` sibling: the head is normalised (see [Correction and recovered
+record parameters](#csv-correction)), and changed lines leave
 `<original stem>(@name).diff` beside it (a unified undo patch; `.diff` is not a discoverable data
 extension).  The raw file is removed, not kept as a backup.
 
@@ -207,22 +299,22 @@ normalized, so `INKL_P05_маг.TXT` matches `@i_p05-маг.yaml`).
 A run YAML is processed only when **both** hold:
 
 1. Normalized YAML name matches the normalized input file name:
-   `format.pcid_key(yaml_stem) == format.pcid_key(input.path_stem)` —
+   `format.pcid_key(yaml_stem) == format.pcid_key(Path(raw.path).stem)` —
    `pcid_key` strips any `{prefix}@` part, lowercases, and applies
    `format.parse_name` to yield `(pcid, comment)`.  Both the pcid and the
    normalized `{comment}` must match, so `-backup…` / `-original…` / renamed /
    comment-less stems of one probe do not cross-match files of another comment.
-2. the `input.path` file exists. Else the YAML considered *stale* and ignored with a WARNING.
+2. the `raw.path` file exists. Else the YAML considered *stale* and ignored with a WARNING.
 
 For text sources, generated configs store the precorrected `@`-prefixed file in
-`input.path` whenever that corrected sibling exists or can be generated; raw
+`raw.path` whenever that corrected sibling exists or can be generated; raw
 source names are therefore not retained as the run input once correction succeeds.
 
 An explicitly selected config (for example a `-calib` / `-backup…` / `-original…` file passed
 directly) skips only the stem↔path identity check; it must still point at an existing
-`input.path`.
+`raw.path`.
 
-When `input.path` selects concrete files (including the GUI composite
+When `raw.path` selects concrete files (including the GUI composite
 `parent/(sub1/@i_66\.TXT|sub2/@i_70\.TXT)` built from a multi-file Browse),
 matching uses each literal **relative** path under the common root. Filename
 matching is **counterpart-aware**: the stored name and its corrected/raw
@@ -246,7 +338,10 @@ name `{yymmdd_hhmm}@{probe}[-{comment}].yaml`; a stem without `@`
 wrapped in parentheses (the GUI Run-trigger shape `(stem1|stem2)`) is ignored
 too; parentheses inside a probe comment (`i_p05-zeroing(tube)`) remain
 legitimate.  The `@{probe}` part is validated against `meta_finder`'s device
-grammar.
+grammar in file context (ranges off): a `-{comment}` tail after the probe
+number always starts the comment — `i_p11-1` and `i_p1-2` name probes 11 and 1
+with comments `1` and `2`.  Ranges exist only in group contexts (directory and
+HDF5-group names like `ip11-19`), never in raw file names.
 
 
 Everything else is **ignored with a WARNING and never deleted**:
@@ -255,8 +350,8 @@ Everything else is **ignored with a WARNING and never deleted**:
 |---|---|---|---|
 | ignored stem (missing `@`, whole-stem parentheses) | `i_p01.yaml`, `000101_0000-i_p01.yaml`, `(000101_0000-i_p01).yaml` | `is_ignored_config_stem()`: no `@`, or stem starts with `(` and ends with `)` | excluded from discovery (`get_existed_cfgs`) — non-canonical name / GUI Run-trigger artifact: not counted, never processed, never deleted; it does not suppress regeneration. Parentheses inside a probe comment (`i_p05-zeroing(tube).yaml`) are kept |
 | explicit-only marker (`-calib`, `-backup…`, `-original…`, optional numeric suffix; may follow an existing comment) | `@i_p05-calib.yaml`, `@i_p01-backup260908_1502.yaml`, `@i_p05-press - backup261119_0147.yaml` | `format.is_explicit_only_stem()` (`format.is_calibration_stem()` for the `calib` marker) | excluded by default (`include_temporary=False`); processed only when explicitly selected; the skip is DEBUG (no "manual copy?" warning) |
-| stem identity ≠ `input.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?"); binary inputs compare against the pinned table name instead of the multi-probe file stem |
-| stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing, or no usable `input.path`) | not deleted; excluded from processing, orphan WARNING |
+| stem identity ≠ `raw.path` | `@i_01_backup.yaml` → `INKL_P01.TXT` | `pcid_key` mismatch | skipped (WARNING "manual copy?"); binary inputs compare against the pinned table name instead of the multi-probe file stem |
+| stale / orphan | `260625_1708@i_p5-0_v_trube.yaml` → missing file | `find_stale_cfgs()` (path missing, or no usable `raw.path`) | not deleted; excluded from processing, orphan WARNING |
 
 Stale configs are **never deleted**: a regenerated config overwrites only a
 file of exactly the same name (`open(mode="w")`); stale / copy / mismatched
@@ -282,20 +377,21 @@ and never receive configs. Multi-probe H5/NC files generate one
 
 Highest to lowest:
 
-1. `input.coefs` in the per-probe YAML — probe-specific calibration
-2. `coefs.path` — shared HDF5 or YAML coefficient file
-3. `tcm/cfg/coef/yaml_export/` directory (bundled distribution fallback)
-4. Defaults from the configuration dataclass
+1. `coefficients` in the per-probe YAML — probe-specific calibration
+2. `coefficients.path` — shared HDF5 or YAML coefficient file (explicit only;
+   unset by default — the bundled `tcm/cfg/coef/` library is **not** searched
+   implicitly, point `path` at it explicitly for standalone use)
+3. Defaults from the configuration dataclass
 
-When the HDF5 file is missing (e.g. distribution without `calibration.h5`),
-coefficients are loaded automatically from `yaml_export/` — no extra
-configuration needed.
+A raw-NC embedded coef group forms a data-file layer under the run-config
+leaves (config values that differ from their schema defaults win over the
+embedded copy; untouched leaves keep the embedded calibration).
 
 Implementation: [`incl_calc.coefs.get_coefs_from_cfg()`](../../src/tcm/incl_calc/coefs.py)
-builds the three-tier chain, driven by
-[`scan_probe.prep_cfg_for_probe()`](../../src/tcm/scan_probe.py). HDF5 paths
-are gated on `H5_AVAILABLE` — when h5py is not installed the h5 candidate is
-silently skipped.
+searches only the explicit `coefficients.path` document, driven by
+[`scan_probe.prep_cfg_for_probe()`](../../src/tcm/scan_probe.py). An explicit
+path that does not contain the probe logs a WARNING (genuinely unexpected);
+with no path set, resolution is silent.
 
 ### YAML float format and write policy
 
@@ -401,6 +497,9 @@ data_dir/
 
 Per-probe binned data is written to `*.proc_Avg.nc` (one group per pcid per
 bin interval). Non-averaged (`dt_bin=0`) data lives in `*.proc_noAvg.nc`.
+The raw archive target is `raw.save.raw_db_path`; the three processed
+files default from `write.nc.not_joined_db_path` / `avg_db_path` / `db_path`
+through `PathLayout`.
 
 ### Combined multi-probe output
 
@@ -423,7 +522,7 @@ Non-averaged (`dt_bin=0`) data is **never combined**.
 | `text_output/{timestamp}bin{N}s@{pcid}.tsv` | Per-probe, specific bin |
 | `text_output/{timestamp}bin{N}s@{pcid1},{pcid2}.tsv` | Combined multi-probe |
 
-Minimum bin size for TSV export: `out.dt_bins_min_save_text` (default 1 s).
+Minimum bin size for TSV export: `processing.binning.dt_bins_min_save_text` (default 1 s).
 `dt_bin=0` (no-avg) is skipped when threshold > 0.
 
 ### Auxiliary columns handling
@@ -443,12 +542,12 @@ for files that report that column.
 | ``*.tsv`` | **not saved** |
 
 Drop is unconditional — there is currently no per-probe opt-in; if ``Temp`` or ``Pressure``
-should be excluded, use ``out.text_columns`` for TSV or drop them upstream (e.g. by not
-providing ``P_t`` / by not loading the column at all via a custom ``text_type``/``text_line_regex``).
+should be excluded, use ``write.tsv.text_columns`` for TSV or drop them upstream (e.g. by not
+providing ``P_t`` / by not loading the column at all via a custom ``text_type``).
 
-### `text_columns` saving policy
+### `write.tsv.text_columns` saving policy
 
-`text_columns` filters which columns appear in TSV output. Empty (default)
+`write.tsv.text_columns` filters which columns appear in TSV output. Empty (default)
 writes **all available** columns for the given output type.
 
 | Column | Per-probe TSV | Combined TSV | Notes |
@@ -463,7 +562,6 @@ writes **all available** columns for the given output type.
 
 For combined multi-probe TSV, each probe's columns are interleaved per-probe:
 `v_i01, u_i01, v_i02, u_i02, ...` (axis=1 concatenation; no inclination).
-`b_all_to_one_col` is a legacy flag not read by the xr-native pipeline.
 
 ### On-disk encoding
 

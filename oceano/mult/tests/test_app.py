@@ -254,7 +254,7 @@ def test_the_filter_pane_writes_the_config_the_sheet_already_renders() -> None:
 
     src = inspect.getsource(app_mod.build_workbench)
     assert "filter_panel.build_filter_pane(" in src
-    assert 'cfg["filter"] = fragment' in src, "the widget value lands in the config"
+    assert '["nan_out"] = fragment' in src, "the widget value lands in the config"
     body = src.split("def _on_filter")[1].split("\n    def ")[0]  # the closure, not a magic slice
     assert "_sheet_edited(" in body, "same path as any other edit"
     assert "update_run_yaml" not in body, "the pre-write already persists the config"

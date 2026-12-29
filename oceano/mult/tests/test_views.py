@@ -38,7 +38,7 @@ def test_candidate_frame_exposes_stem_pcid_and_path(_panel) -> None:
     import pandas as pd
 
     frame = views.candidate_frame(
-        [Candidate(stem="i_p01", yaml_path="cfg/i_p01.yaml", cfg={"input": {"path": "a.txt"}})]
+        [Candidate(stem="i_p01", yaml_path="cfg/i_p01.yaml", cfg={"raw": {"path": "a.txt"}})]
     )
     assert isinstance(frame, pd.DataFrame)
     assert list(frame.columns) == ["select", "tab", "stem", "pcid", "path"]
@@ -57,7 +57,7 @@ def test_candidate_frame_of_nothing_is_still_tabulator_ready(_panel) -> None:
 
 
 def test_candidate_frame_preserves_pcid_from_ids(_panel) -> None:
-    frame = views.candidate_frame([Candidate(stem="s1", yaml_path="y", cfg={"input": {"ids": ["i_p09"]}})])
+    frame = views.candidate_frame([Candidate(stem="s1", yaml_path="y", cfg={"ids": ["i_p09"]})])
     assert frame.loc[0, "pcid"] == "i_p09"
 
 
@@ -403,17 +403,19 @@ def test_run_choice_is_checkbox_minus_muted() -> None:
 
 
 def test_fill_once_fills_each_stem_exactly_once() -> None:
-    rows = [Candidate(stem="s1", yaml_path="y", cfg={"input": {"time_ranges": []}})]
+    rows = [Candidate(stem="s1", yaml_path="y", cfg={"raw": {"time_ranges": []}})]
     calls: list[str] = []
 
     def fill(row: Candidate) -> Candidate:
         calls.append(row.stem)
-        return Candidate(stem=row.stem, yaml_path=row.yaml_path, cfg={"input": {"time_ranges": ["x"]}})
+        return Candidate(
+            stem=row.stem, yaml_path=row.yaml_path, cfg={"raw": {"time_ranges": ["x"]}}
+        )
 
     filled: set[str] = set()
     assert views.fill_once(rows, ["s1"], filled, fill) == 1
     assert views.fill_once(rows, ["s1"], filled, fill) == 0  # re-select is cheap
-    assert calls == ["s1"] and rows[0].cfg["input"]["time_ranges"] == ["x"]
+    assert calls == ["s1"] and rows[0].cfg["raw"]["time_ranges"] == ["x"]
 
 
 def test_dispatch_results_drains_tags_in_order() -> None:

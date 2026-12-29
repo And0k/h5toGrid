@@ -33,7 +33,7 @@ glob, or regex.
 
 ### Pattern classification
 
-`input.path` is automatically classified as glob or regex:
+`raw.path` is automatically classified as glob or regex:
 
 | Condition | Mode | Example input | Effective regex |
 |-----------|------|---------------|-----------------|
@@ -68,7 +68,7 @@ A GUI multi-selection uses its common root and escaped relative alternatives, fo
 
 Windows passes the raw path as `sys.argv[1]` when a file/folder is dropped on
 the exe. Commas, backslashes, quotes in the path are handled automatically —
-`input.path` is injected directly into `DictConfig` via OmegaConf merge,
+`raw.path` is injected directly into `DictConfig` via OmegaConf merge,
 bypassing Hydra's ANTLR override parser entirely.
 
 ## Hydra CLI flags
@@ -90,29 +90,35 @@ Any config field can be overridden on the CLI:
 
 ```bash
 # Process specific probes only
-tcm_proc.exe "_raw/*i*.txt" 'input.ids=[i01,i_p02]'
+tcm_proc.exe "_raw/*i*.txt" '+ids=[i01,i_p02]'
 
-# Override filter and output settings
-tcm_proc.exe "_raw/*i*.txt" input.corr_time_mode=false out.text_path=./results
+# Override time-correction and output settings
+tcm_proc.exe "_raw/*i*.txt" raw.time_correction.mode=off write.tsv.text_path=./results
 
 # Restrict time window
 tcm_proc.exe "_raw" \
-  'input.time_ranges=["2024-01-01T00:00:00","2024-01-02T00:00:00"]'
+  'raw.time_ranges=["2024-01-01T00:00:00","2024-01-02T00:00:00"]'
 
 # Phase-stopping: generate configs only (no processing)
-tcm_proc.exe "_raw/i*.txt" 'program.return_="<cfg_from_args>"'
+tcm_proc.exe "_raw/i*.txt" 'control.execution.return_="<cfg_from_args>"'
 
 # overwrite_db mode
-tcm_proc.exe "_raw/i*.txt" out.overwrite_db=splice
+tcm_proc.exe "_raw/i*.txt" write.nc.overwrite_db=splice
 ```
 
 > **PowerShell note**: wrap each override containing `[""]` or `<>` in single
-> quotes to prevent shell interpretation: `'program.return_="<cfg_from_args>"'`.
+> quotes to prevent shell interpretation: `'control.execution.return_="<cfg_from_args>"'`.
 
 Overrides from the CLI are applied during config composition. For text-file
 processing, per-probe YAML files in `cfg_proc/run/` layer on top of CLI
 overrides. For binary inputs (NC/HDF5), dict overrides are the sole config
 source.
+
+Override-only keys (accepted, never written to YAML or shown in the GUI tree):
+`+ids`, `+raw.skiprows`, `+raw.b_correct_raw`,
+`+raw.path_save_diagnostics`, `+raw.min_date`/`max_date` (merged into
+`raw.time_ranges`) and `hydra.verbose`.  Old override spellings (`input.*`,
+`out.*`, `program.*`) are rejected with the new path in the error.
 
 ## Exit codes
 
@@ -127,7 +133,7 @@ The pipeline logs a summary line at INFO:
 | Message | Meaning |
 |---------|---------|
 | `[# Done] N probes: i90, i67 OK` | All requested probes processed successfully |
-| `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
+| `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `+ids` or no source data) |
 | `[# Done] N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above |
 
 ## Environment differences
@@ -140,10 +146,11 @@ The pipeline logs a summary line at INFO:
 | Combined output (`*.proc.nc`) | Written | Skipped |
 | TSV export | Available | Available |
 | Coef persistence | NC file (in-place) | Run YAML |
-| `program.return_=<saved_raw>` | Saves raw data to NC | Saves coefs to YAML only |
-| `dt_bins_min_save_text` default | `1` (no-avg skipped) | `0` or `None` (no-avg TSV enabled) |
-| `use_h5` default | `'auto'` (detects libraries) | `'off'` (set by runtime hook) |
+| `control.execution.return_=<saved_raw>` | Saves raw data to NC | Saves coefs to YAML only |
+| `processing.binning.dt_bins_min_save_text` default | `1` (no-avg skipped) | `0` or `None` (no-avg TSV enabled) |
+| `control.execution.use_h5` default | `'auto'` (detects libraries) | `'off'` (set by runtime hook) |
 
 Log file location: `cfg_proc/log/{timestamp}/processing.log` (inside the data
-directory). When `program.return_` is non-default (e.g. `<cfg_from_args>`),
+directory). When `control.execution.return_` is non-default (e.g. `<cfg_from_args>`),
 the file is named `processing-{sanitized}.log`.
+

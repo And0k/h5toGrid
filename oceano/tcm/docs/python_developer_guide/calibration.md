@@ -9,7 +9,7 @@ in one place.
 
 | Module | Responsible for |
 |---|---|
-| `run.py` | The actual entry point: `run_calibration` loads raw data, despikes, fits, rejects outliers, writes coefficients to HDF5, saves diagnostic plots. Most callers want this and nothing below it. |
+| `run.py` | The actual entry point: `run_calibration` loads raw data, despikes, fits, rejects outliers, writes coefficients to the target documents, saves diagnostic plots. It reads the `extensions.calibration` document (`channels`, `data`, `despike`, `fit`) from `cfg`, the source from `raw` and the coefficient targets from `raw.save.db_paths`. Most callers want this and nothing below it. |
 | `pipeline.py` | `calibrate_pipeline` — the fit/reject loop `run_calibration` wraps, usable standalone on an in-memory array (no file I/O, no plotting). |
 | `filtering.py` | `despike_channels` — per-channel spike removal, run before fitting. |
 | `spatial_binning.py` | `bin_avg_3d` — optional point-count reduction for very dense/uneven raw data, ahead of fitting. |
@@ -27,9 +27,17 @@ Most calibration tasks:
 from tcm.calibration.run import run_calibration
 
 coefs = run_calibration(cfg)  # cfg: Hydra-composed config or plain dict — see run.py's own docstring
-                               # for every +override; despiking, fitting, rejection, plots, and HDF5
-                               # output are all handled internally.
+                               # for every +override; despiking, fitting, rejection, plots, and
+                               # coefficient output are all handled internally.
 ```
+
+The CLI (``python -m tcm.calibration.run "_raw/*i*.txt"``) composes `run.yaml`, whose defaults
+list includes ``extensions/calibration: base``: parameters are the `extensions.calibration`
+document described in
+[Configuration Schema and Device Metadata Reference](../reference/config_reference.md#extensionscalibration).
+The GUI sidecar ``cfg_proc/calib/{pcid}.yaml`` holds the **same** `CalibrationConfig` document
+(the probe's `Fit` operation reads it when `coefficients.corrections.auto_fit` is set),
+and ``raw.save.db_paths`` lists the coefficient documents the CLI writes.
 
 Building a calibration from an in-memory array, without the file/config layer:
 

@@ -49,7 +49,7 @@ def test_libarchive_reads_zip_member_without_fallback(zip_member: Path, monkeypa
 
 def test_load_raw_reads_zip_member(zip_member: Path) -> None:
     """Composite input reaches ``load_raw`` and yields the member rows."""
-    ds, _coefs = xr_io.load_raw(zip_member, text_type="i", cfg_in={})
+    ds, _coefs = xr_io.load_raw(zip_member, text_type="i", cfg_raw={})
     assert ds is not None, "load_raw returned no Dataset for archive member"
     assert ds.sizes["time"] == _N_ROWS, f"expected {_N_ROWS} rows, got {ds.sizes['time']}"
     assert {"Ax", "Ay", "Az", "Mx", "My", "Mz"} <= set(ds.data_vars), "sensor columns missing"
@@ -63,7 +63,7 @@ def test_load_raw_cleans_raw_member_into_flat_dir(tmp_path: Path) -> None:
         zf.writestr("inner/I_05.TXT", body)
     member = Path(archive.as_posix() + "/inner/I_05.TXT")
 
-    ds, _coefs = xr_io.load_raw(member, text_type="i", cfg_in={})
+    ds, _coefs = xr_io.load_raw(member, text_type="i", cfg_raw={})
     assert ds is not None and ds.sizes["time"] == _N_ROWS
 
     flat = layout_ap.flat_member_dir(archive, PurePosixPath("inner/I_05.TXT")) / "@i_5.txt"
@@ -81,14 +81,14 @@ def test_load_raw_reads_7z_member(tmp_path: Path) -> None:
         aw.add_file_from_memory("inner/@i_01.txt", len(data), data)
     composite = Path(archive.as_posix() + "/inner/@i_01.txt")
 
-    ds, _coefs = xr_io.load_raw(composite, text_type="i", cfg_in={})
+    ds, _coefs = xr_io.load_raw(composite, text_type="i", cfg_raw={})
     assert ds is not None, "load_raw returned no Dataset for 7z member"
     assert ds.sizes["time"] == _N_ROWS, f"expected {_N_ROWS} rows, got {ds.sizes['time']}"
 
 
 def test_open_csv_chunks_reads_zip_member(zip_member: Path) -> None:
     """Chunked loading stays chunked for archive members."""
-    chunks = list(dataset.open_csv_chunks(zip_member, text_type="i", cfg_in={"blocksize": 2}))
+    chunks = list(dataset.open_csv_chunks(zip_member, text_type="i", cfg_raw={"blocksize": 2}))
     assert len(chunks) == 3, f"expected 3 chunks (2+2+1), got {len(chunks)}"
     assert sum(ds.sizes["time"] for ds, _meta in chunks) == _N_ROWS, "chunk rows do not add up"
 

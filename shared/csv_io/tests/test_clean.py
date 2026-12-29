@@ -3,6 +3,7 @@
 import concurrent.futures
 import csv
 import io
+import os
 import pathlib
 import random
 import re
@@ -742,6 +743,119 @@ def test_keep_head_drops_old_head_rows(tmp_path):
     assert (tmp_path / "@t.csv").read_bytes() == HEAD + b"\n" + good(1) + b"\n" + good(2) + b"\n"
     assert "head" in undo(tmp_path / "t.csv").read_text(), "old head rows recorded in the undo patch"
     assert cc.restore_csv(tmp_path / "@t.csv") == raw, "head rows restorable"
+
+
+def test_head_lines_replaces_head_and_restores(tmp_path):
+    raw = b"junk one\njunk two\n" + build([good(1), good(2)])
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    repl = (b"corrected 2026-01-01\n", HEAD + b"\n")
+    df = clean(src, fmt=cc.Fmt(n_head=3, head_lines=repl))
+    assert df["a"].tolist() == [1, 2]
+    assert (tmp_path / "@t.csv").read_bytes() == b"".join([*repl, good(1) + b"\n", good(2) + b"\n"])
+    assert "head" in undo(tmp_path / "t.csv").read_text(), "replaced head recorded as one head hunk"
+    restored = run_restorers(tmp_path)
+    assert set(restored.values()) == {raw}, "every restorer reproduces the original head"
+
+
+def test_head_lines_inserted_at_line_zero(tmp_path):
+    raw = good(1) + b"\n" + good(2) + b"\n"  # no head lines at all ⇒ pure insertion
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    head = (b"corrected 2026-01-01\n", HEAD + b"\n")
+    df = clean(
+        src, fmt=cc.Fmt(n_head=0, ncols=4, head_lines=head), header=None, names=["time", "a", "b", "c"]
+    )
+    assert df["a"].tolist() == [1, 2]
+    assert (tmp_path / "@t.csv").read_bytes() == b"".join([*head, raw])
+    assert cc.restore_csv(tmp_path / "@t.csv") == raw, "inserted head restorable"
+
+
+def test_head_lines_identical_to_source_keeps_rename(tmp_path):
+    raw = build([good(1), good(2)])  # head = the HEAD line only
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = clean(src, fmt=cc.Fmt(n_head=1, head_lines=(HEAD + b"\n",)))
+    assert df["a"].tolist() == [1, 2]
+    assert (tmp_path / "@t.csv").read_bytes() == raw
+    assert not undo(tmp_path / "t.csv").exists(), "identical head ⇒ rename only, no diff"
+
+
+def test_head_lines_conflicts_with_keep_head():
+    with pytest.raises(AssertionError, match="keep_head must be None"):
+        cc.Fmt(n_head=2, keep_head=1, head_lines=(b"x\n",))
+
+
+def test_head_lines_split_parts_carry_replacement_head(tmp_path):
+    rows = [good(i) for i in range(1, 7)]
+    raw = b"junk head a\njunk head b\n" + b"".join(r + b"\n" for r in rows)
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    repl = (b"corrected 2026-01-01\n", HEAD + b"\n")
+    frames = list(
+        cc.clean_chunks(
+            src,
+            fmt=cc.Fmt(n_head=2, ncols=4, head_lines=repl),
+            dest=tmp_path / "@t.csv",
+            header=None,
+            names=["time", "a", "b", "c"],
+            dtype=DTYPE,
+            time_of=lambda df: df["a"].to_numpy(dtype="int64"),
+            split_time=lambda t: [3],
+            name_for=lambda n, _f: tmp_path / f"@t.part{n}.csv",
+        )
+    )
+    assert sum(map(len, frames)) == 6
+    part1, part2 = tmp_path / "@t.part1.csv", tmp_path / "@t.part2.csv"
+    assert part1.read_bytes() == b"".join([*repl, *(r + b"\n" for r in rows[:3])])
+    assert part2.read_bytes() == b"".join([*repl, *(r + b"\n" for r in rows[3:])])
+    assert cc.restore_csv(part1) + cc.restore_csv(part2) == raw, "parts restore the original in order"
+
+
+def test_refilter_preserves_head_replacement(tmp_path):
+    raw = build([good(1), good(2), good(3)])  # 1-line source head ⇒ clean head grows to 2 lines
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    repl = (b"corrected 2026-01-01\n", HEAD + b"\n")
+    clean(src, fmt=cc.Fmt(n_head=1, head_lines=repl))
+    at = tmp_path / "@t.csv"
+    df = cc.refilter_csv(at, lines=[2], fmt=cc.Fmt(n_head=2), dtype=DTYPE)  # drop good(1): clean line 2
+    assert df["a"].tolist() == [2, 3]
+    assert at.read_bytes() == b"".join([*repl, good(2) + b"\n", good(3) + b"\n"])
+    assert cc.restore_csv(at) == raw, "merged diff still restores the original head + dropped row"
+
+
+def test_lone_cr_in_head_does_not_break_trim_probe(tmp_path):
+    """A glued head line (lone CR = two records under one LF) must not shift probe row accounting.
+
+    Pandas counts the lone CR as a row break, so the trim probe used to return one row more than
+    there were trimmed lines and the assert killed the whole clean.
+    """
+    lines = [good(i) for i in range(1, 8)]
+    lines[2] += b"\x00junk"  # trimmed salvage row
+    raw = b"glued\rrecord\n" + build(lines)  # build prepends HEAD ⇒ n_head=2 below
+    (src := tmp_path / "t.csv").write_bytes(raw)
+    df = clean(src, fmt=cc.Fmt(n_head=2, row=ROW))
+    assert df["a"].tolist() == list(range(1, 8)), "trimmed row rescued despite the lone CR in the head"
+    assert cc.restore_csv(tmp_path / "@t.csv") == oracle(raw)[1]
+
+
+def test_stale_staged_tmp_from_dead_session_is_swept(tmp_path):
+    """An orphan ``*.parse.tmp`` (process killed mid-load) is deleted by the next staged parse.
+
+    Files created by this process (mtime ≥ process start) are never touched — concurrent loads
+    of the same source keep their staging files.
+    """
+    dead = tmp_path / "t.csv.deadbeef.parse.tmp"
+    dead.write_bytes(b"orphan")
+    old = cc._PROCESS_START - 3600
+    os.utime(dead, (old, old))
+    live = tmp_path / "t.csv.live1234.parse.tmp"  # concurrent load's staging file: hands off
+    live.write_bytes(b"in use")
+
+    lines = [good(i) for i in range(1, 4)]
+    lines[1] += b"\rjunk"  # lone CR in the body ⇒ buffered staged parse
+    (src := tmp_path / "t.csv").write_bytes(build(lines))
+    clean(src, fmt=cc.Fmt(row=ROW))
+
+    assert not dead.exists(), "dead-session orphan swept"
+    assert live.exists(), "this process's staging files are untouched"
+    assert not [p for p in tmp_path.glob("t.csv.*.parse.tmp") if p != live], "own staging cleaned up"
 
 
 def test_guarded_clean_slice_writes_nothing(tmp_path):

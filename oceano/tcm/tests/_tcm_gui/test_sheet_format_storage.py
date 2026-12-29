@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 from tksheet.formatters import data_to_str
 
-from tcm.schema import Config
+from tcm.config import Config
 from tcm_gui import theme
 from tcm_gui._cell_spec import edit_text
 from tcm_gui.cli_cfg import default_for_path
@@ -45,21 +45,25 @@ def real_sheet(_session_tk_root):
     sheet = ConfigSheet(_session_tk_root)
     sheet.sh.pack(fill="both", expand=True)
     cfg = {
-        "input": {
-            "path": __file__,  # existing file → input.path valid (no validation error)
+        "raw": {
+            "path": __file__,  # existing file → raw.path valid (no validation error)
             "time_ranges": ["2026-07-11T12:20:12", "2026-07-20T10:34:06"],
-            "coefs": {
-                "Ag": [
-                    [0.001234567890123, 0.0, 0.0],
-                    [0.0, 0.001234567890123, 0.0],
-                    [0.0, 0.0, 0.001234567890123],
-                ],
-                "azimuth_shift_deg": 12.345678901234,
-            },
-        }
+        },
+        "coefficients": {
+            "Ag": [
+                [0.001234567890123, 0.0, 0.0],
+                [0.0, 0.001234567890123, 0.0],
+                [0.0, 0.0, 0.001234567890123],
+            ],
+            "azimuth_shift_deg": 12.345678901234,
+        },
     }
     try:
-        sheet.load(cfg, full=False, config_root=Config)
+        sheet.load(cfg, full=True, config_root=Config)
+        for iid in list(sheet._meta):  # expand every group so display rows address the leaves
+            if sheet.sh.get_children(iid):
+                sheet.sh.item(iid, open_=True)
+        sheet._rebuild_row_caches()
         _session_tk_root.update_idletasks()
         _session_tk_root.update()
         yield sheet
@@ -77,7 +81,7 @@ def test_empty_formatted_cells_display_blank():
 class TestNumberFormatter:
     def test_raw_storage_and_six_sig_fig_display(self, real_sheet):
         sheet = real_sheet
-        iid = _iid(sheet, "input.coefs.Ag[0]")
+        iid = _iid(sheet, "coefficients.Ag[0]")
         r = sheet._internal_row(iid)
         assert sheet.sh.get_cell_data(r, 0) == pytest.approx(0.001234567890123)
         assert sheet.sh.get_cell_data(r, 0, get_displayed=True) == "0.00123457"
@@ -110,11 +114,13 @@ class TestDateFormatter:
 
 class TestEmptyPrefill:
     def test_coefs_path_default_wins_over_browse_fallback(self, real_sheet):
+        """Begin-edit prefill is the schema default (``None`` → empty: no implicit source)."""
         sheet = real_sheet
-        iid = _iid(sheet, "input.coefs")
+        iid = _iid(sheet, "coefficients.path")
         assert not sheet._cell_str(iid, 0), "fixture leaves the coefs path empty"
         ret = sheet._on_begin_edit_cell(SimpleNamespace(row=sheet._vis_index[iid], column=0))
-        assert ret == str(default_for_path("input.coefs.path"))
+        dv = default_for_path("coefficients.path")
+        assert ret == (str(dv) if dv else "")
 
 
 class TestDefaultTint:
@@ -183,9 +189,9 @@ class TestHeaderPriority:
 
 
 def test_time_ranges_warning_flips_input_header(real_sheet):
-    """Broader live window propagates from the child row to the input header."""
+    """Broader live window propagates from the child row to the read header."""
     sheet = real_sheet
-    inp = _iid(sheet, "input")
+    inp = _iid(sheet, "raw.path")
     assert sheet._node_label_fg(inp) == theme.FG_DEFAULT
     sheet.apply_time_ranges_sync_status({"meta_tr": ["2026-07-12T00:00:00", "2026-07-13T00:00:00"]})
     assert sheet._node_label_fg(inp) == theme.TAG_COLORS["warning"]

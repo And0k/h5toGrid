@@ -9,7 +9,7 @@ The setters are the single state entry point: each updates contextvars,
 arms a boundary mark, and — when given details — emits the boundary record
 itself, so a state transition is logged and GUI-visible from the call alone::
 
-    set_stage(1, "load", "Loading %s", path.name)
+    set_stage(1, "raw", "Loading %s", path.name)
     # INFO:  [## Probe i90›Load] Loading @i90.TXT
 
     set_sublevel("read", "chunk %d/%d", k, n)

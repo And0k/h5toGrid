@@ -20,20 +20,32 @@ try:
 except ImportError:  # noh5 distribution/test env
     h5py = None  # type: ignore[assignment]
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 from ruamel.yaml import YAML
 
 import tcm._xr.coefs as _coefs_mod
-from tcm import _constants
+from tcm import _constants, config
 from tcm._xr.coefs import (
+    accel_mean_from_data,
     get_coef_zeroing_matrix,
     load_coefs_from_nc,
     save_coefs_to_nc,
 )
-from tcm.schema import ConfigInCoefs_InclProc, ConfigIn_InclProc
 from tcm.config_yaml import stamp_coef_dates, update_coefs_in_run_yaml
 from tcm.incl_calc.coefs import get_coefs, load_coefs
+
+#: Bundled coefficient library location (explicit-use only; the schema
+#: ``coefficients.path`` default is ``None`` — no implicit search).
+_COEFS_DEFAULT_PATH = (
+    Path(__file__).parents[2]
+    / "src"
+    / "tcm"
+    / "cfg"
+    / "coef"
+    / ("calibration.h5" if _constants.H5_AVAILABLE else "yaml_export")
+)
 
 
 def _stub_get_coefs(paths, tbl, coefs_ovr=None):
@@ -53,15 +65,10 @@ def _assert_tbl_arg(call) -> None:
     assert call.kwargs["tbl"] == "incl_01"
 
 
-def _assert_class_default_in_paths(call) -> None:
-    assert ConfigInCoefs_InclProc.path in call.args[0]
-
-
-def _assert_yaml_export_last(call) -> None:
-    paths = call.args[0]
-    yaml_dir = ConfigInCoefs_InclProc.path.parent / "yaml_export"
-    assert yaml_dir in paths
-    assert paths[-1] == yaml_dir
+def _assert_no_paths_searched(call) -> None:
+    """No implicit document search: without an explicit coefficients.path
+    (and never the bundled cfg/coef library) the paths list stays empty."""
+    assert call.args[0] == [], f"unexpected search paths: {call.args[0]}"
 
 
 def _assert_coefs_ovr_passthrough(call) -> None:
@@ -78,24 +85,19 @@ class TestPrepCfgForProbe:
 
     @pytest.fixture()
     def cfg_in_common(self) -> dict[str, Any]:
-        return {
-            "path": Path("/data/_raw/@i_01.txt"),
-            "tables": ["incl*"],
-            "coefs": {"path": None},
-        }
+        return {"path": Path("/data/_raw/@i_01.txt"), "tables": ["incl*"]}
 
     @pytest.fixture()
     def cfg_top(self) -> dict[str, Any]:
         return {
-            "input": {
-                # fmt_in_base := {
+            "raw": {
                 "path": Path("/data/_raw/@i_01.txt"),
                 "tables": ["incl*"],
-                "coefs": {"path": None},
-                "corr_time_mode": True,  # moved from filter
+                "time_correction": {"mode": "snap"},
             },
-            "out": {"dt_bins": [0], "table": ""},
-            "filter": {},
+            "coefficients": {"path": None},
+            "processing": {},
+            "write": {},
         }
 
     @pytest.fixture(autouse=True)
@@ -105,28 +107,27 @@ class TestPrepCfgForProbe:
 
     def test_merges_common_and_per_probe_overrides(self, cfg_in_common, cfg_top):
         """Per-probe overrides are merged on top of cfg_in_common."""
-        cfg_in_for_probes = {"i_01": {"coefs": {"path": Path("/custom.h5")}}}
+        cfg_in_for_probes = {"i_01": {"path": Path("/data/_raw/@i_02.txt")}}
         cfg1 = prep_cfg_for_probe("i_01", cfg_in_for_probes, cfg_in_common, cfg_top)
-        assert cfg1["input"]["coefs"]["path"] == Path("/custom.h5")
-        assert cfg1["input"]["tables"] == ["incl_01"]  # glob expanded
+        assert cfg1["raw"]["path"] == Path("/data/_raw/@i_02.txt")
+        assert cfg1["raw"]["tables"] == ["incl_01"]  # glob expanded
 
     def test_expands_glob_tables(self, cfg_in_common, cfg_top):
         """'incl*' glob expanded to concrete table name for this probe."""
         cfg1 = prep_cfg_for_probe("i_01", {}, cfg_in_common, cfg_top)
-        assert cfg1["input"]["tables"] == ["incl_01"]
+        assert cfg1["raw"]["tables"] == ["incl_01"]
 
     def test_path_csv_overrides_path(self, cfg_in_common, cfg_top):
-        """path_csv argument overrides cfg1['in']['path']."""
+        """path_csv argument overrides cfg1['load']['read']['path']."""
         path_csv = Path("/corrected/@i_01.txt")
         cfg1 = prep_cfg_for_probe("i_01", {}, cfg_in_common, cfg_top, path_csv=path_csv)
-        assert cfg1["input"]["path"] == path_csv
+        assert cfg1["raw"]["path"] == path_csv
 
     @pytest.mark.parametrize(
-        ("coefs", "check"),
+        ("prepare", "check"),
         [
             pytest.param({}, _assert_tbl_arg, id="tbl-arg"),
-            pytest.param({}, _assert_class_default_in_paths, id="class-default-in-paths"),
-            pytest.param({}, _assert_yaml_export_last, id="yaml-export-last"),
+            pytest.param({}, _assert_no_paths_searched, id="no-implicit-paths"),
             pytest.param(
                 {"azimuth_shift_deg": 195.0},
                 _assert_coefs_ovr_passthrough,
@@ -134,9 +135,9 @@ class TestPrepCfgForProbe:
             ),
         ],
     )
-    def test_calls_get_coefs_correctly(self, mocker, cfg_in_common, cfg_top, coefs: dict, check: Callable):
+    def test_calls_get_coefs_correctly(self, mocker, cfg_in_common, cfg_top, prepare: dict, check: Callable):
         """get_coefs called with correct table, paths chain, and coefs_ovr."""
-        cfg_in_common["coefs"] = coefs
+        cfg_top["coefficients"].update(prepare)
         mock_get = mocker.patch(_GET_COEFS_TARGET, return_value={"date": "2024-01-01"})
         prep_cfg_for_probe("i_01", {}, cfg_in_common, cfg_top)
         check(mock_get.call_args)
@@ -157,10 +158,10 @@ class TestPrepCfgForProbe:
             f"Must not import from dask_legacy, got: {imported}"
         )
 
-    def test_output_structure_has_in_out_filter(self, cfg_in_common, cfg_top):
-        """cfg1 has 'input', 'out', 'filter' keys."""
+    def test_output_structure_has_stage_sections(self, cfg_in_common, cfg_top):
+        """cfg1 has 'raw', 'coefficients', 'processing', 'write' keys."""
         cfg1 = prep_cfg_for_probe("i_01", {}, cfg_in_common, cfg_top)
-        assert {"input", "out", "filter"} <= cfg1.keys()
+        assert {"raw", "coefficients", "processing", "write"} <= cfg1.keys()
 
 
 # --------------------------------------------------------------------------- #
@@ -335,6 +336,32 @@ class TestSaveCoefsToNc:
         np.testing.assert_allclose(loaded["Rz"], Rz_new, atol=1e-10)
 
 
+class TestAccelMeanFromData:
+    """accel_mean_from_data — per-channel means over the plumb window (shared GUI/pipeline selection)."""
+
+    @staticmethod
+    def _ds() -> xr.Dataset:
+        time = pd.date_range("2026-01-01T10:00:00", periods=10, freq="min")
+        return xr.Dataset(
+            {
+                "Ax": ("time", np.arange(10, dtype=float) * 2),
+                "Ay": ("time", np.full(10, 3.0)),
+                "Az": ("time", 900.0 + np.arange(10, dtype=float)),
+            },
+            coords={"time": time},
+        )
+
+    def test_means_over_window(self):
+        """Samples 10:02–10:04 only: Ax (4,6,8)→6, Ay→3, Az (902,903,904)→903."""
+        means = accel_mean_from_data(self._ds(), ["2026-01-01T10:02:00", "2026-01-01T10:04:00"])
+        np.testing.assert_allclose(means, [6.0, 3.0, 903.0])
+
+    def test_none_outside_data(self):
+        """A window holding no samples returns None (never a fabricated vector)."""
+        assert accel_mean_from_data(self._ds(), ["2099-01-01", "2099-01-02"]) is None
+        assert accel_mean_from_data(self._ds(), None) is None
+
+
 @_requires_h5
 class TestLoadCoefsFromNc:
     """load_coefs_from_nc reads coefs from /{tbl}/coef/ group in NC4 file."""
@@ -389,6 +416,39 @@ class TestLoadCoefsFromNc:
         """Date attribute on coef group read back as 'date'."""
         result = load_coefs_from_nc(nc_with_coefs, "incl_01")
         assert "2024-01-01" in str(result.get("date", ""))
+
+    def test_column_vector_bias_loads_flat(self, tmp_path):
+        """A ``Cg`` dataset stored as a ``(3, 1)`` column ravels to a flat vector on load.
+
+        Foreign/legacy writers persist flat bias vectors as column datasets;
+        the GUI/instant-apply consumers require the declared flat shape.
+        """
+        nc_path = tmp_path / "test.raw.nc"
+        save_coefs_to_nc(
+            nc_path,
+            "incl01",
+            {"Ag": np.eye(3), "Cg": np.array([[-600.35], [-599.0], [-598.0]]), "date": "2024-01-01"},
+        )
+        result = load_coefs_from_nc(nc_path, "incl01")
+        np.testing.assert_allclose(result["Cg"], [-600.35, -599.0, -598.0])
+        assert np.asarray(result["Cg"]).shape == (3,), (
+            f"Cg must load flat, got {np.asarray(result['Cg']).shape}"
+        )
+
+    @pytest.mark.parametrize(
+        ("stored_tbl", "requested_tbl"),
+        [
+            pytest.param("i01", "incl01", id="pcid-stored-tbl-requested"),
+            pytest.param("incl01", "i01", id="tbl-stored-pcid-requested"),
+        ],
+    )
+    def test_pcid_form_group_resolves(self, tmp_path, stored_tbl, requested_tbl):
+        """A coef group under the twin pcid/tbl spelling resolves for the same probe."""
+        nc_path = tmp_path / "test.raw.nc"
+        save_coefs_to_nc(nc_path, stored_tbl, {"Ag": np.eye(3) * 3.0, "date": "2024-01-01"})
+        result = load_coefs_from_nc(nc_path, requested_tbl)
+        assert result is not None, f"{stored_tbl} group must resolve for requested {requested_tbl}"
+        np.testing.assert_allclose(result["Ag"], np.eye(3) * 3.0)
 
     @pytest.mark.parametrize(
         ("desc", "nc_path_factory", "tbl"),
@@ -478,8 +538,8 @@ class TestVelocityCoefPersistence:
         assert not isinstance(loaded["azimuth_shift_deg"], np.ndarray)
         assert loaded["kVabs_switch_to_linear"] == pytest.approx(45.0)
         assert loaded["azimuth_shift_deg"] == pytest.approx(180.0)
-        before = _build_filter_params_text({}, {}, coefs=velocity_coefs)
-        after = _build_filter_params_text({}, {}, coefs=loaded)
+        before = _build_filter_params_text({}, coefs=velocity_coefs)
+        after = _build_filter_params_text({}, coefs=loaded)
         assert "coef.kVabs_switch_to_linear=45" in after
         assert "[45" not in after
         assert before == after
@@ -500,13 +560,30 @@ class TestLoadCoefsNcIntegration:
         np.testing.assert_array_equal(result_lc["Ag"], result_h5["Ag"])
         np.testing.assert_array_equal(result_lc["Cg"], result_h5["Cg"])
 
+    def test_load_coefs_missing_suffixless_returns_none(self, tmp_path):
+        """A nonexistent suffix-less path returns None instead of raising in h5py."""
+        assert load_coefs(tmp_path / "261217@ip7", "incl01") is None, (
+            "missing files fall through the search list for every suffix, not just .h5"
+        )
+
+    def test_load_coefs_dispatches_uppercase_nc(self, tmp_path):
+        """An upper-case ``.NC`` suffix takes the same NC reader path."""
+        nc_path = tmp_path / "test.raw.NC"
+        save_coefs_to_nc(
+            nc_path, "i01", {"Ag": np.eye(3) * 4.0, "Cg": np.array([0.1, 0.2, 0.3]), "date": "2024-01-01"}
+        )
+        # pcid-form group + uppercase suffix: both fallbacks at once.
+        result = load_coefs(nc_path, "incl01")
+        assert result is not None, "uppercase .NC must dispatch to the NC coef reader"
+        np.testing.assert_allclose(result["Ag"], np.eye(3) * 4.0)
+
 
 class TestGetCoefsPTsupersessionEndToEnd:
     """End-to-end: get_coefs + yaml_export for p-type probe with P_t."""
 
     def test_p01_loads_via_get_coefs_from_yaml_export(self, caplog):
         """get_coefs with yaml_export dir loads P_t probe without P/PBattery/PTemp warnings."""
-        yaml_dir = ConfigInCoefs_InclProc.path.parent / "yaml_export"
+        yaml_dir = _COEFS_DEFAULT_PATH.parent / "yaml_export"
         if not yaml_dir.is_dir():
             pytest.skip("yaml_export dir not found")
         if not (yaml_dir / "incl_p01.yaml").exists():
@@ -525,13 +602,131 @@ class TestGetCoefsPTsupersessionEndToEnd:
             )
 
 
+class TestResolvePreparedCoefsPrecedence:
+    """resolve_prepared_coefs with a data-file layer: defaults < file < config leaves."""
+
+    def _ds(self):
+        n = 3
+        return xr.Dataset(
+            {v: ("time", np.zeros(n)) for v in ("Ax", "Ay", "Az", "Mx", "My", "Mz")},
+            coords={"time": pd.date_range("2024-01-01", periods=n, freq="s")},
+        )
+
+    def test_config_rz_beats_file_layer_and_file_ag_kept(self):
+        """User Rz from run config wins; untouched Ag keeps the file value."""
+        user_rz = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+        cfg = {"coefficients": {"Rz": user_rz, "corrections": {}}}
+        file_coefs = {
+            "Ag": np.eye(3) * 2.0,
+            "Cg": np.zeros(3),
+            "Rz": np.eye(3),
+            "dates": {"Ag": "2024-01-01"},
+        }
+        merged, _matrix, _dates, _msg = _coefs_mod.resolve_prepared_coefs(
+            cfg, "i_01", self._ds(), coefs_from_file=file_coefs
+        )
+        np.testing.assert_allclose(np.asarray(merged["Rz"]), user_rz)
+        np.testing.assert_allclose(np.asarray(merged["Ag"]), np.eye(3) * 2.0)
+
+    def test_config_rz_beats_file_g0xyz_recompute(self):
+        """A file-sourced g0xyz must not overwrite an explicit config Rz."""
+        user_rz = [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]
+        cfg = {"coefficients": {"Rz": user_rz, "corrections": {}}}
+        file_coefs = {
+            "Ag": np.eye(3) * 0.00173,
+            "Cg": np.zeros(3),
+            "g0xyz": np.array([9.8, 0.0, 0.0]),
+            "Rz": np.eye(3),
+        }
+        merged, _matrix, _dates, _msg = _coefs_mod.resolve_prepared_coefs(
+            cfg, "i_01", self._ds(), coefs_from_file=file_coefs
+        )
+        np.testing.assert_allclose(np.asarray(merged["Rz"]), user_rz)
+
+
+class TestCoefShapeMigration:
+    """Defaults written by ``dict_matrices_for_h5`` are flat; legacy on-disk
+    shapes still migrate via the original recreate-on-broadcast path."""
+
+    def test_dummy_defaults_are_flat(self):
+        """Uncalibrated channels default to flat (3,) biases and 5-elem Vabs0 (+threshold)."""
+        from tcm import h5inclinometer_coef
+
+        dm = h5inclinometer_coef.dict_matrices_for_h5(None, "incl01")
+        assert dm["//coef//G//C"].shape == (3,)
+        assert dm["//coef//H//C"].shape == (3,)
+        assert dm["//coef//Vabs0"].shape == (5,)
+        np.testing.assert_allclose(dm["//coef//kVabs_switch_to_linear"], [70.0])
+
+    def test_calibrated_column_bias_and_6elem_vabs0_normalized(self):
+        """Calibration column biases (3, 1) and legacy 6-elem Vabs0 store flat."""
+        from tcm import h5inclinometer_coef
+
+        coefs = {
+            "A": {"A": np.eye(3) * 0.00173, "b": np.array([[1.0], [2.0], [3.0]])},
+            "M": {
+                "A": np.eye(3),
+                "b": np.array([[4.0], [5.0], [6.0]]),
+                "azimuth_shift_deg": 180,
+            },
+            "Vabs0": np.array([1.0, 2.0, 3.0, 4.0, 5.0, 70.0]),
+        }
+        dm = h5inclinometer_coef.dict_matrices_for_h5(coefs, "incl01", channels=["A", "M"])
+        assert dm["//coef//G//C"].shape == (3,)
+        np.testing.assert_allclose(dm["//coef//G//C"], [1.0, 2.0, 3.0])
+        assert dm["//coef//H//C"].shape == (3,)
+        assert dm["//coef//Vabs0"].shape == (5,)
+        np.testing.assert_allclose(dm["//coef//kVabs_switch_to_linear"], [70.0])
+
+    @_requires_nc
+    def test_save_migrates_legacy_shapes_by_recreate(self, tmp_path, caplog):
+        """Pre-existing (3, 1)/(6,) datasets are recreated flat (original behavior)."""
+        if h5py is None:
+            pytest.skip("h5py unavailable")
+        nc_path = tmp_path / "legacy.raw.nc"
+        xr.Dataset({"Ax": ("time", [1.0])}).to_netcdf(nc_path)
+        with h5py.File(nc_path, "a") as f:
+            grp = f.create_group("incl01/coef")
+            grp.create_dataset("G/A", data=np.eye(3))
+            grp.create_dataset("G/C", data=np.array([[1.0], [2.0], [3.0]]))  # (3, 1) legacy
+            grp.create_dataset("H/A", data=np.eye(3))
+            grp.create_dataset("H/C", data=np.array([[4.0], [5.0], [6.0]]))  # (3, 1) legacy
+            grp.create_dataset("Vabs0", data=np.array([1.0, 2.0, 3.0, 4.0, 5.0, 70.0]))  # 6-elem legacy
+
+        coefs = {
+            "Ag": np.eye(3),
+            "Cg": np.array([1.0, 2.0, 3.0]),
+            "Ah": np.eye(3),
+            "Ch": np.array([4.0, 5.0, 6.0]),
+            "kVabs": np.array([1.0, 2.0, 3.0, 4.0, 5.0]),
+            "kVabs_switch_to_linear": 70.0,
+        }
+        with caplog.at_level(logging.DEBUG, logger="tcm.h5inclinometer_coef"):
+            save_coefs_to_nc(nc_path, "incl01", coefs)
+        # NB: the style adapter mangles record.getMessage() — count by level.
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 3, f"legacy shapes recreate once each: {len(errors)} ERROR records"
+
+        loaded = load_coefs_from_nc(nc_path, "incl01")
+        np.testing.assert_allclose(np.asarray(loaded["Cg"]).ravel(), [1.0, 2.0, 3.0])
+        np.testing.assert_allclose(np.asarray(loaded["Ch"]).ravel(), [4.0, 5.0, 6.0])
+        assert np.asarray(loaded["kVabs"]).size == 5
+
+        caplog.clear()
+        with caplog.at_level(logging.DEBUG, logger="tcm.h5inclinometer_coef"):
+            save_coefs_to_nc(nc_path, "incl01", coefs)
+        assert [r for r in caplog.records if r.levelno >= logging.ERROR] == [], (
+            "second save must be shape-clean"
+        )
+
+
 class TestCoefsCompatibility:
     """Load coefs from bundled calibration.h5, yaml_export, and verify NC roundtrip."""
 
     @_requires_h5
     def test_load_coefs_from_real_h5(self):
         """load_coefs reads from the bundled calibration.h5."""
-        coef_path = ConfigInCoefs_InclProc.path
+        coef_path = _COEFS_DEFAULT_PATH
         if not coef_path.exists():
             pytest.skip("Bundled coef file not found")
 
@@ -542,7 +737,7 @@ class TestCoefsCompatibility:
 
     def test_load_coefs_from_yaml_export_fallback(self):
         """load_coefs reads from yaml_export dir when h5 file is absent."""
-        yaml_dir = ConfigInCoefs_InclProc.path.parent / "yaml_export"
+        yaml_dir = _COEFS_DEFAULT_PATH.parent / "yaml_export"
         if not yaml_dir.is_dir():
             pytest.skip("yaml_export dir not found")
 
@@ -559,7 +754,7 @@ class TestCoefsCompatibility:
 
     def test_yaml_export_p01_has_P_t_and_no_P(self):
         """incl_p01.yaml defines P_t (supersedes P/PBattery/PTemp)."""
-        yaml_dir = ConfigInCoefs_InclProc.path.parent / "yaml_export"
+        yaml_dir = _COEFS_DEFAULT_PATH.parent / "yaml_export"
         if not yaml_dir.is_dir():
             pytest.skip("yaml_export dir not found")
         tbl = "incl_p01"
@@ -576,7 +771,7 @@ class TestCoefsCompatibility:
     @_requires_nc
     def test_nc_roundtrip_with_real_coefs(self, tmp_path):
         """Write real coefs to NC, read back — values match."""
-        coef_path = ConfigInCoefs_InclProc.path
+        coef_path = _COEFS_DEFAULT_PATH
         if not coef_path.exists():
             pytest.skip("Bundled coef file not found")
 
@@ -608,7 +803,7 @@ class TestUpdateCoefsInRunYaml:
     """config_yaml.update_coefs_in_run_yaml — YAML read/write/merge."""
 
     def test_creates_new_yaml_with_package_header(self, tmp_path):
-        """New YAML with @package header + input.coefs when file absent."""
+        """New YAML with @package header + coefficients when file absent."""
         yaml_path = tmp_path / "run" / "@i_01.yaml"
         assert not yaml_path.exists()
 
@@ -619,28 +814,28 @@ class TestUpdateCoefsInRunYaml:
         content = yaml_path.read_text(encoding="utf-8")
         assert content.startswith("# @package _global_\n"), f"Missing @package header: {content[:40]}"
         data = _read_yaml(yaml_path)
-        coefs = data["input"]["coefs"]
-        np.testing.assert_array_almost_equal(coefs["Rz"], Rz.tolist())
+        np.testing.assert_array_almost_equal(data["coefficients"]["Rz"], Rz.tolist())
 
     def test_merges_existing_fields_preserved(self, tmp_path):
-        """Rz added to existing YAML; time_ranges + filter + other coefs preserved."""
+        """Rz added to existing YAML; time_ranges + process limits + other coefs preserved."""
         yaml_path = tmp_path / "run" / "@i_01.yaml"
         yaml_path.parent.mkdir(parents=True)
         yaml_path.write_text(
             "# @package _global_\n"
-            "input:\n"
-            "  path: /raw/@i_01.txt\n"
-            "  time_ranges:\n"
-            "    - '2024-01-01T00:00:00'\n"
-            "    - '2024-01-01T01:00:00'\n"
-            "  coefs:\n"
-            "    Ag:\n"
-            "      - [0.00173, 0.0, 0.0]\n"
-            "      - [0.0, 0.00173, 0.0]\n"
-            "      - [0.0, 0.0, 0.00173]\n"
-            "filter:\n"
-            "  max:\n"
-            "    M: 100.0\n",
+            "raw:\n"
+            "    path: /raw/@i_01.txt\n"
+            "    time_ranges:\n"
+            "      - '2024-01-01T00:00:00'\n"
+            "      - '2024-01-01T01:00:00'\n"
+            "coefficients:\n"
+            "      Ag:\n"
+            "        - [0.00173, 0.0, 0.0]\n"
+            "        - [0.0, 0.00173, 0.0]\n"
+            "        - [0.0, 0.0, 0.00173]\n"
+            "processing:\n"
+            "  nan_out:\n"
+            "    max:\n"
+            "      M: 100.0\n",
             encoding="utf-8",
         )
 
@@ -648,14 +843,14 @@ class TestUpdateCoefsInRunYaml:
         update_coefs_in_run_yaml(yaml_path, {"Rz": new_Rz})
 
         data = _read_yaml(yaml_path)
-        coefs = data["input"]["coefs"]
+        prepare = data["coefficients"]
         # New coef added
-        np.testing.assert_array_almost_equal(coefs["Rz"], new_Rz.tolist())
+        np.testing.assert_array_almost_equal(prepare["Rz"], new_Rz.tolist())
         # Existing coefs preserved
-        assert len(coefs["Ag"]) == 3, "Ag coefs lost after update"
+        assert len(prepare["Ag"]) == 3, "Ag coefs lost after update"
         # Non-coefs sections preserved
-        assert len(data["input"]["time_ranges"]) == 2, "time_ranges lost"
-        assert data["filter"]["max"]["M"] == 100.0, "filter lost"
+        assert len(data["raw"]["time_ranges"]) == 2, "time_ranges lost"
+        assert data["processing"]["nan_out"]["max"]["M"] == 100.0, "process limits lost"
 
     def test_overwrites_existing_coef_key(self, tmp_path):
         """Existing Rz replaced by new value; other coefs (Ag) unchanged."""
@@ -663,25 +858,23 @@ class TestUpdateCoefsInRunYaml:
         old_Rz = np.eye(3)
         Ag = np.eye(3) * 0.00173
         yaml_path.write_text(
-            f"# @package _global_\ninput:\n  coefs:\n    Rz: {old_Rz.tolist()}\n    Ag: {Ag.tolist()}\n",
+            f"# @package _global_\ncoefficients:\n    Rz: {old_Rz.tolist()}\n    Ag: {Ag.tolist()}\n",
             encoding="utf-8",
         )
 
         new_Rz = np.array([[1, 0, 0], [0, 0.5, -0.866], [0, 0.866, 0.5]])
         update_coefs_in_run_yaml(yaml_path, {"Rz": new_Rz})
 
-        data = _read_yaml(yaml_path)
-        coefs = data["input"]["coefs"]
-        np.testing.assert_array_almost_equal(coefs["Rz"], new_Rz.tolist(), err_msg="Rz not overwritten")
-        np.testing.assert_array_almost_equal(coefs["Ag"], Ag.tolist(), err_msg="Ag unexpectedly changed")
+        prepare = _read_yaml(yaml_path)["coefficients"]
+        np.testing.assert_array_almost_equal(prepare["Rz"], new_Rz.tolist(), err_msg="Rz not overwritten")
+        np.testing.assert_array_almost_equal(prepare["Ag"], Ag.tolist(), err_msg="Ag unexpectedly changed")
 
     def test_scalar_coef_serialization(self, tmp_path):
         """Scalar coef (azimuth_shift_deg) stored as plain number, not list."""
         yaml_path = tmp_path / "@i_02.yaml"
         update_coefs_in_run_yaml(yaml_path, {"azimuth_shift_deg": np.float64(195.3)})
 
-        data = _read_yaml(yaml_path)
-        val = data["input"]["coefs"]["azimuth_shift_deg"]
+        val = _read_yaml(yaml_path)["coefficients"]["azimuth_shift_deg"]
         assert isinstance(val, float), f"Expected float, got {type(val).__name__}: {val!r}"
         assert abs(val - 195.3) < 1e-10
 
@@ -714,7 +907,7 @@ class TestUpdateCoefsInRunYaml:
         )
 
     def test_dates_and_date_written(self, tmp_path):
-        """Explicit dates/date land under input.coefs with True converted to now."""
+        """Explicit dates/date land under coefficients.prepare.dates with True converted to now."""
         yaml_path = tmp_path / "@i_01.yaml"
         test_description = "Pipeline run stamps changed coefs and overall calibration date"
 
@@ -725,13 +918,12 @@ class TestUpdateCoefsInRunYaml:
             date="2024-06-13T12:00:05",
         )
 
-        data = _read_yaml(yaml_path)
-        coefs = data["input"]["coefs"]
-        assert "T" in coefs["dates"]["Rz"], (
-            f"{test_description}: True marker was not timestamped, got {coefs['dates']!r}"
+        dates = _read_yaml(yaml_path)["coefficients"]["dates"]
+        assert "T" in dates["dates"]["Rz"], (
+            f"{test_description}: True marker was not timestamped, got {dates['dates']!r}"
         )
-        assert coefs["date"] == "2024-06-13T12:00:05", (
-            f"{test_description}: overall date mismatch, got {coefs.get('date')!r}"
+        assert dates["date"] == "2024-06-13T12:00:05", (
+            f"{test_description}: overall date mismatch, got {dates.get('date')!r}"
         )
 
     def test_omitted_dates_preserve_existing(self, tmp_path):
@@ -739,12 +931,12 @@ class TestUpdateCoefsInRunYaml:
         yaml_path = tmp_path / "@i_01.yaml"
         yaml_path.write_text(
             "# @package _global_\n"
-            "input:\n"
-            "  coefs:\n"
+            "coefficients:\n"
             "    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
             "    dates:\n"
-            "      Ag: '2024-06-12T12:00:00'\n"
-            "    date: '2024-06-12T12:00:00'\n",
+            "      dates:\n"
+            "        Ag: '2024-06-12T12:00:00'\n"
+            "      date: '2024-06-12T12:00:00'\n",
             encoding="utf-8",
         )
         test_description = "Backward-compatible write preserves existing calibration timestamps"
@@ -753,19 +945,18 @@ class TestUpdateCoefsInRunYaml:
             yaml_path, {"Rz": np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])}
         )
 
-        data = _read_yaml(yaml_path)
-        coefs = data["input"]["coefs"]
-        assert coefs["dates"] == {"Ag": "2024-06-12T12:00:00"}, (
-            f"{test_description}: existing dates changed, got {coefs.get('dates')!r}"
+        dates = _read_yaml(yaml_path)["coefficients"]["dates"]
+        assert dates["dates"] == {"Ag": "2024-06-12T12:00:00"}, (
+            f"{test_description}: existing dates changed, got {dates.get('dates')!r}"
         )
-        assert coefs["date"] == "2024-06-12T12:00:00", (
-            f"{test_description}: existing date changed, got {coefs.get('date')!r}"
+        assert dates["date"] == "2024-06-12T12:00:00", (
+            f"{test_description}: existing date changed, got {dates.get('date')!r}"
         )
 
     def test_backup_created_before_first_modification(self, tmp_path):
         """Timestamped backup ( - backupYYMMDD_HHMM) created before first coef write."""
         yaml_path = tmp_path / "@i_01.yaml"
-        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        original = "# @package _global_\ncoefficients:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
         yaml_path.write_text(original, encoding="utf-8")
 
         update_coefs_in_run_yaml(
@@ -779,7 +970,7 @@ class TestUpdateCoefsInRunYaml:
     def test_backup_keeps_original_mtime(self, tmp_path):
         """A backup created by renaming must not reset the original file date."""
         yaml_path = tmp_path / "@i_01.yaml"
-        yaml_path.write_text("# @package _global_\ninput:\n  coefs: {}\n", encoding="utf-8")
+        yaml_path.write_text("# @package _global_\ncoefficients: {}\n", encoding="utf-8")
         original_mtime = 1_700_000_000
         os.utime(yaml_path, (original_mtime, original_mtime))
 
@@ -796,7 +987,7 @@ class TestUpdateCoefsInRunYaml:
     def test_distinct_states_get_distinct_backups_and_noop_adds_none(self, tmp_path):
         """Each distinct pre-write state gets one backup; a no-op write adds none."""
         yaml_path = tmp_path / "@i_01.yaml"
-        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        original = "# @package _global_\ncoefficients:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
         yaml_path.write_text(original, encoding="utf-8")
         Rz = np.array([[1, 0, 0], [0, 0.9848, -0.1736], [0, 0.1736, 0.9848]])
 
@@ -815,7 +1006,7 @@ class TestUpdateCoefsInRunYaml:
     def test_newly_generated_backup_uses_original_minute_stamp(self, tmp_path):
         """A newly generated config backs up as `` - original<yymmdd_HHMM>``."""
         yaml_path = tmp_path / "240613_1200@i_01.yaml"
-        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        original = "# @package _global_\ncoefficients:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
         yaml_path.write_text(original, encoding="utf-8")
 
         update_coefs_in_run_yaml(
@@ -832,7 +1023,7 @@ class TestUpdateCoefsInRunYaml:
     def test_preexisting_backup_keeps_backup_minute_stamp(self, tmp_path):
         """A pre-existing config keeps the `` - backup<yymmdd_HHMM>`` suffix."""
         yaml_path = tmp_path / "@i_01.yaml"
-        original = "# @package _global_\ninput:\n  coefs:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
+        original = "# @package _global_\ncoefficients:\n    Ag: [[1,0,0],[0,1,0],[0,0,1]]\n"
         yaml_path.write_text(original, encoding="utf-8")
 
         update_coefs_in_run_yaml(

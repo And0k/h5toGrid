@@ -2,7 +2,7 @@
 
 Как зонды типа `p` преобразуют сырые отсчёты давления в физическое давление —
 термокомпенсированный двумерный полином
-[`input.coefs.P_t`](../reference/config_reference_Ru.md#inputcoefs--калибровочные-коэффициенты).
+[`coefficients.P_t`](../reference/config_reference_Ru.md#inputcoefs--калибровочные-коэффициенты).
 
 Полином вычисляется как `numpy.polynomial.polynomial.polyval2d(u, t, P_t)`:
 

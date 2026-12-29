@@ -151,7 +151,7 @@ def _detect_windows_theme() -> str:
         ) as key:
             val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
             return "light" if val else "dark"
-    except OSError, FileNotFoundError:
+    except (OSError, FileNotFoundError):
         return "light"
 
 

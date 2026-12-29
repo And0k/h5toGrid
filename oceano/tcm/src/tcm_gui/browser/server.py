@@ -20,8 +20,12 @@ import http.server
 import json
 import urllib.parse
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from tcm._constants import PROJECT_ROOT
+
+if TYPE_CHECKING:
+    from .browser import DocumentationBrowser
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Document classification (mirrored browser-side in web/viewer.js)

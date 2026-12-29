@@ -2,7 +2,7 @@
 
 Tk source: ``tcm_gui/worker.py:_scan`` (shallow probe → ``scan_list`` vs full
 tab-fill), ``tcm/anchors.py:collect_anchors`` (filtered ``meta_finder``, never
-unfiltered rglob), ``tcm/search.py:split_archive_path``.
+unfiltered rglob), ``data_layout/archive_paths.py:split_archive_path``.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ class ScanList:
 
 def split_input(value: str) -> tuple[str, str | None]:
     """Archive composite → ``(archive, rel)``; anything else → ``(value, None)``."""
-    from tcm.search import split_archive_path
+    from data_layout.archive_paths import split_archive_path
 
     if split := split_archive_path(Path(value)):
         return str(split[0]), split[1].as_posix()
@@ -66,6 +66,8 @@ def is_parent_dir(path: str, anchors: Sequence[Path]) -> bool:
 def lightweight_row(stem: str, cfg: dict[str, Any]) -> dict[str, Any]:
     """Stub row with empty ``time_ranges`` — mirrors Tk ``LIGHTWEIGHT_KEYS``."""
     row = dict(cfg)
-    if isinstance(row.get("input"), dict):
-        row["input"] = {**row["input"], "time_ranges": []}
+    raw_cfg = row.get("raw")
+    if isinstance(raw_cfg, dict):
+        row["raw"] = {**raw_cfg, "time_ranges": []}
     return {"stem": stem, "cfg": row}
+

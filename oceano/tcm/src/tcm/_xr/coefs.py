@@ -9,6 +9,7 @@ Provides:
 - :func:`prepare_coefs` — zeroing (vertical ``Rz`` + azimuth ``azimuth_shift_deg``)
   from ``time_ranges_zeroing``, plus magnetic declination correction.
 - :func:`coef_zeroing_rotation_from_data` — vertical tilt zeroing from accel data.
+- :func:`accel_mean_from_data` — per-channel accel means over a plumb window (GUI ``g0xyz`` fill).
 - :func:`coef_azimuth_from_data` — magnetic North azimuth from mag+accel data.
 
 All functions avoid importing ``dask.dataframe``.
@@ -16,7 +17,7 @@ All functions avoid importing ``dask.dataframe``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -26,10 +27,11 @@ import pandas as pd
 import xarray as xr
 from utils import log_init
 
-from tcm import policy
+from tcm import config, policy
 from tcm._constants import _h5py
 from tcm._xr import filters as filters_xr
 from tcm.calibration import calibrate, orientation
+from tcm.to_omegaconf import select_path
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -72,7 +74,7 @@ def _max_incl_ds(coef: Mapping[str, Any]) -> dict:
     """1-elem ``//coef//kVabs_switch_to_linear`` dataset — scalars get a dimension, never 0-d."""
     try:
         v = float(coef["kVabs_switch_to_linear"])
-    except KeyError, TypeError, ValueError:
+    except (KeyError, TypeError, ValueError):
         return {}
     return {"//coef//kVabs_switch_to_linear": np.atleast_1d(v)} if v == v else {}
 
@@ -104,14 +106,14 @@ def coefs_value_equal(left: Any, right: Any) -> bool:
     if isinstance(left, (np.ndarray, list, tuple)) or isinstance(right, (np.ndarray, list, tuple)):
         try:
             return bool(np.array_equal(np.asarray(left), np.asarray(right), equal_nan=True))
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             try:
                 return bool(np.array_equal(np.asarray(left), np.asarray(right)))
-            except TypeError, ValueError:
+            except (TypeError, ValueError):
                 return False
     try:
         return bool(left == right)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return False
 
 
@@ -128,7 +130,7 @@ def split_kvabs_threshold(coefs: Mapping[str, Any] | None) -> dict[str, Any]:
     kv = coefs.get("kVabs")
     try:
         arr = np.asarray(kv, dtype=np.float64).ravel()
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return coefs
     if arr.size != 6:
         return coefs
@@ -280,15 +282,44 @@ def _read_coefs_from_coef_group(coef_grp: _h5py.Group) -> dict[str, Any]:
     for k in _SCALAR_COEF_ATTRS:  # strings persist as attrs, never datasets
         if k in coef_grp.attrs:
             coefs_dict[k] = _decode_scalar(coef_grp.attrs[k])
+    # IO normalization: foreign/legacy writers store flat bias vectors as
+    # column datasets (``Cg`` as ``(3, 1)``) — ravel the declared-flat leaves
+    # so downstream consumers never see ``[[x], [y], [z]]``.
+    flat_keys = {
+        k
+        for k, v in config.coef_defaults().items()
+        if isinstance(v, list) and v and not isinstance(v[0], (list, dict))
+    }
+    for key in flat_keys & coefs_dict.keys():
+        if (arr := np.asarray(coefs_dict[key])).ndim > 1:
+            lf.debug("Coef {} stored as {} — ravelled to flat vector", key, arr.shape)
+            coefs_dict[key] = arr.ravel()
     return split_kvabs_threshold(coefs_dict)
+
+
+def _coef_group_path(h5f: _h5py.File, tbl: str) -> str | None:
+    """``/{tbl}/coef`` path, falling back to the pcid-form twin group.
+
+    Raw NC files carry the table form (``incl01``); processed/shared NC files
+    group datasets by pcid (``i01``) — the same probe under both spellings.
+    Only the requested probe's twin forms are tried (never another probe's
+    sole group).
+    """
+    candidates = [
+        tbl,
+        f"i{tbl[4:]}" if tbl.startswith("incl") else f"incl{tbl[1:]}" if tbl.startswith("i") else tbl,
+    ]
+    return next((path for name in candidates if (path := f"{name}/coef") in h5f), None)
 
 
 def load_coefs_from_nc(nc_path: Path, tbl: str) -> dict[str, Any] | None:
     """Load coefs from ``/{tbl}/coef/`` group of a NetCDF4 file.
 
-    Reverse of :func:`save_coefs_to_nc`.  Reads the HDF5 group structure
-    written by the writer and returns a dict compatible with
-    :func:`tcm.incl_calc.coefs.get_coefs` output format::
+    Reverse of :func:`save_coefs_to_nc`.  The group may carry the pcid twin
+    spelling instead (``i01`` for ``incl01`` — processed/shared NC files);
+    :func:`_coef_group_path` resolves either form for the requested probe.
+    Reads the HDF5 group structure written by the writer and returns a dict
+    compatible with :func:`tcm.incl_calc.coefs.get_coefs` output format::
 
         {"Ag": ..., "Cg": ..., "Ah": ..., "Ch": ..., "kVabs": ...,
          "azimuth_shift_deg": ..., "dates": {...}, "date": ...}
@@ -308,10 +339,11 @@ def load_coefs_from_nc(nc_path: Path, tbl: str) -> dict[str, Any] | None:
         return None
 
     with _h5py.File(nc_path, "r") as h5f:
-        coef_path = f"{tbl}/coef"
-        if coef_path not in h5f:
-            lf.debug("Coef group not found: {} in {}", coef_path, nc_path)
+        if (coef_path := _coef_group_path(h5f, tbl)) is None:
+            lf.debug("Coef group not found for {} in {}", tbl, nc_path)
             return None
+        if coef_path != f"{tbl}/coef":
+            lf.debug("Coef group for {} resolved as {} in {}", tbl, coef_path, nc_path)
 
         coefs_dict = _read_coefs_from_coef_group(h5f[coef_path])
 
@@ -341,6 +373,30 @@ def load_coefs_from_nc(nc_path: Path, tbl: str) -> dict[str, Any] | None:
 # ---------------------------------------------------------------------------
 
 
+def _accel_samples(
+    ds_raw: xr.Dataset, time_ranges: Sequence[str | None] | None
+) -> tuple[np.ndarray, xr.Dataset] | None:
+    """``(Ax,Ay,Az)`` samples inside *time_ranges* + their selection, else ``None``."""
+    if not time_ranges:
+        return None
+    ds_sel = filters_xr.apply_load_time_ranges(ds_raw, time_ranges)
+    if ds_sel.sizes.get("time", 0) == 0:
+        return None
+    return np.stack([ds_sel[v].values for v in ("Ax", "Ay", "Az")]), ds_sel
+
+
+def accel_mean_from_data(ds_raw: xr.Dataset, time_ranges: Sequence[str | None] | None) -> np.ndarray | None:
+    """Per-channel ``[Ax, Ay, Az]`` means (raw units) over *time_ranges*.
+
+    The mean vector the GUI writes into ``corrections.zeroing.g0xyz`` when the
+    plumb window is set — same selection as :func:`coef_zeroing_rotation_from_data`.
+    ``None`` when the window holds no samples.
+    """
+    if (samples := _accel_samples(ds_raw, time_ranges)) is None:
+        return None
+    return np.nanmean(samples[0], axis=1)
+
+
 def coef_zeroing_rotation_from_data(
     ds_raw: xr.Dataset,
     time_ranges: list | None = None,
@@ -356,15 +412,14 @@ def coef_zeroing_rotation_from_data(
     if not time_ranges:
         return None
 
-    ds_sel = filters_xr.apply_load_time_ranges(ds_raw, time_ranges)
-    if ds_sel.sizes.get("time", 0) == 0:
+    if (samples := _accel_samples(ds_raw, time_ranges)) is None:
         lf.warning(
             "Zeroing data -> no-op: time_ranges_zeroing {} – {} not in current data range",
-            *pd.to_datetime(time_ranges, utc=True)[[0, -1]],
+            *pd.to_datetime(time_ranges, utc=True, format="ISO8601")[[0, -1]],
         )
         return None
 
-    a_raw = np.stack([ds_sel[v].values for v in ("Ax", "Ay", "Az")])
+    a_raw, ds_sel = samples
     R, incl, spread = orientation.zeroing_rotation(a_raw, orientation.SensorCalibration(Cg, Ag))
     lf.info(
         "Zeroing tilt in interval {} – {} ({:d} points, mean tilt={:.3g}°, angular spread σ={:.3g}°): R={}",
@@ -401,7 +456,7 @@ def coef_azimuth_from_data(
     if ds_sel.sizes.get("time", 0) == 0:
         lf.warning(
             "Zeroing data -> no-op: time_ranges_zeroing {} – {} not in current data range",
-            *pd.to_datetime(time_ranges, utc=True)[[0, -1]],
+            *pd.to_datetime(time_ranges, utc=True, format="ISO8601")[[0, -1]],
         )
         return None
 
@@ -449,30 +504,57 @@ def get_coef_zeroing_matrix(Rz=None, g0xyz=None, Ag=None, Cg=None, **kwargs):
 
 
 def resolve_prepared_coefs(
-    cfg_in: dict,
+    cfg: Mapping[str, Any],
     pcid: str,
     ds_raw: xr.Dataset,
     *,
     coefs_from_file: dict | None = None,
-    calib: dict | None = None,
+    corrections: Mapping[str, Any] | None = None,
 ) -> tuple[dict, np.ndarray | None, dict, str]:
     """Resolve and prepare coefficients for one probe (shared by Run and paging).
 
-    Merges ``coefs_from_file`` over the config-resolved coefs, then runs a
-    single :func:`prepare_coefs` pass (zeroing / azimuth).  ``calib`` defaults
-    to ``cfg_in["calib"]``.  Returns ``(coefs_merged, coef_zeroing_matrix,
-    dates, msg)``.
+    With a data-file layer (``coefs_from_file``, e.g. a raw-NC coef group)
+    the precedence is schema defaults < file layer < run-config leaves that
+    differ from their defaults — a user edit in the run YAML (sheet value,
+    instant-calibrate ``Rz``, …) always wins over the embedded copy, while
+    untouched leaves keep the calibrated file values.  Without a file layer
+    resolution delegates to ``get_coefs_from_cfg`` (explicit
+    ``coefficients.path`` document + overrides).  ``corrections`` defaults
+    to ``coefficients.corrections``.  Returns
+    ``(coefs_merged, coef_zeroing_matrix, dates, msg)``.
     """
     from tcm.incl_calc.coefs import get_coefs_from_cfg
 
-    cfg_in = dict(cfg_in or {})
-    coefs = get_coefs_from_cfg(cfg_in, pcid)
+    prepare = dict(select_path(cfg, "coefficients") or {})
     if coefs_from_file:
-        coefs = {**coefs, **{k: v for k, v in coefs_from_file.items() if v is not None}}
-    if calib is None:
-        calib = cfg_in.get("calib") or {}
-    calib = {k: v for k, v in (calib or {}).items() if v}
-    return prepare_coefs(coefs, ds_raw, **calib)
+        defaults = config.coef_defaults()
+        flat = config.flatten_prepare(prepare)
+        # Only leaves the user actually moved off their schema default count
+        # as overrides — a typed config carries every leaf, defaults included.
+        ovr = {
+            k: v
+            for k, v in flat.items()
+            if k not in ("path", "date", "dates")
+            and v is not None
+            and not coefs_value_equal(v, defaults.get(k))
+        }
+        to_array = lambda v: np.asarray(v, dtype=np.float64) if isinstance(v, list) else v
+        coefs = {k: to_array(v) for k, v in defaults.items() if k not in ("path", "dates", "date")}
+        coefs.update({k: v for k, v in coefs_from_file.items() if v is not None and k not in ("dates",)})
+        coefs.update({k: to_array(v) for k, v in ovr.items()})
+        if "Rz" in ovr:
+            coefs.pop("g0xyz", None)  # explicit Rz beats a file-sourced g0xyz recompute
+        ovr_dates = dict(flat.get("dates") or {})
+        merged_dates = {**(coefs_from_file.get("dates") or {}), **{k: v for k, v in ovr_dates.items() if v}}
+        if merged_dates:
+            coefs["dates"] = merged_dates
+        if coefs_from_file.get("date") and not coefs.get("date"):
+            coefs["date"] = coefs_from_file["date"]
+    else:
+        coefs = get_coefs_from_cfg(prepare, pcid)
+    if corrections is None:
+        corrections = prepare.get("corrections") or {}
+    return prepare_coefs(coefs, ds_raw, **config.correction_kwargs(corrections))
 
 
 def prepare_coefs(
@@ -492,7 +574,7 @@ def prepare_coefs(
 
     :param coefs: Raw coefficients dict from :func:`get_coefs`.
     :param ds_raw: Raw inclinometer Dataset (needs Ax, Ay, Az, Mx, My, Mz columns).
-    :param g0xyz: Raw accelerometer vector at zero tilt (``input.calib.g0xyz``) —
+    :param g0xyz: Raw accelerometer vector at zero tilt (``coefficients.corrections.g0xyz``) —
         overrides ``Rz`` with a computed rotation; takes precedence over a
         g0xyz found inside *coefs* (file-sourced).
     :param time_ranges_zeroing: Time ranges for **tilt** zeroing (``Rz`` rotation).
@@ -552,6 +634,10 @@ def prepare_coefs(
 
     if g0xyz is not None:  # config-sourced g0xyz wins over file-sourced
         coefs = {**coefs, "g0xyz": g0xyz}
+    elif coefs.get("Rz") is not None:
+        # An explicit Rz (file or override) beats a file-sourced g0xyz
+        # recompute — instant calibrate stores the matrix, not its source.
+        coefs = {k: v for k, v in coefs.items() if k != "g0xyz"}
     coef_zeroing_matrix, msg_rotated = get_coef_zeroing_matrix(**coefs)
     if coef_zeroing_matrix is not None:
         coefs_new["Rz"] = coef_zeroing_matrix

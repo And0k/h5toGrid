@@ -38,15 +38,15 @@ coincides with the direction of the gravity force. It is computed during
 calibration from accelerometer data recorded while the instrument hung
 vertically:
 
-- **From a data interval** (`input.calib.time_ranges_zeroing`): the pipeline
+- **From a data interval** (`coefficients.corrections.zeroing.time_ranges`): the pipeline
   averages the calibrated accelerometer unit vectors over the window and
   builds the rotation aligning the empirical zenith with $`[0, 0, 1]^{T}`$ via
   Rodrigues' formula — see
   [Calibration Wiki §8.1](calibration_wiki.md#81-zero-tilt-fold-in).
-- **From a single vector** (`input.calib.g0xyz`): an uncalibrated
+- **From a single vector** (`coefficients.corrections.zeroing.g0xyz`): an uncalibrated
   accelerometer vector measured at known zero tilt is converted to a unit
   vector and rotated to $[0, 0, 1]^{T}$ the same way; it overrides any $R_{z}$
-  computed from `time_ranges_zeroing`.
+  computed from `time_ranges`.
 
 The matrix $R_{z}$ is always applied to the calibration matrices when
 computing velocity — to the accelerometer's ($`\mathbf{A}_{g}`$) as well as the
@@ -86,7 +86,7 @@ $`\psi_{\text{shift}}`$ is **not** folded into a calibration matrix — unlike
 $`R_{z}`$, it cannot be absorbed into a static rotation because the relevant
 horizontal plane changes as the instrument tilts (each reading has its own).
 The shift is computed during calibration, when the instrument is tilted toward
-north (`input.calib.time_ranges_azimuth`), and the resulting scalar is then
+north (`coefficients.corrections.azimuth.time_ranges`), and the resulting scalar is then
 always applied during processing: it is subtracted from $\psi$. For the
 rationale and the circular-mean averaging rule, see
 [Calibration Wiki §8.2](calibration_wiki.md#82-heading-offset-why-not-folded-in).
@@ -115,7 +115,7 @@ $$
 
 where $f_{v}$ is an experimentally determined polynomial or another increasing
 function starting at the origin — the
-[`kVabs`](../reference/config_reference.md#inputcoefs--calibration-coefficients)
+[`Vabs.k`](../reference/config_reference.md#coefficients-vabs-k)
 coefficients.
 
 ### Load-function principle
@@ -141,7 +141,7 @@ $$
 
 where $f(\Theta)$ is the load function, determined experimentally. For cables
 it is often given as a trigonometric series expansion (current calculation
-version [`input.coefs.calc_version`](../reference/config_reference.md) =
+version [`coefficients.Vabs.version`](../reference/config_reference.md#coefficients-vabs-version) =
 `trigonometric(incl)`) [Knutson, 1987]:
 
 $$
@@ -175,7 +175,7 @@ Therefore, for speeds near and beyond $`\Theta_{max}`$ a compromise is used: a
 linear dependence tangent to the curve at the point $`\Theta_{last}`$. This
 value is stored as an additional coefficient of the current calculation
 version —
-[`kVabs_switch_to_linear`](../reference/config_reference.md#inputcoefs--calibration-coefficients).
+[`Vabs.switch_to_linear`](../reference/config_reference.md#coefficients-vabs-switch_to_linear).
 It is chosen as the $\Theta$ value just before $`\Theta_{max}`$, close to the
 mean tilt observed over several experiments with instruments of the same type.
 For $\Theta > 90^\circ$ the instrument's sensitivity to speed changes tends to

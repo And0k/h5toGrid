@@ -18,7 +18,7 @@ The pipeline logs a summary line at INFO on completion:
 | Message | Meaning |
 |---------|---------|
 | `[# Done] N probes: i90, i67 OK` | All requested probes processed successfully |
-| `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `input.ids` or no source data) |
+| `[# Done] N probes: i90 OK \| 1 skipped (i64)` | Some probes skipped (not in `+ids` or no source data) |
 | `[# Done] N probes: i90 OK \| 1 failed (i67)` | Some probes failed — check errors above; each failure is logged at ERROR with a full traceback, so there is always a matching ERROR above |
 
 `[# Done]` is the run-level terminal boundary.  If it is absent, the run did
@@ -41,11 +41,11 @@ summarized here follow the sequence in
 | `ERROR` | Any probe that stops during processing — logged with a full traceback; no exception type gets a quieter message |
 
 Log file location: `cfg_proc/log/{timestamp}/processing.log` (inside the data
-directory). When `program.return_` is non-default (e.g. `<cfg_from_args>`),
+directory). When `control.execution.return_` is non-default (e.g. `<cfg_from_args>`),
 the file is named `processing-{sanitized}.log`.
 
-Full log includes DEBUG-level detail. Set `program.verbose` to control the
-console output level.
+Full log includes DEBUG-level detail. `hydra.verbose` controls Hydra's own
+output level; it does not change the pipeline logger level.
 
 ## IO retry messages
 
@@ -93,12 +93,16 @@ At INFO level:
 | `  written to {stem}.yaml` | Time range written from metadata to config |
 | `  already configured but broader than metadata: {stem}.yaml [...]` | **Warning**: config has wider range than metadata |
 | `Ignoring N config(s) (ignored stem: missing @ or whole-stem parentheses): ...` | **Warning**: YAML stem lacks the mandatory `@` or is fully wrapped in parentheses (non-canonical name / GUI trigger artifact); kept on disk, not processed. Such files are normally excluded from discovery already — a lone copy triggers config regeneration instead of an empty run. Whitespace is not a discovery criterion; to ignore a YAML reliably use an explicit-only marker (`-calib`, `-backup…`, `-original…`) or wrap the whole stem in parentheses |
-| `Skipping N config(s) — YAML stem ≠ input.path (manual copy?): ...` | **Warning**: config stem identity ≠ its `input.path` (renamed/manual copy); kept on disk, not processed |
-| `Orphan configs (input.path points to not existing file): ... — ignored!` | **Warning**: stale config — source file missing; kept on disk, not processed (configs are never auto-deleted) |
+| `Skipping N config(s) — YAML stem ≠ raw.path (manual copy?): ...` | **Warning**: config stem identity ≠ its `raw.path` (renamed/manual copy); kept on disk, not processed |
+| `Orphan configs (raw.path points to not existing file): ... — ignored!` | **Warning**: stale config — source file missing; kept on disk, not processed (configs are never auto-deleted) |
+| `Config {stem}: {path} does not exist yet — will be generated from {raw} on first full read` | **Info**: the config's dated corrected `@` file is absent but its raw sibling exists — the first full (cleaning) read creates it (guarded previews do not); the config is not stale |
+| `Config {stem}: {path} does not exist — dated file with this suffix will be generated from {raw} on first full read` | **Info**: same, but the config names the undated `@` — the dated canonical name is what the first full read creates |
+| `Config {stem}: {path} matches no existing raw data — stale config (kept, excluded)` | **Warning**: the config's `raw.path` matches no existing raw data and no raw-NC log entry — stale config, excluded from this scan (kept on disk) |
+| `Skipped processing for {pcid}: no calibration coefficients (schema defaults only) — raw data saved, computed outputs (.proc*.nc/.tsv) not written` | **Warning**: no calibration coefficients were loaded (schema defaults only) — this probe stops after the raw archive is saved; no computed outputs are written for it |
 | `Archive composite input {path} → probe {identity}` | **Info**: an archive member path is treated as one probe identity, read directly without unpacking the archive |
 | `N source(s) share identity ... and are skipped (...)` | **Warning**: several discovered files map to one probe; the best source (NC > H5 > text, then shortest path) is configured. Add a comment to a data filename to keep another source |
-| `Calibration config <old> retired as <new>; coefs written to <normal>` | **Info**: one-shot `input.calib` was applied, coefficients were written to the normal config, and the trigger config became explicit-only `-calib` |
-| `Calibration retirement failed for ... — keeping input.calib for retry` | **Warning**: normal-YAML write failed; data processing continues and the calibration config/triggers stay for the next run |
+| `Calibration config <old> retired as <new>; coefs written to <normal>` | **Info**: one-shot `coefficients.corrections` was applied, coefficients were written to the normal config, and the trigger config became explicit-only `-calib` |
+| `Calibration retirement failed for ... — keeping coefficients.corrections for retry` | **Warning**: normal-YAML write failed; data processing continues and the calibration config/triggers stay for the next run |
 | `Backup created: <stem> - backup<yymmdd_HHMM>.yaml` / `<stem> - original<yymmdd_HHMM>.yaml` | **Info**: distinct pre-write state backed up — `original` for a newly generated config, `backup` for a pre-existing one. A no-op write logs `No change in <file> — write skipped` at DEBUG instead |
 
 ## Stage tree history messages
@@ -125,7 +129,7 @@ behavior, so they are summarized here instead of emitted as per-bin warnings.
 | `…; skipped: {reasons}` | Existing outputs were left untouched — covered NC group, preserved TSV, or disabled NC policy |
 | `…; raw: {reason}` | Phase 4 raw-NC write skipped (already logged or NC disabled) |
 | `No new output for {pcid} ({n} NC, {m} TSV bins); skipped: …` | All requested outputs already existed; nothing was written |
-| `{source} → {raw.nc}: *nc {n} vars, {m} rows; text read and raw save skipped (raw NC covers time_ranges)` | Load fast-path used the raw NC instead of parsing the text source |
+| `{source} → {raw.nc}: *nc {n} vars, {m} rows; text read and raw save skipped (raw NC covers time_ranges)` | Raw fast-path used the raw NC instead of parsing the text source |
 
 ## Time correction messages
 
@@ -133,7 +137,7 @@ At WARNING level only when anomalies exceed thresholds:
 
 | Message pattern | Meaning |
 |----------------|---------|
-| `Burst for {pcid}: burst_dt={} bursts_t={}` | Burst gaps detected (`>max(10, 2·avg)`); stored to `info_devices.yaml`, not `input` |
+| `Burst for {pcid}: burst_dt={} bursts_t={}` | Burst gaps detected (`>max(10, 2·avg)`); stored to `info_devices.yaml`, not run-config fields |
 | `Time extraction failed for {pcid} (both TCM and meta_finder)` | **Warning**: neither TCM edge rows nor meta_finder time info yielded a range |
 | `time correction: N/M monotone; X% removed; correction [min, max]s` | Clean correction — no action needed |
 | `time correction: N/M monotone (in-range=K); X% removed (spikes=S, backward=B); ...; A pts > alarm Thr` | **Warning**: significant time anomalies — check diagnostics |
@@ -145,26 +149,26 @@ At WARNING level only when anomalies exceed thresholds:
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `Zeroing data -> no-op` | `time_ranges_zeroing` doesn't overlap with data | Check time ranges match your data interval |
-| `ValueError` with param diff on re-run | Processing parameters changed since last run | Use `out.overwrite_db=splice` to reprocess |
-| `Ex_nothing_done` exit | No matching configs or all stale | Check `input.path` pattern, verify source files exist |
+| `ValueError` with param diff on re-run | Processing parameters changed since last run | Use `write.nc.overwrite_db=splice` to reprocess |
+| `Ex_nothing_done` exit | No matching configs or all stale | Check `raw.path` pattern, verify source files exist |
 | Config has wider range than metadata | YAML `time_ranges` wider than file metadata | Narrow `time_ranges` to actual deployment period |
-| `FileNotFoundError` during processing | Source file deleted, stale config remains; or a stale config points at an archive member that no longer exists | Remove stale YAML from `cfg_proc/run/`, or re-point `input.path` at a valid source |
+| `FileNotFoundError` during processing | Source file deleted, stale config remains; or a stale config points at an archive member that no longer exists | Remove stale YAML from `cfg_proc/run/`, or re-point `raw.path` at a valid source |
 | `NC/HDF5 input is not supported here …` / `processed output …` / `no probe identity …` / `archive is readable but holds no probe data …` / `unknown type …` | **Scan/CLI diagnosis** (`tcm.input_diagnosis`): the input cannot yield probe data for a provable reason | Read the reason: unsupported build or `use_h5=off`, processed NC instead of a raw source, filename without probe identity, archive without matching members, or an unreadable type. Full condition table: [Input diagnosis](../reference/io_formats.md#input-diagnosis) |
 | `Malformed 7-Zip archive` / `Skipping 7z archive … (py7zr not available)` | libarchive cannot parse that archive, or py7zr is not installed; the archive is skipped | Install py7zr, or repack the archive with an uncompressed header |
 | `Inverted time edges [...] — repaired to parsed-rows span [...] (min at line N, max at line M)` | **Warning**: file is non-monotonic (`start > end` from first/last rows) — the extractor scanned all parseable timestamps and YAML stores a robust min/max (median ± k·MAD envelope, `csv_io.time_corr.robust_span`; scan-time span, not the corrected Run load); interior line numbers pinpoint the wrap | Verify the source file; processing continues on the scanned span |
 | `Edge span [...] contradicts parsed rows [...] ⇒ using repaired [...]` | **Warning**: an edge row is far outside the span of parsed data rows (e.g. a misread year like 1905 against 2022 data) — the YAML stores the repaired span instead, kept one month of slack outside the robust span so no real row is clipped. A later end is kept: the parsed sample may be truncated | Verify the source file's first/last rows; the repaired range is the robust one |
-| `input.time_ranges [...] excluded all data of ... ⇒ corrected to [...] (no backup)` | **Warning**: a load found the whole input outside `input.time_ranges` and the config was still scan-generated (no `- backup`/`- original` sibling) — the YAML is rewritten from the data span and the load retried once. The old value is in this message | None for generated configs; edit `time_ranges` manually if you really meant to exclude everything |
+| `raw.time_ranges [...] excluded all data of ... ⇒ corrected to [...] (no backup)` | **Warning**: a load found the whole input outside `raw.time_ranges` and the config was still scan-generated (no `- backup`/`- original` sibling) — the YAML is rewritten from the data span and the load retried once. The old value is in this message | None for generated configs; edit `time_ranges` manually if you really meant to exclude everything |
 | `... but ... exists (edited config) ⇒ not corrected` | **Warning**: same refusal, but a `- backup`/`- original` YAML sibling shows the config was edited by hand or GUI ⇒ it is never rewritten automatically | Fix `time_ranges` in the YAML yourself |
 | `I_001.TXT: split into N parts (...)` | **Warning** (INFO when the file was clean): a large later block of rows has its clock moved back ⇒ the corrected output is committed as several parts, each with its own undo patch | Usually none; restoring the parts in order reproduces the original |
-| `Extracted end ... is in the future ⇒ capped to now ...` | **Warning**: the end edge is after the current time, so it is capped to now before it is written to `input.time_ranges` | No action for real data; a wrong system clock or a misread year is worth checking |
+| `Extracted end ... is in the future ⇒ capped to now ...` | **Warning**: the end edge is after the current time, so it is capped to now before it is written to `raw.time_ranges` | No action for real data; a wrong system clock or a misread year is worth checking |
 | `Extracted time range [...] ... is entirely in the future (now ...) - ignored` | **Error**: both edges are after now (misread year) — no `time_ranges` are written and the probe keeps a full load | Check the source timestamps / system clock |
-| `leaving N out-of-range timestamp(s) empty (dropped by input.time_ranges)` | **Warning**: values outside `datetime64[ns]` (year < 1677 or > 2262) stay `NaT` instead of being forward-filled, so the range/NaN handling drops those rows | Normally none: the rows are junk |
+| `leaving N out-of-range timestamp(s) empty (dropped by raw.time_ranges)` | **Warning**: values outside `datetime64[ns]` (year < 1677 or > 2262) stay `NaT` instead of being forward-filled, so the range/NaN handling drops those rows | Normally none: the rows are junk |
 | `replacing N unparseable timestamp(s) with previous` | **Warning**: a row's date could not be parsed; it takes the previous good timestamp | Check the source rows |
 | `Inverted extracted time_ranges [...] — keeping pair ...` | **Error**: inverted pair with no readable file (metadata sync, unreadable file) — kept so `main_init` strips it at Run into a full load | Fix the run YAML `time_ranges` or the source; full file is loaded instead |
 | `Inverted time_ranges {start → end; …} ignored for {path} — full-file load to determine min/max` | **Warning**: inverted pair reached load (e.g. hand-edited YAML) — filter dropped, all pairs listed as `start → end` | Fix the run YAML `time_ranges`; full file is loaded instead and its range logged |
 | `No data loaded for {pcid} — processing aborted` | **Error**: all rows filtered out (or file empty) — the probe is marked **failed**, never `ok` | Inspect `time_ranges` vs file range, `min`/`max` DROP bounds, and diagnostics |
-| `No time selected: all N points outside input.time_ranges[...] while file times start YYYY-MM-DD HH:MM:SS (UTC)` | **Error**: the window excludes **every row of the whole input** (e.g. a wrongly extracted/degenerate range) — data work is **refused**, `Fix time_ranges in cfg_proc/run YAML or metadata`. A single chunk fully outside the window is only skipped (see `Skipping empty chunk` below) | Fix `time_ranges` in the run YAML (or metadata step) so it overlaps the file times |
-| `Skipping empty chunk (all outside time range): No time selected: ...` | **Info**: with `input.blocksize` chunking, this chunk contains no in-range rows — it is skipped and later chunks continue; the `No time selected` error above appears only when **no** chunk yields data | Usually no action; if all chunks are skipped, fix `time_ranges` |
+| `No time selected: all N points outside raw.time_ranges[...] while file times start YYYY-MM-DD HH:MM:SS (UTC)` | **Error**: the window excludes **every row of the whole input** (e.g. a wrongly extracted/degenerate range) — data work is **refused**, `Fix time_ranges in cfg_proc/run YAML or metadata`. A single chunk fully outside the window is only skipped (see `Skipping empty chunk` below) | Fix `time_ranges` in the run YAML (or metadata step) so it overlaps the file times |
+| `Skipping empty chunk (all outside time range): No time selected: ...` | **Info**: with `raw.blocksize` chunking, this chunk contains no in-range rows — it is skipped and later chunks continue; the `No time selected` error above appears only when **no** chunk yields data | Usually no action; if all chunks are skipped, fix `time_ranges` |
 
 
 ## meta_finder log origins (tcm-visible)

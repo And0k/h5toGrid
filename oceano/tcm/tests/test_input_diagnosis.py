@@ -11,7 +11,7 @@ import zipfile
 
 import pytest
 
-from tcm import input_diagnosis, policy, schema
+from tcm import config, input_diagnosis, policy
 
 
 @pytest.fixture
@@ -19,7 +19,7 @@ def io_policy(monkeypatch):
     """Force the live I/O policy (``h5`` on/off) for diagnosis calls."""
 
     def _set(h5: bool) -> None:
-        monkeypatch.setattr(policy, "io", lambda: policy.IOPolicy(request=schema.UseH5.AUTO, available=h5))
+        monkeypatch.setattr(policy, "io", lambda: policy.IOPolicy(request=config.UseH5.AUTO, available=h5))
 
     return _set
 

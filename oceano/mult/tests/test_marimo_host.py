@@ -588,12 +588,17 @@ class TestFieldHelp:
     def test_the_sheet_paths_resolve(self) -> None:
         """Every dotted path the config sheet shows must have help, or a missing key.
 
-        ``filter.thresholds[0]`` legitimately has none (it is not in the reference), so the
-        contract is *an answer, possibly empty* — a lookup that raises is the failure.
+        ``processing.nan_out.custom`` legitimately has none (it is not in the reference), so
+        the contract is *an answer, possibly empty* — a lookup that raises is the failure.
         """
         from mult.help_view import entry_for
 
-        for path in ("input.path", "input.coefs.Ag[0]", "input.time_ranges[0]", "out.dt_bins"):
+        for path in (
+            "raw.path",
+            "coefficients.Ag[0]",
+            "raw.time_ranges[0]",
+            "processing.binning.dt_bins[0]",
+        ):
             assert entry_for(path) is not None, f"{path} has no help entry at all"
 
     def test_an_unknown_path_answers_empty_rather_than_raising(self) -> None:
@@ -604,7 +609,7 @@ class TestFieldHelp:
     def test_the_help_carries_a_short_line_and_a_body(self) -> None:
         from mult.help_view import entry_for
 
-        short, body = entry_for("input.path")
+        short, body = entry_for("raw.path")
         assert short, "a real field has a one-line summary"
         assert len(body) > len(short), "and a longer body for the pane"
 
@@ -612,9 +617,9 @@ class TestFieldHelp:
         """Help must not be English-only: the same reader resolves per language."""
         from mult.help_view import entry_in
 
-        ru = entry_in("input.path", "ru")
+        ru = entry_in("raw.path", "ru")
         assert ru[0], "no Russian help for a field the Russian sheet shows"
-        assert ru != entry_in("input.path", "en"), "the two languages must differ"
+        assert ru != entry_in("raw.path", "en"), "the two languages must differ"
 
     @needs_ui
     def test_the_pane_follows_the_flag(self) -> None:
@@ -623,7 +628,7 @@ class TestFieldHelp:
         from mult import i18n as i18n_
         from mult.help_view import build_help
 
-        pane = build_help("input.path", i18n_.Loc())
+        pane = build_help("raw.path", i18n_.Loc())
         assert isinstance(pane, pn.pane.Markdown)
         assert pane.object, "the pane opens with the selected field's summary"
 

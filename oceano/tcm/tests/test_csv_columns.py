@@ -21,9 +21,12 @@ import re
 from pathlib import Path
 
 import pytest
+from csv_io import clean as cc
 from meta_finder.instruments import tcm as tcm_instrument
 
+from tcm import csv_load
 from tcm.csv_load import (
+    _clean_fmt,
     _text_line_regex_from_parts,
     config_text_params,
     format_parts_select,
@@ -280,3 +283,129 @@ class TestHeaderDataColumnGuard:
         cfg = {**params, "max_text_width": 1000}
         result = init_input_cols(cfg)
         assert len(result["dtype_raw"].names) == len(result["dtype"].names)
+
+
+# ── Head normalisation at correction: no header ⇒ synthetic header + marker ──
+
+_DATA14 = (
+    "2022,11,3,7,52,32,-4560,-4528,-15344,237,151,394,2.46,25.00\n"
+    "2022,11,3,7,52,36,-4561,-4529,-15345,238,152,395,2.46,25.01\n"
+)
+_HDR14 = "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz,Battery,Temp\n"
+_MARKER = re.compile(rb"corrected \d{4}-\d{2}-\d{2}")
+
+
+def _correct(tmp_path: Path, raw: bytes, *, name: str = "INKL_B28.txt", text_type: str = "b") -> Path:
+    """Correcting a raw like the Run read does ⇒ the ``@`` dest path."""
+    src = tmp_path / name
+    src.write_bytes(raw)
+    params = config_text_params(text_type, src)
+    fmt = _clean_fmt(src, params)
+    names = [c.removesuffix("(text)") for c in params["header"].split(",")]
+    dest = tmp_path / "@i_b28.txt"
+    cc.clean_csv(src, fmt=fmt, dest=dest, header=None, names=names)
+    return dest
+
+
+class TestHeadNormalisation:
+    """A corrected file always starts with ≥2 head lines ending in a column header."""
+
+    def test_data_like_head_replaced_by_marker_and_synthetic_header(self, tmp_path: Path):
+        """The reported INKL_B28 case: 3 corrupted data rows stand where the header should be."""
+        raw = (
+            '2022,11,3,7,56,28$-5"00,-4066,%15312,252,144,396,2.46,25.00\n'
+            "2022,11,3,7,52,28,-484\x18,-0182,-0505v,245,1<3,316,2.46,25.00\n"
+            '2022,13,3,7,52,28,-43µ2,-4240,-155-2,2"9,144,407,2.46,25.00\n' + _DATA14
+        ).encode()
+        dest = _correct(tmp_path, raw)
+        lines = dest.read_text(encoding="utf-8").splitlines()
+        assert _MARKER.fullmatch(lines[0].encode()), f"data-like rows replaced by the marker: {lines[0]!r}"
+        assert lines[1] == _HDR14.strip(), "synthetic header from the load format (text_type=b)"
+        assert lines[2:] == _DATA14.splitlines(), "every valid data row kept, in order"
+
+        restored = cc.restore_csv(dest).splitlines()
+        assert len(restored) == 5, "undo patch brings the 3 corrupted rows back (bad bytes sanitised)"
+        assert [ln.decode() for ln in restored[3:]] == _DATA14.splitlines()
+
+        # The corrected file now detects its own header ⇒ no default-columns fallback on the next load.
+        parts, header_line, skiprows = format_parts_select_raw(dest)
+        assert header_line == _HDR14.strip() and skiprows == 2
+        assert "Ax,Ay,Az,Mx,My,Mz" in parts
+        assert config_text_params("b", dest)["skiprows"] == 2
+
+    def test_header_only_file_gains_marker_line(self, tmp_path: Path):
+        """Minimum 2 head lines: a lone original header gets the marker above it."""
+        dest = _correct(tmp_path, (_HDR14 + _DATA14).encode(), text_type="i")
+        lines = dest.read_text(encoding="utf-8").splitlines()
+        assert _MARKER.fullmatch(lines[0].encode())
+        assert lines[1] == _HDR14.strip(), "the original header is kept"
+        assert cc.restore_csv(dest) == (_HDR14 + _DATA14).encode()
+
+    def test_other_records_keep_last_two_and_original_header(self, tmp_path: Path):
+        """Non-data preamble: only the last 2 records survive, the original header stays last."""
+        raw = ("one\ntwo\nthree\nfour\n" + _HDR14 + _DATA14).encode()
+        dest = _correct(tmp_path, raw, text_type="i")
+        lines = dest.read_text(encoding="utf-8").splitlines()
+        assert lines[:3] == ["three", "four", _HDR14.strip()]
+        assert cc.restore_csv(dest) == raw, "dropped preamble is in the undo patch"
+
+    def test_duplicate_header_copies_dropped(self, tmp_path: Path):
+        """The same header emitted twice around a banner line ⇒ one copy (the last) survives."""
+        banner = "Inkl P07 Firmware 2560_V1.4\n"
+        for dup in (_HDR14, "yyyy, mm, dd, HH, MM, SS, Ax, Ay, Az, Mx, My, Mz, Battery, Temp\n"):
+            raw = (dup + banner + _HDR14 + _DATA14).encode()
+            dest = _correct(tmp_path, raw, text_type="b")
+            lines = dest.read_text(encoding="utf-8").splitlines()
+            assert lines[:2] == [banner.strip(), _HDR14.strip()], "no identical header twice in @"
+            assert lines[2:] == _DATA14.splitlines()
+            assert cc.restore_csv(dest) == raw, "the dropped copy is in the undo patch"
+
+    def test_data_at_first_line_gets_inserted_head(self, tmp_path: Path):
+        """No preamble at all ⇒ marker + synthetic header are inserted, no data row is skipped."""
+        dest = _correct(tmp_path, _DATA14.encode(), text_type="i")
+        lines = dest.read_text(encoding="utf-8").splitlines()
+        assert _MARKER.fullmatch(lines[0].encode())
+        assert lines[1] == _HDR14.strip()
+        assert lines[2:] == _DATA14.splitlines()
+        assert cc.restore_csv(dest) == _DATA14.encode()
+
+    def test_normalised_head_is_idempotent(self, tmp_path: Path):
+        """Re-deriving the fmt for a corrected file ⇒ no further head replacement."""
+        dest = _correct(tmp_path, (_HDR14 + _DATA14).encode(), text_type="i")
+        fmt = _clean_fmt(dest, config_text_params("i", dest))
+        assert fmt.head_lines is None, "the corrected head already satisfies the policy"
+        assert fmt.n_head == 2
+
+    def test_merged_field_data_like_rows_replaced(self, tmp_path: Path):
+        """Corrupted separators merge/split fields (10 and 21 fields for 14) ⇒ still data-like.
+
+        Regression: such rows used to survive as kept OTHER head records — one of them glues two
+        records with a lone CR, which then broke the cleaner's trim probe row accounting.
+        """
+        merged = "2022,11,3,7(52(30,-47284-4496,-15344,238,150,399,2.46,25.00\n"  # 10 fields
+        glued = "2022,11,3,7,52,31,-4608,-4592\r2022,11,3,7,52,31,-4608,-4592,-15344,237,151,400,2.46,25.00\n"
+        dest = _correct(tmp_path, (merged + glued + _DATA14).encode())
+        lines = dest.read_text(encoding="utf-8").splitlines()
+        assert _MARKER.fullmatch(lines[0].encode()), "both corrupted rows replaced by one marker"
+        assert lines[1] == _HDR14.strip()
+        assert lines[2:] == _DATA14.splitlines()
+        assert len(cc.restore_csv(dest).splitlines()) == 4, "undo patch keeps both corrupted rows"
+
+
+class TestFailedCleanCache:
+    """A failed correction of one file version is remembered ⇒ repeats fail at once, no re-staging."""
+
+    def test_failed_clean_is_not_retried(self, tmp_path: Path, mocker):
+        src = tmp_path / "i_01.txt"
+        src.write_text(_HDR14 + _DATA14, encoding="utf-8")
+        boom = mocker.patch.object(cc, "clean_chunks", side_effect=RuntimeError("boom"))
+        cfg = {"path": src, "blocksize": 1000, "time_ranges": ["2022-01-01", None]}
+
+        with pytest.raises(RuntimeError, match="boom"):
+            list(csv_load.load_from_csv_gen({("i", 1): [src]}, cfg))
+        assert csv_load.verdict_for(src) is csv_load.Verdict.FAILED
+
+        with pytest.raises(RuntimeError, match="previously failed"):
+            list(csv_load.load_from_csv_gen({("i", 1): [src]}, cfg))
+        assert boom.call_count == 1, "the cleaner must not run again for the same file version"
+        assert not list(tmp_path.glob("*.tmp")), "no staging litter from the refused attempt"

@@ -72,6 +72,12 @@ def test_legend_same_structure_keeps_widgets_on_update(_session_tk_root):
     assert legend._vars["Vabs"].get() and not legend._vars["Ve"].get(), "checked states must re-sync"
     legend.update_legend(_data(), {"Vabs"}, PlotSource.RAW, lambda _s: None, lambda _s: None)
     assert set(legend._vars) == {"Ax"}, f"a source change with other channels rebuilds: {legend._vars=}"
+    legend.update_legend(_data(), {"Ax"}, PlotSource.RAW_NC, lambda _s: None, lambda _s: None)
+    assert set(legend._vars) == {"Ax"}, f"the raw NC entry shows raw channels: {legend._vars=}"
+    legend.update_legend(_data(), {"Ve"}, PlotSource.LIVE_TXT, lambda _s: None, lambda _s: None)
+    assert set(legend._vars) == {"Ve", "Vn", "Vabs", "Direction", "Inclination", "GsumMinus1"}, (
+        f"the text live entry shows computed channels: {legend._vars=}"
+    )
 
 
 def test_legend_computed_labels_use_math_notation(_session_tk_root):
@@ -92,14 +98,22 @@ def test_legend_computed_labels_use_math_notation(_session_tk_root):
         for child in row.winfo_children()
         if isinstance(child, tk.Label)
     }
-    assert {"u", "v", "|V|", "Ψ°", "θ°", "|G| -1"} <= labels, f"math labels missing: {labels=}"
+    assert {"u", "v", "|V|", "Ψ°", "θ°", "|G| - 1"} <= labels, f"math labels missing: {labels=}"
 
 
 def test_legend_output_entry_uses_file_name_and_reason(_session_tk_root):
+    """The reason is not printed in the frame: only the blank panel hover carries it."""
     if _session_tk_root is None:
         pytest.skip("Tk display unavailable")
-    legend = PlotLegend(_session_tk_root, background="#ffffff")
+    statuses: list[str] = []
+    legend = PlotLegend(
+        _session_tk_root,
+        background="#ffffff",
+        source_status="SOURCE HINT",
+        on_status=statuses.append,
+    )
     sources: list[PlotSource] = []
+    detail = "Output plot probe.proc_noAvg.nc: no processed data in this window"
     legend.update_legend(
         _data(),
         {"Ve"},
@@ -112,10 +126,99 @@ def test_legend_output_entry_uses_file_name_and_reason(_session_tk_root):
             PlotSource.OUTPUT: "probe.proc_noAvg.nc",
         },
         reason="no processed data in this window",
+        source_reasons={PlotSource.OUTPUT: detail},
     )
     assert "probe.proc_noAvg.nc" in legend._source_box.cget("values")
     labels = [w.cget("text") for w in legend.items if isinstance(w, tk.Label)]
-    assert "no processed data in this window" in labels, f"reason label missing: {labels=}"
+    assert "no processed data in this window" not in labels, (
+        f"the reason must not sit inside the frame as a label: {labels=}"
+    )
+    legend._status_enter(SimpleNamespace(widget=legend))
+    assert statuses[-1] == "SOURCE HINT\n\n{#warning}no processed data in this window{/}", (
+        f"the blank panel hover must carry the warning on its own line: {statuses=}"
+    )
+    legend._status_leave()
+    legend.update_legend(
+        _data(),
+        {"Ve"},
+        PlotSource.OUTPUT,
+        lambda _selected: None,
+        sources.append,
+        sources={
+            PlotSource.RAW: "raw",
+            PlotSource.LIVE_CALC: "live calc",
+            PlotSource.OUTPUT: "probe.proc_noAvg.nc",
+        },
+        reason="first bad source\n\nsecond bad source",
+        source_reasons={PlotSource.OUTPUT: detail},
+    )
+    legend._status_enter(SimpleNamespace(widget=legend))
+    assert statuses[-1] == "SOURCE HINT\n\n{#warning}first bad source{/}\n\n{#warning}second bad source{/}", (
+        f"each bad detail must start on its own line, wrapped separately: {statuses[-1]!r}"
+    )
+    legend._status_leave()
+    legend._status_enter(SimpleNamespace(widget=legend._source_box))
+    assert statuses[-1] == "SOURCE HINT", f"the closed selector stays plain: {statuses=}"
+    legend._status_leave()
+    check = next(w for w in legend._checks["Ve"].winfo_children() if isinstance(w, tk.Checkbutton))
+    legend._status_enter(SimpleNamespace(widget=check))
+    assert "{#warning}" not in statuses[-1] and "no processed data" not in statuses[-1], (
+        f"the channel hover must not carry the output reason: {statuses[-1]!r}"
+    )
+    legend._status_leave()
+
+    # While the selector list is open, the bad row's detail shows only over that row.
+    top = tk.Toplevel(_session_tk_root)
+    pop = PlotLegend(top, background="#ffffff", source_status="SOURCE HINT", on_status=statuses.append)
+    pop.update_legend(
+        _data(),
+        {"Ve"},
+        PlotSource.OUTPUT,
+        lambda _selected: None,
+        sources.append,
+        sources={
+            PlotSource.RAW: "raw",
+            PlotSource.LIVE_CALC: "live calc",
+            PlotSource.OUTPUT: "probe.proc_noAvg.nc",
+        },
+        reason="no processed data in this window",
+        source_reasons={PlotSource.OUTPUT: detail},
+    )
+    box = pop._source_box
+    pop._expand_source_width()  # arms the popdown listbox bindings, as the postcommand does
+    box.event_generate("<Button-1>")  # post the list
+    top.update()
+    listbox = pop._source_popdown_listbox
+    assert listbox and box.tk.call("bind", listbox, "<Motion>"), "the listbox motion hover must be bound"
+    assert box.tk.call("bind", listbox, "<Leave>"), "the listbox leave must drop the hover hint"
+
+    def point(index: int) -> tuple[str, str]:
+        x, y, _w, h = box.tk.call(listbox, "bbox", index)
+        return str(x + 1), str(y + h // 2)
+
+    try:
+        statuses.clear()
+        pop._on_source_popdown_motion(*point(2))  # the bad (output) row
+        assert statuses == [f"{{#warning}}{detail}{{/}}"], f"bad-row hover must show its detail: {statuses=}"
+        pop._on_source_popdown_motion(*point(2))  # same row again: no re-publish
+        assert statuses == [f"{{#warning}}{detail}{{/}}"], f"unchanged hover must not spam: {statuses=}"
+        pop._on_source_popdown_motion(*point(0))  # a good row clears it
+        assert statuses[-1] == "", f"a good row must clear the hint: {statuses=}"
+        pop._on_source_popdown_motion(*point(2))
+        _x, _y, _w, h = box.tk.call(listbox, "bbox", 2)
+        pop._on_source_popdown_motion("1", str(h * 6))  # below the rows: nearest-row fallback, no hint
+        assert statuses[-1] == "", f"below the rows must show nothing: {statuses=}"
+        pop._on_source_popdown_motion(*point(2))
+        pop._on_source_popdown_motion()  # <Leave> on the listbox
+        assert statuses[-1] == "", f"leaving the list must clear the hint: {statuses=}"
+        pop._on_source_popdown_motion(*point(2))
+        pop._source_popdown_closed()  # <Unmap> after a pick
+        assert statuses[-1] == "", f"closing the list must clear the hint: {statuses=}"
+        assert int(box.cget("width")) == pop._source_char_width("probe.proc_noAvg.nc"), (
+            "closing the list narrows the field back to the pick"
+        )
+    finally:
+        top.destroy()
 
 
 def test_legend_collapses_unchecked_boxes_until_hovered(_session_tk_root):

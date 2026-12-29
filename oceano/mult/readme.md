@@ -39,8 +39,9 @@ Controls are grouped by what they act on, and every group shares the session sta
 **Instrument + Scan + Run** — the instrument list comes from the registry, so a new
    instrument is one YAML file, not a code change.
 
-**Directory → Scan** — composes configurations only (`program.return_ = CFG_FROM_ARGS`),
-   so a scan reads no data and writes no log file. Failures surface; nothing is hidden as
+**Directory → Scan** — composes configurations only
+   (`control.execution.return_ = CFG_FROM_ARGS`), so a scan reads no data and writes no log
+   file. Failures surface; nothing is hidden as
    "nothing found". The browse button opens a file browser on the server's filesystem — any
    drive, standard or not — and committing a path moves the browser there.
 
@@ -89,11 +90,11 @@ Writes are the pipeline's: `info_devices.yaml`, `.nc`, `.txt` land exactly where
 - [time-window selector](docs/project_developer_guide/selector.md) — **composed**: three region
   channels, one axis, one table; drawing a region re-runs the preview;
 - [filter panel](docs/project_developer_guide/filter_panel.md) — **composed**: thresholds and the
-  despike apex, written into the same `filter` block the config sheet shows;
+  despike apex, the thresholds written into the `processing.nan_out` block the config sheet shows;
 - [instant calibration](docs/project_developer_guide/calibration_triggers.md) — live
   `g0xyz → Rz` and azimuth shift, plus the
   [ellipsoid fit](docs/project_developer_guide/calibration_fit.md) and promotion that consumes
-  the one-shot `input.calib`.
+  the one-shot `coefficients.prepare.corrections`.
 
 Editing a config field, applying a trigger, selecting a probe or drawing a region runs a preview.
 The session and the off-thread plumbing that make this possible are in

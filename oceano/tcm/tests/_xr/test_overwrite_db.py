@@ -1,4 +1,4 @@
-"""Tests for out.overwrite_db + time_ranges behavior redesign.
+"""Tests for write.nc.overwrite_db + time_ranges behavior redesign.
 
 Covers the behavior matrix from .kilo plans:
 
@@ -294,8 +294,8 @@ class TestRunParamsAttr:
         """Same coefs but different time_ranges → skip (no error)."""
         ds = _make_ds(50)
         path = tmp_path / "test.nc"
-        run_old = "filter.min.Ax=-5\ninput.time_ranges=[2024-01-01, 2024-01-02]\ncoef.Ax=1.0"
-        run_new = "filter.min.Ax=-5\ninput.time_ranges=[2024-01-01, 2024-01-03]\ncoef.Ax=1.0"
+        run_old = "processing.nan_out.min.Ax=-5\nraw.time_ranges=[2024-01-01, 2024-01-02]\ncoef.Ax=1.0"
+        run_new = "processing.nan_out.min.Ax=-5\nraw.time_ranges=[2024-01-01, 2024-01-03]\ncoef.Ax=1.0"
         store_processed_incremental(ds, path, group="g", filter_params=run_old)
         # Only time_ranges changed → should skip without error
         result = store_processed_incremental(ds, path, group="g", filter_params=run_new)
@@ -359,15 +359,28 @@ class TestTrimFastPathHelpers:
     """Test _read_run_params and _time_ranges_in_nc from processing.py."""
 
     def test_read_run_params(self, tmp_path):
-        """Read stored param_spans from NC file."""
+        """Read stored param_spans (current schema version) from NC file."""
+        from tcm._xr.storage import store_processed_incremental
+        from tcm._proc_common import PARAMS_SCHEMA_VERSION
+        from tcm.processing import _read_run_params
+
+        params = f"schema_version={PARAMS_SCHEMA_VERSION}\n{_RUN_A}"
+        ds = _make_ds(50, filter_params=params)
+        nc_path = tmp_path / "test.nc"
+        store_processed_incremental(ds, nc_path, group="g", filter_params=params)
+
+        assert _read_run_params(nc_path, "g") == params
+
+    def test_read_run_params_ignores_other_schema(self, tmp_path):
+        """Spans written under another config schema are ignored, not diffed."""
         from tcm._xr.storage import store_processed_incremental
         from tcm.processing import _read_run_params
 
-        ds = _make_ds(50, filter_params=_RUN_A)
+        ds = _make_ds(50, filter_params=_RUN_A)  # no schema_version line
         nc_path = tmp_path / "test.nc"
         store_processed_incremental(ds, nc_path, group="g", filter_params=_RUN_A)
 
-        assert _read_run_params(nc_path, "g") == _RUN_A
+        assert _read_run_params(nc_path, "g") == "", "old-schema spans must be ignored"
 
     def test_read_run_params_missing(self, tmp_path):
         """Returns empty string for missing file/group/attr."""

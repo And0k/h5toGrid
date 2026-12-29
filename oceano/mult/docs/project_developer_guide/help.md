@@ -26,13 +26,13 @@ tcm: [§Field detail sections](../../../tcm/docs/project_developer_guide/GUI/hel
 - **`mode` is a build tag, not a language.** `help_for_path(path, mode="noh5")` selects a
   `### noh5` section — passing a language there silently selects nothing.
 
-An indexed row resolves to its field: the sheet shows `input.coefs.Ag[0]`, the reference
-documents `input.coefs.Ag`. One regex, one rule, both surfaces — and a test pins that they
-agree.
+An indexed row resolves to its field: the sheet shows `raw.time_ranges[0]`, the reference
+documents `raw.time_ranges`. One regex, one rule, both surfaces — and a test pins that
+they agree.
 
 ## Undocumented fields answer empty
 
-`filter.thresholds[0]` is not in the reference. That is not an error: the sheet has rows
+`processing.nan_out.custom` is not in the reference. That is not an error: the sheet has rows
 the reference does not describe, and a lookup that raised would break the page on an
 undocumented field. The pane shows the field's name and the idle line instead.
 

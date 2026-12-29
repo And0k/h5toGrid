@@ -19,6 +19,7 @@ import netCDF4
 import numpy as np
 import pandas as pd
 import xarray as xr
+from hdf5_pandas import h5
 from utils import log_init
 
 from . import post_proc

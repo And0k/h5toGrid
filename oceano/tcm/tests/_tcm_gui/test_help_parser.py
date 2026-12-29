@@ -2,16 +2,21 @@
 
 Cover the table-driven parser (``parse_reference``) and the index-stripping
 resolver (``help_for_path``):
-  * ``## ``section```` opens a config-group section (``input``/``out``/``filter``/
-    ``program``/``input.coefs``); narrative ``###`` subsections close the scan.
+  * ``## ``section```` opens a config-group section (``raw``/``coefficients``/
+    ``processing``/``write``/``control`` …); narrative ``###`` subsections close
+    the scan.
   * Each ``| `field` = default | … | description |`` row (joined
     ``Field = Default`` column) inside a section emits
     ``HelpEntry(path="{section}.{field}", short=<last cell>)``.
   * Escaped pipes (``\\\\|``) inside cells stay literal; CamelCase field names
     (``Ag``, ``Cg``, ``Rz``) parse just like lowercase Hydra names.
-  * Arrays resolve via index stripping — ``Ag[0]``/``Ag[1][2]`` → ``input.coefs.Ag``.
+  * Arrays resolve via index stripping — ``Ag[0]``/``Ag[1][2]`` →
+    ``coefficients.Ag``.
   * Code-fence ``#`` lines are NOT headings.
   * Decision-table sections (Stage classification, filter/calib, …) are ignored.
+
+Synthetic samples exercise parser mechanics only: they pass their own
+``field_sections`` so the sample section names need not exist in the model.
 """
 
 from __future__ import annotations
@@ -24,6 +29,9 @@ from tcm import _constants
 from tcm_gui._help import HelpEntry, doc_path, parse_reference, reload_cache
 
 _DOC_PATH = doc_path()
+
+#: Field sections used by the synthetic samples below (parser mechanics only).
+_SAMPLE_SECTIONS = frozenset({"input", "input.coefs", "out", "filter", "program"})
 
 # ── parser smoke (real config_reference.md) ─────────────────────────────────
 
@@ -39,18 +47,18 @@ class TestRealReference:
         assert entries, f"expected entries from {_DOC_PATH}, got empty dict"
 
     def test_all_field_sections_represented(self):
-        """Each of the 5 config-group sections contributes at least one entry."""
+        """Each of the 5 stage/control sections contributes at least one entry."""
         from tcm_gui._help import reload_cache
 
         entries = reload_cache()
         prefixes = {p.split(".", 1)[0] for p in entries}
-        assert prefixes >= {"input", "out", "filter", "program"}, (
+        assert prefixes >= {"raw", "coefficients", "processing", "write", "control"}, (
             f"section prefixes missing — got {sorted(prefixes)}"
         )
-        # input.coefs is emitted as a sub-prefix of input — check a known coef.
-        assert "input.coefs.Ag" in entries, (
+        # every coefficient leaf is a direct child of coefficients — check a known one.
+        assert "coefficients.Ag" in entries, (
             "Ag row missing — CamelCase field regex regression? "
-            f"input.coefs.* = {sorted(p for p in entries if p.startswith('input.coefs'))[:6]}"
+            f"coefficients leaves = {sorted(p for p in entries if p.startswith('coefficients.'))[:6]}"
         )
 
     def test_help_for_path_strips_array_index(self):
@@ -58,12 +66,12 @@ class TestRealReference:
         from tcm_gui._help import help_for_path, reload_cache
 
         reload_cache()
-        ref = help_for_path("input.coefs.Ag")
-        assert ref is not None, "input.coefs.Ag missing from parsed doc"
-        assert help_for_path("input.coefs.Ag[0]").short == ref.short, (
+        ref = help_for_path("coefficients.Ag")
+        assert ref is not None, "coefficients.Ag missing from parsed doc"
+        assert help_for_path("coefficients.Ag[0]").short == ref.short, (
             "Ag[0] short should equal Ag short (single-index strip)"
         )
-        assert help_for_path("input.coefs.Ag[1][2]").short == ref.short, (
+        assert help_for_path("coefficients.Ag[1][2]").short == ref.short, (
             "Ag[1][2] short should equal Ag short (multi-index strip)"
         )
 
@@ -78,13 +86,13 @@ class TestRealReference:
         from tcm_gui._help import help_for_path, reload_cache
 
         reload_cache()
-        # ``input.path`` has a modeless ``###`` section (body under ``_NO_MODE``).
-        e = help_for_path("input.path")
+        # ``raw.path`` has a modeless ``###`` section (body under ``_NO_MODE``).
+        e = help_for_path("raw.path")
         if e is None:
-            pytest.skip("input.path not in bundled doc — version drift")
+            pytest.skip("raw.path not in bundled doc — version drift")
         assert isinstance(e.body, dict), f"body should be dict, got {type(e.body).__name__}"
-        assert e.body, f"input.path body should have mode content, got {e.body!r}"
-        assert e.short, "input.path short should be the row's last cell, got empty"
+        assert e.body, f"raw.path body should have mode content, got {e.body!r}"
+        assert e.short, "raw.path short should be the row's last cell, got empty"
 
     def test_mode_resolution_for_known_field(self):
         """``help_for_path(path, mode=...)`` reduces body to single mode string."""
@@ -98,21 +106,21 @@ class TestRealReference:
         assert e.body, f"path_field search body should be non-empty, got {e.body!r}"
 
     def test_section_level_entries_emitted(self, monkeypatch, detailed_prose):
-        """Section-level entries resolve for bare paths like ``input``, ``out``, ``filter``."""
+        """Section-level entries resolve for bare paths like ``load``, ``write``, ``processing``."""
         from tcm_gui._help import help_for_path, reload_cache
 
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "en")
         reload_cache("en")
         for section, expected_substring in (
-            ("input", "Data source"),
+            ("raw", "Raw-stage settings"),
             # Bare ``### Detailed`` prose arms the dwell body, not the short:
             # the section short falls back to the ``##`` subtitle.
-            ("input.coefs", "Calibration coefficients"),
-            ("out", "Output configuration"),
-            # Real doc: the post-heading paragraph is now the short (values exceeding
-            # thresholds become NaN...); the old subtitle "quality thresholds" is gone.
-            ("filter", "process-stage"),
-            ("program", "Runtime flags"),
+            ("coefficients", "Coefficients-stage settings"),
+            ("write", "Write-stage settings"),
+            # Real doc: the post-heading paragraph is the short (process-stage
+            # settings for the runtime operations...).
+            ("processing", "Process-stage"),
+            ("control", "Cross-stage run control"),
         ):
             e = help_for_path(section)
             assert e is not None, (
@@ -121,12 +129,12 @@ class TestRealReference:
             assert expected_substring in e.short, (
                 f"'{section}' short should contain '{expected_substring}', got {e.short!r}"
             )
-        dwell = help_for_path("input.coefs", mode="Detailed")
+        dwell = help_for_path("coefficients", mode="Detailed")
         assert dwell is not None and isinstance(dwell.body, str), (
-            "input.coefs section dwell should resolve via the bare Detailed mode"
+            "coefficients section dwell should resolve via the bare Detailed mode"
         )
         # Prose derived from the reference doc — single source of truth, no hardcoded phrases
-        prose = detailed_prose(doc_path("en").read_text(encoding="utf-8"), "`input.coefs`")
+        prose = detailed_prose(doc_path("en").read_text(encoding="utf-8"), "`coefficients`")
         assert prose in dwell.body, f"dwell should carry the Detailed prose {prose!r}, got {dwell.body!r}"
 
     def test_section_level_body_filled(self):
@@ -138,8 +146,10 @@ class TestRealReference:
         from tcm_gui._help import help_for_path, reload_cache
 
         reload_cache()
-        e = help_for_path("input.coefs")
-        assert e is not None, "input.coefs section entry should exist for parent row hover in tksheet"
+        e = help_for_path("coefficients")
+        assert e is not None, (
+            "coefficients section entry should exist for parent row hover in tksheet"
+        )
         assert isinstance(e.body, dict), f"body should be dict, got {type(e.body).__name__}"
 
 
@@ -230,15 +240,15 @@ class TestRealReferenceDetailed:
 
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "en")
         reload_cache("en")
-        # ``filter.max`` carries a modeless ### section with a #### Detailed
-        # block (process-computed threshold columns).
-        e = help_for_path("filter.max", mode=_NO_MODE, detail="Detailed")
+        # ``processing.nan_out.max`` carries a modeless ### section with a
+        # #### Detailed block (process-computed threshold columns).
+        e = help_for_path("processing.nan_out.max", mode=_NO_MODE, detail="Detailed")
         if e is None:
-            pytest.skip("filter.max not in bundled doc — version drift")
+            pytest.skip("processing.nan_out.max not in bundled doc — version drift")
         assert isinstance(e.body, str), f"modeless detail body should be str, got {type(e.body).__name__}"
         assert e.body, (
-            "filter.max Detailed body should be non-empty — "
-            "did config_reference.md gain the filter.max section?"
+            "processing.nan_out.max Detailed body should be non-empty — "
+            "did config_reference.md gain the processing.nan_out.max section?"
         )
         assert "process-computed" in e.body, f"Detailed body should mention process-computed; got {e.body!r}"
 
@@ -248,12 +258,12 @@ class TestRealReferenceDetailed:
 
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "en")
         reload_cache("en")
-        # ``program.return_`` carries a modeless ### section with the phase-stopping table.
-        e = help_for_path("program.return_", mode=_NO_MODE, detail="Detailed")
+        # ``control.execution.return_`` carries a modeless ### section with the phase-stopping table.
+        e = help_for_path("control.execution.return_", mode=_NO_MODE, detail="Detailed")
         if e is None:
-            pytest.skip("program.return_ not in bundled doc")
+            pytest.skip("control.execution.return_ not in bundled doc")
         assert isinstance(e.body, str), f"modeless detail body should be str, got {type(e.body).__name__}"
-        assert e.body, "program.return_ Detailed block should be non-empty"
+        assert e.body, "control.execution.return_ Detailed block should be non-empty"
         assert "saved_coefs" in e.body, f"Detailed body should mention phase-stopping values; got {e.body!r}"
 
     def test_per_lang_loader_fallback_to_en(self, monkeypatch, tmp_path):
@@ -265,14 +275,14 @@ class TestRealReferenceDetailed:
         ref.mkdir()
         en = ref / "config_reference.md"
         en.write_text(
-            "## `input` — Data source\n\n| `path` | `str` | — | **Yes** | File path (en). |\n",
+            "## `raw`\n\n| `path` | `str` | — | **Yes** | File path (en). |\n",
             encoding="utf-8",
         )
         monkeypatch.setattr(_help._constants, "DOC_DIR", tmp_path)
         _help.reload_cache("ru")
         # resolve_lang is cached; force ru for this assertion.
         monkeypatch.setattr(_help, "resolve_lang", lambda: "ru")
-        e = _help.help_for_path("input.path")
+        e = _help.help_for_path("raw.path")
         assert e is not None, "ru request must fall back to en doc, not return None"
         assert "en" in e.short, f"ru fallback should read the en file content; got short={e.short!r}"
         # Cleanup so other tests don't see the monkeypatched cache.
@@ -287,18 +297,18 @@ class TestRealReferenceDetailed:
         ref.mkdir()
         en = ref / "config_reference.md"
         en.write_text(
-            "## `input` — Data source\n\n| `path` | `str` | — | **Yes** | English short. |\n",
+            "## `raw`\n\n| `path` | `str` | — | **Yes** | English short. |\n",
             encoding="utf-8",
         )
         ru = ref / "config_reference_ru.md"
         ru.write_text(
-            "## `input` — Источник данных\n\n| `path` | `str` | — | **Да** | Русский short. |\n",
+            "## `raw`\n\n| `path` | `str` | — | **Да** | Русский short. |\n",
             encoding="utf-8",
         )
         monkeypatch.setattr(_help._constants, "DOC_DIR", tmp_path)
         monkeypatch.setattr(_help, "resolve_lang", lambda: "ru")
         _help.reload_cache("ru")
-        e = _help.help_for_path("input.path")
+        e = _help.help_for_path("raw.path")
         assert e is not None, "ru doc exists → must load it, not return None"
         assert "Русский" in e.short, f"ru locale should read config_reference_ru.md; got short={e.short!r}"
         _help.reload_cache("ru")
@@ -369,7 +379,7 @@ class TestParseReference:
     """``parse_reference`` against a synthetic doc covering edge cases."""
 
     def setup_method(self):
-        self.entries = parse_reference(_SAMPLE)
+        self.entries = parse_reference(_SAMPLE, field_sections=_SAMPLE_SECTIONS)
 
     def test_emits_one_entry_per_field_row(self):
         """Row → HelpEntry, path = section.field."""
@@ -481,7 +491,7 @@ class TestParseReference:
             | `dt_bins` | `List[int]` | Averaging. |
             """
         )
-        entries = parse_reference(sample)
+        entries = parse_reference(sample, field_sections=_SAMPLE_SECTIONS)
         # fence content did NOT close the input scan mid-stream
         assert "input.path" in entries, "input.path should parse before the fence"
         # inside-fence "## `out`" did NOT open a section
@@ -529,7 +539,7 @@ class TestDetailSubblock:
     """``#### <Tag>`` sub-blocks nest inside the active ``###`` mode (do not close it)."""
 
     def setup_method(self):
-        self.entries = parse_reference(_DETAIL_SAMPLE)
+        self.entries = parse_reference(_DETAIL_SAMPLE, field_sections=_SAMPLE_SECTIONS)
 
     def test_detailed_block_nested_not_closing_mode(self):
         """``#### Detailed`` does NOT close the ``### … <mode>dirs</mode>`` mode.
@@ -630,7 +640,7 @@ class TestFieldLevelDetail:
     """
 
     def setup_method(self):
-        self.entries = parse_reference(_FIELD_DETAIL_SAMPLE)
+        self.entries = parse_reference(_FIELD_DETAIL_SAMPLE, field_sections=_SAMPLE_SECTIONS)
 
     def test_field_level_detail_stored_under_correct_field(self):
         """``#### Detailed`` after ``coordinates`` row → stored under ``input.coordinates``."""
@@ -675,10 +685,10 @@ class TestFieldLevelDetail:
 
     def test_help_for_path_field_detail_resolution(self):
         """``help_for_path(path, mode='_', detail='Detailed')`` returns the detail body."""
-        from tcm_gui._help import _FIELD_DETAIL, help_for_path
+        from tcm_gui._help import _FIELD_DETAIL
 
         # Use parse_reference directly since this sample isn't the bundled doc.
-        entries = parse_reference(_FIELD_DETAIL_SAMPLE)
+        entries = parse_reference(_FIELD_DETAIL_SAMPLE, field_sections=_SAMPLE_SECTIONS)
         # Manually check the structure (help_for_path uses the cache, not this sample).
         e = entries["program.return_"]
         field_detail = e.body[_FIELD_DETAIL]
@@ -711,7 +721,7 @@ class TestModeSectionAfterFieldDetail:
     )
 
     def setup_method(self):
-        self.entries = parse_reference(self._SAMPLE)
+        self.entries = parse_reference(self._SAMPLE, field_sections=_SAMPLE_SECTIONS)
 
     def test_field_detail_not_contaminated_by_mode(self):
         """date's field-level Detailed keeps only its own content."""
@@ -769,14 +779,14 @@ class TestModelessSections:
     def test_modeless_section_stored_under_no_mode(self):
         from tcm_gui._help import _NO_MODE, ModeBody
 
-        e = parse_reference(self._SAMPLE)["input.time_ranges"]
+        e = parse_reference(self._SAMPLE, field_sections=_SAMPLE_SECTIONS)["input.time_ranges"]
         body = e.body[_NO_MODE]
         assert isinstance(body, ModeBody)
         assert body.short == "Short body."
         assert body.details["Detailed"] == "Detailed body."
 
     def test_table_after_modeless_section_not_leaked_as_rows(self):
-        entries = parse_reference(self._SAMPLE)
+        entries = parse_reference(self._SAMPLE, field_sections=_SAMPLE_SECTIONS)
         assert "out.overwrite_db" in entries, "table row must parse before the modeless section"
         assert not any(p in entries for p in ("out.None", "out.trim")), (
             "decision-table rows after a modeless section must stay body, not become field rows"
@@ -822,28 +832,28 @@ class TestAnchors:
 
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "en")
         reload_cache("en")
-        assert help_for_path("input.coefs.Ag[0]").anchor == "inputcoefs--calibration-coefficients"
+        assert help_for_path("coefficients.Ag[0]").anchor == help_for_path("coefficients").anchor
 
     def test_real_doc_calib_entries(self, monkeypatch):
-        """Schema-derived ``input.calib`` section feeds sheet status + dwell tooltips.
+        """Schema-derived corrections section feeds sheet status + dwell tooltips.
 
-        Regression: ``_FIELD_SECTIONS`` is inferred from ``schema`` (nested input
-        dataclass groups) — a missing ``input.calib`` made every calib sheet row
-        fall back to the bare key name in the status bar.
+        Regression: ``_FIELD_SECTIONS`` is inferred from the model (nested
+        dataclass groups) — a missing corrections group made every calib sheet
+        row fall back to the bare key name in the status bar.
         """
         from tcm_gui._help import help_for_path, reload_cache
 
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "en")
         reload_cache("en")
         for p in (
-            "input.calib.g0xyz",
-            "input.calib.time_ranges_zeroing",
-            "input.calib.time_ranges_azimuth",
-            "input.calib.coordinates",
-            "input.calib.azimuth_add",
+            "coefficients.corrections.zeroing.g0xyz",
+            "coefficients.corrections.zeroing.time_ranges",
+            "coefficients.corrections.azimuth.time_ranges",
+            "coefficients.corrections.azimuth.coordinates",
+            "coefficients.corrections.azimuth.azimuth_add",
         ):
             e = help_for_path(p)
-            assert e is not None and e.short, f"{p} must parse from the input.calib field table"
+            assert e is not None and e.short, f"{p} must parse from the corrections field table"
             assert help_for_path(p, mode="detail", detail="Detailed").body, f"{p} needs a #### Detailed block"
 
     def test_explicit_id_wins_and_strips_subtitle(self):
@@ -856,7 +866,7 @@ class TestAnchors:
             | `min` = `{}` | Lower bounds. |
             """
         )
-        e = parse_reference(sample)
+        e = parse_reference(sample, field_sections=_SAMPLE_SECTIONS)
         assert e["filter"].anchor == "quality"
         assert e["filter.min"].anchor == "quality"
         assert e["filter"].short == "Process-stage"
@@ -875,9 +885,9 @@ class TestHelpForPath:
         from tcm_gui._help import help_for_path
 
         self._reload()
-        ref = help_for_path("input.coefs.Ag")
+        ref = help_for_path("coefficients.Ag")
         assert ref is not None
-        assert help_for_path("input.coefs.Ag[0]").path == ref.path, (
+        assert help_for_path("coefficients.Ag[0]").path == ref.path, (
             "Ag[0] must resolve to the same Ag entry after single-index strip"
         )
 
@@ -885,8 +895,8 @@ class TestHelpForPath:
         from tcm_gui._help import help_for_path
 
         self._reload()
-        ref = help_for_path("input.coefs.Ag")
-        assert help_for_path("input.coefs.Ag[2][1]").path == ref.path, (
+        ref = help_for_path("coefficients.Ag")
+        assert help_for_path("coefficients.Ag[2][1]").path == ref.path, (
             "Ag[2][1] must resolve to the same Ag entry after multi-index strip"
         )
 
@@ -923,7 +933,7 @@ def test_bare_detailed_before_table_arms_short_and_dwell():
         | `Ag` = `1` | Accel scale. |
         """
     )
-    entries = parse_reference(sample)
+    entries = parse_reference(sample, field_sections=_SAMPLE_SECTIONS)
     assert entries["input.coefs"].short == "Calibration coefficients"
     dwell = entries["input.coefs"].body.get("Detailed")
     assert isinstance(dwell, ModeBody), f"dwell body should be ModeBody, got {type(dwell).__name__}"

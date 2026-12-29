@@ -30,6 +30,8 @@ from tcm import (
     _constants,
     anchors,
     cli,
+    config,
+    config_migrate,
     config_yaml,
     format,
     input_diagnosis,
@@ -37,8 +39,8 @@ from tcm import (
     plan,
     policy,
     recovery,
-    schema,
     stage_ctx,
+    to_omegaconf,
 )
 from tcm._proc_common import (
     _build_filter_params_text,
@@ -62,6 +64,7 @@ from tcm.csv_load import estimate_n_chunks
 from tcm.incl_calc.coefs import get_coefs_from_cfg
 from tcm.persist import _process_and_persist
 from tcm.states import ScanStage, Stage
+from tcm.to_omegaconf import select_path
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -98,8 +101,8 @@ def _report_determined_fs(
     if not freq_vals:
         return
     global _LAST_FREQ_MEAN, _LAST_USED_FREQ_MEAN
-    inp = cfg.get("input") or {}
-    rounding = inp.get("fs_rounding")
+    tc = select_path(cfg, "raw.time_correction") or {}
+    rounding = tc.get("fs_rounding")
     rounding = 2 if rounding is None else float(rounding)
     determined, robust, sigma = time_corr.robust_freq(freq_vals, rounding)
     if determined is None:
@@ -114,17 +117,17 @@ def _report_determined_fs(
     if used_grid is not None and abs(used_grid - determined) > tol:
         lf.warning(
             "Determined fs={:.6g}Hz differs from the grid used in this run {:.6g}Hz by {:.3g}Hz; "
-            "press Run again to re-snap with the determined fs (GUI offers input.fs; CLI: set it "
-            "manually in the run YAML)",
+            "press Run again to re-snap with the determined fs (GUI offers raw.time_correction.fs; "
+            "CLI: set it manually in the run YAML)",
             determined,
             used_grid,
             abs(used_grid - determined),
         )
-    configured = inp.get("fs")
+    configured = tc.get("fs")
     if configured is not None and abs(float(configured) - determined) > tol:
         lf.warning(
-            "input.fs={:.6g}Hz differs from determined {:.6g}Hz by {:.3g}Hz; "
-            "this run used input.fs — update it and press Run again to re-snap",
+            "raw.time_correction.fs={:.6g}Hz differs from determined {:.6g}Hz by {:.3g}Hz; "
+            "this run used raw.time_correction.fs — update it and press Run again to re-snap",
             configured,
             determined,
             abs(float(configured) - determined),
@@ -148,13 +151,13 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     Canonical pipeline: discover → generate configs → process.
 
     :param cfg: Hydra-composed top-level configuration (from ``@hydra.main``),
-    cfg.input.path - input data path:
+    cfg.raw.path - input data path:
     - **Text ** (``.txt/.csv/.tsv``) — discovery sweep:
         1. Generate missing/stale YAML configs via :func:`config_yaml.save_config_to_yaml`.
         2. Sync ``time_ranges`` from device metadata into run YAMLs (idempotent:
-        configs with existing ``input.time_ranges`` are skipped).
+        configs with existing ``raw.time_ranges`` are skipped).
         3. Filter by ``input.ids``, ``yaml_path`` (YAML stem glob), and
-        ``input.path`` (matches stored YAML's ``input.path`` filename).
+        ``raw.path`` (matches stored YAML's ``raw.path`` filename).
         4. Dispatch one :func:`run_processing` per YAML via
         :func:`cli.process_loading_yaml`.
         5. Log completion summary with ok/skipped/failed counts.
@@ -171,19 +174,21 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     Per-probe YAMLs use ``@package _global_`` and are merged on top.
 
     :returns: ``(processed_pcids, failed_pcids, last_cfg, collected)`` after
-    processing, or ``None`` for binary inputs.  Non-scan runs append a 5th
+    processing, or ``None`` for binary full runs (a binary scan,
+    ``CFG_FROM_ARGS``, falls through to the shared sweep below and returns
+    the same tuple).  Non-scan runs append a 5th
     element ``{old_stem: normal_yaml_path}`` with calibration rebinds; scan
     tuples keep their existing 4/5/6 shapes (``collected``, sync, bursts).  Where:
     ``collected`` is  ``[(stem, yaml_path_str, result), ...]`` — populated only when
-    ``program.return_ == Return.CFG_FROM_ARGS`` (early exit before data load);
+    ``control.execution.return_ == Return.CFG_FROM_ARGS`` (early exit before data load);
     ``result`` is the **full** per-probe config (all fields, not just non-defaults) — unlike YAMLs on disk
     which strip defaults.
 
     See also: :doc:`CLI </docs/project_developer_guide/CLI.md>`, :doc:`config_reference
     </docs/reference/config_reference.md>`.
     """
-    if (raw_input := cfg.input.path) is None:
-        raise ValueError("cfg.input.path must be provided")
+    if (raw_input := cfg.raw.path) is None:
+        raise ValueError("cfg.raw.path must be provided")
     raw_input = str(raw_input)
     raw_path = Path(raw_input).expanduser()
     raw_abs = raw_path.absolute()
@@ -227,18 +232,23 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     _gen_out_raw = getattr(progress_bridge.get_runtime(), "config_gen_out", None)
     _gen_out = dict(_gen_out_raw) if isinstance(_gen_out_raw, Mapping) else {}
 
-    # Binary: NC/HDF5 carry their own coefs — direct dispatch, but still create
-    # one discoverable config per table probe so a later Scan finds them.
-    if is_binary:
+    # Binary full run: NC/HDF5 carry their own coefs — direct dispatch, but
+    # still create one discoverable config per table probe so a later Scan
+    # finds them.  A binary *scan* (``CFG_FROM_ARGS``) falls through to the
+    # shared sweep below instead: generation creates the same per-table
+    # YAMLs (``raw.path`` = this file, ``tables`` pinned) and the sweep
+    # collects exactly those into GUI tabs — returning ``None`` here crashed
+    # ``tcm_gui.worker`` (``ScanResult.from_raw(None)``) outside its try.
+    if is_binary and OmegaConf.select(cfg, "control.execution.return_") != config.Return.CFG_FROM_ARGS:
         try:
             config_yaml.save_config_to_yaml(cfg, [path_in], out_overrides=_gen_out)
         except Exception:
             lf.warning("Config generation for {} failed — continuing", path_in, exc_info=True)
         # One probe per table group (a single NC/HDF5 may hold several);
         # pin ``tables=[tbl]`` per call so run_processing derives correct pcid.
-        tables = list(cfg.input.tables) if cfg.input.tables else []
+        tables = list(cfg.raw.tables) if cfg.raw.tables else []
         for tbl in tables or [""]:
-            cfg_pc = OmegaConf.merge(cfg, OmegaConf.create({"input": {"tables": [tbl]}})) if tables else cfg
+            cfg_pc = OmegaConf.merge(cfg, OmegaConf.create({"raw": {"tables": [tbl]}})) if tables else cfg
             run_processing(cfg_pc)
         summary = f"processed {len(tables)} table{'' if len(tables) == 1 else 's'} from {path_in.name}"
         if _rt := progress_bridge.get_runtime():
@@ -248,10 +258,10 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         return
 
     # YAML config: skip data discovery, filter to this stem.
-    # When ``input.path`` ends with ``.yaml``, the stem (filename
+    # When ``raw.path`` ends with ``.yaml``, the stem (filename
     # without extension, or regex/glob before ``.yaml``) is used as the
     # ``yaml_path`` filter.  This replaces the removed ``input.yaml_path``
-    # config field — callers pass ``input.path=<dir>/(stems).yaml`` instead.
+    # config field — callers pass ``raw.path=<dir>/(stems).yaml`` instead.
     # Merge order: per-probe YAML wins over base_cfg — use
     # ``call_in_raw_dir(yaml_path=...)`` when kwargs must take priority.
     yaml_path: str | None = None
@@ -260,9 +270,13 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     elif not is_archive and raw_suffix == ".yaml":
         yaml_path = rel_pattern[:-5]
     if yaml_path is not None:
-        lf.debug("input.path ends with .yaml → yaml_path filter='{}'", yaml_path)
+        lf.debug("raw.path ends with .yaml → yaml_path filter='{}'", yaml_path)
 
-    ids = list(cfg.input.ids) if cfg.input.ids else None
+    # ``ids`` is override-only (``+ids=[…]``): popped before any typed conversion
+    # so it never leaks into a per-probe config.  Only a run-level override can
+    # select probes; a YAML's own ``ids`` would merge after selection.
+    ids = cfg.pop("ids", None)
+    ids = list(ids) if ids else None
     pcids_requested = format.normalize_probes(set(ids)) if ids else {format.PROBE_WILDCARD}
 
     dir_raw = paths.find_dir_raw_absolute(path_in)
@@ -284,7 +298,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     if _rt := progress_bridge.get_runtime():
         _rt.progress_overall.set(0, 1, ScanStage.SCAN)
         # A failed scan must not leave stale min/max columns or chunk plans.
-        if OmegaConf.select(cfg, "program.return_") == schema.Return.CFG_FROM_ARGS:
+        if OmegaConf.select(cfg, "control.execution.return_") == config.Return.CFG_FROM_ARGS:
             tcm.scan_probe.clear_scan_probes()
             _rt.scan_columns.clear()
             _rt.scan_chunks.clear()
@@ -320,7 +334,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                         ", ".join(map(format.ident_str, sorted(new_idents))),
                     )
                     regenerate = True
-            except FileNotFoundError, OSError:
+            except (FileNotFoundError, OSError):
                 pass  # discovery fails → skip regeneration check
         if regenerate:
             if _rt:
@@ -334,8 +348,13 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             )
             lf.info("Config generation: {}", reason)
             stems_before = {stem for stems in cfgs_existed.values() for stem in stems}
+            # Binary generation reads table groups from the concrete file
+            # (``_gen_metadata`` maps ``Path`` over the inputs), so a binary
+            # scan must pass ``path_in``, not the ``(root, pattern)`` tuple.
             generation_paths: list[Path | upaths.PathPattern] = (
-                [search_target] if isinstance(search_target, tuple) and rel_pattern else [path_in]
+                [search_target]
+                if isinstance(search_target, tuple) and rel_pattern and not is_binary
+                else [path_in]
             )
             config_yaml.save_config_to_yaml(
                 cfg, generation_paths, discovered=discovered, out_overrides=_gen_out
@@ -364,7 +383,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             if ignored:
                 parts.append(f"not in input.ids: {', '.join(sorted(ignored))} — will be skipped")
             lf.warning(
-                "Orphan configs (input.path points to not existing file): {} — ignored!",
+                "Orphan configs (raw.path points to not existing file): {} — ignored!",
                 "; ".join(parts),
             )
     else:
@@ -392,6 +411,44 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         }
         cfgs_to_run = {pcid: stems for pcid, stems in cfgs_to_run.items() if stems}
 
+    # ── Entered path ↔ replaced files ───────────────────────────────────
+    # A repair may have replaced an explicitly entered file (raw → corrected,
+    # possibly split into parts): rewrite its literal in the search pattern to
+    # the replacement names (alternation) so the pattern — and the GUI search
+    # field, via ``rt.search_path`` — names files that exist instead of the
+    # deleted raw spelling.
+    if not is_archive and not input_is_dir and rel_pattern and not yaml_path:
+        from meta_finder.instruments import tcm as _fl
+
+        def _replace_deleted_literals(pat: str) -> str:
+            """*pat* with deleted entered literals swapped for their corrected names."""
+            wrapped = pat.startswith("(") and pat.endswith(")")
+            body = pat[1:-1] if wrapped else pat
+            out: list[str] = []
+            for alt in body.split("|"):
+                lit = re.sub(r"\\(.)", r"\1", alt).strip()
+                rel = PurePosixPath(lit)
+                if (
+                    not lit
+                    or any(c in lit for c in "*?[]{}()^$+")
+                    or (on_disk := Path(root) / rel).is_file()
+                    or not (cands := _fl.corrected_candidates(on_disk))
+                ):
+                    out.append(alt)
+                    continue
+                out.extend(
+                    re.escape((rel.parent / c.name).as_posix() if str(rel.parent) != "." else c.name)
+                    for c in cands
+                )
+            joined = "|".join(out)
+            return f"({joined})" if wrapped or len(out) > 1 else joined
+
+        if (new_pattern := _replace_deleted_literals(rel_pattern)) != rel_pattern:
+            lf.info("search path updated after file replacement: {} → {}", rel_pattern, new_pattern)
+            rel_pattern = new_pattern
+            if _rt := progress_bridge.get_runtime():
+                _rt.search_path = upaths.path_str((root, rel_pattern))
+
     # ── Filter: yaml_path pattern ↔ YAML stem ───────────────────────────
     from tcm.csv_load import _pattern_to_regex as _ptr
 
@@ -409,7 +466,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         cfgs_to_run = {k: v for k, v in cfgs_to_run.items() if v}
         lf.debug("yaml_path filter '{}' → {} probes", yaml_path, len(cfgs_to_run))
 
-    # ── Scope/filter: entered path ↔ stored YAML input.path ─────────────
+    # ── Scope/filter: entered path ↔ stored YAML raw.path ─────────────
     # Uses ruamel YAML directly — lightweight read, avoids OmegaConf.load's
     # full resolution overhead.  Skipped when yaml_path already filtered
     # by stem (``.yaml`` suffix).
@@ -428,7 +485,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 b = _fs_base(ip)
                 b = b if b.is_absolute() else dir_raw / b
                 return b.resolve().is_relative_to(scope)
-            except ValueError, OSError:
+            except (ValueError, OSError):
                 return False
 
         _ry = config_yaml._ry(write=False)
@@ -440,14 +497,16 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 matched = []
                 for s in stems:
                     with contextlib.suppress(Exception):
-                        y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
-                        if (ip := (y or {}).get("input", {}).get("path", "")) and _under(ip, _scope):
+                        y = config_migrate.migrate_if_legacy(
+                            _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8")), source=s
+                        )
+                        if (ip := (y or {}).get("raw", {}).get("path", "")) and _under(ip, _scope):
                             matched.append(s)
                 if matched:
                     filtered[pcid] = matched
             if filtered != cfgs_to_run:
                 lf.debug(
-                    "input.path archive scope '{}' → {} probes (was {})",
+                    "raw.path archive scope '{}' → {} probes (was {})",
                     archive_source,
                     len(filtered),
                     len(cfgs_to_run),
@@ -465,23 +524,28 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 matched = []
                 for s in stems:
                     with contextlib.suppress(Exception):
-                        y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
-                        if (ip := (y or {}).get("input", {}).get("path", "")) and _under(ip, _scope):
+                        y = config_migrate.migrate_if_legacy(
+                            _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8")), source=s
+                        )
+                        if (ip := (y or {}).get("raw", {}).get("path", "")) and _under(ip, _scope):
                             matched.append(s)
                 if matched:
                     filtered[pcid] = matched
             if filtered != cfgs_to_run:
-                lf.debug("input.path scope '{}' → {} (was {})", path_in, len(filtered), len(cfgs_to_run))
+                lf.debug("raw.path scope '{}' → {} (was {})", path_in, len(filtered), len(cfgs_to_run))
             cfgs_to_run = filtered
         else:
             # Concrete file / pattern: match the relative POSIX path under root.
             from meta_finder.instruments import tcm as _fl
 
             def _filename_variants(name: str, parent: Path | None = None) -> set[str]:
-                """Stored filename plus its corrected/raw counterpart spellings.
+                """Filename plus every spelling of the same file (raw ↔ corrected).
 
-                The raw spelling is looked up on disk: a config stores the corrected
-                ``@i_58.txt`` while the user's pattern still names ``I_058.TXT``.
+                Canonical ``mod_name`` forms, the on-disk raw sibling (a config
+                stores ``@i_58.txt`` while the pattern names ``I_058.TXT``), and
+                corrected counterparts on disk via ``corrected_candidates`` —
+                any date prefix, ``.partN`` included — so matching works both
+                ways even after a repair renamed or split the entered file.
                 """
                 variants = {name}
                 for prefix in ("", "@"):
@@ -493,12 +557,32 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                     with contextlib.suppress(Exception):
                         if (raw := _raw_sibling(parent / name)) is not None:
                             variants.add(raw.name)
+                    with contextlib.suppress(Exception):
+                        variants.update(c.name for c in _fl.corrected_candidates(parent / name))
                 return variants
+
+            def _literal_spellings(pat: str) -> dict[str, set[str]]:
+                """Literal alternatives of *pat* expanded to all spellings of each file.
+
+                ``INKL_B28.txt`` ⇒ itself, canonical forms, on-disk raw sibling,
+                and corrected counterparts (date-prefixed, parts included) via
+                :func:`_filename_variants`.  Applied to the entered side so a
+                pattern naming the raw file matches the corrected ``raw.path``
+                a repair stored — and vice versa — without any disk-state luck.
+                """
+                body = pat[1:-1] if pat.startswith("(") and pat.endswith(")") else pat
+                out = {}
+                for alt in body.split("|"):
+                    lit = re.sub(r"\\(.)", r"\1", alt).strip()
+                    if lit and not any(c in lit for c in "*?[]{}()^$+"):
+                        out[lit] = _filename_variants(PurePosixPath(lit).name, dir_raw)
+                return out
 
             if is_archive_member:
                 # Archive member: compare the inner filename; no directory scope.
                 _ip_re = re.compile(re.escape(path_in.name), re.IGNORECASE)
                 entered_key: tuple[str, str] | None = format.pcid_key(path_in.name)
+                entered_spellings: dict[str, set[str]] = {}
                 _match_root: Path | None = None
             else:
                 _ip_re = re.compile(
@@ -506,7 +590,29 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                     re.IGNORECASE,
                 )
                 entered_key = format.pcid_key(concrete_file.name) if concrete_file is not None else None
+                entered_spellings = _literal_spellings(rel_pattern)
                 _match_root = Path(root).resolve()
+            entered_names = set().union(*entered_spellings.values()) if entered_spellings else set()
+            # Binary trigger: the scope is the file's table probes, not its
+            # filename.  A multi-probe NC/HDF5 selects, per table probe, its
+            # best existing config — entered file > other binary > txt (the
+            # txt original the table was built from), plain stem before
+            # comment-bearing — so a txt-sourced config for a table probe
+            # stays selectable (generation already skipped it as valid).
+            table_pcids: set[str] = set()
+            if is_binary and concrete_file is not None and not is_archive_member:
+                for _pat in cfg.raw.tables or ["incl*"]:
+                    with contextlib.suppress(Exception):
+                        table_pcids.update(
+                            format.to_pcid_from_name(t)
+                            for t in config_yaml._discover_tables(concrete_file, str(_pat))
+                        )
+                if table_pcids:
+                    lf.debug(
+                        "Binary trigger {}: table probes {}",
+                        concrete_file.name,
+                        ", ".join(sorted(table_pcids)),
+                    )
 
             def _stored_rel_variants(ip: str) -> set[str]:
                 """Relative POSIX spellings of a stored input path under root."""
@@ -521,7 +627,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                     else:
                         p = p if p.is_absolute() else dir_raw / p
                         rel = PurePosixPath(p.resolve().relative_to(_match_root).as_posix())
-                except ValueError, OSError:
+                except (ValueError, OSError):
                     return set()
                 variants = {rel.as_posix()}
                 for mod in _filename_variants(rel.name, dir_raw):
@@ -531,31 +637,85 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                         variants.add(mod)
                 return variants
 
-            filtered = {}
+            filtered, stored_names = {}, set()
+            matched_ip: dict[str, str] = {}  # stem -> stored raw.path basename (matched stems only)
+            matched_paths: dict[str, str] = {}  # stem -> stored raw.path (best-source rank input)
             for pcid, stems in cfgs_to_run.items():
                 matched = []
                 for s in stems:
                     with contextlib.suppress(Exception):
-                        y = _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8"))
-                        ip = (y or {}).get("input", {}).get("path", "")
-                        if not ip:
-                            continue
-                        stored_name = Path(ip).name
-                        same_identity = (
-                            entered_key is not None and format.pcid_key(stored_name) == entered_key
+                        y = config_migrate.migrate_if_legacy(
+                            _ry.load((dir_cfgs / f"{s}.yaml").open(encoding="utf-8")), source=s
                         )
-                        if same_identity or any(_ip_re.fullmatch(v) for v in _stored_rel_variants(ip)):
+                        ip = (y or {}).get("raw", {}).get("path", "")
+                        if ip:
+                            stored_names.add(Path(ip).name)
+                        if ip and (
+                            pcid in table_pcids
+                            or (entered_key is not None and format.pcid_key(Path(ip).name) == entered_key)
+                            or Path(ip).name in entered_names
+                            or any(_ip_re.fullmatch(v) for v in _stored_rel_variants(ip))
+                        ):
                             matched.append(s)
+                            matched_ip[s] = Path(ip).name
+                            matched_paths[s] = ip
                 if matched:
                     filtered[pcid] = matched
             if filtered != cfgs_to_run:
                 lf.debug(
-                    "input.path filter {} → {} probes (was {})",
+                    "raw.path filter {} → {} probes (was {})",
                     raw_input,
                     len(filtered),
                     len(cfgs_to_run),
                 )
                 cfgs_to_run = filtered
+            if table_pcids:
+                # One tab per table probe: best source wins (see table_pcids above).
+                _entered = concrete_file.resolve() if concrete_file is not None else None
+
+                def _best_rank(s: str) -> tuple[int, bool, str]:
+                    _p = Path(matched_paths.get(s, ""))
+                    with contextlib.suppress(Exception):
+                        _p = _p.resolve()
+                    return (
+                        0
+                        if _entered is not None and _p == _entered
+                        else 1
+                        if _p.suffix.lower() in _EXT_BINARY
+                        else 2,
+                        bool(format.pcid_key(s)[1]),
+                        s,
+                    )
+
+                cfgs_to_run = {pcid: [min(stems, key=_best_rank)] for pcid, stems in cfgs_to_run.items()}
+                lf.info(
+                    "Binary trigger {}: {} table probe(s) → {} config(s) (best source per probe)",
+                    concrete_file.name if concrete_file is not None else path_in.name,
+                    len(table_pcids),
+                    len(cfgs_to_run),
+                )
+                entered_spellings = {}  # identity-matched: the filename warning below must not fire
+            # Only an explicitly named file that matched nothing is an error —
+            # configs the pattern simply did not select are the normal case.  A
+            # literal-spelling miss that still matched by identity (the stored
+            # name is the dated corrected spelling) is a debug trace, not a warning.
+            for lit, spellings in entered_spellings.items():
+                if spellings & stored_names:
+                    continue
+                lit_key = format.pcid_key(Path(lit).name)
+                hit = next(
+                    (
+                        matched_ip[s]
+                        for stems in filtered.values()
+                        for s in stems
+                        if lit_key is not None and format.pcid_key(matched_ip[s]) == lit_key
+                    ),
+                    None,
+                )
+                if hit is not None:
+                    lf.debug("entered file {} matched config via {}", lit, hit)
+                else:
+                    lf.warning("entered file {} matched no config — nothing to process", lit)
 
     # Burst metadata is no longer written to info_devices.yaml automatically here:
     # time-correction collects per-chunk Burst_dt/Bursts_t during the run and the
@@ -579,7 +739,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     time_corr.drain_freq_values()
     time_corr.drain_used_freq_values()
     # Reset burst collection for non-scan runs only.
-    if OmegaConf.select(cfg, "program.return_") != schema.Return.CFG_FROM_ARGS:
+    if OmegaConf.select(cfg, "control.execution.return_") != config.Return.CFG_FROM_ARGS:
         _BURST_VALUES_COLLECTED.clear()
         time_corr.drain_burst_values()  # drop leftovers from an aborted/previous run
         _LAST_BURST_MEAN = None
@@ -598,7 +758,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         _CALIB_REBINDS.reset(_token)
     if _rt:
         _rt.progress_overall.set(1, 1, ScanStage.DONE)
-    if OmegaConf.select(cfg, "program.return_") == schema.Return.CFG_FROM_ARGS:
+    if OmegaConf.select(cfg, "control.execution.return_") == config.Return.CFG_FROM_ARGS:
         # Build GUI sidecars from the per-scan probe cache: columns feed
         # ``input.min``/``input.max`` and chunk counts seed the Load row.
         from tcm import csv_load as _csv_load
@@ -607,11 +767,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
             _rt.scan_columns.clear()
             _rt.scan_chunks.clear()
             _rt.scan_metadata.clear()
-            _inp_global = (
-                OmegaConf.to_container(cfg.input, resolve=True)
-                if OmegaConf.is_config(cfg.input)
-                else dict(cfg.input)
-            )
+            _inp_global = to_omegaconf.section(cfg, "raw")
             _bs_global = _inp_global.get("blocksize", _csv_load.cfg_default["in"]["blocksize"])
             for _stem, _yp, _cfg_dc in collected:
                 _cfg_plain = (
@@ -619,7 +775,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                     if OmegaConf.is_config(_cfg_dc)
                     else dict(_cfg_dc)
                 )
-                _inp = _cfg_plain.get("input") or {}
+                _inp = _cfg_plain.get("raw") or {}
                 _ip = _inp.get("path")
                 if not _ip:
                     continue
@@ -688,7 +844,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 try:
                     _yp = dir_cfgs / f"{_stem}.yaml"
                     _cfg_cur = (OmegaConf.load(_yp) if _yp.is_file() else {}) or {}
-                    if _tr := (_cfg_cur.get("input", {}) or {}).get("time_ranges"):
+                    if _tr := select_path(_cfg_cur, "raw.time_ranges"):
                         _entry["edge_tr"] = list(_tr)
                 except Exception:
                     lf.debug("edge_tr capture failed for {}", _stem, exc_info=True)
@@ -741,9 +897,10 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
     # Final progress: last probe's tick should have reached frac=100.
     # Log the computed value so mismatches are visible without GUI.
     if last_cfg:
-        _fb = plan.dt_bins(last_cfg["out"])
-        _has_tsv_f = bool(last_cfg["out"].get("text_path"))
-        _n_tsv_f = sum(1 for b in _fb if b >= plan.dt_min_save(last_cfg["out"])) if _has_tsv_f else 0
+        _binning = select_path(last_cfg, "processing.binning") or {}
+        _fb = plan.dt_bins(_binning)
+        _has_tsv_f = bool(select_path(last_cfg, "write.tsv.text_path"))
+        _n_tsv_f = sum(1 for b in _fb if b >= plan.dt_min_save(_binning)) if _has_tsv_f else 0
         _n_nc_f = 3 + len(_fb) + _n_tsv_f  # LOAD+COEFS+PROC + NC_bins + TSV_bins
         lf.debug("Final progress plan: n_active={}, tsv_bins={}", _n_nc_f, _n_tsv_f)
     # A probe failed on one YAML but succeeded on another = success (config, not data, failed).
@@ -763,21 +920,21 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
         *([f"{len(skipped)} skipped ({', '.join(skipped)})"] if skipped else []),
         *([f"{len(truly_failed)} failed ({', '.join(truly_failed)})"] if truly_failed else []),
     ]
-    if (return_ := OmegaConf.select(cfg, "program.return_", default=None)) and return_ != schema.Return.END:
+    if (
+        return_ := OmegaConf.select(cfg, "control.execution.return_", default=None)
+    ) and return_ != config.Return.END:
         parts.append(f"return_={return_}")
-    # Veusz entry-points (stub *.vsz names only; loader/drawers already exist) — opt-in per out.vsz_targets
+    # Veusz entry-points (stub *.vsz names only; loader/drawers already exist) — opt-in per write.veusz
     from tcm import vsz_gen as _vsz_gen  # lazy: keeps hot pipeline import light
 
-    if last_cfg is not None and (
-        targets := _vsz_gen.enabled_targets(OmegaConf.select(last_cfg, "out.vsz_targets"))
-    ):
-        _layout = paths.PathLayout.from_cfg(last_cfg.input, last_cfg.out)
-        from tcm.schema import Return as _Return  # local: phase-gate on structured values, not raw strings
+    if last_cfg is not None and (targets := _vsz_gen.enabled_targets(select_path(last_cfg, "write.veusz"))):
+        _layout = paths.PathLayout.from_cfg(last_cfg)
+        from tcm.config import Return as _Return  # local: phase-gate on structured values, not raw strings
 
-        (_want, _rt) = (targets, OmegaConf.select(cfg, "program.return_"))
+        (_want, _rt) = (targets, OmegaConf.select(cfg, "control.execution.return_"))
         if _rt == _Return.SAVED_RAW:
             _want = [t for t in _want if t != "proc"]
-        if OmegaConf.select(last_cfg, "out.overwrite_db") == "export":
+        if select_path(last_cfg, "write.nc.overwrite_db") == "export":
             _want = [t for t in _want if t != "proc"]
         try:
             if _want and (
@@ -793,7 +950,7 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
                 )
                 if _written:
                     lf.info("Saved vsz stubs: {}", ", ".join(str(path) for path in _written))
-        except OSError, ValueError:
+        except (OSError, ValueError):
             lf.exception("vsz stub generation failed")
     summary = " | ".join(parts) if parts else "nothing processed"
     if _rt := progress_bridge.get_runtime():
@@ -822,25 +979,48 @@ def run(cfg: DictConfig) -> tuple[list[str], list[str], DictConfig | None, list[
 # Single-file processing
 # ---------------------------------------------------------------------------
 
+_COEF_META_KEYS = frozenset(("dates", "date", "path", "pid"))
+
+
+def _coef_file_drift(coefs_merged: Mapping, file_coefs: Mapping) -> set[str]:
+    """Coef keys whose prepared value differs from the data-file layer.
+
+    A key present in the file drifts on any difference; a key absent from
+    the file drifts only when its prepared value differs from the schema
+    default (defaults-filled leaves absent from the file are not drift).
+    Used to write back config-layer edits (e.g. instant-calibrate ``Rz``)
+    that ``prepare_coefs`` cannot flag as changed — they already equal the
+    resolved input, they only differ from what is stored in the raw NC.
+    """
+    defaults = config.coef_defaults()
+    return {
+        k
+        for k, v in coefs_merged.items()
+        if k not in _COEF_META_KEYS
+        and not xr_coefs.coefs_value_equal(v, file_coefs.get(k))
+        and (k in file_coefs or not xr_coefs.coefs_value_equal(v, defaults.get(k)))
+    }
+
 
 def run_processing(cfg: DictConfig):
     """Process one run YAML — single file or batch.
 
-    Derives probe identity from ``input.path`` filename (text CSV) or, for
-    binary inputs (NC/HDF5), from ``input.tables[0]`` (explicit table group
+    Derives probe identity from ``raw.path`` filename (text CSV) or, for
+    binary inputs (NC/HDF5), from ``raw.tables[0]`` (explicit table group
     pinned per call by :func:`run`).
-    Resolves coefs: ``input.coefs.path`` → ``input.coefs`` (highest priority).
+    Resolves coefs: ``coefficients.path`` → ``prepare`` overrides
+    (highest priority).
     Resolves output paths via :class:`paths.PathLayout`.
     Streams chunks, applies physical conversion + binning, persists (NC + CSV).
 
     Returns the merged ``DictConfig`` for early-exit modes; ``None`` for
     normal processing.
     """
-    src_path = Path(cfg.input.path)
+    src_path = Path(cfg.raw.path)
     is_archive = layout_ap.is_archive_composite(src_path)
     if is_archive and src_path.suffix.lower() in _EXT_BINARY:
         raise ValueError("Binary archive members are not supported; extract them first")
-    if not is_archive and src_path.suffix.lower() in _EXT_BINARY and (tables := list(cfg.input.tables or [])):
+    if not is_archive and src_path.suffix.lower() in _EXT_BINARY and (tables := list(cfg.raw.tables or [])):
         # Binary: pcid ← explicit table name (e.g. "incl_p05" → "i_p05").
         # Fall back to path-stem inference when tables is only the default
         # glob ["incl*"] — avoids pcid='*' in output groups.
@@ -856,17 +1036,18 @@ def run_processing(cfg: DictConfig):
         tbl = format.pcid_to_raw_name(pcid)
 
     lf.debug("Loading {} data for processing...", pcid)
+
     # Set per-config progress base (injected by process_loading_yaml).
     # Extract early for logging context — before main_init for minimal latency.
-    _stem_idx = cfg.get("_stem_idx") or 0
-    _n_cfgs = cfg.get("_n_cfgs") or 0
-    if _stem_idx and _n_cfgs:
+    if (_stem_idx := cfg.get("_stem_idx")) and (_n_cfgs := cfg.get("_n_cfgs")):
         stage_ctx.set_probe(pcid, stem_idx=_stem_idx, n_cfgs_total=_n_cfgs)
     cfg = cli.main_init(cfg)
+
     # Early-exit: main_init returns DictConfig before ini2dict; propagate upstream.
     if not isinstance(cfg, dict):
         return cfg
-    cfg_in = cfg["input"]  # already type-converted plain dict after main_init
+    cfg_raw = cfg["raw"]  # already type-converted plain dict after main_init
+    read = cfg_raw
 
     # Active stage plan for upper-bar ticks (NC only if io().h5; TSV if text_path).
     # Each active stage gets an equal slice of the 100-unit per-probe scale.
@@ -892,17 +1073,17 @@ def run_processing(cfg: DictConfig):
 
     # Load begins — boundary record carries the full data source path for the
     # stage tree's file icons (journal readers must not re-derive it).
-    _src = cfg_in.get("path", "")
+    _src = read.get("path", "")
     _src_path = Path(str(_src)) if _src else src_path
-    if not _src_path.is_absolute() and (raw_db := cfg["out"].get("raw_db_path")):
+    if not _src_path.is_absolute() and (raw_db := select_path(cfg, "raw.save.raw_db_path")):
         _src_path = Path(raw_db).parent / _src_path
-    stage_ctx.set_stage(1, Stage.LOAD, "Loading %s", _src_path.resolve() if _src else pcid)
+    stage_ctx.set_stage(1, Stage.RAW, "Loading %s", _src_path.resolve() if _src else pcid)
 
     # Estimate chunk count for intra-Load progress (cheap: samples first 1 MB per file).
     _n_load_chunks = 0
     if src_path.suffix.lower() not in _EXT_BINARY:
-        _bs = cfg_in.get("blocksize", 500_000)
-        _sk = cfg_in.get("skiprows", 0)
+        _bs = read.get("blocksize", 500_000)
+        _sk = read.get("skiprows", 0)
         if cfg.get("files"):
             _n_load_chunks = sum(estimate_n_chunks(Path(f["path"]), _bs, _sk) for f in cfg["files"])
         else:
@@ -918,11 +1099,11 @@ def run_processing(cfg: DictConfig):
             return (*_load_batch(cfg, pcid), False)
         if (
             src_path.suffix.lower() not in _EXT_BINARY
-            and (raw_nc := cfg["out"].get("raw_db_path"))
-            and (fast_path := _load_raw_nc_if_covered(raw_nc, tbl, cfg_in, source_path=src_path)) is not None
+            and (raw_nc := select_path(cfg, "raw.save.raw_db_path"))
+            and (fast_path := _load_raw_nc_if_covered(raw_nc, tbl, cfg_raw, source_path=src_path)) is not None
         ):
             return (*fast_path, True)
-        return (*xr_io.load_raw(tbl=tbl, text_type=pcid[:1] if pcid else "i", cfg_in=cfg_in), False)
+        return (*xr_io.load_raw(tbl=tbl, text_type=pcid[:1] if pcid else "i", cfg_raw=cfg_raw), False)
 
     ds_raw, coefs_from_file, _loaded_from_raw_nc = recovery.retry_recoverable(
         _load,
@@ -937,7 +1118,7 @@ def run_processing(cfg: DictConfig):
     stage_ctx.tick()  # load done
     # The load boundary owns the data-source statistics; load_raw itself stays silent.
     _loaded_path = Path(
-        cfg["out"].get("raw_db_path") or _src if _loaded_from_raw_nc else _src or src_path
+        select_path(cfg, "raw.save.raw_db_path") or _src if _loaded_from_raw_nc else _src or src_path
     ).resolve()
     if ds_raw is not None and (n_rows := ds_raw.sizes.get("time", 0)) and not cfg.get("files"):
         if _loaded_from_raw_nc:
@@ -996,15 +1177,14 @@ def run_processing(cfg: DictConfig):
         lf.error("No data loaded for {} — processing aborted", pcid)
         raise FileNotFoundError(f"No data loaded for {pcid} (all filtered out or file empty)")
 
-    # Coefs: input.coefs.path (file) → input.coefs (run YAML override wins)
+    # Coefs: data-file layer (raw-NC/HDF5 embedded coefs) under run-config
+    # overrides — resolve_prepared_coefs owns the precedence (run YAML wins)
+    # and, without a file layer, the explicit coefficients.path search.
     stage_ctx.set_stage(2, Stage.COEFS)
-    coefs = get_coefs_from_cfg(cfg_in, pcid)
-    if coefs_from_file:
-        coefs = {**coefs, **{k: v for k, v in coefs_from_file.items() if v is not None}}
-        lf.debug("Merged coefs from data file: {} extra keys", len(coefs_from_file))
+    file_coefs = coefs_from_file or {}
 
     # ── Phase 1b: extract coefs from .raw.h5 if .raw.nc absent (HDF5 auto-migrate)
-    if (raw_nc_path := cfg["out"].get("raw_db_path")) and policy.io():
+    if not file_coefs and (raw_nc_path := select_path(cfg, "raw.save.raw_db_path")) and policy.io():
         raw_nc_path = Path(raw_nc_path)
         # Collapse existence checks: both must hold before importing the HDF5 coefs loader.
         if (
@@ -1014,34 +1194,37 @@ def run_processing(cfg: DictConfig):
             from tcm.incl_calc.coefs import load_coefs
 
             if h5_coefs := load_coefs(h5_path, tbl):
-                coefs = {**h5_coefs, **{k: v for k, v in coefs.items() if v is not None}}
+                file_coefs = h5_coefs
                 lf.info("Auto-migrate: extracted coefs from {}", h5_path)
+    if not file_coefs:
+        # No data-file layer: resolve the explicit coefficients.path document
+        # + config overrides here (the one shared seam); resolve_prepared_coefs
+        # then only applies run-config precedence over this layer.
+        file_coefs = get_coefs_from_cfg(cfg["coefficients"], pcid)
+    if file_coefs:
+        lf.debug("Coefs layer from data file: {} keys", len(file_coefs))
 
     # Prepare coefs: zeroing rotation, azimuth correction
     lf.debug("Preparing coefs for {}...", pcid)
 
-    calib = cfg_in.get("calib") or {}  # kwargs mirror ConfigInCalib_InclProc fields
     # One-shot triggers are consumed by the retirement step, not by the plain
     # coef writes below (a failed normal-YAML write must keep them for retry).
     calib_active = config_yaml.calib_is_active(cfg)
-    stage_ctx.set_sublevel("prepare")
-    # Resolve + prepare through the one shared helper.  Passing the already
-    # merged `coefs` as the file layer preserves HDF5 auto-migrate precedence.
     coefs_merged, coef_zeroing_matrix, dates, msg = xr_coefs.resolve_prepared_coefs(
-        cfg_in, pcid, ds_raw, coefs_from_file=coefs, calib=calib
+        cfg, pcid, ds_raw, coefs_from_file=file_coefs or None
     )
     lf.info("Coefs prepared for {}: {}", pcid, msg or "no zeroing/azimuth adjustments")
     stage_ctx.tick()  # coefs done
 
-    cfg_filter = cfg.get("filter") or {}
+    processing = cfg["processing"]
 
     # Plot phase-stop: load + coefs + plot_bundle only; no writes.
-    if cfg.get("program", {}).get("return_") == schema.Return.PLOT:
+    if select_path(cfg, "control.execution.return_") == config.Return.PLOT:
         try:
             bundle = physical.plot_bundle(
                 ds_raw,
                 coefs=coefs_merged,
-                cfg_filter=cfg_filter,
+                cfg_processing=processing,
                 coef_zeroing_matrix=coef_zeroing_matrix,
             )
         except Exception:  # noqa: BLE001
@@ -1057,19 +1240,25 @@ def run_processing(cfg: DictConfig):
             except Exception:  # noqa: BLE001
                 lf.debug("plot sink failed for {}", pcid, exc_info=True)
         stage_ctx.done("Plot bundle ready: %s", pcid, sub=False)
-        lf.info("return_={} — plot bundle published for {}", schema.Return.PLOT, pcid)
+        lf.info("return_={} — plot bundle published for {}", config.Return.PLOT, pcid)
         return
 
     # Compute run params text once — used by incremental skip, trim fast-path,
     # and passed to _process_and_persist for storage attrs.
-    run_params_text = _build_filter_params_text(cfg_in, cfg_filter, coefs=coefs_merged)
-    overwrite_db = cfg["out"].get("overwrite_db")
+    run_params_text = _build_filter_params_text(cfg, coefs=coefs_merged)
+    overwrite_db = select_path(cfg, "write.nc.overwrite_db")
 
     # ── Phase 3: Save coefs
     # Two triggers: (a) coefs changed (zeroing/azimuth), (b) raw NC being created for the first time.
     # NC sources: always write back changed coefs to source file.
     # CSV/HDF5 sources: write all coefs on first creation, or changed coefs on re-run.
     # YAML is ALWAYS updated when yaml_path exists and coefs changed (not just noh5 fallback).
+    # Config-layer edits already equal the resolved input (prepare_coefs only
+    # flags keys it itself changed) — flag drift vs the raw-NC layer so they
+    # are written back instead of silently skipped as "unchanged".
+    if _loaded_from_raw_nc and coefs_from_file:
+        for k in _coef_file_drift(coefs_merged, coefs_from_file):
+            dates[k] = True
     changed_coefs = {k for k, v in dates.items() if v is True}
     changed_str = ", ".join(sorted(changed_coefs))
     changed_payload = {k: coefs_merged[k] for k in changed_coefs}
@@ -1077,6 +1266,9 @@ def run_processing(cfg: DictConfig):
         config_yaml.stamp_coef_dates({k: dates[k] for k in changed_coefs}) if changed_coefs else {}
     )
     yaml_path = cfg.get("_yaml_path")
+    # Save belongs to the Raw stage (the raw archive and stored coefs are raw-data
+    # products): re-enter it so the sublevel journals as Raw›Save after preparation.
+    stage_ctx.set_stage(1, Stage.RAW, "Saving %s", pcid)
     stage_ctx.set_sublevel("save")
     lf.debug(
         "Coef write decision for {}: changed={} yaml_path={} binary_src={} has_raw_db={} from_raw_nc={}",
@@ -1084,7 +1276,7 @@ def run_processing(cfg: DictConfig):
         changed_str,
         yaml_path,
         src_path.suffix.lower() in _EXT_BINARY,
-        bool(cfg["out"].get("raw_db_path")),
+        bool(select_path(cfg, "raw.save.raw_db_path")),
         _loaded_from_raw_nc,
     )
     if changed_coefs:
@@ -1128,7 +1320,7 @@ def run_processing(cfg: DictConfig):
             lf.warning("Coefs changed ({}) but no write target available", changed_str)
         else:
             lf.debug("Coefs unchanged for {} — skipping write", pcid)
-    elif policy.io() and (raw_nc := cfg["out"].get("raw_db_path")):
+    elif policy.io() and (raw_nc := select_path(cfg, "raw.save.raw_db_path")):
         # CSV source + H5: write coefs to raw_db_path.
         # Multiple probes may share one *.raw.nc — each needs its own
         # /{tbl}/coef/ group.  save_coefs_to_nc (called AFTER Phase 4)
@@ -1188,7 +1380,7 @@ def run_processing(cfg: DictConfig):
     #   or when loaded from *.raw.nc fast-path — covers time_ranges already)
     _raw_skip_reason = ""
     if src_path.suffix.lower() not in _EXT_BINARY and ds_raw is not None and not _loaded_from_raw_nc:
-        raw_nc_path = cfg["out"].get("raw_db_path")
+        raw_nc_path = select_path(cfg, "raw.save.raw_db_path")
         if raw_nc_path:
             # Release xarray read handle so h5py can open the same file.
             # On Windows, HDF5 uses mandatory locking — any open handle
@@ -1206,7 +1398,7 @@ def run_processing(cfg: DictConfig):
             _raw_skip_reason = storage.nc_incremental_update(ds_raw, Path(raw_nc_path), tbl, file_meta)
 
     # Write coefs after data (raw NC may have been created by Phase 4)
-    if coefs_to_write is not None and (raw_nc := cfg["out"].get("raw_db_path")):
+    if coefs_to_write is not None and (raw_nc := select_path(cfg, "raw.save.raw_db_path")):
         if _loaded_from_raw_nc and ds_raw is not None:
             # Autoload fast-path with changed coefs: ds_raw still holds a
             # netCDF4 read handle on the same NC file.  close() releases the
@@ -1219,7 +1411,7 @@ def run_processing(cfg: DictConfig):
         if _loaded_from_raw_nc:
             # Reopen after h5py released its handle — restores lazy access
             # for _process_and_persist without full materialisation.
-            ds_raw, _ = xr_io.load_raw(path=Path(raw_nc), tbl=tbl, cfg_in=cfg_in)
+            ds_raw, _ = xr_io.load_raw(path=Path(raw_nc), tbl=tbl, cfg_raw=cfg_raw)
 
     stage_ctx.done("Coefs ready for %s", pcid, sub=False)
 
@@ -1235,15 +1427,34 @@ def run_processing(cfg: DictConfig):
                 stage_ctx.tick(Stage.TSV)
 
     # Phase-stopping: stop after coefs saved or raw data saved (before processing).
-    if (return_ := cfg["program"]["return_"]) in (schema.Return.SAVED_COEFS, schema.Return.SAVED_RAW):
+    if (return_ := select_path(cfg, "control.execution.return_")) in (
+        config.Return.SAVED_COEFS,
+        config.Return.SAVED_RAW,
+    ):
         lf.info("return_={} — stopping {} now", return_, pcid)
         _fire_remaining_ticks()
         stage_ctx.done("Stopped early: %s", return_, sub=False)
         return
 
+    # Defaults-only coefficients (never loaded, no calibration dates): velocity/
+    # pressure computation is meaningless, so stop here — raw data is already
+    # saved above, but no computed output (.proc*.nc / TSV) is written.  Meta
+    # keys are stripped first: a save date merged from a raw-NC coef group is
+    # not a calibration date and must not resurrect the computation.
+    _core_coefs = {k: v for k, v in (coefs_merged or {}).items() if k not in ("date", "dates", "pid", "path")}
+    if config.coefs_are_defaults(_core_coefs):
+        lf.warning(
+            "Skipped processing for {}: no calibration coefficients (schema defaults only) — "
+            "raw data saved, computed outputs (.proc*.nc/.tsv) not written",
+            pcid,
+        )
+        _fire_remaining_ticks()
+        stage_ctx.done("Stopped: no coefficients for %s", pcid, sub=False)
+        return
+
     # ── overwrite_db mode dispatch (export-only / trim / splice or extend)
-    raw_nc_dispatch = cfg["out"].get("raw_db_path")
-    tr_dispatch = cfg_in.get("time_ranges")
+    raw_nc_dispatch = select_path(cfg, "raw.save.raw_db_path")
+    tr_dispatch = read.get("time_ranges")
 
     if overwrite_db == "export":
         # Export-only: block all NC writes, just export TSV from existing data
@@ -1328,8 +1539,8 @@ def plot_processing(cfg: DictConfig):
     """Plot-only entry point: load + coefs + ``physical.plot_bundle``, no writes.
 
     Thin wrapper over :func:`run_processing` for callers that must not touch the
-    Run orchestrator.  The caller sets ``program.return_ = Return.PLOT`` (and
-    optionally ``program.plot``); the bundle is published through the runtime
+    Run orchestrator.  The caller sets ``control.execution.return_ = Return.PLOT``
+    (and optionally ``control.plot``); the bundle is published through the runtime
     ``plot_sink`` / ``plot_queue``.
     """
     return run_processing(cfg)
@@ -1348,7 +1559,7 @@ def _load_batch(cfg: dict[str, dict[str, Any]], pcid: str) -> tuple[xr.Dataset |
         for ds_chunk, _meta in dataset.open_csv_chunks(
             src_path,
             text_type=pcid[:1] if pcid else "i",
-            cfg_in=cfg["input"],
+            cfg_raw=cfg["raw"],
         ):
             ds_raw = ds_chunk if ds_raw is None else xr.concat([ds_raw, ds_chunk], dim="time")
             stage_ctx.advance()
@@ -1358,7 +1569,7 @@ def _load_batch(cfg: dict[str, dict[str, Any]], pcid: str) -> tuple[xr.Dataset |
         return None, None
 
     stage_ctx.set_sublevel("merge", "Merged %d batch file(s)", len(cfg["files"]))
-    coefs = get_coefs_from_cfg(cfg["input"], pcid)
+    coefs = get_coefs_from_cfg(cfg["coefficients"], pcid)
     return ds_raw, coefs
 
 

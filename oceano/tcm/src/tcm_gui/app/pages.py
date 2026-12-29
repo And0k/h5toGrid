@@ -10,7 +10,6 @@ import os
 import re
 import threading
 import tkinter as tk
-from collections.abc import Mapping
 from contextlib import suppress
 from pathlib import Path, PurePath
 from queue import Empty
@@ -19,11 +18,11 @@ from typing import Any
 
 from meta_finder.probe import ProbeStage, probe_path
 from omegaconf import OmegaConf
-from utils import log_init
+from utils import errors, log_init
 
-from tcm import _meta_pairs, csv_load, format, incl_calc, paths, schema, to_omegaconf
+from tcm import _meta_pairs, config, csv_load, format, incl_calc, paths, stage_ctx, to_omegaconf
 from tcm.states import ScanStage
-from tcm_gui.cli_cfg import ensure_full_cfg
+from tcm_gui.cli_cfg import ensure_full_cfg, explicit_none, set_path
 
 from .._browse_button import DATA_FILETYPES, BrowseButtonManager
 from .._i18n import (
@@ -63,7 +62,7 @@ class ProbeTask:
 
 
 def higher_fs(calculated: float | None, processed: float | None) -> float | None:
-    """Return *calculated* when it should replace ``input.fs``; never lower the grid.
+    """Return *calculated* when it should replace ``raw.time_correction.fs``; never lower the grid.
 
     The GUI only raises the run config to the standardized determined frequency.
     ``None`` means nothing is written (equal/lower calculated or no calculated value).
@@ -71,11 +70,30 @@ def higher_fs(calculated: float | None, processed: float | None) -> float | None
     return calculated if calculated is not None and (processed is None or calculated > processed) else None
 
 
-def _explicit_out_path_disables(yaml_path: Path | None) -> set[str]:
-    """``out.*_path`` keys the on-disk run YAML sets to an explicit ``null``.
+def _split_joined_paths(text: str) -> list[str]:
+    """Split a ``",".join`` of paths without mangling commas inside one path.
 
-    The scan hands the GUI a **merged full** config where every ``out`` path
-    key exists with the schema default ``None`` — a user-disabled ``null`` is
+    Browse multi-select joins absolute paths with ``","`` (``B:\\…``), so a
+    comma *inside* a single path (cruise ``251201_ABP64@i,t-chain``, experiment
+    ``261217@ip7,11-18-stand``) is never followed by a drive — split only at
+    ``",(?=X:\\\\)"``.  A whole string that exists on disk is one path even so;
+    the naive split remains only as the relative-multi-list fallback (the
+    joined string then cannot exist as a whole).
+    """
+    text = text.strip()
+    if not text or "," not in text or Path(text).exists():
+        return [text] if text else []
+    if parts := [p.strip() for p in re.split(r",(?=[A-Za-z]:[\\/])", text) if p.strip()]:
+        if len(parts) > 1:
+            return parts
+    return [p.strip() for p in text.split(",") if p.strip()]
+
+
+def _explicit_out_path_disables(yaml_path: Path | None) -> set[str]:
+    """Output-path model paths the on-disk run YAML sets to an explicit ``null``.
+
+    The scan hands the GUI a **merged full** config where every output path
+    key exists with the model default ``None`` — a user-disabled ``null`` is
     indistinguishable there.  The raw YAML is the only ground truth: it carries
     overrides only, so a key present with ``None`` is a real disable while an
     absent key is "unset → generated default".  Missing/unreadable YAML (e.g. a
@@ -84,38 +102,40 @@ def _explicit_out_path_disables(yaml_path: Path | None) -> set[str]:
     if yaml_path is None or not (p := Path(yaml_path)).is_file():
         return set()
     try:
-        out = OmegaConf.load(p).get("out")
+        document = OmegaConf.load(p)
     except Exception:
-        _lf.debug("Cannot read out overrides from {} — assuming none disabled", p, exc_info=True)
-        return set()
-    if not isinstance(out, Mapping):
+        _lf.debug("Cannot read output overrides from {} — assuming none disabled", p, exc_info=True)
         return set()
     return {
-        key
-        for key in (f"{entity}_path" for entity in paths.NC_DEFAULT_ENTITIES)
-        if key in out and out.get(key) is None
+        dotted
+        for entity, dotted in paths.PathLayout.ENTITY_CFG_PATH.items()
+        if entity in paths.NC_DEFAULT_ENTITIES and explicit_none(document, dotted)
     }
 
 
 def _fill_generated_out_paths(cfg: dict, explicitly_disabled: set[str] = frozenset()) -> None:
-    """Fill missing (not explicitly disabled) ``out`` NC paths with generated defaults.
+    """Fill missing (not explicitly disabled) NC output paths with generated defaults.
 
-    Pure-dict helper (no Tk) — an absent or blank ``out.<entity>_path`` renders
-    as its :func:`tcm.paths.resolve_out_default` default (gray) instead of
-    empty/"disabled".  *explicitly_disabled* names keys the raw YAML set to
-    ``null`` (see :func:`_explicit_out_path_disables`); a ``None`` returned by
-    the resolver (file not needed: no positive ``dt_bins`` / binary output off,
-    or unresolvable ``input.path``) leaves the cell empty.
+    Pure-dict helper (no Tk) — an absent or blank output path renders as its
+    :func:`tcm.paths.resolve_out_default` default (gray) instead of empty/"disabled".
+    *explicitly_disabled* names model paths the raw YAML set to ``null`` (see
+    :func:`_explicit_out_path_disables`); a ``None`` returned by the resolver
+    (file not needed: no positive ``dt_bins`` / binary output off, or unresolvable
+    ``raw.path``) leaves the cell empty.
     """
-    out = cfg.get("out")
-    if not isinstance(out, dict):
-        return
     for entity in paths.NC_DEFAULT_ENTITIES:
-        if (key := f"{entity}_path") in explicitly_disabled:
+        dotted = paths.PathLayout.ENTITY_CFG_PATH[entity]
+        if dotted in explicitly_disabled:
             continue
-        if (cur := out.get(key)) is None or (isinstance(cur, str) and not cur.strip()):
-            if dv := paths.resolve_out_default(cfg, entity):
-                out[key] = dv
+        *parents, leaf = dotted.split(".")
+        node = to_omegaconf.select_path(cfg, ".".join(parents))
+        if not isinstance(node, dict):
+            continue
+        cur = node.get(leaf)
+        if (cur is None or (isinstance(cur, str) and not cur.strip())) and (
+            dv := paths.resolve_out_default(cfg, entity)
+        ):
+            node[leaf] = dv
 
 
 def _deliver_lazy_fill(
@@ -148,7 +168,7 @@ def _path_key_variants(path: Any) -> set[str]:
         p = Path(raw).expanduser()
         variants.add(str(p.absolute()))
         variants.add(str(p.resolve()))
-    except OSError, ValueError:
+    except (OSError, ValueError):
         pass
     return {value for value in variants if value}
 
@@ -170,7 +190,7 @@ def _scan_snapshot_for(app: object, path: Any) -> Any | None:
             return snapshot
         try:
             resolved = os.path.normcase(str(Path(str(key)).expanduser().resolve()))
-        except OSError, ValueError:
+        except (OSError, ValueError):
             continue
         if resolved in targets:
             return snapshot
@@ -603,8 +623,8 @@ class AppPagesMixin:
         getattr(self, "_probe_tasks", {})[stem] = task  # type: ignore[attr-defined]
 
         def _work() -> None:
-            input_cfg = (cfg.get("input") or {}) if isinstance(cfg, dict) else {}
-            path_str = input_cfg.get("path", "")
+            read_cfg = (to_omegaconf.select_path(cfg, "raw") or {}) if isinstance(cfg, dict) else {}
+            path_str = read_cfg.get("path", "")
             snapshot = None
             repaired = None
             try:
@@ -617,7 +637,7 @@ class AppPagesMixin:
                         with csv_load.probe_repair_scope(path_str) as on_stage:
                             snapshot = probe_path(
                                 path_str,
-                                averaging_interval=input_cfg.get("averaging_interval"),
+                                averaging_interval=read_cfg.get("averaging_interval"),
                                 on_stage=on_stage,
                             )
                         repaired = getattr(on_stage, "repaired", None)
@@ -724,7 +744,7 @@ class AppPagesMixin:
             return
         reloaded = False
         try:
-            # Hold the file-edge window for input.time_ranges defaults — the
+            # Hold the file-edge window for raw.time_ranges defaults — the
             # live sheet cells may later be emptied by the user.  A final read
             # marks even an empty result as done so tab switches do not retry.
             if time_ranges is not None or final:
@@ -733,14 +753,14 @@ class AppPagesMixin:
             config_dirty, metadata_dirty = dirty_flags(cs)
             if time_ranges and len(time_ranges) >= 2 and not (config_dirty or metadata_dirty):
                 # Only a clean tab is a faithful view of _cfg: a late lazy fill
-                # landing after an input.time_ranges edit would otherwise write
+                # landing after a raw.time_ranges edit would otherwise write
                 # file edges into _cfg/YAML and reload the sheet over the fix.
                 # The held _data_time_ranges above already serves empty-cell
                 # prefill, so dirty tabs keep their cells untouched.
                 if hasattr(cs, "_cfg") and isinstance(cs._cfg, dict):
-                    cur = cs._cfg.get("input", {}).get("time_ranges")
+                    cur = to_omegaconf.select_path(cs._cfg, "raw.time_ranges")
                     if not cur or len(cur) < 2 or not cur[0] or not cur[1]:
-                        cs._cfg.setdefault("input", {})["time_ranges"] = time_ranges
+                        set_path(cs._cfg, "raw.time_ranges", time_ranges)
                 if yp := self._yaml_paths.get(stem):
                     if yp.is_file():
                         try:
@@ -748,9 +768,9 @@ class AppPagesMixin:
 
                             ry = _ry()
                             cur_y = ry.load(yp) or {}
-                            cur_tr = (cur_y.get("input", {}) or {}).get("time_ranges")
+                            cur_tr = to_omegaconf.select_path(cur_y, "raw.time_ranges")
                             if not cur_tr or len(cur_tr) < 2 or not cur_tr[0] or not cur_tr[1]:
-                                cur_y.setdefault("input", {})["time_ranges"] = time_ranges
+                                set_path(cur_y, "raw.time_ranges", time_ranges)
                                 ry.dump(cur_y, stream=yp.open(encoding="utf-8", mode="w"))
                         except Exception:
                             pass
@@ -759,7 +779,7 @@ class AppPagesMixin:
                     cs.load(
                         cs._cfg,
                         full=self._full_mode,
-                        config_root=schema.Config,
+                        config_root=config.Config,
                         metadata=getattr(cs, "_setups", None),
                         sync_status=getattr(cs, "_sync_status", None),
                         metadata_path=getattr(cs, "_metadata_path", None),
@@ -778,8 +798,12 @@ class AppPagesMixin:
                     cs._apply_time_ranges_tint()
                     cs._apply_validations()
                     cs.sh.redraw()
+            # Edges may land after the first page rendered: re-apply the plot
+            # extent now, or navigation stays pinned to that first page.
+            with suppress(Exception):
+                cs._apply_plot_extent()
             # Lazy column materialisation for full-mode legacy/unscanned files.
-            # Simplified mode intentionally hides input.min/max, so inserting
+            # Simplified mode intentionally hides raw.min/max, so inserting
             # rows there would reveal a section the mode contract omits.  New
             # rows bypass load()'s styling chain, so repaint them explicitly.
             columns = getattr(cs, "_lazy_columns", ())
@@ -906,22 +930,16 @@ class AppPagesMixin:
 
     def _log_launch_args(self) -> None:
         """Mirror the process launch line into the GUI journal (survives log clears)."""
-        _lf.info("Launch arguments: {}", " ".join(self._original_argv))
+        _lf.debug("Launch arguments: {}", " ".join(self._original_argv))
 
     def _scan_impl(self) -> None:
         path = self._path_field.get().strip()
         if path and "," in path:
             # Shift+browse joins ``askopenfilenames()`` with "," and we support
             # multiple paths as a regex alternative ``parent/(a|b)`` via
-            # ``_fmt_multi``.  A single path may itself contain a comma
-            # (e.g. cruise ``251201_ABP64@i,t-chain``) — naive ``split(",")``
-            # would mangle it.  Multi-file strings are ``",".join`` of absolute
-            # paths (``B:\…``); an embedded comma is followed by
-            # ``t-chain\…``, not a drive.  Split only at "," before ``X:\``.
-            if Path(path).exists():
-                parts: tuple[str, ...] = ()
-            else:
-                parts = tuple(p.strip() for p in re.split(r",(?=[A-Za-z]:[\\/])", path) if p.strip())
+            # ``_fmt_multi`` — split drive-aware (``_split_joined_paths``) so a
+            # comma inside one path (cruise ``@i,t-chain``) survives intact.
+            parts = tuple(_split_joined_paths(path))
             if len(parts) > 1 and all(Path(p).is_absolute() for p in parts):
                 path = self._fmt_multi(parts)
                 self._path_field.set(path)
@@ -933,7 +951,7 @@ class AppPagesMixin:
         self._log_launch_args()  # the clear must not erase the process launch line
         # Live path field — not the stale startup argv — drives the scan,
         # so a GUI browse selection of ``_raw`` rescans that directory.
-        # YAML auto-detection (`.yaml`/`.yml` → `input.yaml_path` filter)
+        # YAML auto-detection (`.yaml`/`.yml` → `raw._yaml_path` filter)
         # happens in processing.run — no GUI-side plumbing needed.
         # An EMPTY path is forwarded as-is: it means "./" and the pipeline
         # owns the verdict (cli.call_in_raw_dir rejects anchors inside the
@@ -975,7 +993,7 @@ class AppPagesMixin:
             on_path_changed=lambda path: self._set_coefs_and_reload(stem, path),
             on_edit_restyler=cs._apply_edit_value,
             on_status=self._on_browse_status,
-            status_hint=_S.get("sheet.input.path", ""),
+            status_hint=_S.get("sheet.raw.path", ""),
             filetypes=DATA_FILETYPES,
             dir_title="",
             on_click=self._hide_progress_widgets,
@@ -983,17 +1001,17 @@ class AppPagesMixin:
             on_pick=self._maybe_switch_to_full_mode,
         )
         if self._full_mode:
-            # The scan merges the schema over the run YAML, so every out path
+            # The scan merges the model over the run YAML, so every output path
             # arrives as ``None`` — read the raw YAML to tell a user-disabled
             # ``null`` (must stay empty) from an unset key (fill with default).
             explicitly_disabled = _explicit_out_path_disables(yaml_path)
             # Thin run YAMLs carry only overrides — backfill structured defaults so
-            # _build_full renders every section (out/filter/program), not just input.
+            # _build_full renders every section, not just the ones present on disk.
             ensure_full_cfg(cfg)
             # Missing/blank (but not explicitly disabled) NC output paths →
             # render the generated default so the row is gray (default)
             # instead of empty/"disabled". Runs after backfill so an entirely
-            # absent ``out`` section is covered too. Paths the run cannot need
+            # absent ``write.nc`` section is covered too. Paths the run cannot need
             # (no positive dt_bins / binary output off) resolve to None and
             # stay empty by design.
             _fill_generated_out_paths(cfg, explicitly_disabled=explicitly_disabled)
@@ -1001,7 +1019,7 @@ class AppPagesMixin:
         cs.load(
             cfg,
             full=self._full_mode,
-            config_root=schema.Config,
+            config_root=config.Config,
             metadata=metadata,
             sync_status=sync_status,
             metadata_path=metadata_path,
@@ -1097,7 +1115,7 @@ class AppPagesMixin:
                 _lf.exception("metadata sync: failed to apply to tab {}", stem)
 
     def _set_coefs_and_reload(self, stem: str, coefs_path: str) -> None:
-        """Called from ConfigSheet when ``input.coefs`` path cell changes."""
+        """Called from ConfigSheet when the ``coefficients.path`` cell changes."""
         cs = self._pages.get(stem)
         if not cs or not coefs_path.strip():
             return
@@ -1105,9 +1123,10 @@ class AppPagesMixin:
         # pcid ("i90") — normalize before resolving the coefs table name
         tbl = format.pcid_to_raw_name(format.to_pcid_from_name(format.stem_to_pcid(stem)))
         try:
-            coefs = incl_calc.coefs.get_coefs(coefs_path.split(","), tbl)
+            coefs = incl_calc.coefs.get_coefs(_split_joined_paths(coefs_path), tbl)
         except Exception:
-            _lf.exception("Failed to load coefficients from {}", coefs_path)
+            with stage_ctx.section("Coefs", "{}: {} ({})", stem, coefs_path, tbl):
+                _lf.exception("Failed to load coefficients from {}", coefs_path)
             return
         # Confirmed coefs path = config change: the commit point for Ctrl-mode
         # escalation.  Doing this at browse click would also fire on Esc/cancel.
@@ -1115,13 +1134,56 @@ class AppPagesMixin:
             self._maybe_switch_to_full_mode()
         except Exception:
             pass
+        # Source attribution stashed by get_coefs (consumed once, as in
+        # get_coefs_from_cfg): distinguishes a file load from the defaults
+        # fallback, which must never silently pose as a reload.
+        src = getattr(incl_calc.coefs.get_coefs, "_src", None) or {}
+        incl_calc.coefs.get_coefs._src = None
+        from_file = sorted(src.get("from_file") or ())
+        source = Path(src["file"]).name if src.get("file") else coefs_path.strip()
+        if from_file:
+            with stage_ctx.section(
+                "Coefs",
+                "{}: {} → {} coefficients {} date={}",
+                stem,
+                source,
+                len(from_file),
+                from_file,
+                coefs.get("date") or "unset",
+            ):
+                pass
+        else:
+            with stage_ctx.section(
+                "Coefs", "{}: {} (tbl={}) — no coefficient group loaded, values unchanged", stem, source, tbl
+            ):
+                pass
         # get_coefs returns numpy arrays; cfg models the run YAML (plain lists)
-        cs._cfg.setdefault("input", {}).setdefault("coefs", {})["path"] = coefs_path
-        cs._cfg["input"]["coefs"].update(to_omegaconf.to_omegaconf_compatible_types(coefs))
+        from tcm.config_yaml import _deep_merge
+
+        # The merge below only serves the display rebuild: capture the
+        # pre-reload YAML baseline + snapshot first, and restore both after
+        # load, so the bundle save diffs the loaded coefs/path as changed
+        # leaves (persisted to the run YAML on Run) instead of treating the
+        # mutated baseline as already-saved state — and stays dirty.
+        import copy
+
+        baseline_coefs = copy.deepcopy(to_omegaconf.select_path(cs._cfg, "coefficients") or {})
+        with suppress(Exception):
+            snap = cs._data_snapshot()
+        set_path(cs._cfg, "coefficients.path", coefs_path)
+        _deep_merge(
+            cs._cfg.setdefault("coefficients", {}),
+            config.nest_prepare(to_omegaconf.to_omegaconf_compatible_types(coefs)),
+        )
         view_state = cs.capture_view_state() if hasattr(cs, "capture_view_state") else None
-        cs.load(cs._cfg, full=self._full_mode, config_root=schema.Config, preserve_plot=True)
+        cs.load(cs._cfg, full=self._full_mode, config_root=config.Config, preserve_plot=True)
         if view_state is not None:
             cs.apply_view_state(view_state)
+        if isinstance(getattr(cs, "_cfg", None), dict) and "coefficients" in cs._cfg:
+            cs._cfg["coefficients"] = baseline_coefs
+        with suppress(Exception):
+            if snap is not None:
+                cs._snap, cs._snap_rev = snap, -1
 
     def _on_scan_list(self, scan: ScanList) -> None:
         """Parent with multiple ``_raw`` anchors — list-fill only, no processing.
@@ -1206,7 +1268,7 @@ class AppPagesMixin:
     def _on_scan_error(self, exc: BaseException) -> None:
         try:
             self._path_field.set_error(True)  # failed search — red fg on the search path
-            self._surface_error(exc, _S["error.scan"], tip_path="path_field")
+            self._surface_error(exc, _S["error.scan"])
             self._fail_stage_tree()
             # Reset state to DEFAULT and clear progress so _poll_progress shows default text.
             self._cfg_state = ScanStage.DEFAULT
@@ -1243,6 +1305,14 @@ class AppPagesMixin:
     def _on_scan_ok(self, result: ScanResult | None) -> None:
         """Scan result handler — always leaves the scan phase, even on a malformed result."""
         try:
+            # A repair replaced entered files during generation: the search
+            # field names the corrected replacements (alternation) now.
+            if new_search := getattr(self.rt, "search_path", None):
+                self.rt.search_path = None
+                if new_search != self._path_field.get():
+                    with suppress(Exception):
+                        self._path_field.set(new_search)
+                        _lf.info("Search path updated to the repaired file names: {}", new_search)
             self._apply_scan_result(result)
         finally:
             self._end_scan()
@@ -1275,9 +1345,18 @@ class AppPagesMixin:
             return
         if not scan.collected:
             # Empty scan result: do not touch tabs/pages — delegate to the
-            # standard error recovery path (see _on_scan_error).
+            # standard error recovery path (see _on_scan_error).  Message-only
+            # UserInputError in English (it lands in the log): files were
+            # found, every candidate config was skipped — the log lines above
+            # name the reason per candidate.
             _lf.error("Scan collected no configs for {}", self._path_field.get())
-            self._on_scan_error(RuntimeError(f"No configs collected for {self._path_field.get()}"))
+            self._on_scan_error(
+                errors.UserInputError(
+                    f"No configs collected for {self._path_field.get()}: data files were found, "
+                    "but every candidate config was skipped — the log lines above name the reason "
+                    "(stale config, raw.path mismatch, or a config name that identifies no probe)"
+                )
+            )
             return
         # Burst GET is metadata, not input — scan returns it for display only (write on Run)
         # Preload device metadata for ``metadata`` node (frozen build includes meta_finder).
@@ -1301,20 +1380,20 @@ class AppPagesMixin:
 
         for stem, yp, cfg_dc in scan.collected:
             cfg = OmegaConf.to_container(cfg_dc, resolve=True)
-            prog = cfg.get("program")
-            if prog and prog.get("return_") == schema.Return.CFG_FROM_ARGS:
-                prog["return_"] = str(schema.Return.END)
+            execution = to_omegaconf.select_path(cfg, "control.execution")
+            if execution and execution.get("return_") == config.Return.CFG_FROM_ARGS:
+                execution["return_"] = str(config.Return.END)
             # Scan sidecars: add empty `min`/`max` leaves for every canonical
             # data column, preserving any user-entered threshold values.
-            input_cfg = cfg.get("input")
-            scan_path = (input_cfg or {}).get("path")
+            read_cfg = to_omegaconf.select_path(cfg, "raw")
+            scan_path = (read_cfg or {}).get("path")
             rt = getattr(self, "rt", None)
             columns = getattr(rt, "scan_columns", {}).get(str(scan_path), ()) if scan_path and rt else ()
-            if columns and isinstance(input_cfg, dict):
+            if columns and isinstance(read_cfg, dict):
                 for limit in ("min", "max"):
-                    current = input_cfg.get(limit)
+                    current = read_cfg.get(limit)
                     if isinstance(current, dict) or current is None:
-                        input_cfg[limit] = {**{column: None for column in columns}, **(current or {})}
+                        read_cfg[limit] = {**{column: None for column in columns}, **(current or {})}
             self._yaml_paths[stem] = Path(yp)
             md = reload.meta_for_stem(stem, device_meta)
             # Burst GET autofill for display (scan) — missing metadata only, no file write yet
@@ -1334,7 +1413,7 @@ class AppPagesMixin:
                 _scan_has_real_burst = not (_is_ph(bdt) and _is_ph(bst))
                 if md is None:
                     md = [[0, [None] * 11]]
-                    tr = cfg.get("input", {}).get("time_ranges") or []
+                    tr = to_omegaconf.select_path(cfg, "raw.time_ranges") or []
                     if len(tr) >= 2:
                         md[0][1][6], md[0][1][7] = tr[0], tr[1]
                     md[0][1][8], md[0][1][9] = bdt, bst
@@ -1501,7 +1580,7 @@ class AppPagesMixin:
                                 self._rail.set_dirty(stem, bool(cs.is_dirty), True)
                         except Exception:
                             pass
-            # Offer the determined sampling frequency in input.fs + the metadata comment.
+            # Offer the determined sampling frequency in raw.time_correction.fs + the metadata comment.
             try:
                 from tcm import processing as _proc_mod
 

@@ -16,8 +16,8 @@ never top-level.
 Usage::
 
     from tcm.states import HIER, Stage, fmt_item
-    stage_ctx.set_stage(1, Stage.LOAD, "Loading %s", path.name)
-    fmt_item(1, "load", 4)  # "1. Load/4"
+    stage_ctx.set_stage(1, Stage.RAW, "Loading %s", path.name)
+    fmt_item(1, "raw", 4)  # "1. Raw/4"
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ DONE_MARK: Final = "Done"
 class Stage(StrEnum):
     """Per-probe processing phase labels (value = transport key)."""
 
-    LOAD = "load"  # xr_io.load_raw / _load_batch
+    RAW = "raw"  # xr_io.load_raw / _load_batch
     COEFS = "coefs"  # prepare_coefs + save
     PROC = "proc"  # physical.process (calc + binning)
     WRITE = "write"  # logical persistence stage
@@ -65,9 +65,9 @@ class ScanStage(StrEnum):
 # Substages emitted by the pipeline for each logical stage.  Order is the
 # tree order and the position shown by the sublevel index.
 SUBPLAN: Final[dict[str, tuple[str, ...]]] = {
-    Stage.LOAD: ("read", "time_correction", "merge"),
-    Stage.COEFS: ("prepare", "save"),
-    Stage.PROC: ("filter_nan_out", "binning_raw", "velocity", "pressure"),
+    Stage.RAW: ("time_correction", "merge", "save"),
+    Stage.COEFS: (),  # `fit` is inserted by the extensions plan when active
+    Stage.PROC: ("filter_nan_out", "binning_raw", "velocity", "pressure", "binning_calc"),
     Stage.WRITE: (Stage.NC, Stage.TSV, Stage.COMBINE),
 }
 # Repeated persistence passes collapse into one logical stage for display.
@@ -83,7 +83,7 @@ STAGE_ALIAS: Final[dict[str, str]] = {
 _STAGE_NUMBERS: Final[dict[str, int]] = {
     name.value: num
     for num, name in enumerate(
-        (Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.WRITE),
+        (Stage.RAW, Stage.COEFS, Stage.PROC, Stage.WRITE),
         start=1,
     )
 }
@@ -100,13 +100,14 @@ _DISPLAY: Final[dict[str, str]] = {
     "time_correction": "Time correction",
     "filter_nan_out": "NaN out",
     "binning_raw": "Binning raw",
+    "binning_calc": "Binning calc",
     "velocity": "Velocity",
     "pressure": "Pressure",
-    "read": "Read",
     "merge": "Merge",
-    "prepare": "Prepare",
     "save": "Save",
-    Stage.LOAD: "Load",
+    "nc": "NC",
+    "tsv": "TSV",
+    Stage.RAW: "Raw",
     Stage.COEFS: "Coefficients",
     Stage.PROC: "Processing",
     Stage.WRITE: "Write",

@@ -28,11 +28,11 @@ from the legend label are given in parentheses.
 | `Battery` | Battery voltage (optional column); raw archive only, not in processed outputs. |
 | `Gx` | Calibrated gravity X component `Gx`, g: row of `Rz·Ag·(Axyz − Cg)`. |
 | `Gy` | Calibrated gravity Y component `Gy`, g. |
-| `Gz -1` | Calibrated gravity Z minus 1 g (`Gz − 1`): deviation from the vertical reference. |
+| `Gz - 1` | Calibrated gravity Z minus 1 g (`Gz − 1`): deviation from the vertical reference. |
 | `Hx` | Calibrated magnetic-field X component `Hx`: row of `Rz·Ah·(Mxyz − Ch)`. |
 | `Hy` | Calibrated magnetic-field Y component `Hy`. |
 | `Hz` | Calibrated magnetic-field Z component `Hz`. |
-| `G -1` | Gravity deviation `∥G∥ − 1`, g; beyond `filter.max.g_minus_1` → NaN. |
+| `G - 1` | Gravity deviation `∥G∥ − 1`, g; beyond `processing.nan_out.max.g_minus_1` → NaN. |
 | `θ` | Tilt angle from vertical, ° ([Marsh formula](../methodology/velocity.md#tilt-and-azimuth)). |
 | `V` | Speed magnitude from `kVabs` ([load function](../methodology/velocity.md#speed-magnitude)); equals `hypot(v, u)`. |
 | `Ψ` | Flow direction ψ, ° clockwise from north (where the flow goes) with `azimuth_shift_deg`; exported as `Vdir`. |

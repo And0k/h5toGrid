@@ -43,7 +43,7 @@ def check_unsupported(path: str | Path) -> str | None:
     """Immediate binary precheck: an NC/HDF5 input this build cannot read at all.
 
     Only the I/O policy gate qualifies: without HDF5 libraries (or with
-    ``program.use_h5=off``) nothing can open the file, so failing before any
+    ``control.execution.use_h5=off``) nothing can open the file, so failing before any
     scan is always right.  Processed outputs are *not* refused here — combine
     flows legitimately consume ``.proc_noAvg.nc`` / ``.proc_Avg.nc`` as inputs.
 

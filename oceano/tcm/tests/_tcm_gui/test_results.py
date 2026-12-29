@@ -54,6 +54,14 @@ def test_core_fields_are_required() -> None:
         RunResult.from_raw(([], [], None))
 
 
+def test_none_result_is_value_error_not_type_error() -> None:
+    """Pipeline ``None`` (binary full-run path) → ValueError, not ``len(None)``."""
+    with pytest.raises(ValueError, match="4 core fields, got None"):
+        ScanResult.from_raw(None)
+    with pytest.raises(ValueError, match="4 core fields, got None"):
+        RunResult.from_raw(None)
+
+
 def test_scan_list_and_event_kind_are_explicit() -> None:
     scan_list = ScanList("parent", [Path("a"), Path("b")])
 

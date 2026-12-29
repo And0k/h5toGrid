@@ -69,8 +69,8 @@ fit while only the drawing is culled.
 `pipeline_config(**overrides)` is `dataclasses.replace(PipelineConfig(), ...)` over the schema
 defaults, restricted to `SLIDER_FIELDS` (`robust`, `weighted`, `mad_threshold`,
 `n_iterations`) — an unknown field raises rather than being silently dropped. `PipelineConfig` is
-the dataclass behind the `proc.calib` group, so what each field means belongs to
-[§`proc`](../../../tcm/docs/reference/config_reference.md#proc--per-entry-point-processing-parameters-optional)
+the type of the `extensions.calibration.fit` document, so what each field means belongs to
+[§`extensions`](../../../tcm/docs/reference/config_reference.md#proc--per-entry-point-processing-parameters-optional)
 (and the estimator behind it to
 [§Calibration Wiki](../../../tcm/docs/methodology/calibration_wiki.md)); the pane only decides
 which of them a slider owns. Every field the sliders do not own stays exactly what a Run would

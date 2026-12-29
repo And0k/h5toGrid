@@ -27,6 +27,7 @@ import vsz_func as vf
 import vsz_load.ctd
 import vsz_load.meteo
 import vsz_names
+from data_layout import device_ids as dli
 from vsz_ctx import NaT
 from vsz_draw_init_tcm import vsz_draw_init_tcm
 
@@ -760,7 +761,7 @@ if __name__ in ("__main__", "builtins"):
         if not (sfx := p.stem[len(logs_txt_prefix) + 1 :]):
             # Save but continue to search until 1st file found with `sfx` that matches `probe` to overwrite
             log_txt = p
-        elif pid == sfx or "{type}{model}{number}".format_map(probe) == normalize_device_id(sfx):
+        elif pid == sfx or "{type}{model}{number}".format_map(probe) == dli.normalize_device_id(sfx):
             log_txt = p
             break
     if log_txt:

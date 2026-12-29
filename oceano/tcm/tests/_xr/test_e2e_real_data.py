@@ -15,9 +15,8 @@ import pytest
 import xarray as xr
 from omegaconf import DictConfig
 
-from tcm import _constants
+from tcm import _constants, config
 from tcm._xr import io as xr_io
-from tcm.schema import Return
 from tcm.processing import run_processing
 
 # ---------------------------------------------------------------------------
@@ -49,19 +48,20 @@ def real_env(tmp_path):
     shutil.copy2(_REAL_FILE, csv_file)
 
     cfg = DictConfig({
-        "input": {
+        "raw": {
             "path": str(csv_file),
-            "coefs": {"path": None},
-            "coefs": _COEFS,
             "tables": ["incl*"],
             "text_type": None,
-            "text_line_regex": None,
-            "prefix": None,
-            "dt_from_utc": 0,
+            "time_correction": {"dt_from_utc": 0, "mode": "snap"},
         },
-        "out": {"dt_bins": [0, 2, 600], "dir": str(proc_dir)},
-        "filter": {},  # corr_time_mode=True is now in input (default) → snap-to-grid preserves 10Hz
-        "program": {"return_": Return.END, "verbose": "INFO"},
+        "coefficients": config.nest_prepare(_COEFS),
+        "processing": {
+            "nan_out": {},
+            "binning": {"dt_bins": [0, 2, 600]},
+            "pressure": {},
+        },
+        "write": {"nc": {}, "tsv": {"text_path": proc_dir / "text_output"}, "veusz": {}},
+        "control": {"execution": {"return_": config.Return.END}},
     })
 
     return dict(
@@ -82,9 +82,9 @@ class TestE2ERealCSV:
 
     def test_load_raw_returns_datetime64_time(self, real_env):
         """xr_io.load_raw must produce datetime64 time (may be tz-aware)."""
-        cfg_in = real_env["cfg"].input
+        cfg_raw = real_env["cfg"].raw
         ds, _coefs = xr_io.load_raw(
-            cfg_in["path"], tbl="incl.*", cfg_in=cfg_in,
+            cfg_raw["path"], tbl="incl.*", cfg_raw=cfg_raw,
         )
         assert ds is not None, "load_raw returned None"
         assert hasattr(ds.time.dtype, "kind") and ds.time.dtype.kind == "M", (
@@ -127,7 +127,7 @@ class TestE2ERealCSV:
 
         run_processing(real_env["cfg"])
 
-        text_dir = Path(real_env["cfg"].out.get("text_path", real_env["proc_dir"]))
+        text_dir = Path(real_env["cfg"].write.tsv.get("text_path", real_env["proc_dir"]))
         tsv_files = list(text_dir.glob("*.tsv"))
         assert tsv_files, (
             f"No TSV files in {text_dir}; proc_dir: {list(real_env['proc_dir'].iterdir())}"

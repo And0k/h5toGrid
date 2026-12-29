@@ -216,7 +216,7 @@ def build_workbench() -> Any:
         sheet_w[:] = [table_w]
         config_sheet_container.objects = [
             loc.md("workbench.config", f"`{cand.stem}`"),
-            _caption_line("workbench.directory_hint", cand.get("input.path", "")),
+            _caption_line("workbench.directory_hint", cand.get("raw.path", "")),
             table_w,
             help_p,
         ]
@@ -240,7 +240,12 @@ def build_workbench() -> Any:
         if not sheet_cand:
             return
         cand = sheet_cand[0]
-        coefs = {**(cand.get("input.coefs") or {})}
+        # The sheet and the pipeline speak the nested prepare model; the instant
+        # triggers speak flat coefficient leaf names, so one round trip through
+        # tcm.config's own flatten/nest pair is the whole translation.
+        from tcm.config import flatten_prepare, nest_prepare
+
+        coefs = flatten_prepare(cand.get("coefficients") or {})
         try:
             new_coefs = calib_state.apply(kind, calib_state.read_triggers(cand.cfg), coefs)
         except Exception:  # noqa: BLE001 — a failed apply must leave the config intact
@@ -255,7 +260,7 @@ def build_workbench() -> Any:
         if new_coefs is None:
             return
         updated = OmegaConf.create(OmegaConf.to_container(OmegaConf.create(cand.cfg), resolve=True))
-        OmegaConf.update(updated, "input.coefs", new_coefs, merge=True)
+        OmegaConf.update(updated, "coefficients", nest_prepare(new_coefs), merge=True)
         _sheet_edited(updated)
         _set_status(f"{i18n.label(loc.current, 'workbench.apply')}: {kind}")
         _refresh_sheet()
@@ -475,7 +480,7 @@ def build_workbench() -> Any:
         if cand is not None:
             state.device_dir, state.info_path = _device_paths(cand)
             state.setups, state.next_num, state.unsaved = metadata.load_setups(
-                _read_device_entry(state.info_path, cand.pcid), cand.get("input.time_ranges") or None
+                _read_device_entry(state.info_path, cand.pcid), cand.get("raw.time_ranges") or None
             )
             state.baseline = metadata.snapshot(state.setups)
         meta_states[stem] = state
@@ -507,9 +512,11 @@ def build_workbench() -> Any:
             from meta_finder.config import DEVICES_FILE_NAME_YAML as INFO_YAML
             from tcm import paths
 
-            raw = paths.anchor_for_fs_path(Path(cand.get("input.path", "")).parent)
+            raw = paths.anchor_for_fs_path(Path(cand.get("raw.path", "")).parent)
             ddir = (
-                raw.parent if raw and raw.name.lower() == "_raw" else Path(cand.get("input.path", ".")).parent
+                raw.parent
+                if raw and raw.name.lower() == "_raw"
+                else Path(cand.get("raw.path", ".")).parent
             )
             return str(ddir), str(ddir / INFO_YAML)
         except Exception:  # noqa: BLE001 — an unresolvable anchor is an empty device file, not a crash
@@ -568,15 +575,15 @@ def build_workbench() -> Any:
     def _on_filter(fragment: dict) -> None:
         """A filter widget moved: write the block into the config, mark it, re-preview.
 
-        The pane edits the *same* ``filter`` block the config sheet renders, so
-        there is one place a threshold lives.  Persistence is then free: the Run
-        pre-write deep-merges this candidate's config, so a second write path
-        (the pane's own promote) would be a duplicate of an existing one.
+        The pane edits the *same* ``processing.nan_out`` block the config sheet
+        renders, so there is one place a threshold lives.  Persistence is then
+        free: the Run pre-write deep-merges this candidate's config, so a second
+        write path (the pane's own promote) would be a duplicate of an existing one.
         """
         if not sheet_cand:
             return
         cfg = OmegaConf.to_container(OmegaConf.create(sheet_cand[0].cfg), resolve=True)
-        cfg["filter"] = fragment
+        cfg.setdefault("processing", {})["nan_out"] = fragment
         _sheet_edited(OmegaConf.create(cfg))
         _refresh_sheet()  # the sheet must show what the pane just wrote
 
@@ -585,7 +592,9 @@ def build_workbench() -> Any:
         cand = next((r for r in rows if r.stem == stem), None)
         if cand is None:
             return
-        pane, _widgets = filter_panel.build_filter_pane(cand.get("filter") or {}, on_change=_on_filter)
+        pane, _widgets = filter_panel.build_filter_pane(
+            cand.get("processing.nan_out") or {}, on_change=_on_filter
+        )
         calib_pane_obj.despike["apex"] = _widgets  # I1: the fit despikes exactly what the preview shows
         filter_container.objects = [loc.md("workbench.filters", f"`{stem}`"), pane]
 

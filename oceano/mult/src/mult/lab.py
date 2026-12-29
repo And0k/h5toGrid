@@ -45,31 +45,33 @@ def request(
 ) -> PreviewRequest:
     """The candidate's resolved config + a window → a :class:`PreviewRequest`.
 
-    ``cfg`` is the row's composed config (top level ``input``/``out``/``filter``),
-    the same dict Run reads.  Coefficients go through
-    :func:`tcm.incl_calc.coefs.get_coefs_from_cfg` — the lab does not resolve
-    gains a second way, so a previewed velocity is the velocity Run computes.
+    ``cfg`` is the row's composed config (the ``load``/``coefficients``/
+    ``processing``/``write`` stages), the same dict Run reads.  Coefficients go
+    through :func:`tcm.incl_calc.coefs.get_coefs_from_cfg` on the
+    ``coefficients`` section — the lab does not resolve gains a second
+    way, so a previewed velocity is the velocity Run computes.
 
-    ``out.raw_db_path`` becomes the request's ``raw_nc``: a probe already
-    processed once is served from its own NetCDF, the pipeline's fast path.
-    Absent → ``None``, i.e. read the raw file.
+    ``raw.save.raw_db_path`` becomes the request's ``raw_nc``: a probe
+    already processed once is served from its own NetCDF, the pipeline's fast
+    path.  Absent → ``None``, i.e. read the raw file.
     """
     from tcm.incl_calc.coefs import get_coefs_from_cfg
 
-    cfg_in = dict(cfg.get("input") or {})
+    prepare = dict(cfg.get("coefficients") or {})
+    read = cfg.get("raw") or {}
+    path = Path(read.get("path", ""))
     pcid = cand.pcid
-    path = Path(cand.get("input.path", ""))
     raw_nc = _raw_nc(path, cfg)
     lf.debug("preview request for {} over window, raw_nc={}", pcid, raw_nc)
     return PreviewRequest(
         path=path,
         pcid=pcid,
-        cfg_in=cfg_in,
+        cfg_raw=dict(cfg.get("raw") or {}),
         window=window,
-        coefs=get_coefs_from_cfg(cfg_in, pcid),
-        cfg_filter=cfg.get("filter") or None,
-        calib=cfg_in.get("calib") or None,
-        text_type=cfg_in.get("text_type", "i"),
+        coefs=get_coefs_from_cfg(prepare, pcid),
+        cfg_processing=cfg.get("processing") or None,
+        corrections=dict(prepare.get("corrections") or {}) or None,
+        text_type=read.get("text_type") or "i",
         raw_nc=raw_nc,
     )
 
@@ -78,20 +80,20 @@ def _raw_nc(path: Path, cfg: dict[str, Any]) -> Path | None:
     """The raw NetCDF to serve a *text* source from, else ``None``.
 
     Mirrors ``tcm.processing``'s own condition for the fast path
-    (``src_path.suffix not in _EXT_BINARY and cfg["out"]["raw_db_path"]``) instead of
-    restating it, because the two must not drift: if the lab served a window the
-    pipeline would not, the preview would quietly disagree with the Run.
+    (``src_path.suffix not in _EXT_BINARY and raw.save.raw_db_path``)
+    instead of restating it, because the two must not drift: if the lab served a
+    window the pipeline would not, the preview would quietly disagree with the Run.
 
-    A **binary** ``input.path`` is the other half of the answer.  Pointing the input
-    at a ``.nc``/``.h5`` says "this file *is* the raw data" — :func:`tcm._xr.io.load_raw`
-    dispatches on the extension and opens it — so the output-side fast path is skipped
-    and the source is read directly.
+    A **binary** ``raw.path`` is the other half of the answer.  Pointing the
+    input at a ``.nc``/``.h5`` says "this file *is* the raw data" —
+    :func:`tcm._xr.io.load_raw` dispatches on the extension and opens it — so the
+    output-side fast path is skipped and the source is read directly.
     """
     from tcm.processing import _EXT_BINARY
 
     if path.suffix.lower() in _EXT_BINARY:
         return None
-    raw_db = (cfg.get("out") or {}).get("raw_db_path")
+    raw_db = ((cfg.get("raw") or {}).get("save") or {}).get("raw_db_path")
     return Path(raw_db) if raw_db else None
 
 
@@ -106,7 +108,7 @@ class LabSession:
 
     ds_raw: Any = None  # xr.Dataset — the loaded window, None until first load
     coefs: dict[str, Any] = field(default_factory=dict)
-    cfg_filter: dict[str, Any] | None = None
+    cfg_processing: dict[str, Any] | None = None
     regions: Regions = field(default_factory=Regions)
     result: Any = None  # last adopted PreviewResult
     generation: int = 0
@@ -208,3 +210,4 @@ def want_preview(
     session.bump()
     session.want(request(cand, cfg, window))
     return pump(shell_, session)
+

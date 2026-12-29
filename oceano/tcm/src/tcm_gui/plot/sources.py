@@ -16,8 +16,10 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from tcm import paths, plan
+from tcm import paths, plan, to_omegaconf
 from tcm._xr import storage
+
+from ..cli_cfg import NO_DEFAULT
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,7 +115,7 @@ def _tsv_tail_time(path: Path) -> np.datetime64 | None:
         field = line.split(b"\t", 1)[0].strip()
         try:
             stamp = pd.to_datetime(field.decode("ascii", "replace"))
-        except ValueError, TypeError:
+        except (ValueError, TypeError):
             continue  # a header line
         return None if pd.isna(stamp) else stamp.to_datetime64()
     return None
@@ -164,7 +166,7 @@ def source_time_bounds(source: OutputSource) -> TimeBounds | None:
             if source.kind == "tsv"
             else _nc_time_bounds(source.paths[0], source.tbl)
         )
-    except OSError, ValueError, TypeError, KeyError:
+    except (OSError, ValueError, TypeError, KeyError):
         bounds = None
     if len(_BOUNDS_CACHE) >= _BOUNDS_MAX:
         _BOUNDS_CACHE.pop(next(iter(_BOUNDS_CACHE)))
@@ -180,15 +182,13 @@ def _out_path(cfg: dict, entity: str) -> Path | None:
     against the process working directory, so the dropdown and stage tree name
     the same file.
     """
-    out = cfg.get("out") or {}
-    key = f"{entity}_path"
-    if key in out and not out.get(key):
+    cur = to_omegaconf.select_path(cfg, paths.PathLayout.ENTITY_CFG_PATH[entity], NO_DEFAULT)
+    if cur is not NO_DEFAULT and not cur:
         return None
     try:
-        layout = paths.PathLayout.from_cfg(cfg.get("input") or {}, out)
-        if (resolved := layout.resolve(entity)) is not None:
+        if (resolved := paths.PathLayout.from_cfg(cfg).resolve(entity)) is not None:
             return Path(resolved)
-    except OSError, TypeError, ValueError:
+    except (OSError, TypeError, ValueError):
         pass
     value = paths.resolve_out_default(cfg, entity)
     return Path(value) if value else None
@@ -196,12 +196,11 @@ def _out_path(cfg: dict, entity: str) -> Path | None:
 
 def _text_dir(cfg: dict) -> Path | None:
     """Resolve the text-output directory from the config layout."""
-    out = cfg.get("out") or {}
-    if not out.get("text_path"):
+    if not to_omegaconf.select_path(cfg, "write.tsv.text_path"):
         return None
     try:
-        return paths.PathLayout.from_cfg(cfg.get("input") or {}, out).resolve("text")
-    except OSError, TypeError, ValueError:
+        return paths.PathLayout.from_cfg(cfg).resolve("text")
+    except (OSError, TypeError, ValueError):
         return None
 
 
@@ -210,7 +209,7 @@ def _has_nc_group(path: Path | None, tbl: str) -> bool:
         return False
     try:
         return storage.has_time_group(path, tbl)
-    except OSError, KeyError, ValueError:
+    except (OSError, KeyError, ValueError):
         return False
 
 
@@ -225,7 +224,7 @@ def _nc_sources(cfg: dict, pcid: str) -> list[OutputSource]:
 
     avg = _out_path(cfg, "avg_db")
     if avg is not None and avg.is_file():
-        for dt_bin in sorted(plan.dt_bins(cfg.get("out") or {})):
+        for dt_bin in sorted(plan.dt_bins(to_omegaconf.select_path(cfg, "processing.binning") or {})):
             bin_s = int(dt_bin.total_seconds())
             if bin_s <= 0:
                 continue
@@ -275,13 +274,13 @@ def source_from_path(path: Path, pcid: str) -> OutputSource | None:
 
 def _tsv_sources(cfg: dict, pcid: str) -> list[OutputSource]:
     """Existing TSV files grouped by bin; split-period files are one source."""
-    out = cfg.get("out") or {}
+    binning = to_omegaconf.select_path(cfg, "processing.binning") or {}
     text_dir = _text_dir(cfg)
     if text_dir is None or not text_dir.is_dir():
         return []
-    min_save = plan.dt_min_save(out)
+    min_save = plan.dt_min_save(binning)
     sources: list[OutputSource] = []
-    for dt_bin in sorted(plan.dt_bins(out)):
+    for dt_bin in sorted(plan.dt_bins(binning)):
         if dt_bin < min_save:
             continue
         bin_s = int(dt_bin.total_seconds())

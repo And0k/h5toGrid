@@ -180,7 +180,7 @@ def _source_uri(path: str) -> str:
         return ""
     try:
         return _allowed_paths.to_uri(path) if Path(path).is_file() else ""
-    except OSError, ValueError:
+    except (OSError, ValueError):
         return ""
 
 

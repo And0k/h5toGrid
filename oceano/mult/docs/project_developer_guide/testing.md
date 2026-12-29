@@ -45,9 +45,9 @@ by running the headless command.
 | `test_tab_bar.py` | the core pane set, instrument additions, collision handling, label resolution |
 | `test_lab.py` | request construction, staleness generation, newest-wins request slot, `clear` invalidation |
 | `test_selector.py` | the channel table (config path + colour per channel), region state, millisecond conversion, CDS sync, config patch, layer construction |
-| `test_filter_panel.py` | threshold/despike mapping, despike window, promote-to-YAML, the widget↔config round trip, the pane's widgets and change hook |
-| `test_calib_state.py` | the tri-state table, trigger readiness, `g0xyz → Rz`, declination/add shift, the `input.calib` patch |
-| `test_calib_fit.py` | known-answer ellipsoid fit, gauge property, per-channel coefficient names, promote consumes `input.calib` |
+| `test_filter_panel.py` | threshold/despike mapping, despike window, promote-to-YAML (apex excluded), the widget↔config round trip, the pane's widgets and change hook |
+| `test_calib_state.py` | the tri-state table, trigger readiness, `g0xyz → Rz`, declination/add shift, the corrections patch |
+| `test_calib_fit.py` | known-answer ellipsoid fit, gauge property, per-channel coefficient names, promote consumes the corrections block |
 | `test_shell.py` | scan phase stop, candidate rows, stem composite, off-thread job, busy guard, pause gate |
 | `test_views.py` | candidate frame, metadata Tabulator selection, progress bars, pause toggle, the shared log-queue bridge |
 | `test_config_tree.py` | JSON editor wiring, snapshot undo/redo, redo-tail discard, history bound, dotted-path reads |

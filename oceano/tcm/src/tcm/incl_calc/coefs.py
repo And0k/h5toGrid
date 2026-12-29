@@ -14,7 +14,7 @@ import pandas as pd
 from omegaconf import OmegaConf
 from utils import log_init
 
-from tcm import _constants, format, policy, schema, to_omegaconf
+from tcm import _constants, config, format, policy
 from tcm._xr import coefs as _xr_coefs
 
 lf = log_init.LoggingStyleAdapter(__name__)
@@ -76,16 +76,17 @@ def mag_dec(lat, lon, time: datetime, depth: float = 0):
 
 
 def _load_coefs_from_yaml(yaml_path: Path) -> dict[str, Any] | None:
-    """Load coefficients from a YAML file exported by export_coefs_to_yaml.py.
+    """Load coefficients from a YAML coefficient document.
 
-    Expected structure: ``input.coefs: {Ag: [...], Cg: [...], ...}``
-    Returns dict in the same format as HDF5 load_coefs (with 'dates' key).
+    Expected structure: ``coefficients`` (the unified model's
+    coefficient section).  Returns a flat dict in the same format as the HDF5
+    loader (with a ``dates`` key).
     """
     cfg = OmegaConf.load(yaml_path)
-    coefs_node = cfg.get("input", {}).get("coefs", None)
-    if coefs_node is None:
+    prepare = cfg.get("coefficients", None)
+    if prepare is None:
         return None
-    coefs_dict = OmegaConf.to_container(coefs_node, resolve=True)
+    coefs_dict = config.flatten_prepare(OmegaConf.to_container(prepare, resolve=True))
     coefs_dict.setdefault("dates", {})
 
     lf.debug("Loaded coefficients from {}", yaml_path)
@@ -161,16 +162,19 @@ def load_coefs(store, tbl: str):
         return _load_coefs_from_yaml(yaml_path)
 
     # NC4 path — delegate to xr-native reader
-    if store_path.suffix == ".nc":
+    if store_path.suffix.lower() == ".nc":
         return _xr_coefs.load_coefs_from_nc(store_path, tbl)
 
+    # Missing file → None for every suffix (the search-list contract): without
+    # this gate a suffix-less nonexistent path reached h5py and raised instead
+    # of falling through to the next candidate / defaults.
+    if not isinstance(store, pd.HDFStore) and not store_path.exists():
+        lf.debug("Coefficients file {} not found", store_path)
+        return None
+
     # HDF5 path — skip if binary I/O disabled (noh5 mode)
-    if not isinstance(store, pd.HDFStore) and store_path.suffix in _constants.EXT_HDF5:
-        if not policy.io():
-            return None  # silent skip — caller falls through to YAML coefs
-        if not store_path.exists():
-            lf.debug("Coefficients file {} not found", store_path)
-            return None
+    if not isinstance(store, pd.HDFStore) and store_path.suffix in _constants.EXT_HDF5 and not policy.io():
+        return None  # silent skip — caller falls through to YAML coefs
 
     # HDF5 load via h5py — coefs stored as plain HDF5 groups/datasets
     # (written by h5inclinometer_coef.h5copy_coef; pytables never needed).
@@ -205,7 +209,7 @@ def get_coefs(coefs_paths: Sequence, tbl: str, coefs_ovr: Mapping[str, Any] | No
 
     :param coefs_paths: ordered list of search paths (H5, YAML dir, NC).
     :param tbl: coefficient table name (from :func:`format.pcid_to_raw_name`).
-    :param coefs_ovr: config overrides (``input.coefs``), defaults to None.
+    :param coefs_ovr: config overrides (``coefficients``), defaults to None.
     :return: merged coefficients dict with array values as numpy ndarrays.
     """
 
@@ -217,10 +221,10 @@ def get_coefs(coefs_paths: Sequence, tbl: str, coefs_ovr: Mapping[str, Any] | No
 
     defaults = {
         k: v_def
-        for k, v in schema.ConfigInCoefs_InclProc.__dataclass_fields__.items()
-        if k != "path"
-        and (v_def := to_omegaconf.get_field_default(v)) is not None
-        and not (isinstance(v_def, (list, dict)) and ((not v_def) or not any(lst != [] for lst in v_def)))
+        for k, v_def in config.coef_defaults().items()
+        if k not in ("path", "dates", "date")
+        and v_def is not None
+        and (not isinstance(v_def, (list, dict)) or v_def)
     }
 
     coefs_ovr_dates: dict[str, Any] = {}
@@ -234,11 +238,6 @@ def get_coefs(coefs_paths: Sequence, tbl: str, coefs_ovr: Mapping[str, Any] | No
                 or (isinstance(v_ovr, list) and ((not v_ovr) or not any(lst != [] for lst in v_ovr)))
             )
         ]
-        # ``P_t`` (2-D pressure-T polynomial) supersedes the legacy scalar
-        # triples ``P``, ``PBattery``, ``PTemp`` — check **early** so they
-        # don't keep coefs_paths alive when the user already has ``P_t``.
-        if coefs_ovr.get("P_t") is not None:
-            not_ovr = [k for k in not_ovr if k not in ("P", "PBattery", "PTemp")]
         if len(not_ovr) < len(defaults):
             if not not_ovr:
                 coefs_paths = []
@@ -269,7 +268,7 @@ def get_coefs(coefs_paths: Sequence, tbl: str, coefs_ovr: Mapping[str, Any] | No
             lf.warning(
                 'Not found coefs "{:s}" in {}, {:s}redefined from run config — using defaults',
                 tbl,
-                coefs_paths,
+                f"[{', '.join(map(str, coefs_paths))}]",
                 "" if not not_ovr else f"{not_ovr} not " if len(not_ovr) < len(defaults) else "none ",
             )
             coefs_load = {**(coefs_ovr or {}), "dates": coefs_ovr_dates}
@@ -352,13 +351,9 @@ def get_coefs(coefs_paths: Sequence, tbl: str, coefs_ovr: Mapping[str, Any] | No
 
 def coefs_format_for_h5(coef: Mapping[str, Any], pcid: str = None, date: str | None = None):
     if coef is None:
-        coef = schema.ConfigInCoefs_InclProc().__dict__
+        coef = config.flatten_prepare(config.ConfigCoefficients())
         if not pcid.split("_")[-1].startswith("p"):
             del coef["P_t"]
-        if not pcid.startswith("w"):
-            del coef["P"]
-            del coef["PBattery"]
-            del coef["PTemp"]
     elif "Rz" not in coef and ("Ag" in coef or "Ah" in coef):
         coef["Rz"] = np.eye(3)
 
@@ -384,45 +379,25 @@ def coefs_format_for_h5(coef: Mapping[str, Any], pcid: str = None, date: str | N
     }
 
 
-def get_coefs_from_cfg(cfg_in: dict, pcid: str) -> dict:
-    """Resolve coefficients: ``input.coefs.path`` file → ``input.coefs`` override.
-    1. Build a ``coefs_paths`` fallback chain:
-    explicit ``input.coefs.path`` from YAML → class-default HDF5 path → sibling "yaml_export/" dir.
-    2. merge logic + converts YAML list values to numpy arrays
+def get_coefs_from_cfg(cfg_prepare: Mapping[str, Any], pcid: str) -> dict:
+    """Resolve coefficients: explicit ``coefficients.path`` document → ``prepare`` overrides.
 
-    The "yaml_export/" dir should have same coefficients as in default HDF5 path to be used silently in the
-    environments without hdf5 support
+    Only the document named by ``coefficients.path`` is searched (when set);
+    there is no implicit fallback to the bundled ``cfg/coef`` library — point
+    ``path`` at it explicitly for standalone legacy use.  Without a path the
+    config leaves alone resolve (schema defaults where unset).
 
-    :param cfg_in: ``cfg.input`` as a plain dict.
+    :param cfg_prepare: the ``coefficients`` section as a plain mapping.
     :param pcid: probe column ID (e.g. ``"i_01"``).
     :return: merged coefficients dict with array values as numpy ndarrays.
     """
-    # Hard break: old key input.coefs_path is removed
-    if "coefs_path" in cfg_in:
-        lf.error(
-            "Unknown key 'input.coefs_path' — renamed to 'input.coefs.path'. "
-            "Move the value into input.coefs.path (Path | None)."
-        )
-        raise KeyError("input.coefs_path is removed, use input.coefs.path")
-    coefs_cfg = cfg_in.get("coefs") or {}
-    # OmegaConf / dataclass → plain dict safe
-    if OmegaConf.is_config(coefs_cfg):
-        coefs_cfg = OmegaConf.to_container(coefs_cfg, resolve=True)
-    coefs_paths: list = []
-    if cp := coefs_cfg.get("path"):
-        coefs_paths.append(Path(cp) if not isinstance(cp, Path) else cp)
-    cp_default = schema.ConfigInCoefs_InclProc.__dataclass_fields__["path"].default
-    if cp_default and cp_default not in coefs_paths:
-        # Skip H5 path when binary I/O is unavailable/disabled
-        if Path(cp_default).suffix not in _constants.EXT_HDF5 or policy.io():
-            coefs_paths.append(Path(cp_default))
-    # Always add yaml_export dir as fallback (may be the only working source
-    # when io().h5 is False or the H5 file is missing in dist builds).
-    if cp_default:
-        yaml_dir = Path(cp_default).parent / "yaml_export"
-        if yaml_dir not in coefs_paths:
-            coefs_paths.append(yaml_dir)
-    coefs_ovr = {k: v for k, v in coefs_cfg.items() if k != "path"} or None
+    # Hard break: the old flat key is removed.
+    if "coefs_path" in cfg_prepare:
+        lf.error("Unknown key 'coefs_path' in preparation config — the coefficient source is 'path'.")
+        raise KeyError("coefs_path is removed, use coefficients.path")
+    source = cfg_prepare.get("path")
+    coefs_paths: list = [Path(source) if not isinstance(source, Path) else source] if source else []
+    coefs_ovr = {k: v for k, v in config.flatten_prepare(cfg_prepare).items() if k not in ("path",)} or None
     cfg_in_coefs = get_coefs(
         coefs_paths,
         tbl=format.pcid_to_raw_name(pcid),
@@ -451,7 +426,7 @@ def get_coefs_from_cfg(cfg_in: dict, pcid: str) -> dict:
         lf.info(
             "Coefs for {}: paths={}, date={}, {} override keys",
             pcid,
-            coefs_paths,
+            f"[{', '.join(map(str, coefs_paths))}]",
             (coefs_ovr or {}).get("date", "N/A"),
             len(coefs_ovr) if coefs_ovr else 0,
         )

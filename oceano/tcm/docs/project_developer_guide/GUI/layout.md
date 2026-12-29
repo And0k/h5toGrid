@@ -29,7 +29,7 @@ root
 │       │   subscript totals, red `›`.
 │       │   ScanStage.DEFAULT → scan_stage.default
 │       │   ScanStage.DONE → scan_stage.done / run completion caption
-│       │   During run: `1/4. Load›1/3. Read›Chunk 2/10` (no probe here)
+│       │   During run: `1/4. Raw›Chunk 2/10` (no probe here)
 │       ├── column=1: _prog_stage (StageProgress, length=73)        ┐ gridded
 │       └── column=2: _prog_stage_text (ttk.Label, anchor="w")      ┘ together
 │           Current sub-stage name (errors take precedence); the full
@@ -97,6 +97,7 @@ control it:
 | `_on_path_hover_in` | mouse enters path field | `_status_lbl` | hover hint |
 | `_begin_scan` / `_on_run` | scan / Run start | `_status_lbl` | `""` — hard clear (`_clear_status_now`: pending debounce + dwell dropped, no linger) |
 | `_poll_progress` (clear flag) | probe boundary | `_status_lbl` | `""` (one-shot) |
+| `_flush_log_status` | DEBUG record drained by `_poll_logs`, at most once per `App._LOG_STATUS_MS` window | `_status_lbl` | latest DEBUG line of the window (raw, first line only) |
 
 `_poll_progress` only writes `""` when `progress_stage.consume_clear()`
 returns `True` — a one-shot flag set by `ProgressState.clear_and_reset()`
@@ -104,6 +105,20 @@ at each probe boundary in `processing.run_processing`.  This prevents
 aggressive clearing of "Ready", "Done …", and hover hints during idle
 and inter-probe gaps, while still wiping stale stage text from the
 previous probe.
+
+**DEBUG→status mirror**: `_poll_logs` hands every drained record to
+`_note_log_status` (only `DEBUG`; the journal elide toggle only hides spans in
+`_log`, never the queue, so the mirror ignores it).  Pending lines collapse to
+the latest one; at each `_LOG_STATUS_MS` (1 s) window end `_flush_log_status`
+shows it raw in `_status_lbl`, replacing the previous line.  While an error
+tip, dwell tip, label hover, or `_any_hovering` owns the label the pending line
+waits for the next window.  A logging-free window erases the shown line only
+when idle — no scan/run, worker task, or plot load (canonical case: the
+`[# User]` span with nothing drawing) — and the label still shows exactly that
+line (`_status_last_text`); busy or hover-replaced lines stay until the usual
+mouse-motion statuses replace them, and the window stops until the next DEBUG
+record re-arms it.  The phase-start hard clear (`_clear_status_now`) cancels
+the window and drops pending/shown state.
 
 ## Scan phase: clock cursor + search lock
 

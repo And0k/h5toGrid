@@ -16,7 +16,7 @@ from omegaconf import OmegaConf
 
 from tcm import cli, format
 from tcm._constants import RAW_DIR_NAME
-from tcm.schema import Config, Return
+from tcm.config import Config, Return, nest_prepare
 from tcm_gui._cell_spec import display_date
 from tcm_gui.results import DeviceMeta
 
@@ -72,11 +72,11 @@ def test_run_does_not_crash_on_metadata_time_range(tmp_path, monkeypatch, mocker
     mock_sh.get_children.side_effect = lambda parent="": list(_kids2.get(parent or "", ()))
     # Minimal cfg with time_ranges so _build_metadata would also create time_range row
     cfg = {
-        "input": {
+        "raw": {
             "path": str(tmp_path / "dummy.txt"),
             "time_ranges": ["2026-07-11T12:00:00", "2026-07-20T12:00:00"],
-            "coefs": {},
-        }
+        },
+        "coefficients": {},
     }
     # Provide a fake date cell so _ph.get returns something (to trigger the has_date branch)
     with patch.object(sheet_mod, "Sheet", return_value=mock_sh):
@@ -163,7 +163,7 @@ def test_build_metadata_empty_path_does_not_probe_cwd(tmp_path):
         cs._meta = {}
         cs._nv = 6
         cs._full = False
-        cs._cfg = {"input": {"path": path_val}}
+        cs._cfg = {"raw": {"path": path_val}}
         cs._config_root = Config
         cs._snap = ()
         cs._snap_meta = ()
@@ -203,7 +203,7 @@ def test_build_metadata_empty_path_does_not_probe_cwd(tmp_path):
 def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker):
     """With cruise/info_devices.yaml, burst_dt/t must be 60/600, not '?'.
 
-    Regression: _build_metadata fallback to input.time_ranges[0,-1] was overwriting
+    Regression: _build_metadata fallback to raw.time_ranges[0,-1] was overwriting
     device values when _meta_for_stem returned None (e.g. wrong device-dir lookup).
     """
     cruise = tmp_path / "260711_Pionerskiy@i"
@@ -222,12 +222,14 @@ def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker)
     # Return a real DictConfig so collected can be OmegaConf.to_container'd
     mocker.patch(
         "tcm.processing.run_processing",
-        return_value=OmegaConf.create({"input": {"path": "x"}, "program": {"return_": str(Return.END)}}),
+        return_value=OmegaConf.create(
+            {"raw": {"path": "x"}, "control": {"execution": {"return_": str(Return.END)}}}
+        ),
     )
     res = cli.call_in_raw_dir(
         __import__("tcm.processing", fromlist=["run"]).run,
-        input={"path": str(raw)},
-        program={"return_": Return.CFG_FROM_ARGS},
+        raw={"path": str(raw)},
+        control={"execution": {"return_": Return.CFG_FROM_ARGS}},
         exit_on_error=False,
     )
     assert len(res) >= 4
@@ -266,8 +268,8 @@ def test_metadata_sheet_shows_device_not_fallback(tmp_path, monkeypatch, mocker)
 
     stem0, _, cfg_dc0 = collected[0]
     cfg0 = OmegaConf.to_container(cfg_dc0, resolve=True)
-    if cfg0.get("program", {}).get("return_") == str(Return.CFG_FROM_ARGS):
-        cfg0["program"]["return_"] = str(Return.END)
+    if cfg0.get("control", {}).get("execution", {}).get("return_") == str(Return.CFG_FROM_ARGS):
+        cfg0["control"]["execution"]["return_"] = str(Return.END)
     md0 = _meta_for_stem(stem0)
     assert md0 is not None
     assert md0[8] == 60 and md0[9] == 600
@@ -491,7 +493,7 @@ def test_poll_dirty_tabs_propagates_real_bool(_session_tk_root, tmp_path):
         sheet.sh.destroy()
 
 
-def test_edit_coef_date_marks_tab_dirty(_session_tk_root):
+def test_edit_coef_date_marks_tab_dirty(_session_tk_root, tmp_path):
     """Regression: editing a coef date cell (tksheet col 1 on a date-only row
     with ``max_col=0``) left ``is_dirty`` False — ``_data_snapshot`` skipped
     the whole row, so the date edit was invisible to dirty tracking.
@@ -521,12 +523,21 @@ def test_edit_coef_date_marks_tab_dirty(_session_tk_root):
             coefs[name] = [[0.0] * shape[1] for _ in range(shape[0])]
         else:
             coefs[name] = [0.0] * shape[0]
-    cfg = {"input": {"path": "D:/x/dummy.txt", "coefs": coefs}}
+    src = tmp_path / "dummy.txt"
+    src.write_text(
+        "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz,Battery,Temp\n"
+        "2024,01,01,00,00,00,1,2,3,4,5,6,12.5,25\n",
+        encoding="utf-8",
+    )
+    cfg = {
+        "raw": {"path": str(src)},
+        "coefficients": nest_prepare(coefs),
+    }
 
     sheet = ConfigSheet(root)
     sheet.sh.pack(fill="both", expand=True)
     try:
-        sheet.load(cfg, full=False, config_root=Config)
+        sheet.load(cfg, full=True, config_root=Config)
         root.update_idletasks()
         root.update()
         assert not sheet.is_dirty, "tab dirty right after clean load"
@@ -595,10 +606,9 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
     # Case 1: time_ranges present → autofill seeds time_st/time_en (was passing)
     sheet, md_path = _make_sheet(
         {
-            "input": {
+            "raw": {
                 "path": "D:/x/_raw/dummy.txt",
                 "time_ranges": ["2026-07-11T12:20:12", "2026-07-11T12:20:13"],
-                "coefs": {},
             },
         }
     )
@@ -632,10 +642,7 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
     # prompt-before-close / branch-on-dirty works.
     sheet2, md_path2 = _make_sheet(
         {
-            "input": {
-                "path": "D:/x/_raw/dummy.txt",
-                "coefs": {},
-            },
+            "raw": {"path": "D:/x/_raw/dummy.txt"},
         }
     )
     try:
@@ -660,10 +667,9 @@ def test_autofilled_metadata_dirty_but_not_coefs(_session_tk_root, tmp_path, moc
 
 def _make_cfg() -> dict:
     return {
-        "input": {
+        "raw": {
             "path": "D:/x/_raw/dummy.txt",
             "time_ranges": ["2026-07-11T12:20:12", "2026-07-20T10:34:06"],
-            "coefs": {},
         }
     }
 
@@ -953,8 +959,8 @@ def test_update_input_fs_marks_run_config_dirty(tmp_path) -> None:
         sh = ConfigSheet(root)
         sh.sh.pack(fill="both", expand=True)
         sh.load(
-            {"input": {"path": "D:/x/_raw/dummy.txt", "coefs": {}, "fs": None}},
-            full=False,
+            {"raw": {"path": "D:/x/_raw/dummy.txt", "time_correction": {"fs": None}}},
+            full=True,
             config_root=Config,
             metadata=[[0, [None] * 11]],
             metadata_path=str(tmp_path / "info.yaml"),

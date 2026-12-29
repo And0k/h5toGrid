@@ -64,14 +64,14 @@ def _tree(pcid: str = "i1") -> stage_view.Tree:
 def test_seeded_tree_precreates_the_three_fixed_stages() -> None:
     tree = _tree()
     assert sorted(tree.stages) == [1, 2, 3]
-    assert [s.name for s in tree.stages.values()] == ["load", "coefs", "proc"]
+    assert [s.name for s in tree.stages.values()] == ["raw", "coefs", "proc"]
     assert {s.state for s in tree.stages.values()} == {"pending"}
     assert tree.cur is None
 
 
 def test_a_stage_beyond_the_fixed_three_appears_on_arrival() -> None:
     tree = _tree()
-    assert stage_view.feed(tree, _live("i1", [(stage_ctx.set_stage, (1, "load", "x"))])) == 1
+    assert stage_view.feed(tree, _live("i1", [(stage_ctx.set_stage, (1, "raw", "x"))])) == 1
     assert sorted(tree.stages) == [1, 2, 3]  # stage 4 has not been announced
     stage_view.feed(tree, _live("i1", [(stage_ctx.set_stage, (4, "write", "y"))]))
     assert sorted(tree.stages) == [1, 2, 3, 4]
@@ -83,7 +83,7 @@ def test_entering_a_stage_closes_the_previous_one_and_its_sublevels() -> None:
     recs = _live(
         "i1",
         [
-            (stage_ctx.set_stage, (1, "load", "x")),
+            (stage_ctx.set_stage, (1, "raw", "x")),
             (stage_ctx.set_sublevel, ("read", "chunk")),
             (stage_ctx.set_stage, (2, "coefs", "y")),
         ],
@@ -96,7 +96,7 @@ def test_entering_a_stage_closes_the_previous_one_and_its_sublevels() -> None:
 
 def test_records_of_another_probe_are_ignored() -> None:
     tree = _tree("i1")
-    assert stage_view.feed(tree, _live("other", [(stage_ctx.set_stage, (1, "load", "x"))])) == 0
+    assert stage_view.feed(tree, _live("other", [(stage_ctx.set_stage, (1, "raw", "x"))])) == 0
     assert tree.stages[1].state == "pending"
 
 
@@ -105,7 +105,7 @@ def test_sublevels_are_keyed_by_name_and_repeats_update_the_same_row() -> None:
     recs = _live(
         "i1",
         [
-            (stage_ctx.set_stage, (1, "load", "x")),
+            (stage_ctx.set_stage, (1, "raw", "x")),
             (stage_ctx.set_sublevel, ("read", "chunk 1/3")),
             (stage_ctx.set_sublevel, ("read", "chunk 2/3")),
         ],
@@ -138,7 +138,7 @@ def test_restore_marks_seen_stages_done_and_the_last_one_interrupted() -> None:
     from tcm_gui.journal import ProbeState, StageSeg
 
     ps = ProbeState(pcid="i1", last=3)
-    ps.stages[1] = StageSeg(file=Path("x.log"), a=0, name="load", b=3)
+    ps.stages[1] = StageSeg(file=Path("x.log"), a=0, name="raw", b=3)
     ps.stages[3] = StageSeg(file=Path("x.log"), a=3, name="proc", b=9)
     tree = _tree()
     stage_view.restore(tree, ps, ended=False)
@@ -165,8 +165,8 @@ def test_the_real_journal_reader_folds_a_synthetic_log(tmp_path) -> None:
     run.mkdir(parents=True)
     log_text = (
         "2026-01-01 00:00:00 INFO [Probe i1] started\n"
-        "2026-01-01 00:00:01 INFO [## Probe i1\u203aLoad] Loading x.txt\n"
-        "2026-01-01 00:00:02 INFO [### Probe i1\u203aLoad\u203aRead]"
+        "2026-01-01 00:00:01 INFO [## Probe i1\u203aRaw] Loading x.txt\n"
+        "2026-01-01 00:00:02 INFO [### Probe i1\u203aRaw\u203aRead]"
         " chunk 1/2\n"
         "2026-01-01 00:00:03 INFO [## Probe i1\u203aProc] Processing\n"
         "2026-01-01 00:00:04 INFO Done — 1 probes: i1 ok, failed ()\n"
@@ -184,7 +184,7 @@ def test_the_real_journal_reader_folds_a_synthetic_log(tmp_path) -> None:
 
 def test_feed_all_routes_by_pcid_and_seeds_on_sight() -> None:
     trees: dict[str, stage_view.Tree] = {}
-    assert stage_view.feed_all(trees, _live("i7", [(stage_ctx.set_stage, (1, "load", "x"))])) == 1
+    assert stage_view.feed_all(trees, _live("i7", [(stage_ctx.set_stage, (1, "raw", "x"))])) == 1
     assert sorted(trees) == ["i7"] and trees["i7"].stages[1].state == "running"
 
 
@@ -225,7 +225,7 @@ def test_a_sublevel_click_reports_its_name(_panel) -> None:
         _live(
             "i1",
             [
-                (stage_ctx.set_stage, (1, "load", "x")),
+                (stage_ctx.set_stage, (1, "raw", "x")),
                 (stage_ctx.set_sublevel, ("read", "chunk")),
             ],
         ),
@@ -241,7 +241,7 @@ def test_paint_repaints_only_when_the_model_moved(_panel) -> None:
     tree = _tree()
     _root, view = stage_view.build_stage_pane(tree, lambda *a: None)
     assert stage_view.paint(view, tree) is False  # nothing moved since the build
-    stage_view.feed(tree, _live("i1", [(stage_ctx.set_stage, (1, "load", "x"))]))
+    stage_view.feed(tree, _live("i1", [(stage_ctx.set_stage, (1, "raw", "x"))]))
     assert stage_view.paint(view, tree) is True
     assert stage_view.paint(view, tree) is False
 
@@ -254,7 +254,7 @@ def test_the_live_row_carries_the_progress_text(_panel) -> None:
         _live(
             "i1",
             [
-                (stage_ctx.set_stage, (1, "load", "x")),
+                (stage_ctx.set_stage, (1, "raw", "x")),
                 (stage_ctx.set_sublevel, ("read", "chunk")),
             ],
         ),

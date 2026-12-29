@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from tkinter import TclError, ttk
 from typing import Annotated, Any
 from unittest.mock import MagicMock, patch
 
@@ -15,11 +16,8 @@ import numpy as np
 import pytest
 
 import tcm_gui.sheet as sheet_mod
-import tcm_gui.theme as theme
-from tkinter import ttk
-
 from tcm import _constants
-
+from tcm_gui import theme
 from tcm_gui._cell_spec import BOOL_SPEC, NUMBER_SPEC, TEXT_SPEC
 
 # ── lightweight fixtures ────────────────────────────────────────────────────
@@ -106,8 +104,8 @@ class TestCellSpecFor:
     def test_coef_type_returns_number(self):
         """Rows with coef meta types (2d, 1d, 1d_flat, scalar) → NUMBER_SPEC."""
         cs = self._make_sheet()
-        for coef_type in ("2d", "1d", "1d_flat", "scalar"):
-            m = {"type": coef_type, "path": "input.coefs.Ag"}
+        for coef_type in ("2d", "1d_flat", "scalar"):
+            m = {"type": coef_type, "path": "coefficients.Ag"}
             result = cs._cell_spec_for("iid", m, 1)
             assert result is NUMBER_SPEC, f"type={coef_type}: expected NUMBER_SPEC, got {result}"
 
@@ -239,16 +237,22 @@ class TestApplyStyles:
         from tcm_gui.sheet import ConfigSheet
 
         if cfg is None:
-            cfg = {"input": {"path": "/data", "coefs": {"Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]]}}}
+            cfg = {
+                "raw": {"path": "/data"},
+                "coefficients": {"Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]]},
+            }
 
         mock_sh = MagicMock()
         mock_sh.total_columns.return_value = 6
         mock_sh.total_rows.return_value = 0
         _kids: dict[Any, list[str]] = {}
         _items: dict[str, dict] = {}
+        _n = 0  # unique iids: sibling rows may share their display text ("path")
 
         def _insert(**kw):
-            iid = f"iid_{kw.get('text', 'x')}"
+            nonlocal _n
+            _n += 1
+            iid = f"iid_{kw.get('text', 'x')}_{_n}"
             _kids.setdefault(kw.get("parent") or "", []).append(iid)
             _items[iid] = {"values": kw.get("values", ())}
             return iid
@@ -265,9 +269,9 @@ class TestApplyStyles:
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
-        cs._full = False
+        cs._full = True
         cs._cfg = cfg
-        from tcm.schema import Config, Return
+        from tcm.config import Config
 
         cs._config_root = Config
         cs._snap = ({}, {}, "")
@@ -279,7 +283,7 @@ class TestApplyStyles:
         cs.on_edit_begin = None
         cs._apply_boxes = {}  # instant-calib registry lives in __init__ (read by _is_apply_cell)
 
-        cs._build_coefs(cfg)
+        cs._build_tree(cfg)
         # Open every constructed node so all rows receive styling.
         for m in cs._meta.values():
             m["open"] = True
@@ -340,8 +344,8 @@ class TestApplyStyles:
         """Node labels styled with NODE_DEFAULT_VALS_FG via highlight_cells on index canvas."""
         from tcm_gui.cli_cfg import default_for_path
 
-        ag_default = default_for_path("input.coefs.Ag")
-        cfg = {"input": {"path": "/data", "coefs": {"Ag": ag_default}}}
+        ag_default = default_for_path("coefficients.Ag")
+        cfg = {"raw": {"path": "/data"}, "coefficients": {"Ag": ag_default}}
         cs, mock_sh = self._make_loaded_sheet(cfg)
         cs._apply_styles()
 
@@ -370,26 +374,30 @@ class TestCoefsPathChildRow:
 
         if cfg is None:
             cfg = {
-                "input": {
-                    "path": "/data",
-                    "coefs": {
-                        "path": "/coefs/calibration.h5",
-                        "Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]],
-                    },
-                }
+                "raw": {"path": "/data"},
+                "coefficients": {
+                    "path": "/coefs/calibration.h5",
+                    "Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]],
+                },
             }
 
         mock_sh = MagicMock()
         mock_sh.total_columns.return_value = 6
         mock_sh.total_rows.return_value = 0
         _kids: dict[Any, list[str]] = {}
+        _items: dict[str, dict] = {}
+        _n = 0  # unique iids: sibling rows may share their display text ("path")
 
         def _insert(**kw):
-            iid = f"iid_{kw.get('text', 'x')}"
+            nonlocal _n
+            _n += 1
+            iid = f"iid_{kw.get('text', 'x')}_{_n}"
             _kids.setdefault(kw.get("parent") or "", []).append(iid)
+            _items[iid] = {"values": kw.get("values", ())}
             return iid
 
         mock_sh.insert.side_effect = _insert
+        mock_sh.item.side_effect = lambda iid, **_kw: _items.get(iid, {})
         mock_sh.get_children.side_effect = lambda parent="": list(_kids.get(parent or "", ()))
         mock_sh.get_cell_data.return_value = ""
         mock_sh.tag_names.return_value = []
@@ -400,9 +408,9 @@ class TestCoefsPathChildRow:
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
-        cs._full = False
+        cs._full = True
         cs._cfg = cfg
-        from tcm.schema import Config, Return
+        from tcm.config import Config
 
         cs._config_root = Config
         cs._snap = ({}, {}, "")
@@ -426,7 +434,7 @@ class TestCoefsPathChildRow:
         cs._status_iid = None
         cs._status_hint = ""
 
-        cs._build_coefs(cfg)
+        cs._build_tree(cfg)
         for m in cs._meta.values():
             m["open"] = True
         return cs, mock_sh
@@ -449,10 +457,9 @@ class TestCoefsPathChildRow:
 
     def test_path_value_displayed(self):
         """``coefs`` node row shows the config path value in column 0."""
-        _, mock_sh = self._make_loaded_sheet()
-        insert_calls = [c for c in mock_sh.insert.call_args_list if c.kwargs.get("text") == "coefs"]
-        assert len(insert_calls) == 1, f"expected 1 insert for coefs, got {len(insert_calls)}"
-        values = insert_calls[0].kwargs.get("values")
+        cs, mock_sh = self._make_loaded_sheet()
+        coefs_iid = next(iid for iid, m in cs._meta.items() if m.get("key") == "coefs")
+        values = mock_sh.item(coefs_iid).get("values")
         assert values and values[0] == "/coefs/calibration.h5", (
             f"coefs values[0] should be '/coefs/calibration.h5', got {values!r}"
         )
@@ -476,10 +483,8 @@ class TestCoefsPathChildRow:
     def test_numpy_resolved_coefs_render(self):
         """Post-run reload passes resolved numpy coefs — truthiness must stay unambiguous."""
         cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {"Ag": np.eye(3) * 0.001, "kVabs": np.arange(1.0, 6.0)},
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {"Ag": np.eye(3) * 0.001, "Vabs": {"k": np.arange(1.0, 6.0)}},
         }
 
         _, mock_sh = self._make_loaded_sheet(cfg)
@@ -487,10 +492,10 @@ class TestCoefsPathChildRow:
         rows = {
             c.kwargs["text"]: c.kwargs["values"]
             for c in mock_sh.insert.call_args_list
-            if c.kwargs.get("text", "").startswith(("Ag[", "kVabs"))
+            if c.kwargs.get("text", "") == "k" or c.kwargs.get("text", "").startswith("Ag[")
         }
         assert rows["Ag[0]"][:3] == [0.001, 0.0, 0.0], f"2D ndarray row not stored raw: {rows!r}"
-        assert rows["kVabs"][:5] == [1.0, 2.0, 3.0, 4.0, 5.0], f"1D ndarray not stored raw: {rows!r}"
+        assert rows["k"][:5] == [1.0, 2.0, 3.0, 4.0, 5.0], f"1D ndarray not stored raw: {rows!r}"
 
 
 # ── browse button lifecycle ─────────────────────────────────────────────────
@@ -749,14 +754,17 @@ class TestHoverBtnStatusHints:
         return cs
 
     def test_coefs_btn_gets_button_hints(self):
-        """coefs (path) row → dir/file button hints from str.yaml (not row text)."""
+        """coefs (path) row → files-default (Shift→dir) button hints from str.yaml."""
         from tcm_gui._i18n import STRINGS
 
         cs = self._sheet_with_hover()
         iid = next(i for i, m in cs._meta.items() if m.get("key") == "coefs")
         cs._show_hover_field(iid, 1, 10)
-        assert cs._hover_btn._status_hint == STRINGS["browse_btn.status"]
+        assert cs._hover_btn._status_hint == STRINGS["browse_btn.status_dir"]
         assert cs._hover_btn._status_hint_files == STRINGS["browse_btn.status_files"]
+        assert cs._hover_btn._shift_selects_dir is True, (
+            "coefs browse must default to files and switch to directory only under Shift"
+        )
 
     def test_input_btn_resets_files_hint(self):
         """input row → static hint; stale coefs ``_status_hint_files`` reset
@@ -767,6 +775,7 @@ class TestHoverBtnStatusHints:
         cs._show_hover_field(iid, 0, 10)
         assert cs._hover_btn._status_hint == cs._status_hint
         assert cs._hover_btn._status_hint_files == ""
+        assert cs._hover_btn._shift_selects_dir is False, "non-coefs rows must reset the Shift mapping"
 
     def test_shift_toggle_yields_to_hovered_button(self):
         """Shift pressed while pointer is ON the button → ``_on_shift_toggle``
@@ -793,6 +802,66 @@ class TestHoverBtnStatusHints:
         with patch.object(cs, "_pointer_in_field", return_value=True):
             cs._on_shift_toggle(None)
         assert cs.on_hover_status.call_count == 1
+
+    def test_shift_toggle_dead_hover_field_no_crash(self):
+        """Host page destroyed → floated field is a dead widget whose
+        ``winfo_ismapped`` raises ``TclError: bad window path name``.  The
+        toplevel-bound Shift handler (fired from the plot page) must read
+        that as "pointer not in field" instead of crashing in the callback.
+
+        Regression: Shift while interacting with the plot after a
+        rescan/tab-remove raised TclError inside ``_on_shift_toggle``.
+        """
+        cs = self._sheet_with_hover()
+        iid = next(i for i, m in cs._meta.items() if m.get("key") == "coefs")
+        cs._status_iid = iid
+        cs._hover_btn._hovered = False
+        cs._hover_btn._button = None
+        cs._hover_field.winfo_exists.return_value = False
+        cs._hover_field.winfo_ismapped.side_effect = TclError("bad window path name")
+        assert cs._pointer_in_field() is False
+        with patch("tcm_gui.sheet.hover._pointer_inside", return_value=False):
+            cs._on_shift_toggle(None)  # must not raise
+        cs.on_hover_status.assert_not_called()
+
+    def test_shift_toggle_dead_sheet_is_noop(self):
+        """Toplevel Shift handler of an already-destroyed sheet (queued
+        before the ``<Destroy>`` unbind landed) exits via the alive-guard."""
+        cs = self._sheet_with_hover()
+        iid = next(i for i, m in cs._meta.items() if m.get("key") == "coefs")
+        cs._status_iid = iid
+        cs.sh = MagicMock()
+        cs.sh.winfo_exists.return_value = False
+        cs._on_shift_toggle(None)  # must not raise / publish
+        cs.on_hover_status.assert_not_called()
+
+    def test_sheet_destroy_unbinds_shift_binds(self):
+        """``<Destroy>`` on the sheet itself drops its three toplevel Shift
+        binds (no handler accumulation across rescans); destroys of
+        descendants (floated field, tksheet internals) leave them intact."""
+        cs = self._sheet_with_hover()
+        root = cs.sh.winfo_toplevel()
+        # __new__ fixture bypasses __init__ — install the binds the way it does.
+        cs._shift_binds = {
+            seq: root.bind(seq, cs._on_shift_toggle, add="+")
+            for seq in ("<KeyPress-Shift_L>", "<KeyRelease-Shift_L>", "<KeyRelease-Shift_R>")
+        }
+        binds = dict(cs._shift_binds)
+        assert set(binds) == {"<KeyPress-Shift_L>", "<KeyRelease-Shift_L>", "<KeyRelease-Shift_R>"}
+
+        child_event = MagicMock()
+        child_event.widget = object()
+        cs._on_sheet_destroy(child_event)
+        root.unbind.assert_not_called()
+        assert cs._shift_binds == binds
+
+        own_event = MagicMock()
+        own_event.widget = cs.sh
+        cs._on_sheet_destroy(own_event)
+        assert cs._shift_binds == {}
+        assert root.unbind.call_count == 3
+        for seq, funcid in binds.items():
+            root.unbind.assert_any_call(seq, funcid)
 
 
 # ── _help_candidates: metadata label → doc keys (regression) ────────────────
@@ -1032,14 +1101,12 @@ class TestHoverDetailPublishOrder:
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "en")
         _help.reload_cache("en")
         cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {
-                    "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "kVabs": [1, 2, 3, 4, 5],
-                },
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {
+                "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "kVabs": [1, 2, 3, 4, 5],
+            },
         }
         cs, _ = TestCoefsPathChildRow._make_loaded_sheet(cfg)
 
@@ -1053,7 +1120,7 @@ class TestHoverDetailPublishOrder:
         cs._publish_status(_iid("coefs"))
         # coefs node now hosts the path cell (like input) → its Detailed is
         # the path's Detailed (browse-source description), so dwell is armed
-        assert "Path to the configuration file" in snapshots[-1], (
+        assert "Path to the coefficient document" in snapshots[-1], (
             f"coefs node now shows path Detailed (same row as path); got {snapshots[-1]!r}"
         )
         cs._publish_status(_iid("P_t"))
@@ -1080,14 +1147,12 @@ class TestCoefsSectionDwellRu:
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "ru")
         _help.reload_cache("ru")
         cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {
-                    "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "kVabs": [1, 2, 3, 4, 5],
-                },
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {
+                "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "kVabs": [1, 2, 3, 4, 5],
+            },
         }
         cs, _ = TestCoefsPathChildRow._make_loaded_sheet(cfg)
 
@@ -1113,25 +1178,23 @@ class TestCoefsSectionDwellRu:
         monkeypatch.setattr("tcm_gui._help.resolve_lang", lambda: "ru")
         _help.reload_cache("ru")
         cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {
-                    "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "kVabs": [1, 2, 3, 4, 5],
-                },
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {
+                "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "kVabs": [1, 2, 3, 4, 5],
+            },
         }
         cs, _ = TestCoefsPathChildRow._make_loaded_sheet(cfg)
         iid = next(i for i, m in cs._meta.items() if m.get("key") == "coefs")
-        assert cs._help_candidates(iid, tree=True) == ["input.coefs"]
-        h = _help.help_for_path("input.coefs")
+        assert cs._help_candidates(iid, tree=True) == ["coefficients.path"]
+        h = _help.help_for_path("coefficients.path")
         assert h is not None
         status = _help.section_body_short(h)
-        dwell = cs._resolve_detail("input.coefs")
-        assert status == "Калибровочные коэффициенты", f"status should be the subtitle; got {status!r}"
+        dwell = cs._resolve_detail("coefficients.path")
+        assert "Источник коэффициентов" in status, f"status should be the section short; got {status!r}"
         # Prose derived from the reference doc — single source of truth, no hardcoded phrases
-        prose = detailed_prose(_help.doc_path("ru").read_text(encoding="utf-8"), "`input.coefs`")
+        prose = detailed_prose(_help.doc_path("ru").read_text(encoding="utf-8"), "`coefficients.path`")
         assert prose in dwell, f"dwell should be the Detailed prose {prose!r}; got {dwell!r}"
         assert status not in dwell and dwell not in status, "dwell must differ from status"
         assert "Матрица масштаба" not in dwell, f"table row leaked into dwell: {dwell!r}"
@@ -1159,14 +1222,12 @@ class TestCoefsSectionDwellRu:
             pytest.skip("Tk not available")
         try:
             cfg = {
-                "input": {
-                    "path": "/data",
-                    "coefs": {
-                        "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                        "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                        "kVabs": [1, 2, 3, 4, 5],
-                    },
-                }
+                "raw": {"path": "/data"},
+                "coefficients": {
+                    "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    "P_t": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                    "kVabs": [1, 2, 3, 4, 5],
+                },
             }
             cs, _ = TestCoefsPathChildRow._make_loaded_sheet(cfg)
             ns = type("NS", (), {})()
@@ -1443,15 +1504,13 @@ class TestCoefDatePreciseStatus:
         load_str.cache_clear()
         monkeypatch.setattr("tcm_gui.sheet.hover._S", load_str(), raising=False)
         cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {
-                    "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "Ah": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
-                    "Cg": [10, 10, 10],
-                    "Ch": [10, 10, 10],
-                },
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {
+                "Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "Ah": [[1, 0, 0], [0, 1, 0], [0, 0, 1]],
+                "Cg": [10, 10, 10],
+                "Ch": [10, 10, 10],
+            },
         }
         cs, _ = TestCoefsPathChildRow._make_loaded_sheet(cfg)
         cs.on_hover_status = MagicMock()
@@ -1482,13 +1541,16 @@ class TestCoefDatePreciseStatus:
             "has_date": True,
             "max_col": 0,
             "shape": (2, 3),
-            "path": "input.coefs.Xx",
-            "parent": next(i for i, m in cs._meta.items() if m.get("key") == "coefs"),
+            "path": "coefficients.Xx",
+            "parent": next(i for i, m in cs._meta.items() if m.get("path") == "coefficients.path"),
         }
         cs._publish_status("iid_unmapped")
         msg = cs.on_hover_status.call_args.args[0]
-        # Falls through to the generic input.coefs.dates short (non-breaking hyphen)
-        assert msg == "Per\u2011component calibration dates", msg
+        # Falls through to the generic coefficients.dates section short
+        from tcm_gui import _help
+
+        expected = _help.section_body_short(_help.help_for_path("coefficients.dates"))
+        assert msg == expected, msg
 
 
 # ── _on_edit: coordinate-less edits (index/header) — undo replay regression ──

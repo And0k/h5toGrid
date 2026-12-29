@@ -6,8 +6,8 @@ field tables in ``docs/reference/config_reference.md``.
 Table-driven sections
 ---------------------
 For each field section heading of the form:
-    ## `input`
-    ## `input.coefs`
+    ## `load`
+    ## `raw`
 
 Backticks are optional — a plain heading registers iff its name is in
 :data:`_FIELD_SECTIONS` (general prose sections stay non-registered).
@@ -27,9 +27,9 @@ Detailed documentation lives in ``###`` subsections of a field.  The
 the consumer context (one section per context); a modeless ``### `field` ``
 section is the single-context default and is stored under :data:`_NO_MODE`:
 
-    ### `input.path`
+    ### `raw.path`
     ### `path_field` <mode>dirs</mode>
-    ### `input.coefs.P_t`
+    ### `coefficients.P_t`
 
 These are stored in :attr:`HelpEntry.body` keyed by mode.
 
@@ -54,7 +54,7 @@ mode-dependent meanings.
 
 Field names are normalized by :func:`field_key`: plain identifiers (every
 config path component) stay verbatim, display names fold like a heading slug
-but keep their case (``Gz -1`` → ``Gz-1``, ``|G| -1`` → ``G-1``) so a
+but keep their case (``Gz - 1`` → ``Gz-1``, ``|G| - 1`` → ``G-1``) so a
 Markdown table can carry notation it cannot hold literally.
 
 Arrays are resolved at the field level: ``Ag[0]`` / ``Ag[1][2]`` are stripped
@@ -72,7 +72,6 @@ Localization uses ``{doc}_{lang}.md`` when present, with fallback to
 from __future__ import annotations
 
 import dataclasses
-from utils import log_init
 import re
 from collections import defaultdict
 from collections.abc import Collection, Mapping
@@ -80,7 +79,9 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import get_type_hints
 
-from tcm import _constants, schema
+from utils import log_init
+
+from tcm import _constants, config
 from tcm._md_parse import split_table_row
 
 from ._cell_spec import _unwrap
@@ -88,23 +89,33 @@ from ._i18n import resolve_lang
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
+
+def _group_sections(cls: type, prefix: str = "") -> set[str]:
+    """Dotted paths of every nested dataclass group reachable from *cls*.
+
+    ``_unwrap`` resolves the ``X | None`` union around nested group hints, so
+    the walk covers the whole unified model (``raw``, ``write.nc``, …).
+    """
+    hints = get_type_hints(cls, include_extras=True)
+    found: set[str] = set()
+    for fld in dataclasses.fields(cls):
+        if dataclasses.is_dataclass(nested := _unwrap(hints.get(fld.name, fld.type))):
+            dotted = f"{prefix}{fld.name}"
+            found |= {dotted} | _group_sections(nested, f"{dotted}.")
+    return found
+
+
 # Sections whose ``## ``{section}```` heading opens table-driven field scanning,
-# inferred from the structured schema: top-level ``Config`` groups plus nested
-# dataclass groups of ``input`` (``input.coefs``, ``input.calib``).  ``proc`` is
-# not a ``Config`` field and stays excluded; decision tables are excluded by the
-# same rule (their section names are not registered) or live inside a ``###``
-# mode body, whose rows never become fields.
-# ``_unwrap`` resolves the ``X | None`` union around nested group hints.
+# inferred from the unified model: every dataclass group under ``Config`` plus the
+# linked ``extensions`` documents (rendered under their own root by the GUI).
+# Decision tables are excluded by the same rule (their section names are not
+# registered) or live inside a ``###`` mode body, whose rows never become fields.
 # ``metadata`` and ``path_field`` are non-schema sections: per-probe deployment
 # journal and the GUI search path (its ``<mode>`` bodies feed PathField statuses).
 _FIELD_SECTIONS: frozenset[str] = frozenset(
-    {n for n, t in get_type_hints(schema.Config).items() if dataclasses.is_dataclass(_unwrap(t))}
-    | {
-        f"input.{n}"
-        for n, t in get_type_hints(schema.ConfigIn_InclProc).items()
-        if dataclasses.is_dataclass(_unwrap(t))
-    }
-    | {"metadata", "path_field"}
+    _group_sections(config.Config)
+    | _group_sections(config.ExtensionsConfig, "extensions.")
+    | {"extensions", "metadata", "path_field"}
 )
 
 # Sections of ``parameters_reference{_lang}.md`` scanned for field rows: the
@@ -115,13 +126,13 @@ _PARAMS_SECTIONS: frozenset[str] = frozenset({"channels"})
 # Base name of the parameter reference (``{name}[_{lang}].md`` in docs/reference).
 _PARAMS_DOC_NAME = "parameters_reference"
 
-# ``## ``input.coefs`` — subtitle``.  Backticks optional around the section
+# ``## ``raw`` — subtitle``.  Backticks optional around the section
 # name and the subtitle — a plain heading registers iff its name is in
 # :data:`_FIELD_SECTIONS` (non-schema sections carry plain titles).
 _RE_SECTION_HEAD = re.compile(
-    r"^##\s+`?(?P<section>[A-Za-z_]\w*(?:\.\w+)*)`?\s*(?:[—-]\s*(?P<subtitle>.+))?\s*$"
+    r"^##\s+`?(?P<section>[A-Za-z_]\w*(?:\.\w+)*)`?\s*(?:[—-]\s*(?P<subtitle>.+?))?\s*(?:\{#[^{}]+\})?\s*$"
 )
-# ``### `input.path` <mode>probe</mode>`` — the <mode> tag is optional (a
+# ``### `raw.path` <mode>probe</mode>`` — the <mode> tag is optional (a
 # modeless ``### `field` `` section is the single-context default); ``</>``
 # shorthand is accepted.
 # Level-agnostic: ``##``/``###``/``####`` all accepted, L derived from hashes.
@@ -154,7 +165,7 @@ _RE_FENCE = re.compile(r"^\s*(```|~~~)")
 # Table row whose first cell is a backtick-quoted field name optionally followed
 # by `` = default`` or any note before the next cell:
 # ``| `field_name` = default | … | description |``.  Any backticked text is
-# accepted and normalized by :func:`field_key` (display names like ``Gz -1``).
+# accepted and normalized by :func:`field_key` (display names like ``Gz - 1``).
 _RE_FIELD_ROW = re.compile(r"^\|\s*`(?P<field>[^`]+)`[^|]*\|")
 
 # A plain identifier field name: used verbatim (config path components).
@@ -186,7 +197,7 @@ def slugify(text: str) -> str:
     Mirrors ``browser/web/viewer.js::slugify``: lowercase, drop punctuation,
     each space → one dash (so ``a — b`` → ``a--b``).  Public alias for the
     parser's internal ``_slug`` — use it to derive table-row anchors that
-    match the viewer's heading ids (dots are dropped: ``input.path`` → ``inputpath``).
+    match the viewer's heading ids (dots are dropped: ``raw.path`` → ``loadreadpath``).
     """
     return _slug(text)
 
@@ -196,9 +207,9 @@ def field_key(text: str) -> str:
 
     Plain identifiers (every config path component) are used as written.  A
     display name may carry notation a Markdown table cannot hold literally
-    (``|G| -1``) or non-identifier glyphs (``Ψ°``), so it folds like a heading
+    (``|G| - 1``) or non-identifier glyphs (``Ψ°``), so it folds like a heading
     slug (:func:`slugify`) except that case is kept and words are joined with
-    ``_``: ``Gz -1`` → ``Gz-1``, ``|V|`` → ``V``.  Case matters: ``|V|`` (speed
+    ``_``: ``Gz - 1`` → ``Gz-1``, ``|V|`` → ``V``.  Case matters: ``|V|`` (speed
     magnitude) and ``v`` (north component) are different parameters.
     """
     t = text.strip()
@@ -297,7 +308,7 @@ class _State:
     sub_details: dict[str, dict[str, str]] = field(default_factory=dict)
 
     # Field-level detail blocks (#### outside any ### mode).
-    # Keyed by the full dotted field path (e.g. "input.time_ranges").
+    # Keyed by the full dotted field path (e.g. "raw.time_ranges").
     field_details: dict[str, dict[str, str]] = field(default_factory=dict)
     last_field_path: str | None = None
     section_anchor: str = ""
@@ -626,7 +637,7 @@ def parse_reference(text: str, *, field_sections: Collection[str] | None = None)
                 continue
             if st.capture_post_heading and lvl > (st.section_level or 0):
                 # Leading heading before table (e.g. ``#### Detailed`` under
-                # ``## `input.coefs```) — keep section open, skip the label:
+                # ``## `coefficients```) — keep section open, skip the label:
                 # heading text is never prose (no "Detailed"/table titles in short).
                 continue
             # Deeper heading not handled as field/mode detail but still deeper than
@@ -888,7 +899,7 @@ def help_for_path(
         ``Ag[1][2]``   → ``Ag``
 
     Args:
-        path: Dotted Hydra path, e.g. ``input.coefs.Ag[0]``.
+        path: Dotted Hydra path, e.g. ``coefficients.Ag[0]``.
         mode: Optional mode selector, e.g. ``"files"`` or ``"dirs"``.
         detail: Optional ``####`` detail tag inside *mode*, e.g.
             ``"Detailed"``.
@@ -912,8 +923,8 @@ def channel_help(label: str) -> str:
     channel key: the raw and computed sources show different names for the same
     key (``Ax`` vs ``Gx``), so the displayed name identifies the parameter.
     Names are folded by :func:`field_key` on both sides, so the document may
-    write notation a Markdown table cannot hold literally (``G -1`` documents
-    ``|G| -1``).
+    write notation a Markdown table cannot hold literally (``G - 1`` documents
+    ``|G| - 1``).
 
     Returns:
         The ``###`` section lead-in when one exists, else the table row text;

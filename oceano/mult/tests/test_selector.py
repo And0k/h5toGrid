@@ -35,9 +35,19 @@ class TestChannelFieldTable:
     @pytest.mark.parametrize(
         ("channel", "config_path", "color"),
         [
-            pytest.param("main", "input.time_ranges", "blue", id="main"),
-            pytest.param("zeroing", "input.calib.time_ranges_zeroing", "green", id="zeroing"),
-            pytest.param("azimuth", "input.calib.time_ranges_azimuth", "orange", id="azimuth"),
+            pytest.param("main", "raw.time_ranges", "blue", id="main"),
+            pytest.param(
+                "zeroing",
+                "coefficients.corrections.zeroing.time_ranges",
+                "green",
+                id="zeroing",
+            ),
+            pytest.param(
+                "azimuth",
+                "coefficients.corrections.azimuth.time_ranges",
+                "orange",
+                id="azimuth",
+            ),
         ],
     )
     def test_every_channel_owns_one_config_path_and_a_colour(self, channel, config_path, color) -> None:
@@ -146,10 +156,10 @@ class TestCdsSync:
 
 class TestConfigPatch:
     def test_empty_channels_omitted(self):
-        """Never write an untouched empty calib window (would consume calib)."""
+        """Never write an untouched empty correction window (would consume it)."""
         r = Regions()
         r.set("main", [Region(T0, T1)])
-        assert r.patch() == {"input.time_ranges": [T0, T1]}
+        assert r.patch() == {"raw.time_ranges": [T0, T1]}
 
     def test_all_channels_map_to_config_paths(self):
         r = Regions()
@@ -161,7 +171,7 @@ class TestConfigPatch:
         r = Regions()
         for ch in COLORS:
             r.set(ch, [Region(T0, T1)])
-        assert "input.calib.time_ranges_azimuth" not in r.patch(skip={"azimuth"})
+        assert "coefficients.corrections.azimuth.time_ranges" not in r.patch(skip={"azimuth"})
 
 
 class TestBuildSelector:

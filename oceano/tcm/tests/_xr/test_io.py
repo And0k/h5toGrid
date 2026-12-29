@@ -111,7 +111,7 @@ class TestLoadRaw:
         try:
             ds, coefs = load_raw(txt_path, text_type="i")
             assert coefs is None  # CSV never has embedded coefs
-        except (ValueError, NotImplementedError, pd.errors.ParserError):
+        except ValueError, NotImplementedError, pd.errors.ParserError:
             # csv_load internals may reject the minimal format — acceptable
             pass
 
@@ -126,7 +126,7 @@ class TestLoadRawFilters:
 
     @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_nc_time_ranges_slice(self, tmp_path):
-        """load_raw with cfg_in.time_ranges slices NC data to the window."""
+        """load_raw with raw.time_ranges slices NC data to the window."""
         time = pd.date_range("2024-01-01", periods=10, freq="s")
         ds_src = xr.Dataset(
             {"Ax": ("time", np.arange(10, dtype=float))},
@@ -138,13 +138,13 @@ class TestLoadRawFilters:
         from tcm._xr.io import load_raw
 
         cfg_in = {"time_ranges": ["2024-01-01T00:00:03", "2024-01-01T00:00:07"]}
-        ds, coefs = load_raw(nc_path, cfg_in=cfg_in)
+        ds, coefs = load_raw(nc_path, cfg_raw=cfg_in)
         assert ds is not None
         assert 4 <= ds.sizes["time"] <= 5, f"Expected ~5 rows inside [03s, 07s], got {ds.sizes['time']}"
 
     @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_nc_drop_rows_drop(self, tmp_path):
-        """load_raw with cfg_in.max={'Ax': 5} drops rows where Ax > 5."""
+        """load_raw with raw.max={'Ax': 5} drops rows where Ax > 5."""
         time = pd.date_range("2024-01-01", periods=10, freq="s")
         ds_src = xr.Dataset(
             {"Ax": ("time", np.arange(10, dtype=float))},  # 0..9
@@ -156,13 +156,13 @@ class TestLoadRawFilters:
         from tcm._xr.io import load_raw
 
         cfg_in = {"max": {"Ax": 5.0}}
-        ds, coefs = load_raw(nc_path, cfg_in=cfg_in)
+        ds, coefs = load_raw(nc_path, cfg_raw=cfg_in)
         assert ds is not None
         assert ds.sizes["time"] == 6, f"Expected 6 rows (Ax 0..5 ≤ 5.0), got {ds.sizes['time']}"
 
     @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
     def test_nc_drop_rows_m_expansion(self, tmp_path):
-        """load_raw with cfg_in.max={'Mx': 0.6} drops rows where Mx > 0.6."""
+        """load_raw with raw.max={'Mx': 0.6} drops rows where Mx > 0.6."""
         time = pd.date_range("2024-01-01", periods=5, freq="s")
         ds_src = xr.Dataset(
             {"Mx": ("time", np.full(5, 0.5))},  # all 0.5
@@ -174,11 +174,11 @@ class TestLoadRawFilters:
         from tcm._xr.io import load_raw
 
         cfg_in = {"max": {"Mx": 0.6}}  # Mx=0.5 ≤ 0.6 → all kept
-        ds, _ = load_raw(nc_path, cfg_in=cfg_in)
+        ds, _ = load_raw(nc_path, cfg_raw=cfg_in)
         assert ds is not None
         assert ds.sizes["time"] == 5, "Mx=0.5 ≤ max 0.6 → all 5 rows kept"
 
         cfg_in2 = {"max": {"Mx": 0.3}}  # Mx=0.5 > 0.3 → all dropped
-        ds2, _ = load_raw(nc_path, cfg_in=cfg_in2)
+        ds2, _ = load_raw(nc_path, cfg_raw=cfg_in2)
         assert ds2 is not None
         assert ds2.sizes["time"] == 0, "Mx=0.5 > max 0.3 → 0 rows kept"

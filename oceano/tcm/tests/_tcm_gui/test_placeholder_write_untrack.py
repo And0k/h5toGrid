@@ -16,8 +16,8 @@ Fix under test: the write-tracking wrapper
 placeholder on any non-empty write — the single funnel for every value write.
 
 **Bug 3**: double-clicking an empty ``metadata.time_range`` cell must pre-fill
-the editor with the field default (``input.time_ranges[0/-1]``) so a bare commit
-inserts it, instead of blanking the cell.
+the editor with the field default (``raw.time_ranges[0/-1]``) so a bare
+commit inserts it, instead of blanking the cell.
 
 Reference: ``tcm_gui/sheet/__init__.py`` (``_install_write_tracking``),
 ``tcm_gui/sheet/edit.py`` (``_on_begin_edit_cell``), ``tcm_gui/_placeholder.py``,
@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from tcm.schema import Config, Return
+from tcm.config import Config
 
 if TYPE_CHECKING:
     from tcm_gui.sheet import ConfigSheet
@@ -82,7 +82,7 @@ def _make_sheet(
     sheet = ConfigSheet(root)
     sheet.sh.pack(fill="both", expand=True)
     cfg_tr = cfg_time_ranges or ["2026-07-11T12:20:12", "2026-07-20T10:34:06"]
-    cfg = {"input": {"path": "D:/x/_raw/dummy.txt", "time_ranges": cfg_tr, "coefs": {}}}
+    cfg = {"raw": {"path": "D:/x/_raw/dummy.txt", "time_ranges": cfg_tr}}
 
     def load() -> None:
         sheet.load(
@@ -104,6 +104,10 @@ def _make_sheet(
         # A newly generated config already holds the data edges in its held
         # default; the sheet endpoints were overlaid with info_devices.
         sheet._data_time_ranges = list(data_time_ranges if data_time_ranges is not None else cfg_tr)
+    for iid in list(sheet._meta):  # expand every group so display rows address the leaves
+        if sheet.sh.get_children(iid):
+            sheet.sh.item(iid, open_=True)
+    sheet._rebuild_row_caches()
     root.update_idletasks()
     root.update()
     return sheet
@@ -134,7 +138,7 @@ def loaded_sheet(_session_tk_root, tmp_path):
 
 @pytest.fixture
 def empty_metadata_sheet(_session_tk_root, tmp_path):
-    """All-placeholder metadata (clean baseline) with a live ``input.time_ranges``."""
+    """All-placeholder metadata (clean baseline) with a live ``raw.time_ranges``."""
     if _session_tk_root is None:
         pytest.skip("Tk not available")
     sheet = _make_sheet(_session_tk_root, [None] * 11, tmp_path / "info_empty.yaml")
@@ -195,6 +199,22 @@ class TestWriteUntracksPlaceholder:
         assert ret == "2026-07-11T12:00:00"
 
 
+class TestZeroIsAValue:
+    def test_zero_coefficient_cell_shows_no_ghost(self, loaded_sheet):
+        """A coef element set to 0 is float 0.0 — no ghost placeholder may cover it."""
+        sheet = loaded_sheet
+        iid = next(i for i, m in sheet._meta.items() if m.get("path") == "coefficients.Ag[0]")
+        row = sheet._internal_row(iid)
+        sheet.sh.set_cell_data(row, 0, 0.0)
+        sheet._restore_placeholder(iid, row, 0)
+        assert not sheet._ph.has(row, 0), "0.0 is a real value: no ghost may be restored over it"
+        assert sheet._cell_str(iid, 0) == "0.0", (
+            f"the stored zero must read back: {sheet._cell_str(iid, 0)!r}"
+        )
+        ret = sheet._on_begin_edit_cell(SimpleNamespace(row=sheet._vis_index[iid], column=0))
+        assert ret == "0.0", f"begin-edit must open the stored zero, not the default prefill: {ret!r}"
+
+
 class TestEmptyDefaultCellPrefill:
     def test_time_range_opens_with_window_defaults(self, empty_metadata_sheet):
         """Double-clicking empty ``metadata.time_range`` pre-fills time_ranges[0/-1]."""
@@ -209,7 +229,7 @@ class TestEmptyDefaultCellPrefill:
 
 
 class TestInputTimeRangesDefaultPrefill:
-    """Held scan/metadata window restores emptied ``input.time_ranges`` cells."""
+    """Held scan/metadata window restores emptied ``raw.time_ranges`` cells."""
 
     @staticmethod
     def _input_tr_iid(sheet) -> tuple:
@@ -219,7 +239,7 @@ class TestInputTimeRangesDefaultPrefill:
         return iid, sheet._internal_row(iid), sheet._vis_index[iid]
 
     def test_data_window_wins_over_metadata(self, loaded_sheet):
-        """The loaded data window is the ``input.time_ranges`` default when it exists."""
+        """The loaded data window is the ``raw.time_ranges`` default when it exists."""
         assert loaded_sheet._default_input_time_ranges() == [
             "2026-07-11 12:20:12",
             "2026-07-20 10:34:06",
@@ -263,7 +283,7 @@ class TestInputTimeRangesDefaultPrefill:
 
 
 class TestTimeRangesDefaultWindow:
-    """Data-derived ``input.time_ranges`` is the default window and its cells are blue."""
+    """Data-derived ``raw.time_ranges`` is the default window and its cells are blue."""
 
     @staticmethod
     def _iid(sheet):
@@ -428,7 +448,7 @@ class TestNewlyGeneratedMetadataOverlay:
         sheet = newly_generated_sheet
         assert sheet.is_dirty is False, "the overlay is not a user edit — coefs stay clean"
         patch = sheet.get_edited_full(None)
-        assert (patch.get("input") or {}).get("time_ranges") == [
+        assert (patch.get("raw") or {}).get("time_ranges") == [
             "2026-07-11T12:24:52",
             "2026-07-20T13:27:27",
         ], f"the run patch must carry the metadata endpoints — {patch!r}"
@@ -440,7 +460,7 @@ class TestNewlyGeneratedMetadataOverlay:
 
         sheet = newly_generated_sheet
         yp = tmp_path / "s.yaml"
-        yp.write_text("input: {}\n", encoding="utf-8")
+        yp.write_text("raw: {}\n", encoding="utf-8")
         app = SimpleNamespace(_yaml_paths={"s": yp})
         written: list[dict] = []
         mocker.patch(
@@ -448,7 +468,7 @@ class TestNewlyGeneratedMetadataOverlay:
             side_effect=lambda _p, patch, **_: written.append(patch),
         )
         AppRunMixin._write_coefs(app, "s", sheet)
-        assert written == [{"input": {"time_ranges": ["2026-07-11T12:24:52", "2026-07-20T13:27:27"]}}], (
+        assert written == [{"raw": {"time_ranges": ["2026-07-11T12:24:52", "2026-07-20T13:27:27"]}}], (
             f"Run must persist exactly the overlaid endpoints — {written!r}"
         )
         assert sheet._newly_generated_overlay is False, "the overlay write is one-shot"

@@ -24,10 +24,10 @@ and enforces a visible-row invariant before status or overlay publication.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from tkinter import TclError
-from typing import Any
+from typing import Any, get_type_hints
 
 import numpy as np
 from tksheet import Sheet
@@ -35,8 +35,9 @@ from tksheet.functions import get_menu_kwargs
 from utils import log_init
 
 import tcm_gui.theme
+from tcm import config
 from tcm.config_yaml import RESET, is_default_coef
-from tcm.schema import ConfigFilter_InclProc, ConfigInCalib_InclProc
+from tcm.to_omegaconf import select_path
 from tcm_gui import _path_field
 from tcm_gui._cell_spec import (
     any2str,
@@ -46,9 +47,9 @@ from tcm_gui._cell_spec import (
     iso_secs,
     parse_float,
     schema_type,
+    unwrap_singleton,
 )
 from tcm_gui._path_display import display_path
-from tcm_gui.cli_cfg import COEF_SHAPES, COEFS_TYPE, infer_coef_shapes
 from tcm_gui.sheet.patch import build_patch  # generic patch core (single impl)
 
 from .._browse_button import BrowseButtonManager, BrowseOverlay
@@ -57,6 +58,7 @@ from .apply import SheetApplyMixin
 from .edit import SheetEditMixin
 from .hover import SheetHoverMixin
 from .metadata_node import MetadataNodeMixin
+from .model_tree import RowKind, RowSpec, _unwrap, walk_model
 from .plot import SheetPlotMixin
 from .popup import disable_unsafe_menus, install_menu_patch
 from .resize import CellBoundaryColumnResize
@@ -69,29 +71,41 @@ from .tint import _DATE_PH_COL, SheetTintMixin, _values_equal
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
-# Derive field order from dataclass declaration — single source of truth.
-# Exclude `dates` / `date` / `path` which are not numeric coef rows (path is string attribute on coef group).
-_COEF_FIELDS = [f.name for f in dataclasses.fields(COEFS_TYPE) if f.name not in ("dates", "date", "path")]
 
-_FULL_SECTION_ORDER = ("input", "out", "filter", "proc", "program")  # schema order, not dict luck
+def _leaf_shapes(cls: type) -> dict[str, tuple[int, ...]]:
+    """Leaf name → ``Annotated`` shape for every leaf of dataclass *cls* (recursed).
 
-_FULL_SKIP_KEYS = frozenset({"defaults", "hydra"})  # Hydra/compose internals — never tree rows
+    Correction leaves share the coefficient shape vocabulary (``Vector3``,
+    ``GeoPoint``), so the instant-apply trigger rows reuse the same shape-driven
+    cell widths as the coefficient rows.
+    """
+    out: dict[str, tuple[int, ...]] = {}
+    for name, hint in get_type_hints(cls, include_extras=True).items():
+        if dataclasses.is_dataclass(tp := _unwrap(hint)):
+            out.update(_leaf_shapes(tp))
+        else:
+            out[name] = config.shape_of(hint)
+    return out
 
-# Computed once per process — builders ran per-``load()`` inference of the same
-# Annotated-shape map before; ``infer_coef_shapes`` is deterministic input (O1).
-_CALIB_SHAPES: dict[str, tuple[int, ...]] = infer_coef_shapes(ConfigInCalib_InclProc)
 
-_1D_WITH_DATES = {"kVabs"}  # единственное 1D с датами → parent+child
+# Coefficient vocabulary: every leaf of ``PrepareConfig`` except the locator and
+# the hidden date cells (flat leaf names address coefficient documents / NC groups).
+_COEF_FIELDS = tuple(k for k in config.leaf_paths() if k not in ("path", "dates", "date"))
 
-# Default ``filter.max`` keys are the process-variable vocabulary shared by both
-# editable filter limits (``filter.min`` has no schema defaults of its own).
-_FILTER_DEFAULT_KEYS = tuple(
-    (ConfigFilter_InclProc.__dataclass_fields__["max"].default_factory() or {}).keys()
-)
+# One-shot correction trigger shapes (``CorrectionsConfig`` subtree).
+_CALIB_SHAPES: dict[str, tuple[int, ...]] = _leaf_shapes(config.CorrectionsConfig)
+
+#: Row kinds rendered in their parent group's row (locator path cells).
+_LOCATOR_KINDS = frozenset({RowKind.SOURCE_PATH, RowKind.COEF_PATH})
 
 
 def _raw_or_str(v: Any) -> Any:
-    """Keep numerics raw for full-precision storage; stringify text/enums/bools."""
+    """Keep numerics raw for full-precision storage; stringify text/enums/bools.
+
+    Singleton nesting unwraps first (``[x]`` → ``x``): no cell ever holds a
+    bracketed list repr — nesting lives in child rows / columns.
+    """
+    v = unwrap_singleton(v)
     if isinstance(v, np.number) and not isinstance(v, np.bool_):
         return v.item()
     if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -152,7 +166,7 @@ class ConfigSheet(
         self._rev: int = 0  # bumped on each value-changing cell write
         self._snap_rev: int = -1  # revision captured by _take_snapshot
         self._install_write_tracking()
-        # Data-derived ``input.time_ranges`` default. ``None`` means the file
+        # Data-derived ``raw.time_ranges`` default. ``None`` means the file
         # edges have not been read yet; ``[]`` means read with no usable edges.
         # Kept separate from config/metadata and preserved by same-path reloads.
         self._data_time_ranges: list[str] | None = None
@@ -243,13 +257,18 @@ class ConfigSheet(
         self._hover_btn: BrowseOverlay | None = None
         self._stretch_job: str | None = None
 
-        # Shift key on toplevel → re-publish status for input.coefs (path) hover so
+        # Shift key on toplevel → re-publish status for the coef source path hover so
         # the status bar swaps dir↔file content on Shift toggle without
-        # requiring pointer motion.  Bound once with add="+".
+        # requiring pointer motion.  Bound once with add="+".  Funcids are kept
+        # so <Destroy> on the sheet can unbind them — the toplevel outlives the
+        # sheet (page/tab teardown), and a leaked handler would fire on dead
+        # widgets (hover._on_sheet_destroy).
         root = self.sh.winfo_toplevel()
-        root.bind("<KeyPress-Shift_L>", self._on_shift_toggle, add="+")
-        root.bind("<KeyRelease-Shift_L>", self._on_shift_toggle, add="+")
-        root.bind("<KeyRelease-Shift_R>", self._on_shift_toggle, add="+")
+        self._shift_binds = {
+            seq: root.bind(seq, self._on_shift_toggle, add="+")
+            for seq in ("<KeyPress-Shift_L>", "<KeyRelease-Shift_L>", "<KeyRelease-Shift_R>")
+        }
+        self.sh.bind("<Destroy>", self._on_sheet_destroy, add="+")
 
         # Row-space caches — rebuilt on load and expand/collapse.
         self._loading = False
@@ -293,6 +312,11 @@ class ConfigSheet(
         # an already-"" cell is rejected by input_valid_for_cell (cell_equal_to).
         self._mt_close_editor_orig = mt.hide_text_editor_and_dropdown
         mt.hide_text_editor_and_dropdown = self._on_editor_closed
+        # Fit the editor frame to its text on open: tksheet sizes it to the cell
+        # width and scrolls to the last wrapped line, so at some column widths
+        # only the last few characters (e.g. the fraction tail ``000``) show.
+        self._mt_open_editor_orig = mt.open_text_editor
+        mt.open_text_editor = self._open_text_editor_wide
 
     def load(
         self,
@@ -309,8 +333,8 @@ class ConfigSheet(
         self._loading = True
         # A config generated during Scan keeps its data edges as the held GUI
         # default; info_devices overlays only the shown endpoints (not the default).
-        old_path = str((self._cfg.get("input", {}) or {}).get("path") or "")
-        new_path = str((cfg.get("input", {}) or {}).get("path") or "")
+        old_path = str(select_path(self._cfg, "raw.path") or "")
+        new_path = str(select_path(cfg, "raw.path") or "")
         same_path = old_path == new_path
         # Same-path reloads before Run (coefs, lazy fill) must keep the overlay.
         pending_overlay = bool(getattr(self, "_newly_generated_overlay", False)) and same_path
@@ -343,7 +367,7 @@ class ConfigSheet(
                 data_default = (
                     [
                         str(v).strip() if v is not None else ""
-                        for v in ((cfg.get("input") or {}).get("time_ranges") or [])
+                        for v in (select_path(cfg, "raw.time_ranges") or [])
                     ]
                     if old_path != new_path or self._data_time_ranges is None
                     else list(self._data_time_ranges)
@@ -378,7 +402,7 @@ class ConfigSheet(
                 if en and len(overlaid) >= 2:
                     overlaid[-1] = en
                 if overlaid != data_default:
-                    build_cfg = {**cfg, "input": {**(cfg.get("input") or {}), "time_ranges": overlaid}}
+                    build_cfg = {**cfg, "raw": {**(cfg.get("raw") or {}), "time_ranges": overlaid}}
                     self._newly_generated_overlay = True  # Run persists it (dirty fast path bypass)
                     self._time_ranges_overlay = overlaid
                 else:
@@ -386,7 +410,7 @@ class ConfigSheet(
                 # Held before styling so the initial tint already compares the
                 # overlaid cells against the data edges, not against metadata.
                 self._data_time_ranges = data_default
-            page_stem = build_cfg.get("_page_stem") or build_cfg.get("input", {}).get("_page_stem") or ""
+            page_stem = build_cfg.get("_page_stem") or ""
             if page_stem:
                 self._page_stem = str(page_stem)
             if metadata_path is not None:
@@ -396,6 +420,12 @@ class ConfigSheet(
             self._apply_boxes = {}
             self._coef_overrides = {}
             self._date_overrides = {}
+            self._g0xyz_computed = (
+                None  # window-computed g0xyz defaults (blue), see apply.recompute_zeroing_g0xyz
+            )
+            self._g0xyz_window = None
+            self._g0xyz_failed_window = None
+            self._zeroing_marked_window = None  # window tuple already marked on the plot (paste path)
             self._user_rows = set()  # fresh tree — no user-added rows survive reload
             self._user_col_base = None  # column base re-derives on first append
             self._hide_hover_field()  # rows are about to die
@@ -411,7 +441,7 @@ class ConfigSheet(
             self._nv = self._calc_nv(build_cfg, full)
             self.sh.headers([""] * self._nv)
 
-            (self._build_full if full else self._build_coefs)(build_cfg)
+            self._build_tree(build_cfg)
             self._build_metadata()
             self._apply_open()
 
@@ -457,7 +487,7 @@ class ConfigSheet(
         emits :data:`~tcm.config_yaml.RESET`.  Instant-applied values keep their
         full-precision override while the shown cells still match it.
         """
-        loaded_coefs = (self._cfg.get("input") or {}).get("coefs") or {}
+        loaded_coefs = config.flatten_prepare(select_path(self._cfg, "coefficients"))
         unset = object()
 
         def _same(a: Any, b: Any) -> bool:
@@ -493,7 +523,9 @@ class ConfigSheet(
         for iid, m in self._meta.items():
             key = m.get("key")
             t = m.get("type")
-            if not key or t not in ("2d", "1d", "1d_flat", "scalar"):
+            if not key or t not in ("2d", "1d_flat", "scalar"):
+                continue
+            if key not in _COEF_FIELDS:  # not a coefficient leaf (correction triggers stay out)
                 continue
             loaded = loaded_coefs.get(key)
             if t == "2d":
@@ -501,12 +533,7 @@ class ConfigSheet(
                 cells = [[self._cell_str(c, j) for j in range(nc)] for c in m["children"][:nr]]
                 empty = all(not v for row in cells for v in row)
                 current = [[parse_float(v) or 0.0 for v in row] for row in cells]
-            elif t == "1d":  # kVabs: parent+child
-                vals = self.sh.item(m["child"]).get("values") or ()
-                cells = [self._cell_str(m["child"], j) for j in range(min(m["len"], len(vals)))]
-                empty = not any(cells)
-                current = [parse_float(v) or 0.0 for v in cells]
-            elif t == "1d_flat":  # Cg, Ch, …: одна строка
+            elif t == "1d_flat":  # Vabs.k, Cg, Ch, …: one row
                 n = min(m["len"], len(self.sh.item(iid).get("values") or ()))
                 cells = [self._cell_str(iid, j) for j in range(n)]
                 empty = not any(cells)
@@ -517,7 +544,7 @@ class ConfigSheet(
                 try:
                     current = float(cells)
                 except TypeError, ValueError:
-                    current = cells  # string scalars (e.g. calc_version) pass through
+                    current = cells  # string scalars (e.g. Vabs.version) pass through
             value = _decision(key, cells, current, empty, loaded)
             if value is not unset:
                 out[key] = value
@@ -555,8 +582,15 @@ class ConfigSheet(
                 return self._cell_str(iid, 0)
         return ""
 
+    def get_edited_coefs_path(self) -> str:
+        """Current ``coefficients.path`` cell value (``""`` when cleared/absent)."""
+        for iid, m in self._meta.items():
+            if m.get("path") == "coefficients.path":
+                return self._cell_str(iid, 0)
+        return ""
+
     def get_time_ranges_cells(self) -> list[str]:
-        """Return the current (possibly edited) ``input.time_ranges`` cells."""
+        """Return the current (possibly edited) ``raw.time_ranges`` cells."""
         for iid, m in self._meta.items():
             if m.get("key") == "time_ranges":
                 return [self._cell_str(iid, j) for j in range(self._own_cols(m))]
@@ -613,16 +647,14 @@ class ConfigSheet(
         if self.on_export_excel is not None:
             self.on_export_excel()
 
-    def get_edited_full(
-        self, sections: tuple[str, ...] | None = ("out", "filter", "proc", "program")
-    ) -> dict:
+    def get_edited_full(self, sections: tuple[str, ...] | None = ("write", "processing", "control")) -> dict:
         """Read generic rows → nested patch of leaves changed vs defaults.
 
         Thin delegate to :func:`tcm_gui.sheet.patch.build_patch` — typing comes
-        from the Hydra structured-config dataclass, ``input.path``/``input.coefs``
-        /``metadata*`` keep their dedicated write paths. *sections* defaults to
-        the legacy full-mode set for backward compatibility; None covers every
-        non-skipped section (faithful-editor mode incl. ``input.calib``).
+        from the Hydra structured-config dataclass, ``raw.path`` /
+        ``coefficients`` / ``metadata*`` keep their dedicated write paths.
+        *sections* defaults to the legacy full-mode set (the generic stage
+        sections); None covers every non-skipped section (faithful-editor mode).
         """
         return build_patch(
             self._meta,
@@ -635,9 +667,9 @@ class ConfigSheet(
         )
 
     def is_path_valid(self) -> bool:
-        """True iff ``input.path`` is non-empty and resolves to an existing file.
+        """True iff ``raw.path`` is non-empty and resolves to an existing file.
 
-        Only the ``input.path`` row gates the Run button — the ``input.coefs``
+        Only the ``raw.path`` row gates the Run button — the coef source
         path cell is optional (coefficients may be entered manually), even though
         :meth:`_apply_validations` still red-flags it when the path is missing.
         """
@@ -664,11 +696,10 @@ class ConfigSheet(
         )
 
     def _current_state(self) -> tuple[dict, dict, str]:
-        """Return changed coefs, changed dates and input path for YAML write-back."""
+        """Return changed coefs, changed dates and the source path for YAML write-back."""
         coefs = self.get_edited_coefs()
         dates = self.get_edited_dates()
-        loaded_coefs = (self._cfg.get("input") or {}).get("coefs") or {}
-        loaded_dates = loaded_coefs.get("dates") or {}
+        loaded_dates = select_path(self._cfg, "coefficients.dates.dates") or {}
 
         def _stored(value: Any) -> str:
             """Compare display and YAML spellings through one storage contract."""
@@ -810,6 +841,10 @@ class ConfigSheet(
         with suppress(Exception):
             self._apply_node_label_colors()
         with suppress(Exception):
+            self.recompute_zeroing_g0xyz()  # bulk-pasted zeroing pair ⇒ g0xyz means
+        with suppress(Exception):
+            self._mark_zeroing_window()  # pasted bounds show on the plot like click fills
+        with suppress(Exception):
             self._notify_metadata_changed()
 
     def _take_snapshot(self) -> None:
@@ -817,31 +852,47 @@ class ConfigSheet(
         self._snap = self._data_snapshot()
         self._snap_rev = getattr(self, "_rev", 0)
 
-    def update_input_value(self, key: str, value: Any) -> bool:
-        """Set ``input.<key>`` in the sheet (creating the row if needed).
+    #: Short leaf names accepted by :meth:`update_input_value` → model path.
+    _LIVE_UPDATE_PATHS = {"fs": "raw.time_correction.fs"}
 
-        Mirrors :meth:`update_fs_comment`'s role for the *input* section: the
-        determined frequency lands in the editable ``input.fs`` cell, so closing
-        the sheet asks the user to apply it (no silent YAML write).
+    def update_input_value(self, key: str, value: Any) -> bool:
+        """Set one live model value in the sheet (creating missing rows).
+
+        The determined frequency lands in the editable
+        ``raw.time_correction.fs`` cell so closing the sheet asks the user to
+        apply it (no silent YAML write).  *key* is the short leaf name; unknown
+        keys resolve under ``load.read``.
         """
         meta = getattr(self, "_meta", {})
 
         def iid_for(path: str) -> str | None:
             return next((iid for iid, m in meta.items() if m.get("path") == path), None)
 
-        input_iid = iid_for("input")
-        if input_iid is None:
-            return False
-        target = iid_for(f"input.{key}")
+        path = self._LIVE_UPDATE_PATHS.get(key) or f"raw.{key}"
+        *parents, leaf = path.split(".")
+        par: Any = ""
+        for depth, part in enumerate(parents):
+            sub = ".".join(parents[: depth + 1])
+            if (nxt := iid_for(sub)) is None:
+                if par is None:
+                    return False
+                self._ins_generic(par, part, {})
+                nxt = iid_for(sub)
+                if nxt is None:
+                    return False
+            par = nxt
+        target = iid_for(path)
         if target is None:
-            self._ins_generic(input_iid, key, value)
+            self._ins_generic(par, leaf, value)
             self._rev = getattr(self, "_rev", 0) + 1
-            changed = iid_for(f"input.{key}") is not None
+            self._rebuild_row_caches()  # the inserted row must enter the row map
+            changed = iid_for(path) is not None
         else:
             new = _raw_or_str(value)
-            changed = self.sh.MT.get_cell_data(target, 0) != new
+            row = self._internal_row(target)
+            changed = row is not None and self.sh.MT.get_cell_data(row, 0) != new
             if changed:
-                self.sh.MT.set_cell_data(target, 0, new)
+                self.sh.MT.set_cell_data(row, 0, new)
         if changed:
             with suppress(Exception):
                 self._apply_validations()
@@ -890,174 +941,117 @@ class ConfigSheet(
                 self._mgr.detach()
 
     def _calc_nv(self, cfg: dict, full: bool) -> int:
+        """Widest editable row → sheet column count.
+
+        Simplified mode sizes from the coefficient vocabulary only; full mode
+        scans every nested list of the model (one list per row today).
+        """
+
+        def width(value: Any) -> int:
+            if isinstance(value, (list, np.ndarray)) and len(value):
+                inner = len(value[0]) if isinstance(value[0], (list, np.ndarray)) else 0
+                return max(len(value), inner)
+            if isinstance(value, Mapping):
+                return max((width(v) for v in value.values()), default=0)
+            return 0
+
         nv = 5
-
-        for v in cfg.get("input", {}).get("coefs", {}).values():
-            if isinstance(v, (list, np.ndarray)) and len(v):
-                nv = max(nv, len(v[0]) if isinstance(v[0], (list, np.ndarray)) else len(v))
-
         if full:
-            for sec in cfg.values():
-                if isinstance(sec, dict):
-                    for v in sec.values():
-                        if isinstance(v, (list, np.ndarray)):
-                            nv = max(nv, len(v))
-
+            nv = max(nv, *(width(sec) for sec in cfg.values()), 0)
+        else:
+            prepare = config.flatten_prepare(select_path(cfg, "coefficients"))
+            nv = max(nv, *(width(v) for v in prepare.values()), 0)
         return nv
 
-    def _build_coefs(self, cfg: dict) -> None:
-        inp = cfg.get("input", {})
+    def _build_tree(self, cfg: dict) -> None:
+        """Render the config model through the single walker.
 
-        path = display_path(any2str(inp.get("path", "")))
-        inp_iid = self._ins(
-            "",
-            "input",
-            [path] + [""] * (self._nv - 1),
-            "",
-            meta={
-                "key": "input",
-                "type": "input",
-                "check": "exists",
-                "is_string": True,
-                "max_col": 1,
-                "style": "node",
-                "browse": True,
-            },
-            open_=True,
-        )
-
-        # Always create time_ranges row — empty cells get ghost placeholders via unified _apply_placeholders
-        self._ins_time_ranges(inp_iid, "time_ranges", inp.get("time_ranges"))
-
-        coefs = inp.get("coefs", {})
-        dates = coefs.get("dates", {})
-        cdate = self._coefs_date_display(coefs)
-
-        coefs_path = display_path(any2str(coefs.get("path", "")))
-        coefs_iid = self._ins(
-            inp_iid,
-            "coefs",
-            [coefs_path] + [""] * (self._nv - 1),
-            "",
-            meta={
-                "key": "coefs",
-                "has_date": False,
-                "max_col": 1,
-                "is_string": True,
-                "browse": True,
-                "check": "exists",
-                "style": "node",
-                "_coefs_date": cdate,
-            },
-            open_=False,
-        )
-
-        for name in _COEF_FIELDS:
-            if name in coefs:
-                self._ins_coef(coefs_iid, name, coefs.get(name), dates.get(name, ""))
-
-        # ── process-stage calibration correction ── (DRY: same Annotated shape pattern as coefs)
-        # Always built — trigger rows render empty when calib is absent (e.g.
-        # consumed after a Run), so fresh values stay enterable with checkboxes.
-        calib_iid = self._ins(inp_iid, "calib", [""] * self._nv, "", meta={"path": "input.calib"})
-        self._build_calib_rows(calib_iid, inp.get("calib") or {}, _CALIB_SHAPES)
-
-    def _build_full(self, cfg: dict) -> None:
-        ordered = [s for s in _FULL_SECTION_ORDER if s in cfg]
-        ordered += [k for k in cfg if k not in ordered and not k.startswith("_") and k not in _FULL_SKIP_KEYS]
-        for sec in ordered:
-            if (val := cfg[sec]) is None:
-                continue
-            if sec == "input":
-                self._build_input(val if isinstance(val, dict) else {})
-            elif sec == "filter" and isinstance(val, dict):
-                self._build_filter(val)
-            elif isinstance(val, dict):
-                sid = self._ins("", sec, [""] * self._nv, "")
-                for k, v in val.items():
-                    self._ins_generic(sid, k, v)
-            else:
-                self._ins_leaf("", sec, val)
-
-    def _build_input(self, inp: dict) -> None:
-        path = display_path(any2str(inp.get("path", "")))
-        inp_iid = self._ins(
-            "",
-            "input",
-            [path] + [""] * (self._nv - 1),
-            "",
-            meta={
-                "key": "input",
-                "type": "input",
-                "check": "exists",
-                "is_string": True,
-                "max_col": 1,
-                "style": "node",
-                "browse": True,
-            },
-            open_=True,
-        )
-
-        for k, v in inp.items():
-            if k == "path":
-                continue
-
-            if k == "coefs":
-                dates = v.get("dates", {})
-                cdate = self._coefs_date_display(v)
-                coefs_path = any2str(v.get("path", ""))
-                cid = self._ins(
-                    inp_iid,
-                    "coefs",
-                    [coefs_path] + [""] * (self._nv - 1),
-                    "",
-                    meta={
-                        "key": "coefs",
-                        "has_date": False,
-                        "max_col": 1,
-                        "is_string": True,
-                        "browse": True,
-                        "check": "exists",
-                        "style": "node",
-                        "_coefs_date": cdate,
-                    },
-                )
-                for name in _COEF_FIELDS:
-                    if name in v:
-                        self._ins_coef(cid, name, v.get(name), dates.get(name, ""))
-            elif k == "calib" and isinstance(v, dict):
-                calib_iid = self._ins(inp_iid, "calib", [""] * self._nv, "", meta={"path": "input.calib"})
-                self._build_calib_rows(calib_iid, v, _CALIB_SHAPES)
-            elif k == "time_ranges":
-                # Always create time_ranges row with max_col=self._nv (same as simplified mode)
-                self._ins_time_ranges(inp_iid, k, v)
-            else:
-                self._ins_generic(inp_iid, k, v)
-        if "calib" not in inp:
-            # Consumed/absent calib still renders trigger rows (enterable + boxes)
-            _iid = self._ins(inp_iid, "calib", [""] * self._nv, "", meta={"path": "input.calib"})
-            self._build_calib_rows(_iid, {}, _CALIB_SHAPES)
-
-    def _build_filter(self, filt: dict) -> None:
-        """Render ``filter`` with symmetric editable ``min``/``max`` key rows.
-
-        Both limits expose the same process-variable vocabulary: schema defaults
-        (``filter.max``), the current keys of either limit, and therefore every
-        key the user can edit.  Empty leaves stay blank cells instead of a
-        synthetic placeholder row; ``build_patch`` skips them on write-back.
+        Simple mode is the same walk with advanced leaves pruned; the sheet owns
+        no tree shape of its own (see :mod:`tcm_gui.sheet.model_tree`).
         """
-        sid = self._ins("", "filter", [""] * self._nv, "")
-        mins = filt.get("min") if isinstance(filt.get("min"), dict) else {}
-        maxs = filt.get("max") if isinstance(filt.get("max"), dict) else {}
-        keys = tuple(dict.fromkeys((*_FILTER_DEFAULT_KEYS, *mins, *maxs)))
-        for key, value in filt.items():
-            if key not in ("min", "max"):
-                self._ins_generic(sid, key, value)
-        for limit, values in (("min", mins), ("max", maxs)):
-            self._ins_generic(sid, limit, {**{key: None for key in keys}, **values})
+        for spec in walk_model(cfg, simple=not self._full):
+            self._ins_spec("", spec)
+
+    def _ins_spec(self, par: Any, spec: RowSpec) -> Any:
+        """Insert one walked row (and its children) through the sheet primitives.
+
+        A path leaf renders in its parent group's own row (one row instead of
+        parent + child) while keeping the locator meta contract.
+        """
+        if spec.kind in (RowKind.GROUP, RowKind.DICT_GROUP):
+            locator = next((c for c in spec.children if c.kind in _LOCATOR_KINDS), None)
+            iid = (
+                self._ins_locator(par, spec, locator)
+                if locator is not None
+                else self._ins(par, spec.label, [""] * self._nv, "", meta={"path": spec.path})
+            )
+            for child in spec.children:
+                if child is not locator:
+                    self._ins_spec(iid, child)
+            return iid
+        match spec.kind:
+            case RowKind.SOURCE_PATH | RowKind.COEF_PATH:
+                return self._ins_locator(par, spec, spec)
+            case RowKind.COEF:
+                return self._ins_coef(
+                    par,
+                    spec.label,
+                    spec.value,
+                    spec.date,
+                    shape=spec.shape,
+                    path=spec.path,
+                    key=spec.meta.get("key"),
+                )
+            case RowKind.TIME_RANGES:
+                return self._ins_time_ranges(par, spec.label, spec.value, path=spec.path)
+            case RowKind.BOOL_GROUP:
+                fields = tuple(spec.meta.get("bool_fields") or ())
+                values = spec.value if isinstance(spec.value, Mapping) else {}
+                cells = [bool(values.get(name, False)) for name in fields]
+                return self._ins(
+                    par,
+                    spec.label,
+                    cells + [""] * (self._nv - len(cells)),
+                    "",
+                    meta={"path": spec.path, "bool_fields": fields, "max_col": len(fields)},
+                )
+            case _:  # LEAF
+                return self._ins_generic(par, spec.label, spec.value, path=spec.path)
+
+    def _ins_locator(self, par: Any, group: RowSpec, locator: RowSpec) -> Any:
+        """Path cell on the group row: source path or coefficient-document path.
+
+        Keeps the historical meta contract (``key``/``type`` for the input row,
+        ``key="coefs"`` plus the recorded coefficient date for the coefs row).
+        """
+        is_source = locator.kind is RowKind.SOURCE_PATH
+        meta: dict[str, Any] = {
+            "key": "input" if is_source else "coefs",
+            "check": "exists",
+            "is_string": True,
+            "max_col": 1,
+            "style": "node",
+            "browse": True,
+            "path": locator.path,
+        }
+        if is_source:
+            meta["type"] = "input"
+        else:
+            meta["has_date"] = False
+            meta["_coefs_date"] = self._coefs_date_display(
+                config.flatten_prepare(select_path(self._cfg, "coefficients"))
+            )
+        return self._ins(
+            par,
+            group.label,
+            [display_path(any2str(locator.value))] + [""] * (self._nv - 1),
+            "",
+            meta=meta,
+            open_=is_source,
+        )
 
     def ensure_columns_for(self, columns, *, limits: tuple[str, ...] = ("min", "max")) -> bool:
-        """Materialise ``input.<limit>.<column>`` rows for legacy/unscanned files.
+        """Materialise ``raw.<limit>.<column>`` rows for legacy/unscanned files.
 
         Scanned configs already carry these keys; this lazy path only runs for a
         node whose ``min``/``max`` dict is empty (or holds just a placeholder).
@@ -1066,15 +1060,15 @@ class ConfigSheet(
         if not columns:
             return False
         meta = getattr(self, "_meta", {})
-        input_iid = next((iid for iid, m in meta.items() if m.get("path") == "input"), None)
-        if input_iid is None:
+        read_iid = next((iid for iid, m in meta.items() if m.get("path") == "raw"), None)
+        if read_iid is None:
             return False
         changed = False
         for limit in limits:
-            parent = next((iid for iid, m in meta.items() if m.get("path") == f"input.{limit}"), None)
+            parent = next((iid for iid, m in meta.items() if m.get("path") == f"raw.{limit}"), None)
             if parent is None:
-                self._ins_generic(input_iid, limit, {})
-                parent = next((iid for iid, m in meta.items() if m.get("path") == f"input.{limit}"), None)
+                self._ins_generic(read_iid, limit, {})
+                parent = next((iid for iid, m in meta.items() if m.get("path") == f"raw.{limit}"), None)
             if parent is None:
                 continue
             existing = {
@@ -1118,36 +1112,51 @@ class ConfigSheet(
         value = coefs.get("date") or latest
         return display_date(value) or any2str(value)
 
-    def _ins_coef(self, par: Any, name: str, value: Any, date: str) -> None:
-        shape = COEF_SHAPES.get(name, ())
+    def _ins_coef(
+        self,
+        par: Any,
+        name: str,
+        value: Any,
+        date: str,
+        *,
+        shape: tuple[int, ...] = (),
+        path: str | None = None,
+        key: str | None = None,
+    ) -> None:
+        """Insert one coefficient leaf with its calibration date cell.
 
+        The row *shape* (Annotated metadata of the model field) selects the cell
+        layout; list values without a declared shape still render one cell per
+        element (correction ``time_ranges`` lists).  *path* is the model path;
+        *key* is the flat leaf name ``meta["key"]`` keeps (coefficient documents
+        and NC groups address coefficients that way, e.g. ``Vabs.k`` → ``kVabs``).
+        """
         if len(shape) == 2:
-            self._ins_2d(par, name, value, shape, date)
-        elif len(shape) == 1 and name in _1D_WITH_DATES:
-            self._ins_1d(par, name, value, shape[0], date)
-        elif len(shape) == 1:
-            self._ins_1d_flat(par, name, value, shape[0])
+            self._ins_2d(par, name, value, shape, date, path=path, key=key)
+        elif name.startswith("time_ranges"):
+            # Date-list corrections keep the validated multi-column row
+            # (sorted check) instead of a plain one-cell-per-element list.
+            self._ins_time_ranges(par, name, value, path=path)
+        elif len(shape) == 1 or isinstance(value, (list, tuple, np.ndarray)):
+            self._ins_1d_flat(par, name, value, shape[0] if shape else len(value), path=path, key=key)
         else:
-            self._ins_scalar(par, name, value)
+            self._ins_scalar(par, name, value, path=path, key=key)
 
-    def _ins_2d(self, par, name, value, shape, date) -> None:
+    def _ins_2d(self, par, name, value, shape, date, path: str | None = None, key: str | None = None) -> None:
         nr, nc = shape
         children: list = []
 
-        pid = self._ins(
-            par,
-            name,
-            [""] * self._nv,
-            date,
-            meta={
-                "key": name,
-                "type": "2d",
-                "children": children,
-                "has_date": True,
-                "shape": shape,
-                "max_col": 0,
-            },
-        )
+        meta: dict[str, Any] = {
+            "key": key or name,
+            "type": "2d",
+            "children": children,
+            "has_date": True,
+            "shape": shape,
+            "max_col": 0,
+        }
+        if path is not None:
+            meta["path"] = path
+        pid = self._ins(par, name, [""] * self._nv, date, meta=meta)
 
         parent_path = self._meta[pid]["path"]
 
@@ -1163,52 +1172,41 @@ class ConfigSheet(
                 )
             )
 
-    def _ins_1d(self, par, name, value, n, date):
-        """1D с датами (kVabs): parent + child."""
-        pid = self._ins(
-            par,
-            name,
-            [""] * self._nv,
-            date,
-            meta={"key": name, "type": "1d", "child": None, "has_date": True, "len": n, "max_col": 0},
-        )
+    def _ins_1d_flat(self, par, name, value, n, path: str | None = None, key: str | None = None):
+        """1D without dates (Cg, Ch, P_t …): single row without children."""
+        # A nested column spelling (``[[x], [y], [z]]`` from a (3, 1) NC
+        # dataset merged into cfg) ravels to one scalar per cell — otherwise
+        # each cell stringifies a 1-elem list and float reads fail downstream.
+        if value is not None and len(value) > 0:
+            try:
+                flat = np.asarray(value).ravel().tolist()
+            except TypeError, ValueError:
+                flat = list(value)
+            row = [_raw_or_str(x) for x in flat]
+        else:
+            row = [""] * n
+        meta: dict[str, Any] = {"key": key or name, "type": "1d_flat", "len": n, "max_col": n}
+        if path is not None:
+            meta["path"] = path
+        self._ins(par, name, row + [""] * (self._nv - len(row)), "", meta=meta)
 
-        row = [_raw_or_str(x) for x in value] if (value is not None and len(value) > 0) else [""] * n
+    def _ins_scalar(self, par, name, value, path: str | None = None, key: str | None = None):
+        # A bool leaf keeps checkbox rendering (``_cell_spec_for`` resolves the
+        # model path once the row is not a numeric coef type).
+        meta: dict[str, Any] = {
+            "key": key or name,
+            "type": "bool" if isinstance(value, bool) else "scalar",
+            "max_col": 1,
+        }
+        if path is not None:
+            meta["path"] = path
+        self._ins(par, name, [_raw_or_str(value)] + [""] * (self._nv - 1), "", meta=meta)
 
-        # Child holds the array values — same config path as parent.
-        self._meta[pid]["child"] = self._ins(
-            pid,
-            name,
-            row + [""] * (self._nv - len(row)),
-            "",
-            meta={"max_col": n, "type": "_coef_child", "path": self._meta[pid]["path"]},
-        )
-
-    def _ins_1d_flat(self, par, name, value, n):
-        """1D without dates (Cg, Ch, P, …): single row without children"""
-        row = [_raw_or_str(x) for x in value] if (value is not None and len(value) > 0) else [""] * n
-        self._ins(
-            par,
-            name,
-            row + [""] * (self._nv - len(row)),
-            "",
-            meta={"key": name, "type": "1d_flat", "len": n, "max_col": n},
-        )
-
-    def _ins_scalar(self, par, name, value):
-        self._ins(
-            par,
-            name,
-            [_raw_or_str(value)] + [""] * (self._nv - 1),
-            "",
-            meta={"key": name, "type": "scalar", "max_col": 1},
-        )
-
-    def _ins_generic(self, par: Any, key: str, value: Any) -> None:
+    def _ins_generic(self, par: Any, key: str, value: Any, path: str | None = None) -> None:
+        """Insert a generic leaf/container; *path* overrides the derived model path."""
+        base = path if path is not None else f"{self._meta.get(par, {}).get('path', '')}.{key}".strip(".")
         if isinstance(value, dict):
-            parent_path = self._meta.get(par, {}).get("path", "")
-            path = f"{parent_path}.{key}" if parent_path else key
-            if fields := bool_fields_for_path(self._config_root, path):
+            if fields := bool_fields_for_path(self._config_root, base):
                 # All-bool dataclass → one row of sequential checkboxes.
                 vals = [bool(value.get(f, False)) for f in fields]
                 self._ins(
@@ -1216,26 +1214,25 @@ class ConfigSheet(
                     key,
                     vals + [""] * (self._nv - len(vals)),
                     "",
-                    meta={"path": path, "bool_fields": fields, "max_col": len(fields)},
+                    meta={"path": base, "bool_fields": fields, "max_col": len(fields)},
                 )
                 return
-            sid = self._ins(par, key, [""] * self._nv, "")
+            sid = self._ins(par, key, [""] * self._nv, "", meta={"path": base})
             for k, v in value.items():
                 self._ins_generic(sid, k, v)
 
         elif isinstance(value, (list, np.ndarray)):
             if len(value) == 0:  # empty [] / np.array([]) → show nothing
-                self._ins_leaf(par, key, None)
+                self._ins_leaf(par, key, None, path=base)
             elif isinstance(value[0], (list, np.ndarray)):
-                sid = self._ins(par, key, [""] * self._nv, "")
-                sid_path = self._meta[sid]["path"]
+                sid = self._ins(par, key, [""] * self._nv, "", meta={"path": base})
                 for i, row in enumerate(value):
                     self._ins(
                         sid,
                         f"{key}[{i}]",
                         [_raw_or_str(x) for x in row] + [""] * (self._nv - len(row)),
                         "",
-                        meta={"path": f"{sid_path}[{i}]", "max_col": len(row)},
+                        meta={"path": f"{base}[{i}]", "max_col": len(row)},
                     )
             else:
                 self._ins(
@@ -1243,68 +1240,36 @@ class ConfigSheet(
                     key,
                     [_raw_or_str(x) for x in value] + [""] * (self._nv - len(value)),
                     "",
-                    meta={"is_string": True, "max_col": self._nv},
+                    meta={"path": base, "is_string": True, "max_col": self._nv},
                 )
         else:
-            self._ins_leaf(par, key, value)
+            self._ins_leaf(par, key, value, path=base)
 
-    def _ins_leaf(self, par: Any, key: str, value: Any) -> None:
-        self._ins(
-            par,
-            key,
-            [_raw_or_str(value)] + [""] * (self._nv - 1),
-            "",
-            meta={"is_string": True, "max_col": 1},
-        )
+    def _ins_leaf(self, par: Any, key: str, value: Any, path: str | None = None) -> None:
+        meta: dict[str, Any] = {"is_string": True, "max_col": 1}
+        if path is not None:
+            meta["path"] = path
+        self._ins(par, key, [_raw_or_str(value)] + [""] * (self._nv - 1), "", meta=meta)
 
-    def _ins_time_ranges(self, par: Any, key: str, value: Any) -> None:
+    def _ins_time_ranges(self, par: Any, key: str, value: Any, path: str | None = None) -> None:
         """Create a multi-col editable string row for ``time_ranges*`` fields.
 
-        Used for both ``input.time_ranges`` and ``input.calib.time_ranges_*``.
-        Path is auto-derived from parent via :meth:`_ins`; ``max_col=self._nv``
-        makes every column editable regardless of current value length.
-        ``check: "sorted"`` — :meth:`_apply_validations` red-flags date cells
-        that are unparseable or break the ascending order of the sequence.
-        Parseable values are shown as ``YYYY-MM-DD HH:MM:SS``; write-back still
-        canonicalizes to ISO-T seconds through ``build_patch``.
+        ``max_col=self._nv`` makes every column editable regardless of current
+        value length.  ``check: "sorted"`` — :meth:`_apply_validations` red-flags
+        date cells that are unparseable or break the ascending order of the
+        sequence.  Parseable values are shown as ``YYYY-MM-DD HH:MM:SS``;
+        write-back still canonicalizes to ISO-T seconds through ``build_patch``.
         """
+        meta: dict[str, Any] = {"label": key, "is_string": True, "max_col": self._nv, "check": "sorted"}
+        if path is not None:
+            meta["path"] = path
         self._ins(
             par,
             key,
             [any2str(x) for x in (value or [])] + [""] * (self._nv - len(value or [])),
             "",
-            meta={"label": key, "is_string": True, "max_col": self._nv, "check": "sorted"},
+            meta=meta,
         )
-
-    def _build_calib_rows(self, calib_iid: Any, calib: dict, shapes: dict) -> None:
-        """Build calib child rows from *calib* dict using pre-computed *shapes*.
-
-        Handles: 1-D numeric arrays (g0xyz, coordinates), date lists
-        (time_ranges_*), and scalar/generic fallbacks. Shared by
-        ``_build_coefs`` (simplified) and ``_build_input`` (full mode).
-        Instant-apply triggers (g0xyz/coordinates/azimuth_add) always render —
-        even when absent from *calib* (e.g. consumed after a Run) — so fresh
-        values stay enterable and their checkboxes visible.
-        """
-        calib = {"g0xyz": None, "coordinates": None, "azimuth_add": 0, **(calib or {})}
-        for ck, cv in calib.items():
-            shape = shapes.get(ck, ())
-            if len(shape) == 1 and shape[0] > 0:
-                row = [_raw_or_str(x) for x in (cv or [])] if isinstance(cv, (list, tuple)) else []
-                row += [""] * (shape[0] - len(row))
-                self._ins(
-                    calib_iid,
-                    ck,
-                    row + [""] * (self._nv - len(row)),
-                    "",
-                    meta={"path": f"input.calib.{ck}", "max_col": shape[0]},
-                )
-            elif (
-                len(shape) <= 1 and isinstance(cv, (list, tuple, type(None))) and ck.startswith("time_ranges")
-            ):
-                self._ins_time_ranges(calib_iid, ck, cv)
-            else:
-                self._ins_generic(calib_iid, ck, cv)
 
     def _item_hook_sh(self, iid=None, *args, **kwargs):
         return self._item_call(self._sh_item_orig, iid, args, kwargs)

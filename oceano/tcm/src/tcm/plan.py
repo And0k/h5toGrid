@@ -13,10 +13,10 @@ progress bar needs one tick per pass.
 Usage::
 
     p = plan.resolve(cfg)
-    p.logical_stages  # ("load", "coefs", "proc", "write")
-    p.proc_subplan  # ("filter_nan_out", "binning_raw", "velocity", "pressure")
+    p.logical_stages  # ("raw", "coefs", "proc", "write")
+    p.proc_subplan  # ("filter_nan_out", "binning_raw", "velocity", "pressure", "binning_calc")
     p.write_subplan  # ("NC", "TSV", "combine")
-    p.tick_stages  # ("load", "coefs", "proc", "NC", "NC", ...)
+    p.tick_stages  # ("raw", "coefs", "proc", "NC", "NC", ...)
 """
 
 from __future__ import annotations
@@ -25,29 +25,30 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final
 
-from tcm import _constants, schema
+from tcm import _constants, config
 from tcm.states import Stage
+from tcm.to_omegaconf import select_path
 
 _ZERO: Final = timedelta(0)
 _DEFAULT_BIN: Final = 0
 _DEFAULT_MIN_SAVE: Final = 1
 _DEFAULT_MIN_BINNING_PROC: Final = 2
-_BASE_LOGICAL: Final = (Stage.LOAD, Stage.COEFS, Stage.PROC)
+_BASE_LOGICAL: Final = (Stage.RAW, Stage.COEFS, Stage.PROC)
 
 
-def dt_bins(cfg_out: Any) -> list[timedelta]:
-    """``cfg.out.dt_bins`` normalised to ``list[timedelta]``, default ``[0]``.
+def dt_bins(cfg_binning: Any) -> list[timedelta]:
+    """``processing.binning.dt_bins`` normalised to ``list[timedelta]``, default ``[0]``.
 
     After :func:`tcm.cli.main_init`, ``dt_bins`` elements are already
     ``timedelta`` (``type_fix`` converts the ``dt_*`` prefix).  This helper
     guarantees ``timedelta`` regardless of source (int, float, or timedelta).
     """
-    bins = (cfg_out or {}).get("dt_bins") or [_DEFAULT_BIN]
+    bins = (cfg_binning or {}).get("dt_bins") or [_DEFAULT_BIN]
     return [b if isinstance(b, timedelta) else timedelta(seconds=int(b)) for b in bins]
 
 
-def dt_min_save(cfg_out: Any) -> timedelta:
-    """``cfg.out.dt_bins_min_save_text`` as timedelta, default 1 s.
+def dt_min_save(cfg_binning: Any) -> timedelta:
+    """``processing.binning.dt_bins_min_save_text`` as timedelta, default 1 s.
 
     After ``main_init`` the value is already ``timedelta``; this helper
     handles both ``timedelta`` and raw ``int`` inputs.  Missing → 1 s
@@ -56,31 +57,31 @@ def dt_min_save(cfg_out: Any) -> timedelta:
     simplified-mode Scan writes this explicitly into generated YAMLs, see
     cli_cfg.SIMPLE_OUT_DEFAULTS).
     """
-    val = (cfg_out or {}).get("dt_bins_min_save_text", _DEFAULT_MIN_SAVE)
+    val = (cfg_binning or {}).get("dt_bins_min_save_text", _DEFAULT_MIN_SAVE)
     if isinstance(val, timedelta):
         return val
     # explicit None/0 → timedelta(0) (no-avg TSV enabled); missing → 1 s
     return timedelta(seconds=int(val or 0)) if val is not None else _ZERO
 
 
-def dt_min_proc(cfg_in: Any) -> timedelta:
-    """``input.dt_min_binning_proc`` as timedelta, default 2 s.
+def dt_min_proc(cfg_binning: Any) -> timedelta:
+    """``processing.binning.dt_min_binning_proc`` as timedelta, default 2 s.
 
     Bins at or below this threshold are binned on raw data before the physical
     calculation; larger bins are binned after it (the ``binning_raw`` progress
     row and its label follow the same split).
     """
-    val = (cfg_in or {}).get("dt_min_binning_proc", _DEFAULT_MIN_BINNING_PROC)
+    val = (cfg_binning or {}).get("dt_min_binning_proc", _DEFAULT_MIN_BINNING_PROC)
     return val if isinstance(val, timedelta) else timedelta(seconds=int(val or _DEFAULT_MIN_BINNING_PROC))
 
 
-def _use_h5_request(cfg: Any) -> schema.UseH5:
-    """Resolve ``program.use_h5`` tolerantly (enum, string, or absent)."""
-    raw = ((cfg or {}).get("program") or {}).get("use_h5", schema.UseH5.AUTO)
+def _use_h5_request(cfg: Any) -> config.UseH5:
+    """Resolve ``control.execution.use_h5`` tolerantly (enum, string, or absent)."""
+    raw = select_path(cfg, "control.execution.use_h5", config.UseH5.AUTO)
     try:
-        return schema.UseH5(getattr(raw, "value", raw))
+        return config.UseH5(getattr(raw, "value", raw))
     except (TypeError, ValueError):
-        return schema.UseH5.AUTO
+        return config.UseH5.AUTO
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +95,8 @@ class OutputPlan:
     has_nc: bool
     has_tsv: bool
     has_combine: bool
+    has_fit: bool = False
+    has_spectrum: bool = False
 
     @property
     def n_bins(self) -> int:
@@ -111,13 +114,25 @@ class OutputPlan:
         return len(self.bins)
 
     @property
+    def n_post_bins(self) -> int:
+        """Bins averaged after the physical calculation (binning of computed data)."""
+        return sum(1 for b in self.bins if b > self.dt_min_proc)
+
+    @property
+    def coefs_subplan(self) -> tuple[str, ...]:
+        """Coefficients sublevels: ``fit`` only when the one-shot trigger is active."""
+        return (*(("fit",) if self.has_fit else ()),)
+
+    @property
     def proc_subplan(self) -> tuple[str, ...]:
-        """Concrete process sublevels; ``binning_raw`` only when it will run."""
+        """Concrete process sublevels; conditional operations only when they run."""
         return (
             "filter_nan_out",
             *(("binning_raw",) if self.n_raw_bins else ()),
             "velocity",
             "pressure",
+            *(("binning_calc",) if self.n_post_bins else ()),
+            *(("spectrum",) if self.has_spectrum else ()),
         )
 
     @property
@@ -145,14 +160,6 @@ class OutputPlan:
         )
 
 
-def _section(cfg: Any, key: str) -> Any:
-    """Return a nested config section as a mapping-like value (empty when absent)."""
-    try:
-        return (cfg or {}).get(key) or {}
-    except AttributeError:
-        return {}
-
-
 def resolve(cfg: Any) -> OutputPlan:
     """Derive the stage/output plan from a resolved processing configuration.
 
@@ -160,15 +167,16 @@ def resolve(cfg: Any) -> OutputPlan:
     sections are treated as defaults so the GUI can resolve a partially
     populated sheet.
     """
-    out = _section(cfg, "out")
-    cfg_in = _section(cfg, "input")
-    bins = tuple(dt_bins(out))
-    min_save = dt_min_save(out)
-    dt_min = dt_min_proc(cfg_in)
-    has_tsv_path = bool(out.get("text_path"))
-    has_nc = _constants.H5_AVAILABLE and _use_h5_request(cfg) is not schema.UseH5.OFF
+    binning = select_path(cfg, "processing.binning") or {}
+    nc = select_path(cfg, "write.nc") or {}
+    tsv = select_path(cfg, "write.tsv") or {}
+    bins = tuple(dt_bins(binning))
+    min_save = dt_min_save(binning)
+    dt_min = dt_min_proc(binning)
+    has_tsv_path = bool(tsv.get("text_path"))
+    has_nc = _constants.H5_AVAILABLE and _use_h5_request(cfg) is not config.UseH5.OFF
     has_tsv = has_tsv_path and any(b >= min_save for b in bins)
-    has_combine = bool(out.get("db_path")) and has_nc and any(b > _ZERO for b in bins)
+    has_combine = bool(nc.get("db_path")) and has_nc and any(b > _ZERO for b in bins)
     n_tsv_bins = sum(1 for b in bins if b >= min_save) if has_tsv_path else 0
     return OutputPlan(
         bins=bins,
@@ -178,4 +186,8 @@ def resolve(cfg: Any) -> OutputPlan:
         has_nc=has_nc,
         has_tsv=has_tsv,
         has_combine=has_combine,
+        # OpInsertion: fit joins Coefficients when the one-shot trigger is set,
+        # spectrum joins Processing when its extension document exists.
+        has_fit=bool(select_path(cfg, "coefficients.corrections.auto_fit")),
+        has_spectrum=bool(select_path(cfg, "extensions.spectrum")),
     )

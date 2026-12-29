@@ -203,7 +203,7 @@ def track_probe_closure(b_input_is_h5, b_from_processed_db=False):
 
 
 def pcid_key(core: str) -> tuple[str, str]:
-    """(canonical pcid, normalized comment) compare key for config ↔ input.path matching.
+    """(canonical pcid, normalized comment) compare key for config ↔ raw.path matching.
 
     Permissive on pcid formatting (``i90`` ≡ ``i_90`` ≡ ``i_1`` → ``i01``),
     strict on the comment suffix so backup copies (``i_90-backup….yaml`` /

@@ -54,14 +54,15 @@ def normalize_device_id(
     if parts is None:
         return None
 
-    # Explicit `prefix` wins; otherwise derive it from the matched type/model.
-    prefix_found = "".join(value[:1] for value in (parts.get("type"), parts.get("model")) if value)
-    if prefix_found:
-        prefix = prefix_found if prefix is None else prefix
-    elif validate:
+    if prefix is None:  # Explicit `prefix` wins; otherwise derive it from the matched type/model
+        prefix = "".join(value[:1] for value in (parts.get("type"), parts.get("model")) if value)
+        if not prefix:  # no type/model matched: default to inclinometer (or reject when validating)
+            if validate:
+                return None
+            else:
+                prefix = "i"
+    elif validate and not (parts.get("type") or parts.get("model")):
         return None
-    elif prefix is None:
-        prefix = "i"
 
     number = parts.get("number") or ("0" if parts.get("zeros") else "")
-    return f"{prefix or ''}{number}"
+    return f"{prefix}{number}"

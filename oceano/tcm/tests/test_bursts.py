@@ -31,7 +31,7 @@ def _raw_csv(tmp_path: Path, name: str = "i_p05-маг.TXT") -> tuple[Path, Path
 
 
 def _collected(path: Path, tr=(_T0, _T1)):
-    return [(_STEM, "", {"input": {"path": str(path), "time_ranges": list(tr)}})]
+    return [(_STEM, "", {"raw": {"path": str(path), "time_ranges": list(tr)}})]
 
 
 class TestIsPlaceholder:
@@ -68,7 +68,7 @@ class TestCollectBursts:
         assert bursts.collect_bursts(tmp_path, []) == {}
 
     def test_missing_path_skipped(self, tmp_path):
-        assert bursts.collect_bursts(tmp_path, [("s", "", {"input": {}})]) == {}
+        assert bursts.collect_bursts(tmp_path, [("s", "", {"raw": {}})]) == {}
 
     def test_get_returns_tuple(self, tmp_path, monkeypatch):
         raw, f = _raw_csv(tmp_path)
@@ -104,7 +104,7 @@ class TestFillMissingBursts:
         raw.mkdir()
         f = raw / "i_p05-маг.TXT"
         f.write_text(_CSV, encoding="utf-8")
-        collected = [(_STEM, "", {"input": {"path": str(f), "time_ranges": [_T0, _T1]}})]
+        collected = [(_STEM, "", {"raw": {"path": str(f), "time_ranges": [_T0, _T1]}})]
         monkeypatch.setattr(bursts, "_extract_burst", lambda *a: ("2024-06-13T12:00:00", "burst-x"))
         bursts.fill_missing_bursts(raw, collected)
         from meta_finder import io_info_files as _io

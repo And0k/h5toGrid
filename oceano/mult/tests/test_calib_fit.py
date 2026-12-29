@@ -131,23 +131,33 @@ def test_promote_writes_coefs_and_consumes_the_calib_block(sphere_ds: xr.Dataset
 
     yaml_path = tmp_path / "run.yaml"
     yaml_path.write_text(
-        "# @package _global_\ninput:\n  calib:\n    g0xyz: [0.0, 0.0, 1.0]\n    azimuth_add: 5.0\n",
+        "# @package _global_\n"
+        "coefficients:\n"
+        "  corrections:\n"
+        "    zeroing:\n"
+        "      g0xyz: [0.0, 0.0, 1.0]\n"
+        "    azimuth:\n"
+        "      azimuth_add: 5.0\n",
         encoding="utf-8",
     )
     changes = calib_fit.coefs_from_fit(calib_fit.fit(sphere_ds, "A", unit_cfg), "A")
     calib_fit.promote(yaml_path, changes, date="2024-01-02T03:04:05")
 
     written = YAML(typ="safe").load(yaml_path.read_text(encoding="utf-8"))
-    assert "calib" not in written["input"], "one-shot input.calib must be consumed"
-    assert np.allclose(written["input"]["coefs"]["Ag"], changes["Ag"])
-    assert written["input"]["coefs"]["dates"]["Ag"]
-    assert written["input"]["coefs"]["date"] == "2024-01-02T03:04:05"
+    coefs = written["coefficients"]
+    assert "corrections" not in coefs, "one-shot corrections must be consumed"
+    assert np.allclose(coefs["Ag"], changes["Ag"])
+    assert coefs["dates"]["dates"]["Ag"]
+    assert coefs["dates"]["date"] == "2024-01-02T03:04:05"
 
 
 def test_promote_without_coefs_leaves_the_file_alone(tmp_path) -> None:
     """A failed fit must keep the triggers for the next attempt."""
     yaml_path = tmp_path / "run.yaml"
-    original = "# @package _global_\ninput:\n  calib:\n    g0xyz: [0.0, 0.0, 1.0]\n"
+    original = (
+        "# @package _global_\n"
+        "coefficients:\n  corrections:\n    zeroing:\n      g0xyz: [0.0, 0.0, 1.0]\n"
+    )
     yaml_path.write_text(original, encoding="utf-8")
     calib_fit.promote(yaml_path, {})
     assert yaml_path.read_text(encoding="utf-8") == original

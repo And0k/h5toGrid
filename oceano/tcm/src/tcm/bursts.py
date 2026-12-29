@@ -27,6 +27,11 @@ def _is_placeholder(v: Any) -> bool:
     return v in _PLACEHOLDERS
 
 
+def _read_section(cfg: Any) -> dict[str, Any]:
+    """``raw`` section of a composed config or of a run YAML loaded as a mapping."""
+    return (cfg.get("raw") or {}) if hasattr(cfg, "get") else {}
+
+
 def _extract_burst(path_str: str | Path, avg: Any) -> tuple[Any, Any] | None:
     """Return ``(burst_dt, bursts_t)`` from the shared edge/burst extractor."""
     try:
@@ -57,10 +62,10 @@ def collect_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) -> dict
             )
         except Exception:
             continue
-        path_str = (cfg.get("input", {}) or {}).get("path", "")
+        path_str = _read_section(cfg).get("path", "")
         if not path_str:
             continue
-        avg = (cfg.get("input", {}) or {}).get("averaging_interval")
+        avg = _read_section(cfg).get("averaging_interval")
         burst = _extract_burst(path_str, avg)
         if burst is None:
             continue
@@ -167,13 +172,13 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
                 _ry = _Y(typ="safe", pure=True)
                 with Path(yaml_path_str).open(encoding="utf-8") as _fp:
                     _y = _ry.load(_fp) or {}
-                cfg = {"input": _y.get("input", {})}
+                cfg = {"raw": _y.get("raw", {})}
             except Exception:
                 cfg = {}
-        path_str = (cfg.get("input", {}) or {}).get("path", "")
+        path_str = _read_section(cfg).get("path", "")
         if not path_str:
             continue
-        avg = (cfg.get("input", {}) or {}).get("averaging_interval")
+        avg = _read_section(cfg).get("averaging_interval")
         burst = _extract_burst(path_str, avg)
         if burst is None:
             continue
@@ -205,7 +210,7 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
         )
         if base_arr is None:
             base_arr = [None] * 11
-            tr = (cfg.get("input", {}) or {}).get("time_ranges") or []
+            tr = _read_section(cfg).get("time_ranges") or []
             if len(tr) >= 2:
                 base_arr[6], base_arr[7] = tr[0], tr[1]
         elif len(base_arr) < 11:
@@ -261,7 +266,7 @@ def fill_missing_bursts(dir_raw: Path, collected: list[tuple[str, str, Any]]) ->
 def _as_number(v):
     try:
         f = float(v)
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return v
     return int(f) if f.is_integer() else f
 
@@ -279,7 +284,7 @@ def robust_mean(values):
         try:
             dts.append(float(bdt))
             sts.append(float(bst))
-        except TypeError, ValueError:
+        except (TypeError, ValueError):
             continue
     if not dts:
         return None

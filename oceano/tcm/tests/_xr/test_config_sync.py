@@ -38,13 +38,13 @@ def _setup(tmp_path, run_input, meta_arr=_META_ARR):
     dir_cfgs = tmp_path / "cfg_proc" / "run"
     dir_cfgs.mkdir(parents=True)
     yp = dir_cfgs / f"{_STEM}.yaml"
-    config_yaml._ry().dump({"input": run_input}, stream=yp)
+    config_yaml._ry().dump({"raw": run_input}, stream=yp)
     return tmp_path, dir_cfgs, yp
 
 
 def _read_tr(yp):
     with yp.open(encoding="utf-8") as f:
-        return (config_yaml._ry(write=False).load(f) or {}).get("input", {}).get("time_ranges")
+        return (config_yaml._ry(write=False).load(f) or {}).get("raw", {}).get("time_ranges")
 
 
 class TestSyncResult:

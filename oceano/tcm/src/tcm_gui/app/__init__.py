@@ -25,7 +25,7 @@ from tkinter import ttk
 from utils import log_init
 
 import tcm_gui.theme
-from tcm import cli
+from tcm import cli, config, to_omegaconf
 from tcm.states import ScanStage, Stage
 from tcm_gui.cli_cfg import default_cfg, ensure_full_cfg, full_default_cfg
 
@@ -214,6 +214,8 @@ class App(
 
     _STATUS_SETTLE_MS = 300  # status message switch/close debounce
 
+    _LOG_STATUS_MS = 1000  # DEBUG→status mirror throttle: at most one replacement per window
+
     def __init__(self, argv: Sequence[str] | None = None) -> None:
         if sys.platform == "win32":
             shell32.SetCurrentProcessExplicitAppUserModelID(self.APP_ID)
@@ -285,6 +287,9 @@ class App(
         self._dwell_hide_job: str | None = None  # pending dwell auto-close after()
         self._status_job: str | None = None  # pending debounced _apply_status
         self._status_last_text: str = ""  # last applied label text (mode-switch repaint)
+        self._log_status_job: str | None = None  # pending DEBUG→status flush (throttle window)
+        self._log_status_pending = ""  # latest DEBUG line awaiting the window end
+        self._log_status_shown = ""  # DEBUG line the mirror currently owns on _status_lbl ("" = none)
         self._status_hovering: bool = False  # pointer on _status_lbl — hold the dwell tip
         self._pages: dict[str, ConfigSheet] = {}
         self._yaml_paths: dict[str, Path] = {}
@@ -450,7 +455,7 @@ class App(
         r.grid_rowconfigure(2, weight=1)  # §3+§5 PanedWindow (main + log panes)
         r.grid_columnconfigure(0, weight=1)
 
-        # §1 input.path
+        # §1 raw.path
         f0 = ttk.Frame(r)
         f0.grid(row=0, column=0, sticky="ew", padx=4, pady=2)
         f0.columnconfigure(1, weight=1)
@@ -887,8 +892,8 @@ class App(
     def _resolved_output_plan(self, stem: str | None):
         """Resolved ``tcm.plan.OutputPlan`` for a tab, or ``None``.
 
-        The sheet's thin YAML may omit schema defaults the worker resolves
-        (``out.text_path``, generated NC paths).  Backfill a copy exactly like
+        The sheet's thin YAML may omit model defaults the worker resolves
+        (``write.tsv.text_path``, generated NC paths).  Backfill a copy exactly like
         :meth:`_add_page` so the tree plan matches what the pipeline will
         actually produce instead of greying a live output as "disabled".
 
@@ -988,7 +993,7 @@ class App(
         """Categorized directories that resolve relative journal file names.
 
         Output roots come from :class:`tcm.paths.PathLayout`, so a relative
-        ``out.text_path`` resolves at ``proc_dir`` as documented — never at the
+        ``write.tsv.text_path`` resolves at ``proc_dir`` as documented — never at the
         process cwd, which is often the ``_raw`` anchor.
         """
         try:
@@ -996,8 +1001,7 @@ class App(
 
             cs = self._pages.get(stem)
             cfg = getattr(cs, "_cfg", None) or {}
-            out, cfg_in = cfg.get("out") or {}, cfg.get("input") or {}
-            layout = paths.PathLayout.from_cfg(cfg_in, out)
+            layout = paths.PathLayout.from_cfg(cfg)
         except Exception:
             _lf.debug("Journal file roots: output layout unavailable for {}", stem)
             try:
@@ -1008,7 +1012,7 @@ class App(
                 raw = ()
             return FileRoots(raw=raw)
         input_roots: tuple[str, ...] = ()
-        if value := cfg_in.get("path"):
+        if value := to_omegaconf.select_path(cfg, "raw.path"):
             input_path = Path(str(value))
             input_roots = (str(input_path if input_path.is_dir() else input_path.parent),)
         db_roots = tuple(
@@ -1092,8 +1096,8 @@ class App(
         try:
             cs = self._pages.get(stem)
             cfg = getattr(cs, "_cfg", None) or {}
-            inp = cfg.get("input") or {}
-            path = inp.get("path")
+            read_cfg = to_omegaconf.select_path(cfg, "raw") or {}
+            path = read_cfg.get("path")
             if not path:
                 return 0
             key = str(path)
@@ -1105,9 +1109,9 @@ class App(
 
             return csv_load.planned_chunks_for_path(
                 path,
-                inp,
-                inp.get("text_type"),
-                inp.get("blocksize", csv_load.cfg_default["in"]["blocksize"]),
+                read_cfg,
+                read_cfg.get("text_type"),
+                read_cfg.get("blocksize", config.ReadConfig().blocksize),
             )
         except Exception:
             _lf.debug("Pre-Run Load chunk plan unavailable for {}", stem, exc_info=True)
@@ -2180,7 +2184,7 @@ class App(
                 br.open(doc_path(resolve_lang()), anchor=anchor)
             else:
                 br.open(local_readme())
-        except OSError, ValueError:
+        except (OSError, ValueError):
             _lf.exception("F1: failed to open documentation")
 
     def run(self) -> None:

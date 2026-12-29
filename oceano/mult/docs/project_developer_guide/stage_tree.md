@@ -67,7 +67,7 @@ from mult.stage_view import (
 tree = StageTree("probe-01", on_pick=lambda pcid, n, s: log_pane.scroll_to(n, s))
 
 # Feed a live record
-tree.feed(QueueRecord(pcid="probe-01", num=1, label="load", status="running", progress=0.5))
+tree.feed(QueueRecord(pcid="probe-01", num=1, label="raw", status="running", progress=0.5))
 
 # Or feed a restored state from the journal
 tree.feed(probe_state)

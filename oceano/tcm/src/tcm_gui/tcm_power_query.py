@@ -70,6 +70,7 @@ def build_tcm_m_query(
     time_start: Any = None,
     time_end: Any = None,
     preview: bool = False,
+    schema: tcm_schema.WorkbookSchema | None = None,
 ) -> str:
     """Build the Power Query M expression for the TCM CSV format.
 
@@ -85,21 +86,25 @@ def build_tcm_m_query(
     ``time_end`` is exclusive. ``None`` means "from the beginning" / "to the end".
     ``preview=True`` ignores row/time bounds and returns at most one valid row;
     it initializes Excel formulas before the full query is refreshed.
+
+    ``schema`` selects the raw-column variant (14/15/16); ``None`` detects it
+    from the CSV's own columns.
     """
     path = Path(csv_path).expanduser().resolve()
     if not path.is_file():
         raise FileNotFoundError(f"CSV file not found: {path}")
     if preview:
         row_start = row_end = time_start = time_end = None
+    schema = schema or tcm_schema.schema_for_csv(path) or tcm_schema.SCHEMA_FULL
 
     # M string literals escape a quotation mark by doubling it; backslashes stay literal.
     m_path = str(path).replace('"', '""')
     numeric_types = ",\n        ".join(
-        [f'{{"{header}", Int64.Type}}' for header in tcm_schema.RAW_INT_HEADERS]
-        + [f'{{"{header}", type number}}' for header in tcm_schema.RAW_NUMBER_HEADERS]
+        [f'{{"{header}", Int64.Type}}' for header in schema.int_headers]
+        + [f'{{"{header}", type number}}' for header in schema.number_headers]
     )
     renames = ",\n        ".join(
-        f'{{"Column{i}", "{header}"}}' for i, header in enumerate(tcm_schema.RAW_HEADERS, start=1)
+        f'{{"Column{i}", "{header}"}}' for i, header in enumerate(schema.raw, start=1)
     )
 
     start = 0 if row_start is None else max(0, int(row_start) - 1)
@@ -140,7 +145,7 @@ def build_tcm_m_query(
     return f"""let
     Source = Csv.Document(
         File.Contents("{m_path}"),
-        [Delimiter=",", Columns={len(tcm_schema.RAW_HEADERS)}, Encoding=1251, QuoteStyle=QuoteStyle.None]
+        [Delimiter=",", Columns={len(schema.raw)}, Encoding=1251, QuoteStyle=QuoteStyle.None]
     ),
     #"Removed Top Rows" = Table.Skip(Source, {skip_rows}),
     #"Renamed Columns" = Table.RenameColumns(#"Removed Top Rows", {{
@@ -187,20 +192,20 @@ def _set_query_formula(workbook: Any, query_name: str, formula: str) -> Any:
     return workbook.Queries.Add(query_name, formula)
 
 
-def _capture_formula_columns(list_object: Any) -> list[FormulaColumn]:
+def _capture_formula_columns(list_object: Any, schema: tcm_schema.WorkbookSchema) -> list[FormulaColumn]:
     """Capture formulas and display settings from the calculated table columns."""
-    expected_columns = len(tcm_schema.TABLE_HEADERS)
+    expected_columns = len(schema.table)
     actual_columns = int(list_object.ListColumns.Count)
     if actual_columns != expected_columns:
         raise ValueError(f"Expected tblTCM to have {expected_columns} columns; found {actual_columns}.")
 
     actual_headers = tuple(
-        str(list_object.ListColumns.Item(i).Name) for i in range(1, len(tcm_schema.LOADED_HEADERS) + 1)
+        str(list_object.ListColumns.Item(i).Name) for i in range(1, len(schema.loaded) + 1)
     )
-    if actual_headers != tcm_schema.LOADED_HEADERS:
+    if actual_headers != schema.loaded:
         raise ValueError(
             "The first loaded tblTCM headers do not match the Power Query output. "
-            f"Expected {tcm_schema.LOADED_HEADERS!r}; found {actual_headers!r}."
+            f"Expected {schema.loaded!r}; found {actual_headers!r}."
         )
 
     if list_object.DataBodyRange is None:
@@ -208,7 +213,7 @@ def _capture_formula_columns(list_object: Any) -> list[FormulaColumn]:
 
     worksheet = list_object.Parent
     result: list[FormulaColumn] = []
-    for column_index in range(len(tcm_schema.LOADED_HEADERS) + 1, expected_columns + 1):
+    for column_index in range(len(schema.loaded) + 1, expected_columns + 1):
         column = list_object.ListColumns.Item(column_index)
         first_cell = column.DataBodyRange.Cells(1, 1)
         if not bool(first_cell.HasFormula):
@@ -245,9 +250,11 @@ def _configure_query_table(query_table: Any, *, refresh_on_open: bool) -> None:
     query_table.SavePassword = False
 
 
-def _apply_formula_columns(list_object: Any, formula_columns: list[FormulaColumn]) -> None:
+def _apply_formula_columns(
+    list_object: Any, formula_columns: list[FormulaColumn], schema: tcm_schema.WorkbookSchema
+) -> None:
     """Recreate calculated columns and fill formulas entirely inside Excel."""
-    loaded_count = len(tcm_schema.LOADED_HEADERS)
+    loaded_count = len(schema.loaded)
     expected_count = loaded_count + len(formula_columns)
 
     while int(list_object.ListColumns.Count) > loaded_count:
@@ -294,11 +301,22 @@ def _integrate_into_open_workbook(
     row_end: int | None = None,
     time_start: Any = None,
     time_end: Any = None,
+    schema: tcm_schema.WorkbookSchema | None = None,
 ) -> dict[str, Any]:
     """Create or update the Power Query load in an already-open Excel workbook."""
     csv_file = Path(csv_path).expanduser().resolve()
     if not csv_file.is_file():
         raise FileNotFoundError(f"CSV file not found: {csv_file}")
+    # The workbook variant and the CSV variant must agree; otherwise the
+    # positional renames would silently shift values into wrong columns.
+    csv_schema = tcm_schema.schema_for_csv(csv_file)
+    if schema is not None and csv_schema is not None and schema != csv_schema:
+        raise ValueError(
+            f"Workbook schema has {len(schema.raw)} raw columns {schema.raw!r} but CSV "
+            f"{csv_file} has {len(csv_schema.raw)} {csv_schema.raw!r}; rebuild the workbook "
+            "for this CSV (its P_t/columns must match)."
+        )
+    schema = schema or csv_schema or tcm_schema.SCHEMA_FULL
 
     import pythoncom
 
@@ -312,7 +330,7 @@ def _integrate_into_open_workbook(
 
     # Preserve the calculated formulas and their display settings before replacing
     # the ordinary table with a query-backed table.
-    formula_columns = _capture_formula_columns(list_object)
+    formula_columns = _capture_formula_columns(list_object, schema)
     table_style = list_object.TableStyle
     old_query_table = _try_get_query_table(list_object)
 
@@ -326,9 +344,14 @@ def _integrate_into_open_workbook(
             )
 
     m_formula = build_tcm_m_query(
-        csv_file, row_start=row_start, row_end=row_end, time_start=time_start, time_end=time_end
+        csv_file,
+        row_start=row_start,
+        row_end=row_end,
+        time_start=time_start,
+        time_end=time_end,
+        schema=schema,
     )
-    m_preview = build_tcm_m_query(csv_file, preview=True)
+    m_preview = build_tcm_m_query(csv_file, preview=True, schema=schema)
     _set_query_formula(workbook, query_name, m_preview)
 
     if old_query_table is None:
@@ -362,7 +385,7 @@ def _integrate_into_open_workbook(
     list_object = query_table.ListObject
     list_object.DisplayName = table_name
     list_object.TableStyle = table_style
-    _apply_formula_columns(list_object, formula_columns)
+    _apply_formula_columns(list_object, formula_columns, schema)
 
     # Restore the full query definition (without refreshing) so the workbook loads
     # all requested rows when it is opened.
@@ -384,8 +407,8 @@ def _integrate_into_open_workbook(
         "query": query_name,
         "table": table_name,
         "rows": 0,
-        "raw_columns": len(tcm_schema.RAW_HEADERS),
-        "loaded_columns": len(tcm_schema.LOADED_HEADERS),
+        "raw_columns": len(schema.raw),
+        "loaded_columns": len(schema.loaded),
         "formula_columns": len(formula_columns),
         "refresh_on_open": refresh_on_open,
     }
@@ -416,6 +439,7 @@ def integrate_tcm_power_query(
     row_end: int | None = None,
     time_start: Any = None,
     time_end: Any = None,
+    schema: tcm_schema.WorkbookSchema | None = None,
 ) -> dict[str, Any]:
     """Integrate a CSV Power Query directly into the existing TCM Excel Table.
 
@@ -495,6 +519,7 @@ def integrate_tcm_power_query(
             row_end=row_end,
             time_start=time_start,
             time_end=time_end,
+            schema=schema,
         )
         workbook.Save()
         saved = True

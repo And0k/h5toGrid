@@ -396,7 +396,8 @@ def extract_device_id_from_raw_file_name(file_name):
     """
     if m := re.match(r"^[@#_]+(\d+)(?:\.|$)", file_name):
         return normalize_device_id(m.group(1))
-    dev_ids = extract_device_ids_from_prefixed_name(file_name, msg_what="file name ")
+    # Raw file name: "-" starts a comment (i_p1-2 = probe 1, comment 2), never a range.
+    dev_ids = extract_device_ids_from_prefixed_name(file_name, msg_what="file name ", allow_ranges=False)
     return dev_ids[0] if len(dev_ids) == 1 else None
 
     # # Remove optional dated prefix and track if separator prefix was present

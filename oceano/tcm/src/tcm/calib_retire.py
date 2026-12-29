@@ -14,7 +14,7 @@ from typing import Any
 
 from utils import log_init
 
-from tcm import config_yaml
+from tcm import config_yaml, to_omegaconf
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -32,7 +32,7 @@ def _retire_calibration(
     """Persist calibrated coefs to the normal YAML, then retire the calib config.
 
     Returns the normal YAML path on success, ``None`` when the normal write
-    failed (the calibration config and its ``input.calib`` are kept for retry).
+    failed (the calibration config and its corrections block are kept for retry).
     """
     calib_yaml = Path(calib_yaml)
     dir_cfgs = calib_yaml.parent
@@ -44,8 +44,9 @@ def _retire_calibration(
             # normal identity, then rebuild the normal config from data edges.
             retired = config_yaml.retire_calib_file(calib_yaml)
             gen_cfg = dict(cfg)
-            gen_cfg["input"] = dict(gen_cfg.get("input") or {})
-            gen_cfg["input"].pop("calib", None)  # normal config must stay trigger-free
+            coefficients = dict(to_omegaconf.select_path(gen_cfg, "coefficients") or {})
+            coefficients.pop("corrections", None)  # normal config must stay trigger-free
+            gen_cfg["coefficients"] = coefficients
             config_yaml.save_config_to_yaml(gen_cfg, [src_path])
         normal = config_yaml.find_normal_cfgs(dir_cfgs, src_path, calib_yaml.stem, exclude=retired)
         if not normal:
@@ -75,7 +76,7 @@ def _retire_calibration(
         return normal[0]
     except Exception:
         lf.warning(
-            "Calibration retirement failed for {} — keeping input.calib for retry",
+            "Calibration retirement failed for {} — keeping corrections for retry",
             calib_yaml.name,
             exc_info=True,
         )

@@ -21,6 +21,7 @@ _ORDER: Final[dict[str, int]] = {s: i for i, s in enumerate(STAGES)}
 # 4-letter prefix covers Load ("load"), Processing ("proc"), Scan, Cleanup,
 # Finished; explicit map for the rest.
 _ALIASES: Final[dict[str, str]] = {
+    "raw": "Load",  # Raw stage keeps the historical Load bank slot (weights unchanged)
     "coefs": "Prepare",
     "nc": "Save",
     "tsv": "Save",

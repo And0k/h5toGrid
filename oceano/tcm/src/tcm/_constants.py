@@ -94,7 +94,7 @@ def _repo_root() -> Path:
     * **Frozen distributive** — the executable's own directory: ``__file__``
       lives in the transient ``_MEIPASS`` extraction, and the app folder is
       the only "project dir" a double-clicked exe can pollute (an empty
-      ``input.path`` means ``./`` = the launch cwd).
+      ``raw.path`` means ``./`` = the launch cwd).
     * **Dev / installed** — outermost ancestor of this file still carrying a
       ``pyproject.toml`` (``oceano/`` in the src layout; also found from envs
       nested inside the repo).  Falls back to :data:`PROJECT_ROOT` for bare

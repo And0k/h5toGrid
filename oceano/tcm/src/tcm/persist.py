@@ -18,7 +18,7 @@ from csv_io import time_corr
 from tqdm.dask import TqdmCallback
 from utils import log_init
 
-from tcm import _constants, cli, plan, schema, stage_ctx
+from tcm import _constants, cli, config, plan, stage_ctx
 from tcm._proc_common import (
     _build_filter_params_text,
     _output_nc_paths,
@@ -29,6 +29,7 @@ from tcm._xr import io as xr_io
 from tcm._xr import physical, storage
 from tcm._xr.plot import RunPlotMeta, processing_signature
 from tcm.states import Stage
+from tcm.to_omegaconf import select_path
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -36,11 +37,9 @@ lf = log_init.LoggingStyleAdapter(__name__)
 def _publish_run_plot_meta(
     ds_raw,
     results: list,
-    cfg_in: Mapping,
-    cfg_filter: Mapping,
+    cfg: Mapping,
     coefs: Mapping,
     coef_zeroing_matrix: Any | None,
-    cfg_out: Mapping,
     dt_bins: list[timedelta],
     pcid: str,
     has_nc: bool,
@@ -54,7 +53,7 @@ def _publish_run_plot_meta(
     rt = progress_bridge.get_runtime()
     if rt is None:
         return
-    noavg_path, _avg_path, _combined_path = _output_nc_paths(cfg_out)
+    noavg_path, _avg_path, _combined_path = _output_nc_paths(cfg)
     # The noAvg output only exists when a 0s bin is actually processed.
     has_zero_bin = any(bin_dt == timedelta(0) for bin_dt in dt_bins)
     if has_noavg := bool(has_nc and noavg_path and has_zero_bin):
@@ -74,7 +73,7 @@ def _publish_run_plot_meta(
         else getattr(ds_raw, "sizes", {}).get("time", 0)
     )
     meta = RunPlotMeta(
-        signature=processing_signature(coefs, coef_zeroing_matrix, cfg_filter, cfg_in),
+        signature=processing_signature(coefs, coef_zeroing_matrix, cfg),
         path=noavg_path if has_noavg else None,
         tbl=pcid,
         has_noavg=has_noavg,
@@ -128,29 +127,30 @@ def _process_and_persist(
     if ds_raw is None:
         return
 
-    cfg_in = cfg["input"]
-    cfg_out = cfg["out"]
-    cfg_filter = cfg.get("filter") or {}
-    dt_bins = plan.dt_bins(cfg_out)
+    binning = select_path(cfg, "processing.binning") or {}
+    nan_out = select_path(cfg, "processing.nan_out") or {}
+    processing = select_path(cfg, "processing") or {}
+    tsv = select_path(cfg, "write.tsv") or {}
+    dt_bins = plan.dt_bins(binning)
 
     # M shorthand → Mx/My/Mz expansion in process-stage NaN-out dicts (shared helper)
-    if cfg_filter:
-        cli.sugar_expand_m(cfg_filter)
+    if nan_out:
+        cli.sugar_expand_m(nan_out)
 
     # Build run_params text when not precomputed by caller (process_inmemory compat)
     if run_params_text is None:
-        run_params_text = _build_filter_params_text(cfg_in, cfg_filter, coefs=coefs)
+        run_params_text = _build_filter_params_text(cfg, coefs=coefs)
 
     results = physical.process(
         ds_raw,
         coefs=coefs,
         coef_zeroing_matrix=coef_zeroing_matrix,
-        cfg_filter=cfg_filter,
+        cfg_processing=processing,
         dt_bins=dt_bins,
         pcid=pcid,
         dt_min_binning_proc=(
             v
-            if isinstance(v := cfg_in.get("dt_min_binning_proc"), timedelta)
+            if isinstance(v := binning.get("dt_min_binning_proc"), timedelta)
             else timedelta(seconds=int(v or 2))
         ),
     )
@@ -158,14 +158,14 @@ def _process_and_persist(
         tick(Stage.PROC)  # process done
     stage_ctx.done("Processed %s (%d bins)", pcid, len(dt_bins), sub=False)
 
-    text_path = cfg_out.get("text_path")
-    dt_min_save = plan.dt_min_save(cfg_out)
-    split_period = cfg_out.get("split_period") or None
-    text_columns = cfg_out.get("text_columns") or []
+    text_path = tsv.get("text_path")
+    dt_min_save = plan.dt_min_save(binning)
+    split_period = tsv.get("split_period") or None
+    text_columns = tsv.get("text_columns") or []
 
     # Resolve shared output files once
-    noavg_path, avg_path, _combined_path = _output_nc_paths(cfg_out)
-    return_ = cfg["program"]["return_"]
+    noavg_path, avg_path, _combined_path = _output_nc_paths(cfg)
+    return_ = select_path(cfg, "control.execution.return_")
 
     # Persistence pass numbers are 1-based and counted per output kind: NC runs
     # once per bin, TSV only for bins at/above the text threshold.  Denominators
@@ -224,14 +224,14 @@ def _process_and_persist(
             if bin_s == 0 and noavg_path:
                 _store_incremental(ds_out, noavg_path, pcid)
                 # Phase-stopping: return after noAvg save
-                if return_ == schema.Return.SAVED_NOAVG:
+                if return_ == config.Return.SAVED_NOAVG:
                     lf.info("return_={} — stopping after noAvg save for {}", return_, pcid)
                     return
             elif bin_s > 0 and avg_path:
                 _store_incremental(ds_out, avg_path, f"{pcid}bin{bin_s}s")
             else:
                 # Fallback: no PathLayout resolved paths
-                out_dir = Path(cfg_out.get("dir", "./out"))
+                out_dir = Path("./out")
                 out_path = out_dir / f"{'@' + pcid + f'_bin{bin_s}s' if bin_s else '@' + pcid}.nc"
                 storage.store_processed(ds_out, out_path)
                 _mark_saved(out_path)
@@ -248,7 +248,7 @@ def _process_and_persist(
                     stage_ctx.set_stage(4, Stage.WRITE, "Writing TSV for %s", pcid)
                     tick(Stage.TSV, tsv_i, n_tsv_bins)
                 # Shorten date format for integer-second bins (strip .%f)
-                fmt = _text_date_fmt(cfg_out, bin_s)
+                fmt = _text_date_fmt(tsv, bin_s)
 
                 suffix_csv = f"bin{bin_s}s" if bin_s else ""
                 # TSV source: read from NC after splice when overwrite_db="splice"
@@ -258,7 +258,7 @@ def _process_and_persist(
                     nc_tsv_group = f"{pcid}bin{bin_s}s" if bin_s > 0 else pcid
                     try:
                         ds_tsv = xr.open_dataset(nc_tsv_path, group=nc_tsv_group, engine=_constants.nc_engine)
-                    except OSError, KeyError:
+                    except (OSError, KeyError):
                         ds_tsv = ds_out
                 else:
                     ds_tsv = ds_out
@@ -268,7 +268,7 @@ def _process_and_persist(
                 csv_name = f"{ts}{suffix_csv}@{pcid}.tsv"
                 csv_out = Path(text_path) / csv_name
 
-                if not cfg_out.get("b_overwrite_text", True) and csv_out.exists():
+                if not tsv.get("b_overwrite_text", True) and csv_out.exists():
                     lf.debug("TSV exists, b_overwrite_text=False — preserving {}", csv_out)
                     _mark_skipped("TSV exists (b_overwrite_text=False)")
                 else:
@@ -296,7 +296,7 @@ def _process_and_persist(
         lf.error("TSV save incomplete for {}: {} of {} bins", pcid, tsv_i, n_tsv_bins)
 
     # Phase-stopping: return after all NC writes (before combined output)
-    if return_ == schema.Return.SAVED_ALL:
+    if return_ == config.Return.SAVED_ALL:
         lf.info("return_={} — stopping after all NC saves for {}", return_, pcid)
         return
 
@@ -305,11 +305,9 @@ def _process_and_persist(
     _publish_run_plot_meta(
         ds_raw,
         results,
-        cfg_in,
-        cfg_filter,
+        cfg,
         coefs,
         coef_zeroing_matrix,
-        cfg_out,
         dt_bins,
         pcid,
         has_nc,

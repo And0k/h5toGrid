@@ -8,6 +8,7 @@ Stable internal contracts of the workbench.
 - [Visualization inventory](visualization.md) — what stays Veusz-based, what is added, what is still TODO
 - [Module map](module_map.md) — module → the `tcm` entry point it calls
 
-Contracts that belong to `tcm` (run YAML shape, `time_ranges` semantics, the one-shot `input.calib`
-rule, the `cfg_from_args` phase stop) are documented in the `tcm` documentation and are not
-restated here: [`../../../tcm/docs/reference/`](../../../tcm/docs/reference/).
+Contracts that belong to `tcm` (run YAML shape, `time_ranges` semantics, the one-shot
+`coefficients.corrections` rule, the `cfg_from_args` phase stop) are documented in the
+`tcm` documentation and are not restated here:
+[`../../../tcm/docs/reference/`](../../../tcm/docs/reference/).

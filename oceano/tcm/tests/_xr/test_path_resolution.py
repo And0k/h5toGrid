@@ -22,13 +22,18 @@ from tcm._constants import RAW_DIR_NAME
 from tcm.paths import find_dir_raw, find_dir_raw_absolute
 
 
-def _cfg_stub(path: Path, out: dict | None = None):
-    """Minimal OmegaConf stubs for :meth:`PathLayout.from_cfg` — ``(input, out)``.
+def _cfg_stub(path: Path, write: dict | None = None):
+    """Minimal OmegaConf stub for :meth:`PathLayout.from_cfg` (one unified cfg).
 
-    ``out`` defaults to the schema default ``text_path="text_output"`` so the
+    ``write`` defaults to the schema default ``text_path="text_output"`` so the
     layout matches the real pipeline (auto-``text`` w/o it is ``proc_dir``).
     """
-    return OmegaConf.create({"path": str(path)}), OmegaConf.create(out or {"text_path": "text_output"})
+    return OmegaConf.create(
+        {
+            "raw": {"path": str(path)},
+            "write": write or {"tsv": {"text_path": "text_output"}},
+        }
+    )
 
 
 def _touch_inside(tmp_path: Path, rel: str) -> Path:
@@ -140,7 +145,7 @@ class TestPathLayoutFallback:
         from tcm.paths import PathLayout
 
         f = _touch_inside(tmp_path, "data/i_p01.TXT")
-        layout = PathLayout.from_cfg(*_cfg_stub(f))
+        layout = PathLayout.from_cfg(_cfg_stub(f))
         assert layout.raw_dir == tmp_path / "data"  # anchor holds raw files
         assert layout.proc_dir == tmp_path  # sibling: deployment dir
         # Generated outputs: text_output + proc DBs SIBLING; raw_db INSIDE anchor.
@@ -153,7 +158,7 @@ class TestPathLayoutFallback:
         from tcm.paths import PathLayout
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_p01.TXT")
-        layout = PathLayout.from_cfg(*_cfg_stub(f))
+        layout = PathLayout.from_cfg(_cfg_stub(f))
         assert layout.raw_dir == tmp_path / RAW_DIR_NAME
         assert layout.proc_dir == tmp_path
 
@@ -161,9 +166,9 @@ class TestPathLayoutFallback:
 class TestFromCfgPlainDict:
     """``from_cfg`` accepts plain-dict cfgs — the GUI passes converted dicts.
 
-    Regression: ``from_cfg`` read ``cfg_in.path`` (OmegaConf attribute), so a
+    Regression: ``from_cfg`` read the source path as an OmegaConf attribute, so a
     plain dict raised ``AttributeError`` and ``default_out_db_path`` fell back
-    to ``""`` — full-mode pages never pre-filled ``out.db_path`` and wrongly
+    to ``""`` — full-mode pages never pre-filled ``write.nc.db_path`` and wrongly
     reported ``Combine disabled`` for configs that were merely incomplete.
     """
 
@@ -172,7 +177,9 @@ class TestFromCfgPlainDict:
         from tcm.paths import PathLayout
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
-        layout = PathLayout.from_cfg({"path": str(f)}, {"text_path": "text_output"})
+        layout = PathLayout.from_cfg(
+            {"raw": {"path": str(f)}, "write": {"tsv": {"text_path": "text_output"}}}
+        )
         assert layout.db is not None and str(layout.db).endswith(".proc.nc"), (
             f"dict cfg must resolve db, got {layout.db!r}"
         )
@@ -186,8 +193,10 @@ class TestFromCfgPlainDict:
         from tcm.paths import PathLayout
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
-        via_dict = PathLayout.from_cfg({"path": str(f)}, {"text_path": "text_output"})
-        via_omegaconf = PathLayout.from_cfg(*_cfg_stub(f))
+        via_dict = PathLayout.from_cfg(
+            {"raw": {"path": str(f)}, "write": {"tsv": {"text_path": "text_output"}}}
+        )
+        via_omegaconf = PathLayout.from_cfg(_cfg_stub(f))
         assert via_dict.db == via_omegaconf.db, (
             f"dict/omegaconf db mismatch: {via_dict.db!r} != {via_omegaconf.db!r}"
         )
@@ -197,9 +206,13 @@ class TestFromCfgPlainDict:
         )
 
 
-def _out_cfg(src: Path, out: dict) -> dict:
-    """Minimal plain-dict ``{input, out}`` cfg for :func:`resolve_out_default`."""
-    return {"input": {"path": str(src)}, "out": dict(out)}
+def _out_cfg(src: Path, bins: list, nc: dict | None = None) -> dict:
+    """Minimal plain-dict cfg for :func:`resolve_out_default`."""
+    return {
+        "raw": {"path": str(src)},
+        "processing": {"binning": {"dt_bins": bins}},
+        "write": {"nc": nc or {}},
+    }
 
 
 class TestResolveOutDefault:
@@ -226,7 +239,7 @@ class TestResolveOutDefault:
         from tcm.paths import resolve_out_default
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
-        resolved = resolve_out_default(_out_cfg(f, {"dt_bins": [0, 600]}), entity)
+        resolved = resolve_out_default(_out_cfg(f, [0, 600]), entity)
         assert resolved is not None and resolved.endswith(suffix), (
             f"{test_description}: expected *{suffix}, got {resolved!r}"
         )
@@ -244,17 +257,15 @@ class TestResolveOutDefault:
         from tcm.paths import resolve_out_default
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
-        assert resolve_out_default(_out_cfg(f, {"dt_bins": bins}), entity) is None, (
-            f"{test_description}: expected None"
-        )
+        assert resolve_out_default(_out_cfg(f, bins), entity) is None, f"{test_description}: expected None"
 
     def test_none_when_use_h5_off(self, tmp_path):
-        """``program.use_h5=off`` resolves every NC entity to ``None``."""
+        """``control.execution.use_h5=off`` resolves every NC entity to ``None``."""
         from tcm.paths import resolve_out_default
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
         cfg = _out_cfg(f, {"dt_bins": [0, 600]})
-        cfg["program"] = {"use_h5": "off"}
+        cfg["control"] = {"execution": {"use_h5": "off"}}
         assert resolve_out_default(cfg, "db") is None, "use_h5=off: db must be None"
         assert resolve_out_default(cfg, "avg_db") is None, "use_h5=off: avg_db must be None"
 
@@ -263,14 +274,17 @@ class TestResolveOutDefault:
         from tcm.paths import resolve_out_default
 
         f = _touch_inside(tmp_path, f"{RAW_DIR_NAME}/i_01.txt")
-        assert resolve_out_default(_out_cfg(f, {"dt_bins": [0, 600], "db_path": "custom.nc"}), "db") == (
-            "custom.nc"
-        ), "explicit db_path must win over generation"
+        assert resolve_out_default(_out_cfg(f, [0, 600], {"db_path": "custom.nc"}), "db") == ("custom.nc"), (
+            "explicit db_path must win over generation"
+        )
 
     def test_none_when_input_path_missing(self, tmp_path):
-        """No ``input.path`` — nothing to anchor on, resolve to ``None``."""
+        """No ``raw.path`` — nothing to anchor on, resolve to ``None``."""
         from tcm.paths import resolve_out_default
 
-        assert resolve_out_default({"input": {}, "out": {"dt_bins": [0, 600]}}, "db") is None, (
-            "missing input.path must resolve to None, not raise"
-        )
+        assert (
+            resolve_out_default(
+                {"raw": {}, "processing": {"binning": {"dt_bins": [0, 600]}}}, "db"
+            )
+            is None
+        ), "missing raw.path must resolve to None, not raise"

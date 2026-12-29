@@ -38,12 +38,16 @@ def rt() -> Runtime:
 
 
 def test_launch_args_line(caplog):
-    """The launch-argument line is mirrored into the GUI journal."""
+    """The launch-argument line is mirrored into the GUI journal at DEBUG.
+
+    DEBUG rows stay elided in the log until the Debug checkbox shows them;
+    capturing at DEBUG proves the line is emitted on that channel.
+    """
     from tcm_gui.app import App
 
     app = App.__new__(App)
     app._original_argv = ["tcm_gui.exe", "B:/data", "input.x=1"]
-    with caplog.at_level(logging.INFO):
+    with caplog.at_level(logging.DEBUG, logger="tcm_gui.app.pages"):
         App._log_launch_args(app)
     assert "Launch arguments: tcm_gui.exe B:/data input.x=1" in caplog.text
 
@@ -101,13 +105,16 @@ def test_probe_sections_hides_and_restores_overall(rt, monkeypatch, caplog):
     rt.progress_overall.set(100, 100, "4/4 Write")
     rt.progress_stage.set(3, 4, "stage.composing")
     rt.probe_id = "before"
+    rt.probe_file = "before.txt"
     seen = []
     seen_probe = []
+    seen_file = []
 
     def _probe(_path, averaging_interval=None, on_stage=None, **_kwargs):
         on_stage("stage.file_repair", 5, 10)
         seen.append(rt.progress_overall.snapshot())
         seen_probe.append(rt.probe_id)
+        seen_file.append(rt.probe_file)
         return SimpleNamespace(time_info=("2022-01-01 00:00:00", "2022-01-02 00:00:00", "-", "-"))
 
     monkeypatch.setattr("meta_finder.data_proc_funcs.probe_text_file", _probe)
@@ -121,7 +128,9 @@ def test_probe_sections_hides_and_restores_overall(rt, monkeypatch, caplog):
     )
     assert seen == [(0, 0, "")], "repair must clear the terminal caption while it runs"
     assert seen_probe == ["i42"], "the parsed file's probe is named in the path caption"
+    assert seen_file == ["240101_0000@i_42.txt"], "the overall repair caption names the file"
     assert rt.probe_id == "before", "the previous probe id is restored"
+    assert rt.probe_file == "before.txt", "the previous probe file is restored"
     assert rt.progress_overall.snapshot() == (100, 100, "4/4 Write"), "overall restored after the probe"
     assert rt.progress_stage.snapshot() == (3, 4, "stage.composing"), "stage restored after the probe"
 
@@ -543,9 +552,7 @@ class TestPollPathCaption:
     """Run caption follows the rail fractions, not the coarse overall ticks."""
 
     @staticmethod
-    def _poll(
-        monkeypatch, snaps, *, overall, run_active, stage=None, probe_id="i76", scan_active=False
-    ):
+    def _poll(monkeypatch, snaps, *, overall, run_active, stage=None, probe_id="i76", scan_active=False):
         captured: list[tuple[int, str, str | None]] = []
         monkeypatch.setattr(
             app_engine,
@@ -614,9 +621,7 @@ class TestPollPathCaption:
         from tcm_gui.progress_bridge import set_cfg
 
         set_cfg(None)  # isolate from the cfg attribution of earlier tests
-        captured = self._poll(
-            monkeypatch, {}, overall=(0, 1, "starting"), run_active=True, probe_id=""
-        )
+        captured = self._poll(monkeypatch, {}, overall=(0, 1, "starting"), run_active=True, probe_id="")
         assert captured[-1][:2] == (0, S["path_state.proc"]), captured
 
     def test_run_caption_uses_current_cfg_pcid(self, monkeypatch):
@@ -625,9 +630,7 @@ class TestPollPathCaption:
 
         set_cfg("240101_0000@i_42")
         try:
-            captured = self._poll(
-                monkeypatch, {}, overall=(0, 1, "starting"), run_active=True, probe_id=""
-            )
+            captured = self._poll(monkeypatch, {}, overall=(0, 1, "starting"), run_active=True, probe_id="")
         finally:
             set_cfg(None)
         assert "i42" in captured[-1][1], captured
@@ -678,7 +681,7 @@ class TestCanonStage:
             ("unknown_xyz", ""),
         ],
         ids=[
-            "Stage.LOAD",
+            "Stage.RAW",
             "Stage.COEFS via _ALIASES",
             "Stage.PROC",
             "Stage.NC via _ALIASES",

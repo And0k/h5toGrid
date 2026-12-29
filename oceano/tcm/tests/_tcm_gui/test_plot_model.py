@@ -26,7 +26,7 @@ from tcm_gui.plot.data import (
     traces_for,
     unresolved_parts,
 )
-from tcm_gui.plot.model import inside_columns, place_value, windows_from_values
+from tcm_gui.plot.model import encode_cell, inside_columns, place_value, windows_from_values
 from tcm_gui.plot.raster import nice_ticks, place_labels, thin_pairs
 
 
@@ -115,6 +115,55 @@ def test_place_value_keeps_values_sorted(entries, value, slots, expected):
 
 
 @pytest.mark.parametrize(
+    ("entries", "value", "prefer", "expected"),
+    [
+        # Direct replacement wins over the nearest-slot trial (20 is nearer to
+        # slot 0's 0 than to slot 1's 100, yet slot 1 is the fill target).
+        pytest.param([(0, "a"), (100, "b")], 20, 1, ([0, 20], 1), id="prefer-beats-nearest"),
+        # A target placement that would invert the order falls back to sorted trials.
+        pytest.param(
+            [(10, "a"), (20, "b"), (30, "c")], 25, 0, ([10, 25, 30], 1), id="prefer-fallback-sorted"
+        ),
+    ],
+)
+def test_place_value_prefer_fills_target_slot(entries, value, prefer, expected):
+    placed = place_value(entries, value, "x", slots=[0, 1], prefer=prefer)
+    assert placed is not None, f"place_value rejected {value=} with {entries=} {prefer=}"
+    result, index = placed
+    assert [e[0] for e in result if e] == expected[0], (
+        f"place_value prefer mismatch for {value=} {prefer=}: {result=}"
+    )
+    assert index == expected[1], f"place_value prefer index mismatch for {value=} {prefer=}: {index=}"
+
+
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+@pytest.mark.parametrize("like_kind", ["none", "datetime64", "str"])
+def test_encode_cell_datetime64_has_no_unit_fraction(unit, like_kind):
+    """Regression: a raw/cast ``datetime64[ms|us|ns]`` cell showed ``.000…`` in the editor.
+
+    The full sample time is preserved end-to-end: exact seconds stay plain (no
+    spurious unit fraction), a real sub-second fraction stays with trailing
+    zeros trimmed (``.500``/``.600000`` → ``.5``/``.6``) — never truncated.
+    """
+    xo = np.datetime64("2026-12-17T08:48:28", unit)
+    like = {
+        "none": None,
+        "datetime64": np.datetime64("2026-01-01T00:00:00", unit),
+        "str": "2026-01-01 00:00:00",
+    }[like_kind]
+    assert encode_cell(xo, like) == "2026-12-17 08:48:28", f"unit fraction leaked for {unit=} {like_kind=}"
+    assert encode_cell(np.datetime64("2026-12-17T08:48:28.500", unit), like) == "2026-12-17 08:48:28.5", (
+        f"sub-second fraction must be preserved trimmed for {unit=} {like_kind=}"
+    )
+    dt_like = np.datetime64("2026-01-01T00:00:00", "us").item()
+    assert encode_cell(xo, dt_like) == np.datetime64("2026-12-17T08:48:28", "us").item()
+    assert (
+        encode_cell(np.datetime64("2026-12-17T08:48:28.500", unit), dt_like)
+        == np.datetime64("2026-12-17T08:48:28.500", "us").item()
+    ), "datetime fraction must be preserved, not truncated"
+
+
+@pytest.mark.parametrize(
     ("values", "expected"),
     [
         pytest.param([1, 3, 5, None], [(1, 3), (5, 10)], id="complete-and-open-end"),
@@ -136,15 +185,14 @@ def test_inside_columns_marks_inclusive_window():
 
 
 def _cfg(coefs: bool = True) -> dict:
-    cfg = {"text_type": "i", "encoding": "utf-8"}
+    cfg: dict = {"raw": {"text_type": "i"}}
     if coefs:
-        cfg["coefs"] = {
+        cfg["coefficients"] = {
             "Ag": np.eye(3).tolist(),
             "Cg": [0, 0, 0],
             "Ah": np.eye(3).tolist(),
             "Ch": [0, 0, 0],
-            "kVabs": [10, -10, -10, -3, 3, 80],
-            "calc_version": "trigonometric(incl)",
+            "Vabs": {"k": [10, -10, -10, -3, 3], "switch_to_linear": 80, "version": "trigonometric(incl)"},
         }
     return cfg
 
@@ -192,7 +240,7 @@ def test_azimuth_shift_array_is_scalarised(tmp_path):
     path = tmp_path / "sample.txt"
     path.write_text(_SAMPLE, encoding="utf-8")
     cfg = _cfg()
-    cfg["coefs"]["azimuth_shift_deg"] = np.array([12.0])
+    cfg["coefficients"]["azimuth_shift_deg"] = np.array([12.0])
     data = plot_data_from_page(_page(path, cfg), path)
     assert data is not None and "Ve" in data.computed, (
         f"array-valued azimuth_shift_deg must not break velocity: {data.computed.keys() if data else None}"

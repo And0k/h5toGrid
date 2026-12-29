@@ -139,3 +139,33 @@ class TestDatePlaceholderSurvivesCancel:
         # cleanup: restore placeholder state for any later assertions
         cs.sh.set_cell_data(0, PH_COL, "")
         cs._ph.show(cs.sh, 0, PH_COL, FMT, theme.CELL_DEFAULT_VAL_FG)
+
+
+def test_editor_expands_to_text_at_narrow_column(cs):
+    """Regression: at some column widths the cell-sized editor (``wrap="char"`` +
+    ``yview_moveto(1)``) showed only the last wrapped line — a timestamp's
+    fraction tail reading as ``000``.  The editor now widens to its text on open."""
+    long_text = "2026-12-16 18:30:50.600000"
+    saved_widths = list(cs.sh.get_column_widths())
+    try:
+        cs.sh.set_cell_data(1, 0, long_text)
+        cs.sh.set_column_widths([40, 80, 80, 80, 80, 80])
+        _pump(cs)
+        _open_editor(cs, 1, 0)
+        tx = cs.sh.MT.text_editor.window.tktext
+        assert cs.sh.MT.text_editor.open, "editor must open"
+        w, h = tx.winfo_width(), tx.winfo_height()
+        visible = ""
+        for i in range(len(long_text)):
+            bb = tx.bbox(f"1.{i}")
+            if bb and bb[0] < w and bb[1] < h and bb[0] + bb[2] > 0 and bb[1] + bb[3] > 0:
+                visible += long_text[i]
+        assert visible == long_text, (
+            f"narrow-column editor must show the full text, saw {visible!r} (width {w}px)"
+        )
+        cs.sh.MT.close_text_editor(_close_ev("Escape"))
+        _pump(cs)
+    finally:
+        cs.sh.set_cell_data(1, 0, "v")
+        cs.sh.set_column_widths(saved_widths)
+        _pump(cs)

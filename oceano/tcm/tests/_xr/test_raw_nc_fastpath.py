@@ -1,6 +1,6 @@
 """Raw NC fast-path — _load_raw_nc_if_covered + _source_file_in_nc_log (tcm/processing.py).
 
-Skips text parsing when ``*.raw.nc`` already covers ``input.time_ranges``;
+Skips text parsing when ``*.raw.nc`` already covers ``raw.time_ranges``;
 provenance-checked via ``/{tbl}/logFiles`` when the source file is absent.
 """
 
@@ -14,12 +14,12 @@ import pandas as pd
 import pytest
 import xarray as xr
 
-from tcm import policy
+from tcm import config, policy
 from tcm._constants import H5_AVAILABLE
 from tcm._xr import coefs as xr_coefs
 from tcm._xr import storage
 from tcm.processing import _load_raw_nc_if_covered, _source_file_in_nc_log
-from tcm.schema import UseH5
+
 
 pytestmark = pytest.mark.skipif(not H5_AVAILABLE, reason="h5py/netCDF4 unavailable")
 
@@ -70,7 +70,10 @@ class TestFastPath:
         nc, src = _raw_nc(tmp_path)
         assert (
             _load_raw_nc_if_covered(
-                nc, _TBL, {"time_ranges": ["2024-01-01T02:00:00", "2024-01-01T03:00:00"]}, source_path=src
+                nc,
+                _TBL,
+                {"time_ranges": ["2024-01-01T02:00:00", "2024-01-01T03:00:00"]},
+                source_path=src,
             )
             is None
         )
@@ -86,19 +89,28 @@ class TestFastPath:
         """Absent text file + foreign log → None (different provenance)."""
         nc, _ = _raw_nc(tmp_path)
         other = tmp_path / "dev" / "_raw" / "other.txt"
-        assert _load_raw_nc_if_covered(nc, _TBL, {"time_ranges": [_T0, _T1]}, source_path=other) is None
+        assert (
+            _load_raw_nc_if_covered(nc, _TBL, {"time_ranges": [_T0, _T1]}, source_path=other)
+            is None
+        )
 
     def test_missing_nc_returns_none(self, tmp_path):
-        assert _load_raw_nc_if_covered(tmp_path / "ghost.nc", _TBL, {"time_ranges": [_T0, _T1]}) is None
+        assert (
+            _load_raw_nc_if_covered(tmp_path / "ghost.nc", _TBL, {"time_ranges": [_T0, _T1]})
+            is None
+        )
 
     def test_policy_off_returns_none(self, tmp_path):
         """Binary I/O disabled → fast-path never taken."""
         from tcm.policy import IOPolicy
 
         nc, src = _raw_nc(tmp_path)
-        token = policy._io.set(IOPolicy(UseH5.OFF, True))
+        token = policy._io.set(IOPolicy(config.UseH5.OFF, True))
         try:
-            assert _load_raw_nc_if_covered(nc, _TBL, {"time_ranges": [_T0, _T1]}, source_path=src) is None
+            assert (
+                _load_raw_nc_if_covered(nc, _TBL, {"time_ranges": [_T0, _T1]}, source_path=src)
+                is None
+            )
         finally:
             policy._io.reset(token)
 
@@ -139,14 +151,14 @@ class TestExportTsvFromNc:
         from datetime import timedelta
 
         cfg = {
-            "out": {
-                "text_path": str(text) if text else "",
-                "dt_bins": [timedelta(seconds=60)],
-                "avg_db_path": str(avg),
-            }
+            "processing": {"binning": {"dt_bins": [timedelta(seconds=60)]}},
+            "write": {
+                "nc": {"avg_db_path": str(avg)},
+                "tsv": {"text_path": str(text) if text else ""},
+            },
         }
         if time_ranges is not None:
-            cfg["input"] = {"time_ranges": time_ranges}
+            cfg["raw"] = {"time_ranges": time_ranges}
         return cfg
 
     def test_reexports_bin_tsv(self, tmp_path):

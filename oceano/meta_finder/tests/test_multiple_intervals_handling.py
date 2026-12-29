@@ -4,14 +4,14 @@ This test suite verifies that devices with multiple time intervals
 (represented as nested dicts with station-ID keys like "0", "1") are
 correctly handled and written as separate rows in TSV output.
 """
-import pytest
 from pathlib import Path
-from typing import Dict, Any
 
+import pytest
+
+from meta_finder.file_writer import write_metadata_table
 from meta_finder.io_info_files import (
     info_devices_field_names_extended,
 )
-from meta_finder.file_writer import write_metadata_table
 
 
 def _make_station_meta(
@@ -104,32 +104,26 @@ class TestWriteMetadataTableWithMultipleIntervals:
         time_st_idx = header.index("time_st")
         time_en_idx = header.index("time_en")
 
-        assert (
-            first_row[device_id_idx] == "i10",
-            f"First row should have device_id=i10, got {first_row[device_id_idx]}",
+        assert first_row[device_id_idx] == "i10", (
+            f"First row should have device_id=i10, got {first_row[device_id_idx]}"
         )
-        assert (
-            first_row[time_st_idx] == "2018-10-17 16:30:00",
-            f"First row should have time_st=2018-10-17 16:30:00, got {first_row[time_st_idx]}",
+        assert first_row[time_st_idx] == "2018-10-17 16:30:00", (
+            f"First row should have time_st=2018-10-17 16:30:00, got {first_row[time_st_idx]}"
         )
-        assert (
-            first_row[time_en_idx] == "2018-10-18 07:15:00",
-            f"First row should have time_en=2018-10-18 07:15:00, got {first_row[time_en_idx]}",
+        assert first_row[time_en_idx] == "2018-10-18 07:15:00", (
+            f"First row should have time_en=2018-10-18 07:15:00, got {first_row[time_en_idx]}"
         )
 
         # Check second interval row
         second_row = i10_rows[1].split("\t")
-        assert (
-            second_row[device_id_idx] == "i10",
-            f"Second row should have device_id=i10, got {second_row[device_id_idx]}",
+        assert second_row[device_id_idx] == "i10", (
+            f"Second row should have device_id=i10, got {second_row[device_id_idx]}"
         )
-        assert (
-            second_row[time_st_idx] == "2018-10-22 12:03:00",
-            f"Second row should have time_st=2018-10-22 12:03:00, got {second_row[time_st_idx]}",
+        assert second_row[time_st_idx] == "2018-10-22 12:03:00", (
+            f"Second row should have time_st=2018-10-22 12:03:00, got {second_row[time_st_idx]}"
         )
-        assert (
-            second_row[time_en_idx] == "2018-10-27 06:47:28",
-            f"Second row should have time_en=2018-10-27 06:47:28, got {second_row[time_en_idx]}",
+        assert second_row[time_en_idx] == "2018-10-27 06:47:28", (
+            f"Second row should have time_en=2018-10-27 06:47:28, got {second_row[time_en_idx]}"
         )
 
     def test_single_interval_device_creates_one_row(
@@ -155,17 +149,12 @@ class TestWriteMetadataTableWithMultipleIntervals:
         time_st_idx = header.index("time_st")
         time_en_idx = header.index("time_en")
 
-        assert (
-            row[device_id_idx] == "i07",
-            f"Row should have device_id=i07, got {row[device_id_idx]}",
+        assert row[device_id_idx] == "i07", f"Row should have device_id=i07, got {row[device_id_idx]}"
+        assert row[time_st_idx] == "2018-10-20 10:00:00", (
+            f"Row should have time_st=2018-10-20 10:00:00, got {row[time_st_idx]}"
         )
-        assert (
-            row[time_st_idx] == "2018-10-20 10:00:00",
-            f"Row should have time_st=2018-10-20 10:00:00, got {row[time_st_idx]}",
-        )
-        assert (
-            row[time_en_idx] == "2018-10-25 15:00:00",
-            f"Row should have time_en=2018-10-25 15:00:00, got {row[time_en_idx]}",
+        assert row[time_en_idx] == "2018-10-25 15:00:00", (
+            f"Row should have time_en=2018-10-25 15:00:00, got {row[time_en_idx]}"
         )
 
     def test_non_time_fields_preserved_across_intervals(
@@ -190,18 +179,9 @@ class TestWriteMetadataTableWithMultipleIntervals:
 
         for row_str in i10_rows:
             row = row_str.split("\t")
-            assert (
-                row[sea_depth_idx] == "85",
-                f"Row should have sea_depth=85, got {row[sea_depth_idx]}",
-            )
-            assert (
-                row[lat_idx] == "55.894",
-                f"Row should have lat=55.894, got {row[lat_idx]}",
-            )
-            assert (
-                row[lon_idx] == "19.0899",
-                f"Row should have lon=19.0899, got {row[lon_idx]}",
-            )
+            assert row[sea_depth_idx] == "85", f"Row should have sea_depth=85, got {row[sea_depth_idx]}"
+            assert row[lat_idx] == "55.894", f"Row should have lat=55.894, got {row[lat_idx]}"
+            assert row[lon_idx] == "19.0899", f"Row should have lon=19.0899, got {row[lon_idx]}"
 
     def test_interval_index_field_present(self, sample_metadata_dict_with_intervals, tmp_path):
         """Test that multi-interval devices produce multiple rows with distinct time values."""

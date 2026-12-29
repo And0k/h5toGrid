@@ -23,7 +23,7 @@ def load_raw(
     path: str | Path | None = None,
     tbl: str = "",
     text_type: str = "i",
-    cfg_in: Mapping[str, Any] | None = None,
+    cfg_raw: Mapping[str, Any] | None = None,
     chunk_time: int | None = None,
 ) -> tuple[xr.Dataset | None, dict[str, Any] | None]:
     """Load raw inclinometer data from any supported format.
@@ -40,7 +40,7 @@ def load_raw(
     Parameters
     ----------
     path
-        Source file path. If none, cfg_in["path"] is used. Extension determines backend:
+        Source file path. If none, ``raw.path`` is used. Extension determines backend:
 
         * ``.nc`` / ``.nc4`` → :func:`_xr.dataset.open_nc`
         * ``.h5`` / ``.hdf5`` → :func:`open_hdf5`
@@ -55,13 +55,12 @@ def load_raw(
         Probe model letter for CSV parsing (``'i'``, ``'p'``, ``'b'``,
         ``'d'``, ``'w'``).  Ignored for NC/HDF5.
 
-    cfg_in
-        Resolved input config dict (``cfg.input`` as plain dict).  Used for
-        **all** formats: ``time_ranges`` (window drop — NC/HDF5 only; CSV
-        applies it via ``time_corr``), ``min``/``max`` (raw-column DROP),
-        ``dt_hole_warning`` (gap check).  Keys like ``corr_time_mode``,
-        ``dt_interp_between`` are wired automatically for CSV via
-        ``csv_load.cfg_default["in"]`` merge.
+    cfg_raw
+        The ``load`` section of the unified config (read + time correction).
+        Used for **all** formats: ``read.time_ranges`` (window drop — NC/HDF5
+        only; CSV applies it via ``time_corr``), ``read.min``/``max`` (raw-column
+        DROP), ``read.dt_hole_warning`` (gap check) and the time-correction keys
+        translated for CSV by :func:`tcm.csv_load.csv_io_cfg`.
 
     chunk_time
         If given, chunk the ``time`` dimension into blocks of this size.
@@ -89,8 +88,9 @@ def load_raw(
     >>> ds, coefs = load_raw("experiment.raw.h5", tbl="incl63")
     >>> ds, coefs = load_raw("_raw/i63_01.txt", text_type="i")
     """
+    read = cfg_raw or {}
     if path is None:
-        path = cfg_in["path"]
+        path = read["path"]
     path = Path(path)
     if (suffix := path.suffix.lower()) in _constants.EXT_BINARY:
         from data_layout.archive_paths import is_archive_composite
@@ -102,13 +102,13 @@ def load_raw(
         from tcm._xr.dataset import open_nc
 
         ds, coefs = open_nc(path, tbl=tbl, chunk_time=chunk_time)
-        if cfg_in:  # NC has no time_corr — apply load-stage windowing + drop + hole check
-            ds = filters.apply_load_time_ranges(ds, cfg_in.get("time_ranges"))
+        if cfg_raw:  # NC has no time_corr — apply load-stage windowing here
+            ds = filters.apply_load_time_ranges(ds, read.get("time_ranges"))
     elif suffix in _constants.EXT_HDF5:
         # ── HDF5 ─────────────────────────────────────────────────────────────
         ds, coefs = open_hdf5(path, table=tbl, chunk_time=chunk_time)
-        if cfg_in:  # HDF5 has no time_corr — apply load-stage windowing + drop + hole check
-            ds = filters.apply_load_time_ranges(ds, cfg_in.get("time_ranges"))
+        if cfg_raw:  # HDF5 has no time_corr — apply load-stage windowing here
+            ds = filters.apply_load_time_ranges(ds, read.get("time_ranges"))
     elif suffix in _constants.EXT_CSV:
         # ── CSV / TXT ────────────────────────────────────────────────────────
         # Collect chunks and concatenate once: repeated xr.concat per chunk copies
@@ -117,10 +117,10 @@ def load_raw(
         for ds_chunk, _meta in dataset.open_csv_chunks(
             path,
             text_type=text_type,
-            cfg_in=cfg_in,
+            cfg_raw=cfg_raw,
             chunk_time=chunk_time,
         ):
-            stage_ctx.set_sublevel("read")
+            # The Raw stage itself is the read pass - no separate `read` sublevel.
             ds_list.append(ds_chunk)
             stage_ctx.advance()
         if not ds_list:
@@ -145,9 +145,9 @@ def load_raw(
     # which crashes .astype("datetime64[ns]") in filters/binning/storage.
     ds = nc_utils.strip_tz_datetime(ds)
 
-    if cfg_in:  # apply raw-col DROP + hole check
-        ds = filters.filter_drop_rows(ds, cfg_in)
-        filters.warn_on_holes(ds, cfg_in.get("dt_hole_warning"))
+    if cfg_raw:  # apply raw-col DROP + hole check
+        ds = filters.filter_drop_rows(ds, read)
+        filters.warn_on_holes(ds, read.get("dt_hole_warning"))
     return ds, coefs
 
 
@@ -336,3 +336,4 @@ def open_hdf5(
             break
 
     return ds, coefs
+

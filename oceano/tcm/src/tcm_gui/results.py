@@ -73,12 +73,13 @@ class ScanResult(NamedTuple):
     bursts: dict[str, tuple[Any, Any]] | None = None
 
     @classmethod
-    def from_raw(cls, result: Sequence[Any]) -> ScanResult:
+    def from_raw(cls, result: Sequence[Any] | None) -> ScanResult:
         """Normalise the pipeline's positional scan tuple into named fields."""
         if isinstance(result, cls):
             return result
-        if len(result) < 4:
-            raise ValueError(f"scan result needs 4 core fields, got {len(result)}")
+        if (n := len(result) if isinstance(result, Sequence) else -1) < 4:
+            got = n if n >= 0 else repr(result)
+            raise ValueError(f"scan result needs 4 core fields, got {got}")
         processed, failed, last_cfg, collected = result[:4]
         sync_result = bursts = None
         for extra in result[4:]:
@@ -101,12 +102,13 @@ class RunResult(NamedTuple):
     rebinds: dict[str, Any] | None = None
 
     @classmethod
-    def from_raw(cls, result: Sequence[Any]) -> RunResult:
+    def from_raw(cls, result: Sequence[Any] | None) -> RunResult:
         """Normalise the pipeline's positional run tuple into named fields."""
         if isinstance(result, cls):
             return result
-        if len(result) < 4:
-            raise ValueError(f"run result needs 4 core fields, got {len(result)}")
+        if (n := len(result) if isinstance(result, Sequence) else -1) < 4:
+            got = n if n >= 0 else repr(result)
+            raise ValueError(f"run result needs 4 core fields, got {got}")
         processed, failed, last_cfg, collected = result[:4]
         rebinds = result[4] if len(result) > 4 and isinstance(result[4], dict) else None
         return cls(processed, failed, last_cfg, collected, rebinds)

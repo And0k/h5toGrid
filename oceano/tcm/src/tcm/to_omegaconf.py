@@ -5,23 +5,53 @@ Base dataclasses and OmegaConf helpers shared by the xr-native pipeline.
 
 """
 
-import sys
-
 from dataclasses import Field, fields, is_dataclass, MISSING
 from datetime import date as datetime_date
 from datetime import datetime, timedelta
-from typing import Annotated, Any, Dict, Mapping, Optional, Tuple, Union, get_args, get_origin, get_type_hints
+from enum import Enum
+from pathlib import PurePath
+from typing import Annotated, Any, Dict, Mapping, Tuple, Union, get_args, get_origin, get_type_hints
 from collections import abc
 
-from omegaconf import DictConfig, ListConfig
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
-from tcm import schema
 from numpy import ndarray
 
 
 # ---------------------------------------------------------------------------
 # OmegaConf conversion utilities
 # ---------------------------------------------------------------------------
+
+
+def select_path(cfg: Mapping[str, Any] | DictConfig | None, dotted: str, default: Any = None) -> Any:
+    """Read *dotted* from a plain mapping or an OmegaConf node (missing → *default*)."""
+    if cfg is None:
+        return default
+    if isinstance(cfg, abc.Mapping):
+        current: Any = cfg
+        for part in dotted.split("."):
+            if not isinstance(current, abc.Mapping) or part not in current:
+                return default
+            current = current[part]
+        return current
+    return OmegaConf.select(cfg, dotted, default=default)
+
+
+def section(cfg: Mapping[str, Any] | DictConfig | None, *keys: str) -> dict[str, Any]:
+    """Plain-dict nested section of an OmegaConf node or mapping (empty when absent).
+
+    Unlike :func:`select_path`, a present section is always converted to a plain
+    ``dict`` (OmegaConf nodes deep-converted with resolvers applied) so callers
+    can copy and mutate it freely.
+    """
+    node: Any = cfg
+    for key in keys:
+        node = node.get(key) if hasattr(node, "get") else None
+        if node is None:
+            return {}
+    if OmegaConf.is_config(node):
+        node = OmegaConf.to_container(node, resolve=True)
+    return dict(node or {})
 
 
 def timedelta_to_iso8601(timedelta_obj):
@@ -39,6 +69,8 @@ def to_omegaconf_compatible_types(value):
     if hasattr(value, "dtype") and value.ndim == 0:
         return value.item()
     match value:
+        case Enum():  # StrEnum is a str: must precede the primitive cases
+            return to_omegaconf_compatible_types(value.value)
         case None | int() | float() | str() | bool():
             return value
         case DictConfig() | abc.Mapping():
@@ -106,6 +138,9 @@ def to_omegaconf_compatible_type(
     if value is None:
         return None
 
+    if isinstance(value, Enum):  # StrEnum is a str: normalize before type dispatch
+        value = value.value
+
     origin_type, field_type = get_generic_and_actual_type(field_type)
 
     if origin_type:
@@ -130,6 +165,14 @@ def to_omegaconf_compatible_type(
 
     if is_dataclass(field_type):
         return to_omegaconf_merge_compatible(value, field_type)[0]
+
+    # Path-typed model field fed with YAML text: normalize through the field type.
+    if (
+        isinstance(field_type, type)
+        and issubclass(field_type, PurePath)
+        and isinstance(value, (str, PurePath))
+    ):
+        return field_type(value)
 
     if field_type in (int, float, str, bool):
         if isinstance(value, list) and len(value) == 1:
@@ -179,9 +222,12 @@ def to_omegaconf_merge_compatible(unstructured: Mapping[str, Any], schema) -> Tu
     for key, value in unstructured.items():
         if key in schema_fields:
             if value is not None:
-                if (
-                    converted_value := to_omegaconf_compatible_type(value, *schema_fields[key])
-                ) != schema_fields[key][1]:
+                converted_value = to_omegaconf_compatible_type(value, *schema_fields[key])
+                # Empty groups carry no override: a section kept only because its
+                # default dataclass is non-empty would write ``write: {nc: {}}`` noise.
+                if isinstance(converted_value, dict) and not converted_value:
+                    continue
+                if converted_value != schema_fields[key][1]:
                     converted[key] = converted_value
         else:
             ignored_keys.append(key)

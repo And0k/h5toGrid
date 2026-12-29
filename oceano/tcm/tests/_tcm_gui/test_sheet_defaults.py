@@ -23,6 +23,20 @@ from tcm_gui.cli_cfg import NO_DEFAULT, default_for_path
 from tcm_gui.sheet import ConfigSheet
 from tcm_gui.theme import CELL_DEFAULT_VAL_FG
 
+
+def test_any2str_unwraps_singleton_nesting():
+    """Cell display never brackets: ``[[x]]``/1-elem arrays unwrap to the scalar."""
+    import numpy as np
+
+    from tcm_gui._cell_spec import any2str, unwrap_singleton
+
+    assert unwrap_singleton([[[-600.35]]]) == pytest.approx(-600.35)
+    assert unwrap_singleton(np.array([[7.0]])) == pytest.approx(7.0)
+    assert unwrap_singleton([1.0, 2.0]) == [1.0, 2.0], "multi-element values stay untouched"
+    assert any2str([-600.3548688486086]) == "-600.355"
+    assert "[" not in any2str([[1.0]])
+
+
 # -- _default_for_path -----------------------------------------------------------
 
 
@@ -30,33 +44,33 @@ class TestDefaultForPath:
     """Walk dotted paths through _CFG_DEFAULTS."""
 
     def test_scalar_default(self):
-        """input.coefs.azimuth_shift_deg -> 180."""
-        assert default_for_path("input.coefs.azimuth_shift_deg") == 180
+        """coefficients.azimuth_shift_deg -> 180."""
+        assert default_for_path("coefficients.azimuth_shift_deg") == 180
 
     def test_2d_array_element(self):
-        """input.coefs.Ag[0] -> first row of Ag default."""
-        result = default_for_path("input.coefs.Ag[0]")
+        """coefficients.Ag[0] -> first row of Ag default."""
+        result = default_for_path("coefficients.Ag[0]")
         assert isinstance(result, list), f"expected list, got {type(result)}"
         assert len(result) == 3, f"expected 3 elements, got {len(result)}"
 
     def test_2d_array_scalar_element(self):
         """Nested indexing [i][j] is not in path -- cell col_idx handles 2nd dim.
 
-        Path input.coefs.Ag[0] returns the first row (a list).
+        Path coefficients.Ag[0] returns the first row (a list).
         _default_for_cell with col_idx=0 picks the first element.
         """
-        row = default_for_path("input.coefs.Ag[0]")
+        row = default_for_path("coefficients.Ag[0]")
         assert isinstance(row, list), f"expected list for Ag[0], got {type(row)}"
         assert abs(row[0] - 0.00173) < 1e-6, f"expected ~0.00173, got {row[0]}"
 
     def test_none_default_field(self):
         """P_t is Optional[...] = None -> '' (treated as no-user-default)."""
-        result = default_for_path("input.coefs.P_t")
+        result = default_for_path("coefficients.P_t")
         assert result == "" or result is None, f"P_t default: {result!r}"
 
     def test_none_default_indexed(self):
-        """input.coefs.P_t[0] -> '' or _NO_DEFAULT (P_t default is None)."""
-        result = default_for_path("input.coefs.P_t[0]")
+        """coefficients.P_t[0] -> '' or _NO_DEFAULT (P_t default is None)."""
+        result = default_for_path("coefficients.P_t[0]")
         assert result is NO_DEFAULT or result == "", f"P_t[0] default: {result!r}"
 
     def test_missing_section(self):
@@ -65,26 +79,26 @@ class TestDefaultForPath:
 
     def test_missing_field(self):
         """Known section, unknown field -> _NO_DEFAULT."""
-        assert default_for_path("input.nonexistent") is NO_DEFAULT
+        assert default_for_path("raw.nonexistent") is NO_DEFAULT
 
     def test_1d_flat_array(self):
-        """input.coefs.Cg -> default list."""
-        result = default_for_path("input.coefs.Cg")
+        """coefficients.Cg -> default list."""
+        result = default_for_path("coefficients.Cg")
         assert isinstance(result, list), f"expected list, got {type(result)}"
 
     def test_out_section(self):
-        """out.dt_bins -> default from ConfigOut_InclProc."""
-        result = default_for_path("out.dt_bins")
-        assert result is not NO_DEFAULT, "out.dt_bins should have a default"
+        """processing.binning.dt_bins -> default from BinningConfig."""
+        result = default_for_path("processing.binning.dt_bins")
+        assert result is not NO_DEFAULT, "processing.binning.dt_bins should have a default"
 
     def test_program_return(self):
-        """program.return_ -> Return.END value."""
-        result = default_for_path("program.return_")
-        assert result is not NO_DEFAULT, "program.return_ should have a default"
+        """control.execution.return_ -> Return.END value."""
+        result = default_for_path("control.execution.return_")
+        assert result is not NO_DEFAULT, "control.execution.return_ should have a default"
 
     def test_doubled_path_fails(self):
-        """Bug regression: input.coefs.Ag.Ag[0] should NOT resolve."""
-        result = default_for_path("input.coefs.Ag.Ag[0]")
+        """Bug regression: coefficients.Ag.Ag[0] should NOT resolve."""
+        result = default_for_path("coefficients.Ag.Ag[0]")
         assert result is NO_DEFAULT, f"doubled path should fail, got {result!r}"
 
 
@@ -110,33 +124,33 @@ class TestDefaultForCell:
     def test_scalar_col0(self):
         """azimuth_shift_deg scalar at col 0 -> 180."""
         cs = self._make_sheet()
-        m = {"path": "input.coefs.azimuth_shift_deg", "type": "scalar"}
+        m = {"path": "coefficients.azimuth_shift_deg", "type": "scalar"}
         assert cs._default_for_cell("iid", m, 0) == 180
 
     def test_scalar_col1_no_default(self):
         """Scalar at col 1 -> _NO_DEFAULT (scalar has only col 0)."""
         cs = self._make_sheet()
-        m = {"path": "input.coefs.azimuth_shift_deg", "type": "scalar"}
+        m = {"path": "coefficients.azimuth_shift_deg", "type": "scalar"}
         assert cs._default_for_cell("iid", m, 1) is NO_DEFAULT
 
     def test_2d_child_col0(self):
         """Ag[0] row, col 0 -> first element of first row."""
         cs = self._make_sheet()
-        m = {"path": "input.coefs.Ag[0]", "type": "_coef_child"}
+        m = {"path": "coefficients.Ag[0]", "type": "_coef_child"}
         result = cs._default_for_cell("iid", m, 0)
         assert abs(float(result) - 0.00173) < 1e-6, f"expected ~0.00173, got {result}"
 
     def test_2d_child_col1(self):
         """Ag[0] row, col 1 -> second element of first row."""
         cs = self._make_sheet()
-        m = {"path": "input.coefs.Ag[0]", "type": "_coef_child"}
+        m = {"path": "coefficients.Ag[0]", "type": "_coef_child"}
         result = cs._default_for_cell("iid", m, 1)
         assert float(result) == 0, f"expected 0, got {result}"
 
     def test_none_default_returns_empty(self):
         """Field with None default -> '' (empty string)."""
         cs = self._make_sheet()
-        m = {"path": "input.coefs.P_t[0]", "type": "_coef_child"}
+        m = {"path": "coefficients.P_t[0]", "type": "_coef_child"}
         result = cs._default_for_cell("iid", m, 0)
         assert result == "" or result is NO_DEFAULT
 
@@ -149,8 +163,47 @@ class TestDefaultForCell:
     def test_dict_default_rejected(self):
         """Non-leaf path resolving to dict -> _NO_DEFAULT (not a cell value)."""
         cs = self._make_sheet()
-        m = {"path": "input"}
+        m = {"path": "raw"}
         assert cs._default_for_cell("iid", m, 0) is NO_DEFAULT
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            pytest.param("coefficients.corrections.zeroing.time_ranges", id="zeroing"),
+            pytest.param("coefficients.corrections.azimuth.time_ranges", id="azimuth"),
+        ],
+    )
+    def test_unset_corrections_time_ranges_default_is_empty(self, path):
+        """Empty ``corrections.*.time_ranges`` rows read at-default (schema ``[]`` -> ``""``).
+
+        The rows share the ``time_ranges`` label with ``raw.time_ranges`` since
+        the rename; the raw data-window default must not leak into calib rows.
+        """
+        cs = self._make_sheet()
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-02T00:00:00"]
+        m = {"path": path, "label": "time_ranges", "type": "time_ranges", "check": "sorted"}
+        got = cs._default_for_cell("iid", m, 0)
+        assert got == "", f"unset {path} must default to empty, got {got!r}"
+
+    def test_raw_time_ranges_default_is_the_data_window(self):
+        """``raw.time_ranges`` keeps its data-window default (path-scoped special case)."""
+        cs = self._make_sheet()
+        cs._data_time_ranges = ["2026-01-01T00:00:00", "2026-01-02T00:00:00"]
+        cs._edge_time_range = None
+        m = {"path": "raw.time_ranges", "label": "time_ranges", "type": "time_ranges", "check": "sorted"}
+        got = cs._default_for_cell("iid", m, 0)
+        assert got == "2026-01-01 00:00:00", f"raw window default must stay the data edge, got {got!r}"
+
+    def test_time_ranges_iid_skips_calib_rows(self):
+        """``_time_ranges_iid`` resolves the raw row, never a same-label calib row."""
+        cs = self._make_sheet()
+        cs._meta = {
+            "calib": {"path": "coefficients.corrections.zeroing.time_ranges", "label": "time_ranges"},
+            "raw": {"path": "raw.time_ranges", "label": "time_ranges"},
+        }
+        assert cs._time_ranges_iid() == "raw", (
+            f"raw row must win over calib label twins: {cs._time_ranges_iid()=}"
+        )
 
 
 @pytest.mark.skipif(not _constants.NC4_AVAILABLE, reason="h5netcdf unavailable")
@@ -166,19 +219,19 @@ class TestGeneratedOutDbDefaults:
     """
 
     @staticmethod
-    def _cfg_with_raw_file(tmp_path, out: dict | None = None):
+    def _cfg_with_raw_file(tmp_path, binning: dict | None = None):
         raw = tmp_path / "_raw"
         raw.mkdir(parents=True, exist_ok=True)
         src = raw / "i_01.txt"
         src.touch()
-        cfg: dict[str, Any] = {"input": {"path": str(src)}}
-        if out is not None:
-            cfg["out"] = out
+        cfg: dict[str, Any] = {"raw": {"path": str(src)}}
+        if binning is not None:
+            cfg["processing"] = {"binning": binning}
         return cfg
 
     @staticmethod
     def _cfg_with_bins(tmp_path, bins):
-        return TestGeneratedOutDbDefaults._cfg_with_raw_file(tmp_path, out={"dt_bins": bins})
+        return TestGeneratedOutDbDefaults._cfg_with_raw_file(tmp_path, binning={"dt_bins": bins})
 
     def test_default_out_db_path_plain_dict(self, tmp_path):
         """Plain-dict cfg with positive bins resolves a generated ``*.proc.nc`` default."""
@@ -203,11 +256,11 @@ class TestGeneratedOutDbDefaults:
         )
 
     def test_no_default_when_use_h5_off(self, tmp_path):
-        """``program.use_h5=off`` disables generated NC defaults."""
+        """``control.execution.use_h5=off`` disables generated NC defaults."""
         from tcm_gui.cli_cfg import default_out_avg_db_path, default_out_db_path
 
         cfg = self._cfg_with_bins(tmp_path, [0, 600])
-        cfg["program"] = {"use_h5": "off"}
+        cfg["control"] = {"execution": {"use_h5": "off"}}
         assert default_out_db_path(cfg) == "", (
             f"use_h5=off: db must be empty, got {default_out_db_path(cfg)!r}"
         )
@@ -216,12 +269,12 @@ class TestGeneratedOutDbDefaults:
         )
 
     def test_default_for_cell_returns_generated_db_path(self, tmp_path):
-        """Sheet default for ``out.db_path`` is the generated path, not empty."""
+        """Sheet default for ``write.nc.db_path`` is the generated path, not empty."""
         from tcm_gui.cli_cfg import default_out_db_path
 
         cs = TestDefaultForCell._make_sheet()
         cs._cfg = self._cfg_with_bins(tmp_path, [0, 600])
-        m = {"path": "out.db_path"}
+        m = {"path": "write.nc.db_path"}
         assert cs._default_for_cell("iid", m, 0) == default_out_db_path(cs._cfg), (
             "cell default must equal the generated db default"
         )
@@ -230,10 +283,10 @@ class TestGeneratedOutDbDefaults:
         )
 
     def test_default_for_cell_no_default_without_positive_bins(self, tmp_path):
-        """Sheet default for ``out.db_path`` is ``NO_DEFAULT`` with ``dt_bins=[0]``."""
+        """Sheet default for ``write.nc.db_path`` is ``NO_DEFAULT`` with ``dt_bins=[0]``."""
         cs = TestDefaultForCell._make_sheet()
         cs._cfg = self._cfg_with_bins(tmp_path, [0])
-        assert cs._default_for_cell("iid", {"path": "out.db_path"}, 0) is NO_DEFAULT, (
+        assert cs._default_for_cell("iid", {"path": "write.nc.db_path"}, 0) is NO_DEFAULT, (
             "bins [0] need no combined file — cell default must be NO_DEFAULT"
         )
 
@@ -261,42 +314,42 @@ class TestArrayChildPaths:
     def test_2d_child_path_not_doubled(self):
         """_ins_2d: child path = parent.path[i], not parent.path.name[i]."""
         cs = self._make_sheet()
-        root = cs._ins("", "input", [""] * 6, "", open_=True)
-        mid = cs._ins(root, "coefs", [""] * 6, "", open_=True)
-        cs._ins_2d(mid, "Test", [[1.0, 2.0], [3.0, 4.0]], (2, 2), "")
+        root = cs._ins("", "coefficients", [""] * 6, "", open_=True)
+        cs._ins_2d(root, "Test", [[1.0, 2.0], [3.0, 4.0]], (2, 2), "")
         parent_path = cs._meta["iid_Test"]["path"]
-        assert parent_path == "input.coefs.Test"
+        assert parent_path == "coefficients.Test"
         children = cs._meta["iid_Test"]["children"]
         assert len(children) == 2
         for i, child_iid in enumerate(children):
             child_path = cs._meta[child_iid]["path"]
-            expected = f"input.coefs.Test[{i}]"
+            expected = f"coefficients.Test[{i}]"
             assert child_path == expected, f"child {i}: expected path={expected!r}, got {child_path!r}"
 
-    def test_1d_child_path_not_doubled(self):
-        """_ins_1d: child path = parent.path (not parent.path.name)."""
+    def test_1d_flat_row_keeps_path(self):
+        """_ins_1d_flat: one flat row holds its values, no separate child row."""
         cs = self._make_sheet()
-        root = cs._ins("", "input", [""] * 6, "", open_=True)
-        mid = cs._ins(root, "coefs", [""] * 6, "", open_=True)
-        cs._ins_1d(mid, "kVabs", [1.0, 2.0, 3.0], 3, "")
-        parent_path = cs._meta["iid_kVabs"]["path"]
-        child_iid = cs._meta["iid_kVabs"]["child"]
-        child_path = cs._meta[child_iid]["path"]
-        assert parent_path == "input.coefs.kVabs"
-        assert child_path == "input.coefs.kVabs", f"1D child should share parent path, got {child_path!r}"
+        root = cs._ins("", "coefficients", [""] * 6, "", open_=True)
+        cs._ins_1d_flat(root, "k", [1.0, 2.0, 3.0], 3, path="coefficients.Vabs.k", key="kVabs")
+        parent = cs._meta["iid_k"]
+        assert parent["path"] == "coefficients.Vabs.k", f"model path mismatch: {parent!r}"
+        assert parent["key"] == "kVabs", f"flat coef key must survive nesting: {parent!r}"
+        assert parent["type"] == "1d_flat" and parent["max_col"] == 3, (
+            f"1d_flat must be one editable row: {parent!r}"
+        )
+        assert "child" not in parent, "1d_flat holds its values on the single row"
 
     def test_generic_2d_child_path_not_doubled(self):
         """_ins_generic: nested 2D array child paths are not doubled."""
         cs = self._make_sheet()
-        root = cs._ins("", "out", [""] * 6, "", open_=True)
+        root = cs._ins("", "write", [""] * 6, "", open_=True)
         cs._ins_generic(root, "dt_bins", [[0, 2], [600, 3600]])
         parent_path = cs._meta["iid_dt_bins"]["path"]
-        assert parent_path == "out.dt_bins"
+        assert parent_path == "write.dt_bins"
         child0_iid = "iid_dt_bins[0]"
         if child0_iid in cs._meta:
             child0_path = cs._meta[child0_iid]["path"]
-            assert child0_path == "out.dt_bins[0]", (
-                f"generic 2D child: expected 'out.dt_bins[0]', got {child0_path!r}"
+            assert child0_path == "write.dt_bins[0]", (
+                f"generic 2D child: expected 'write.dt_bins[0]', got {child0_path!r}"
             )
 
 
@@ -312,19 +365,17 @@ class TestOnEndEditGrayToggle:
 
         Wires ``sh.get_children`` from the recorded ``insert(parent=…)`` calls
         so :meth:`_walk_visible` (used by :meth:`_iid_at_row`) yields the same
-        tree :meth:`_build_coefs` constructed.  Sets ``_fg_default`` since the
+        tree :meth:`_build_tree` constructed.  Sets ``_fg_default`` since the
         stub bypasses :meth:`_apply_styles` (where it is normally resolved).
         """
-        from tcm.schema import Config, Return
+        from tcm.config import Config
 
         cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {
-                    "Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]],
-                    "azimuth_shift_deg": 180.0,
-                },
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {
+                "Ag": [[0.001, 0, 0], [0, 0.001, 0], [0, 0, 0.001]],
+                "azimuth_shift_deg": 180.0,
+            },
         }
         mock_sh = MagicMock()
         mock_sh.total_columns.return_value = 6
@@ -335,7 +386,9 @@ class TestOnEndEditGrayToggle:
         def _insert(**kw):
             nonlocal _iid_counter
             _iid_counter += 1
-            iid = f"iid_{kw.get('text', _iid_counter)}"
+            # Unique per insertion: a 1d coef parent and its child share one
+            # display text, and a repeated iid would make the mock tree cyclic.
+            iid = f"iid_{kw.get('text', _iid_counter)}_{_iid_counter}"
             _kids.setdefault(kw.get("parent") or "", []).append(iid)
             return iid
 
@@ -348,7 +401,7 @@ class TestOnEndEditGrayToggle:
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
-        cs._full = False
+        cs._full = True
         cs._cfg = cfg
         cs._config_root = Config
         cs._snap = ()
@@ -358,15 +411,14 @@ class TestOnEndEditGrayToggle:
         cs._vis = ()
         cs._col_resize = MagicMock()
 
-        cs._build_coefs(cfg)
+        cs._build_tree(cfg)
 
-        # Open the coefs subtree and its 2D child containers (Ag, …) so every
-        # editable cell has a display row — matches the visible state when a
-        # user clicks a cell.  _is_open consults _meta[iid]["open"] directly
-        # (rather than via the _item_hook wrapper, which the stub bypasses),
-        # so flip it inline on every node along the open path.
+        # Open every group so each editable cell has a display row — matches
+        # the visible state when a user clicks a cell.  _is_open consults
+        # _meta[iid]["open"] directly (rather than via the _item_hook wrapper,
+        # which the stub bypasses), so flip it inline on every container.
         for iid, m in cs._meta.items():
-            if m.get("key") == "coefs" or m.get("type") == "2d":
+            if cs.sh.get_children(iid):
                 m["open"] = True
 
         # Display-row → iid map — _walk(visible=True) yields only nodes
@@ -401,7 +453,7 @@ class TestOnEndEditGrayToggle:
         that's a per-key merge no-op in tksheet 7.x: docs/project_developer_guide/GUI/sheet.md).
         """
         cs, mock_sh = self._make_loaded_sheet()
-        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_iid = self._find_iid(cs, "coefficients.azimuth_shift_deg")
         assert azimuth_iid is not None, "azimuth_shift_deg not found in _meta"
         azimuth_row = cs.sh.get_row_from_iid(azimuth_iid)
 
@@ -419,7 +471,7 @@ class TestOnEndEditGrayToggle:
     def test_edit_to_default_restores_gray(self):
         """Editing a non-default cell back to default -> gray restored."""
         cs, mock_sh = self._make_loaded_sheet()
-        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_iid = self._find_iid(cs, "coefficients.azimuth_shift_deg")
         assert azimuth_iid is not None
         azimuth_row = cs.sh.get_row_from_iid(azimuth_iid)
 
@@ -441,7 +493,7 @@ class TestOnEndEditGrayToggle:
         values before end_edit_cell fires, so sh.item() returns stale data.
         """
         cs, mock_sh = self._make_loaded_sheet()
-        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_iid = self._find_iid(cs, "coefficients.azimuth_shift_deg")
         assert azimuth_iid is not None
         azimuth_row = cs.sh.get_row_from_iid(azimuth_iid)
 
@@ -461,15 +513,16 @@ class TestOnEndEditGrayToggle:
         )
 
     def test_coefs_path_non_default_clears_gray(self):
-        """Coefs path cell now resolves to ``input.coefs.path`` dataclass default
-        (cfg/coef/calibration.h5 or yaml_export).  Editing it to a non-default
-        value must clear gray (fg → _fg_default); node-label walk still recolors
-        ancestors (canvas="index") but those are not cell-gray toggles.
+        """Coefs path cell resolves to ``coefficients.path``
+        dataclass default (None — no implicit document search).  Editing it
+        to a non-default value must clear gray (fg → _fg_default); node-label
+        walk still recolors ancestors (canvas="index") but those are not
+        cell-gray toggles.
         """
         cs, mock_sh = self._make_loaded_sheet()
-        coefs_iid = self._find_iid(cs, "input.coefs")
+        coefs_iid = self._find_iid(cs, "coefficients.path")
         if coefs_iid is None:
-            pytest.skip("input.coefs container not found in _meta")
+            pytest.skip("coefficients.path row not found in _meta")
         coefs_row = cs.sh.get_row_from_iid(coefs_iid)
 
         mock_sh.reset_mock()
@@ -493,7 +546,7 @@ class TestOnEndEditGrayToggle:
         via set_cell_data and paint the cell gray.
         """
         cs, mock_sh = self._make_loaded_sheet()
-        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_iid = self._find_iid(cs, "coefficients.azimuth_shift_deg")
         assert azimuth_iid is not None
         azimuth_row = cs.sh.get_row_from_iid(azimuth_iid)
 
@@ -521,7 +574,7 @@ class TestOnEndEditGrayToggle:
     def test_clickaway_empty_keeps_empty(self):
         """Delete + click-away must not restore the default (None/RESET is stored)."""
         cs, mock_sh = self._make_loaded_sheet()
-        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_iid = self._find_iid(cs, "coefficients.azimuth_shift_deg")
         azimuth_row = cs.sh.get_row_from_iid(azimuth_iid)
 
         mock_sh.reset_mock()
@@ -539,7 +592,7 @@ class TestOnEndEditGrayToggle:
         No set_cell_data call — empty IS the default for None-default fields.
         """
         cs, mock_sh = self._make_loaded_sheet()
-        pt_iid = self._find_iid(cs, "input.coefs.P_t[0]")
+        pt_iid = self._find_iid(cs, "coefficients.P_t[0]")
         if pt_iid is None:
             pytest.skip("P_t[0] not found in _meta")
         pt_row = cs.sh.get_row_from_iid(pt_iid)
@@ -556,7 +609,7 @@ class TestOnEndEditGrayToggle:
     def test_2d_child_gray_toggle(self):
         """2D array child (Ag[0]) gray toggle with correct path resolution."""
         cs, mock_sh = self._make_loaded_sheet()
-        ag_child_iid = self._find_iid(cs, "input.coefs.Ag[0]")
+        ag_child_iid = self._find_iid(cs, "coefficients.Ag[0]")
         if ag_child_iid is None:
             for iid, m in cs._meta.items():
                 if "Ag.Ag[0]" in str(m.get("path", "")):
@@ -622,23 +675,11 @@ class TestNodeAtDefault:
         backing ``sh.item(iid)['values']`` — tests edit it in place to simulate
         user edits without re-stubbing ``sh.item``.
         """
-        from tcm.schema import Config, Return
-        from tcm_gui.cli_cfg import default_for_path
+        from tcm.config import Config
+        from tcm_gui.cli_cfg import default_cfg
 
-        kv = default_for_path("input.coefs.kVabs")
-        cg = default_for_path("input.coefs.Cg")
-        ag = default_for_path("input.coefs.Ag")
-        cfg = {
-            "input": {
-                "path": "/data",
-                "coefs": {
-                    "Ag": ag,
-                    "kVabs": kv,
-                    "Cg": cg,
-                    "azimuth_shift_deg": 180.0,
-                },
-            }
-        }
+        cfg = default_cfg()
+        cfg["raw"]["path"] = "/data"
         mock_sh = MagicMock()
         mock_sh.total_columns.return_value = 6
         mock_sh.total_rows.return_value = 0
@@ -667,7 +708,7 @@ class TestNodeAtDefault:
         cs.sh = mock_sh
         cs._meta = {}
         cs._nv = 6
-        cs._full = False
+        cs._full = True
         cs._cfg = cfg
         cs._config_root = Config
         cs._snap = ()
@@ -676,7 +717,7 @@ class TestNodeAtDefault:
         cs._vis = ()
         cs._col_resize = MagicMock()
 
-        cs._build_coefs(cfg)
+        cs._build_tree(cfg)
         return cs, values
 
     @staticmethod
@@ -695,49 +736,53 @@ class TestNodeAtDefault:
         return None
 
     def test_coefs_parent_at_default_when_all_children_default(self):
-        """``input.coefs`` container reads at-default when every coef matches."""
+        """``coefficients`` group reads at-default when every coef matches."""
         cs, _ = self._make_loaded_sheet()
-        coefs_iid = self._find_iid(cs, "input.coefs")
-        assert coefs_iid is not None, "input.coefs container missing from _meta"
+        coefs_iid = self._find_iid(cs, "coefficients.path")
+        assert coefs_iid is not None, "coefficients group row missing from _meta"
         assert cs._node_at_default(coefs_iid) is True, (
-            "input.coefs parent must be at-default when Ag, kVabs, Cg, "
-            "azimuth_shift_deg all hold their dataclass default values"
+            "coefficients group must be at-default when Ag, Cg, Ah, Ch all hold their "
+            "dataclass default values"
         )
 
     def test_coefs_parent_not_at_default_when_one_child_differs(self):
-        """``input.coefs`` flips to non-default when a single coef changes."""
+        """The ``coefficients`` group flips to non-default when a single coef changes."""
         cs, values = self._make_loaded_sheet()
-        azimuth_iid = self._find_iid(cs, "input.coefs.azimuth_shift_deg")
+        azimuth_iid = self._find_iid(cs, "coefficients.azimuth_shift_deg")
         assert azimuth_iid is not None, "azimuth_shift_deg leaf missing from _meta"
         # Simulate a user edit: cell 0 departs from its default (181 != 180).
         values[azimuth_iid][0] = 181
-        coefs_iid = self._find_iid(cs, "input.coefs")
+        coefs_iid = self._find_iid(cs, "coefficients.path")
         assert cs._node_at_default(coefs_iid) is False, (
-            "input.coefs parent must NOT be at-default after one leaf scalar departs from its default"
+            "coefficients group must NOT be at-default after one leaf scalar departs from its default"
         )
 
-    def test_1d_with_dates_parent_at_default_via_child(self):
-        """1D-with-dates parent (kVabs, max_col=0 + len=5) defers to its child row.
+    def test_1d_flat_row_at_default(self):
+        """1D flat coef (kVabs) reads at-default when its cells hold the dataclass default.
 
-        The parent holds date metadata, not array values; the child row holds the
-        5 array cells.  If the child cells all match the dataclass default,
-        the parent label must read at-default regardless of ``len``.
-
-        Note: ``_ins_1d`` gives the child the SAME path as the parent
-        (``input.coefs.kVabs``), so we locate the parent by ``type=='1d'`` +
-        ``key=='kVabs'`` rather than by path.
+        ``_ins_1d_flat`` emits one editable row (``max_col=len``) with no child
+        row, located by ``type=='1d_flat'`` + ``key=='kVabs'``.  The row is
+        inserted with the shape :data:`tcm_gui.cli_cfg.COF_SHAPES` infers from
+        the default value (the walker only sees ``Annotated`` shapes).
         """
+        from tcm_gui.cli_cfg import COEF_SHAPES, default_for_path
+
         cs, _ = self._make_loaded_sheet()
-        kv_parent = self._find_iid_by(cs, type="1d", key="kVabs")
-        assert kv_parent is not None, "kVabs '1d' parent node missing from _meta"
-        assert cs._meta[kv_parent].get("max_col") == 0, (
-            "kVabs parent must carry max_col=0 (its child row holds the values)"
+        coefs_iid = self._find_iid(cs, "coefficients.path")
+        assert coefs_iid is not None, "coefficients group missing from _meta"
+        cs._ins_coef(
+            coefs_iid,
+            "k",
+            default_for_path("coefficients.Vabs.k"),
+            "",
+            shape=COEF_SHAPES["kVabs"],
+            key="kVabs",
         )
-        assert cs._meta[kv_parent].get("len") == 5, "kVabs parent carries len=5 as array-shape metadata"
-        assert cs._node_at_default(kv_parent) is True, (
-            "kVabs 1D-with-dates parent must be at-default when its child row "
-            "holds the dataclass default array"
-        )
+        kv_iid = self._find_iid_by(cs, type="1d_flat", key="kVabs")
+        assert kv_iid is not None, "kVabs '1d_flat' row missing from _meta"
+        assert cs._meta[kv_iid].get("max_col") == 5, "1d_flat row states its full width"
+        assert cs._meta[kv_iid].get("len") == 5, "kVabs row carries len=5"
+        assert cs._node_at_default(kv_iid) is True, "kVabs row must be at-default with default cells"
 
 
 class TestContainerEditability:
@@ -756,44 +801,47 @@ class TestContainerEditability:
         return TestNodeAtDefault._make_loaded_sheet()
 
     def test_calib_container_max_col_zero(self):
-        """``input.calib`` (simple mode) is a non-editable container row."""
+        """``coefficients.corrections`` (full mode) is a non-editable container row."""
         cs, _ = self._make_loaded_sheet()
         cfg = {
-            "input": {
-                "path": "/data",
-                "calib": {"g0xyz": [1.0, 2.0, 3.0], "azimuth_add": 1.5, "time_ranges_zeroing": None},
-            }
+            "raw": {"path": "/data"},
+            "coefficients": {
+                "corrections": {
+                    "zeroing": {"g0xyz": [1.0, 2.0, 3.0], "time_ranges": None},
+                    "azimuth": {"azimuth_add": 1.5},
+                }
+            },
         }
         cs._cfg = cfg
-        cs._build_coefs(cfg)
-        iid = next(i for i, m in cs._meta.items() if m.get("path") == "input.calib")
-        assert cs._meta[iid]["max_col"] == 0, f"calib parent must be non-editable: {cs._meta[iid]}"
+        cs._build_tree(cfg)
+        iid = next(i for i, m in cs._meta.items() if m.get("path") == "coefficients.corrections")
+        assert cs._meta[iid]["max_col"] == 0, f"corrections parent must be non-editable: {cs._meta[iid]}"
 
     def test_ins_generic_dict_container_max_col_zero(self):
-        """``_ins_generic`` dict parents (``input.min``, ``filter.max``…) are containers."""
+        """``_ins_generic`` dict parents (``processing.nan_out.min``…) are containers."""
         cs, _ = self._make_loaded_sheet()
-        par = next(i for i, m in cs._meta.items() if m.get("path") == "input")
+        par = next(i for i, m in cs._meta.items() if m.get("path") == "processing.nan_out")
         cs._ins_generic(par, "min", {"Mx": -100, "My": -100})
-        sid = next(i for i, m in cs._meta.items() if m.get("path") == "input.min")
+        sid = next(i for i, m in cs._meta.items() if m.get("path") == "processing.nan_out.min")
         assert cs._meta[sid]["max_col"] == 0, f"dict parent must be non-editable: {cs._meta[sid]}"
-        child = next(i for i, m in cs._meta.items() if m.get("path") == "input.min.Mx")
+        child = next(i for i, m in cs._meta.items() if m.get("path") == "processing.nan_out.min.Mx")
         assert cs._meta[child]["max_col"] == 1, f"dict leaf must stay editable: {cs._meta[child]}"
 
     def test_ins_generic_2d_children_carry_width(self):
         """2-D parents are containers; their ``[i]`` rows state their row width."""
         cs, _ = self._make_loaded_sheet()
-        par = next(i for i, m in cs._meta.items() if m.get("path") == "input")
+        par = next(i for i, m in cs._meta.items() if m.get("path") == "processing.binning")
         cs._ins_generic(par, "mat", [[1, 2, 3], [4, 5, 6]])
-        sid = next(i for i, m in cs._meta.items() if m.get("path") == "input.mat")
+        sid = next(i for i, m in cs._meta.items() if m.get("path") == "processing.binning.mat")
         assert cs._meta[sid]["max_col"] == 0, f"2-D parent must be non-editable: {cs._meta[sid]}"
         for i in range(2):
-            child = next(x for x, m in cs._meta.items() if m.get("path") == f"input.mat[{i}]")
+            child = next(x for x, m in cs._meta.items() if m.get("path") == f"processing.binning.mat[{i}]")
             assert cs._meta[child]["max_col"] == 3, f"{i}-th row width: {cs._meta[child]}"
 
     def test_bare_list_node_defaults_to_zero(self):
         """A container created without stating a width is non-editable by default."""
         cs, _ = self._make_loaded_sheet()
-        par = next(i for i, m in cs._meta.items() if m.get("path") == "input")
+        par = next(i for i, m in cs._meta.items() if m.get("path") == "processing.binning")
         iid = cs._ins(par, "empty_cont", [""] * cs._nv, "")
         assert cs._meta[iid]["max_col"] == 0, f"unspecified-width row must default to 0: {cs._meta[iid]}"
 
@@ -801,8 +849,9 @@ class TestContainerEditability:
 class TestPathPlaceholders:
     """Node path cells resolve to their concrete Hydra-path examples.
 
-    The sheet keys rows by node path (``input``, ``input.coefs``), while the
-    i18n keys stay the Hydra leaf (``input.path.placeholder`` …).
+    The sheet keys rows by node path (``raw.path``,
+    ``coefficients.path``), and the i18n keys follow the same
+    paths (``raw.path.placeholder`` …).
     """
 
     @staticmethod
@@ -810,16 +859,20 @@ class TestPathPlaceholders:
         with patch.object(sheet_mod, "Sheet"):
             cs = ConfigSheet.__new__(ConfigSheet)
         cs._meta = {
-            "input": {"path": "input", "key": "input", "max_col": 1},
-            "coefs": {"path": "input.coefs", "key": "coefs", "max_col": 1},
+            "input": {"path": "raw.path", "key": "input", "max_col": 1},
+            "coefs": {"path": "coefficients.path", "key": "coefs", "max_col": 1},
         }
         return cs
 
     @pytest.mark.parametrize(
         ("iid", "key", "description"),
         [
-            ("input", "input.path.placeholder", "input node cell shows the per-probe file example"),
-            ("coefs", "input.coefs.path.placeholder", "coefs node cell shows the coefs file example"),
+            ("input", "raw.path.placeholder", "input node cell shows the per-probe file example"),
+            (
+                "coefs",
+                "coefficients.path.placeholder",
+                "coefs node cell shows the coefs file example",
+            ),
         ],
         ids=["input-path", "coefs-path"],
     )
@@ -828,3 +881,79 @@ class TestPathPlaceholders:
         assert (actual := cs._placeholder_for(iid, 0)) == STRINGS[key], (
             f"{description}: {actual=!r}, expected={STRINGS[key]!r}"
         )
+
+
+class TestPlotLimitBands:
+    """Live limit bands computed from sheet cells (raw/computed modes)."""
+
+    @staticmethod
+    def _bands(cells: dict, selected: set, *, raw_mode: bool, computed: dict | None = None):
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        from tcm_gui.plot.data import PlotData
+        from tcm_gui.sheet.plot import SheetPlotMixin
+
+        meta = {f"iid_{i}": {"path": p} for i, p in enumerate(cells)}
+        fake = SimpleNamespace(
+            _meta=meta,
+            _plot_selected=set(selected),
+            _plot_source_raw=lambda: raw_mode,
+            _cell_str=lambda iid, j: cells[meta[iid]["path"]],
+        )
+        arr = np.zeros(2)
+        data = PlotData(Path("x.txt"), arr, {"Ax": arr, "Mx": arr}, computed or {})
+        return SheetPlotMixin._plot_limit_bands(fake, data)  # type: ignore[arg-type]
+
+    @pytest.mark.parametrize(
+        ("cells", "selected", "raw_mode", "computed", "expected", "description"),
+        [
+            pytest.param(
+                {"raw.min.Ax": "-2", "raw.max.Ax": "3.5", "raw.max.M": "9"},
+                {"Ax", "Mx"},
+                True,
+                None,
+                (("Ax", -2.0, 3.5), ("Mx", None, 9.0)),
+                "raw mode: per-column limits + M expansion",
+                id="raw-mode",
+            ),
+            pytest.param(
+                {"processing.nan_out.max.g_minus_1": "0.5", "processing.nan_out.min.Ve": "-1"},
+                {"GsumMinus1", "Ve"},
+                False,
+                "computed",
+                (("Ve", -1.0, None), ("GsumMinus1", None, 0.5)),
+                "computed mode: nan_out limits + g_minus_1 alias",
+                id="computed-mode",
+            ),
+            pytest.param(
+                {"raw.min.Ax": "-2", "raw.max.Mx": "9"},
+                {"Ax"},
+                True,
+                None,
+                (("Ax", -2.0, None),),
+                "unselected channel produces no band",
+                id="unselected",
+            ),
+            pytest.param(
+                {"raw.max.Ax": "bad", "raw.min.Ax": ""},
+                {"Ax"},
+                True,
+                None,
+                (),
+                "non-numeric and empty cells produce no band",
+                id="non-numeric",
+            ),
+        ],
+    )
+    def test_limit_bands_from_cells(self, cells, selected, raw_mode, computed, expected, description):
+        import numpy as np
+
+        from tcm_gui.plot.data import channel_label
+
+        data_computed = {"GsumMinus1": np.zeros(2), "Ve": np.zeros(2)} if computed == "computed" else None
+        actual = self._bands(cells, selected, raw_mode=raw_mode, computed=data_computed)
+        wanted = tuple((channel_label(label, raw=raw_mode), lo, hi) for label, lo, hi in expected)
+        assert actual == wanted, f"{description}: bands={actual!r}, expected={wanted!r}"

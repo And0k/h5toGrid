@@ -1,6 +1,6 @@
 """CLI argument parsing for the tcm processing pipeline.
 
-Hydra handles all config keys (``input.path``, ``input.ids``, ``out.*``, etc.)
+Hydra handles all config keys (``raw.path``, ``input.ids``, ``out.*``, etc.)
 natively via ``compose`` — this module only handles pre-Hydra setup.
 """
 
@@ -17,7 +17,7 @@ import sys
 from collections.abc import Callable, Mapping
 from functools import partial, wraps
 from io import StringIO
-from pathlib import Path, PurePath
+from pathlib import Path
 from types import FrameType, ModuleType
 from typing import Any, NamedTuple
 
@@ -26,7 +26,7 @@ from omegaconf import DictConfig, ListConfig, MissingMandatoryValue, OmegaConf
 from utils import errors, init, log_init, logging_config
 from utils import paths as upaths
 
-from . import format, policy, recovery, schema
+from . import config, config_migrate, format, policy, recovery
 
 # Optional GUI bridge for scan progress — no-op when GUI is not installed.
 try:
@@ -149,7 +149,7 @@ def _setup_file_handler(cfg: Mapping[str, Any], enable: bool = True) -> None:
     Replaces Hydra's default file handler (removed from ``colorlog.yaml``)
     so that:
 
-    * the filename is derived from ``program.return_`` (e.g.
+    * the filename is derived from ``control.execution.return_`` (e.g.
       ``processing-cfg_from_args.log`` for config-generation-only runs),
     * ANSI escapes are stripped (``AnsiStrippedFormatter``),
     * stage context is injected (``StageContextFilter``).
@@ -167,8 +167,8 @@ def _setup_file_handler(cfg: Mapping[str, Any], enable: bool = True) -> None:
     run_dir = Path(hydra_cfg.run.dir)
     job_name = hydra_cfg.job.name  # e.g. "processing"
 
-    return_ = cfg.get("program", {}).get("return_")
-    if return_ and str(return_) != schema.Return.END:
+    return_ = to_omegaconf.select_path(cfg, "control.execution.return_")
+    if return_ and str(return_) != config.Return.END:
         filename = f"{job_name}-{as_filename(str(return_))}.log"
     else:
         filename = f"{job_name}.log"
@@ -235,7 +235,7 @@ def inside_repo(path: Path) -> bool:
     """True when *path* resolves inside the protected code project.
 
     The check runs on the **resolved** path, so an empty/relative input
-    (empty ``input.path`` means ``./``) is judged by its real target.
+    (empty ``raw.path`` means ``./``) is judged by its real target.
     Covers dev checkouts, envs nested in the repo and the frozen
     distributive alike — see :data:`_constants.REPO_ROOT`.
     """
@@ -310,7 +310,7 @@ def hydra_main(
     returned to the caller — ``@hydra.main`` itself discards return values.
 
     **Log file naming**: inside ``_store`` (before any logging), the composed
-    config's ``program.return_`` is inspected.  If non-default, the file
+    config's ``control.execution.return_`` is inspected.  If non-default, the file
     handler is created with a suffixed filename (e.g.
     ``processing-cfg_from_args.log``).  See :func:`_setup_file_handler`.
 
@@ -326,6 +326,10 @@ def hydra_main(
     global _result
     _result = None  # reset before each dispatch
 
+    # Old-spelling overrides are rejected with the new path, never silently accepted.
+    config_migrate.raise_on_legacy_overrides(overrides or ())
+    config_migrate.raise_on_legacy_overrides(arg for arg in sys.argv[1:] if "=" in arg)
+
     # Force Hydra to re-raise original exceptions instead of swallowing them
     # with sys.exit(1). Without this, ``except BaseException`` below catches
     # only a bare ``SystemExit`` and the real traceback is lost.
@@ -338,7 +342,7 @@ def hydra_main(
         """Run *fun*, stashing its return in :data:`_result`."""
         global _result
 
-        # Merge overrides FIRST (worker passes program.return_ etc. here)
+        # Merge overrides FIRST (worker passes control.execution.return_ etc. here)
         if overrides:
             base = OmegaConf.create(OmegaConf.to_container(cfg, resolve=False))
             cfg = OmegaConf.merge(base, overrides)
@@ -396,7 +400,7 @@ _HYDRA_MAIN_PARAMS = {
 def _build_hydra_argv(data_dir: Path) -> list[str]:
     """Build Hydra argv overrides — only ``--config-dir`` (argparse layer).
 
-    ``input.path`` is injected via :func:`_prepare_overrides` (OmegaConf merge)
+    ``raw.path`` is injected via :func:`_prepare_overrides` (OmegaConf merge)
     to entirely bypass Hydra's ANTLR override parser.
 
     ``--config-dir`` targets Hydra's **argparse** layer, which natively handles
@@ -408,7 +412,7 @@ def _build_hydra_argv(data_dir: Path) -> list[str]:
 
 
 def _prepare_overrides(path_in: Path, overrides: dict, input_path: str | None = None) -> dict:
-    """Inject ``input.path`` into *overrides* for OmegaConf merge after composition.
+    """Inject ``raw.path`` into *overrides* for OmegaConf merge after composition.
 
     This bypasses Hydra's CLI override parser entirely — the path string
     never passes through the ANTLR grammar, so commas, backslashes, quotes,
@@ -420,7 +424,7 @@ def _prepare_overrides(path_in: Path, overrides: dict, input_path: str | None = 
     """
     injected = input_path if input_path is not None else path_in.as_posix()
     return OmegaConf.to_container(
-        OmegaConf.merge(OmegaConf.create(overrides), {"input": {"path": injected}}),
+        OmegaConf.merge(OmegaConf.create(overrides), {"raw": {"path": injected}}),
         resolve=True,
     )
 
@@ -462,7 +466,7 @@ def _print_usage_error(data_dir: Path | None, path_in: Path | None) -> None:
         f"  tcm_proc <path_to_data> [options]\n\n"
         f"Examples:\n"
         f'  tcm_proc "_raw/*i*.txt"\n'
-        f"  tcm_proc \"_raw\" 'input.ids=[i01,i_p02]' out.text_path=./results\n"
+        f"  tcm_proc \"_raw\" '+ids=[i01,i_p02]' write.tsv.text_path=./results\n"
         f"  tcm_proc --help           ← list all options\n"
         f"  tcm_proc --cfg job        ← show the composed config without running\n\n"
         f"See --help for all config fields, or the user guide:\n"
@@ -515,7 +519,7 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     3. Verifies the resolved ``data_dir`` exists on disk; if not, prints a
        user-friendly error explaining what ``_raw/`` is and why it's needed.
     4. Changes the working directory to ``data_dir``.
-    5. Injects ``input.path`` into the *overrides* dict via
+    5. Injects ``raw.path`` into the *overrides* dict via
        :func:`_prepare_overrides` (OmegaConf merge — bypasses Hydra's ANTLR
        override parser, so commas, backslashes, quotes are handled correctly).
        Injects ``--config-dir`` into ``sys.argv`` via
@@ -549,7 +553,7 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     Note:
         ConfigStore registration (structured-group dataclasses) must happen
         before ``@hydra.main`` resolves — for the processing pipeline,
-        ``tcm.schema`` (imported above) does this at module level.
+        ``tcm.config`` (imported above) does this at module level.
     """
     # Separate hydra_main params from override dicts.
     hydra_main_kwargs: dict[str, Any] = {"enable_file_logging": enable_file_logging}
@@ -560,7 +564,7 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
         else:
             overrides[k] = v
 
-    # When overrides dict is provided, extract input.path from it for
+    # When overrides dict is provided, extract raw.path from it for
     # _prepare_overrides injection.  Remove from hydra_main_kwargs to avoid
     # duplicate 'overrides' in the final call.
     if "overrides" in hydra_main_kwargs:
@@ -575,14 +579,14 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
         overrides_cfg = OmegaConf.create(overrides)
         overrides = OmegaConf.to_container(OmegaConf.merge(yaml_cfg, overrides_cfg), resolve=True)
 
-    # Extract input.path: from overrides dict or from sys.argv.
+    # Extract the source path: from the overrides dict or from sys.argv.
     raw_input: str
     try:
-        raw_input = str(overrides["input"]["path"])
+        raw_input = str(overrides["raw"]["path"])
     except KeyError:
         try:
-            raw_input = str(hydra_main_kwargs["overrides"]["input"]["path"])
-        except KeyError, AttributeError, TypeError:
+            raw_input = str(hydra_main_kwargs["overrides"]["raw"]["path"])
+        except (KeyError, AttributeError, TypeError):
             # If any '-' prefixed arg is present, it's a Hydra/argparse flag.
             # Delegate to Hydra directly without consuming positional args
             # (which might be flag values like --cfg's 'job' argument).
@@ -626,7 +630,7 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
         raise FileNotFoundError(
             f"Not a data directory: '{path_in}' is inside the code project "
             f"({_constants.REPO_ROOT}). "
-            "Point input.path at your data outside the project tree."
+            "Point raw.path at your data outside the project tree."
         )
 
     # Resolve the nearest `_raw/` ancestor.
@@ -642,11 +646,11 @@ def call_in_raw_dir(fun, yaml_path: Path | None = None, enable_file_logging: boo
     if not data_dir.is_dir():
         _print_usage_error(data_dir=data_dir, path_in=path_in)
 
-    # Inject input.path into overrides dict (bypasses Hydra's ANTLR parser).
+    # Inject raw.path into overrides dict (bypasses Hydra's ANTLR parser).
     overrides = _prepare_overrides(path_in, overrides, input_path=injected_path)
 
     # Build sys.argv for @hydra.main: script name + searchpath + user options.
-    # input.path is in overrides — never touches Hydra's override parser.
+    # raw.path is in overrides — never touches Hydra's override parser.
     remaining_argv[1:1] = _build_hydra_argv(data_dir)
 
     os.chdir(data_dir)
@@ -672,7 +676,7 @@ def process_loading_yaml(
     in the YAML.
 
     **Pre-filtering**: before processing, all YAML stems are validated against
-    ``input.path`` by comparing canonical identities (see :func:`tcm.format.pcid_key`) —
+    ``raw.path`` by comparing canonical identities (see :func:`tcm.format.pcid_key`) —
     permissive across pcid formatting variants and comment separators
     (``i_p05-маг`` ≡ ``INKL_P05_маг``).  Non-config names (missing ``@`` /
     whole-stem parentheses) and explicit-only stems (``-calib`` / ``-backup…`` /
@@ -701,7 +705,7 @@ def process_loading_yaml(
         lf.info("No configs to run (available: {}, requested: {})", n_cfgs_existed, len(cfgs))
         return processed_pcids, failed_pcids, last_cfg, collected
 
-    # ── Pre-filter: validate YAML stems against input.path ──────────────
+    # ── Pre-filter: validate YAML stems against raw.path ──────────────
     # Exclude non-config / explicit-only copies and missing files BEFORE the
     # processing loop so that [idx/n_cfgs] numbering and GUI progress totals are correct.
     valid_cfgs: dict[str, list[str]] = {}  # pcid → [valid stems]
@@ -732,7 +736,12 @@ def process_loading_yaml(
                 continue
             try:
                 cfg_dc = OmegaConf.load(yaml_path)
-                cfg_dc = OmegaConf.merge(base_cfg, cfg_dc)
+                # Transition: migrate a legacy per-probe mapping in memory; the
+                # next Run persists the migrated YAML.
+                migrated = config_migrate.migrate_if_legacy(
+                    OmegaConf.to_container(cfg_dc, resolve=False), source=yaml_path.name
+                )
+                cfg_dc = OmegaConf.merge(base_cfg, OmegaConf.create(migrated))
                 OmegaConf.update(cfg_dc, "_yaml_path", yaml_path, force_add=True)
                 with contextlib.suppress(Exception):
                     for issue in config_yaml.validate_run_cfg(
@@ -740,10 +749,10 @@ def process_loading_yaml(
                     ):
                         lf.warning("{}: {}", yaml_path.name, issue)
                 yaml_core = stem.rsplit("@", 1)[-1]
-                input_path = Path(cfg_dc.input.path)
+                input_path = Path(cfg_dc.raw.path)
                 # Binary files hold many probes: the per-table probe name is the
                 # identity, not the multi-probe file stem (e.g. ``…@i64,67,90.h5``).
-                tables = list(cfg_dc.input.get("tables") or [])
+                tables = list(cfg_dc.raw.get("tables") or [])
                 if (
                     input_path.suffix.lower() in (_constants.EXT_HDF5 | _constants.EXT_NC)
                     and len(tables) == 1
@@ -775,7 +784,7 @@ def process_loading_yaml(
     if skipped_cfgs:
         details = "; ".join(f'"{s}" (stem "{yc}" ≠ path "{ic}")' for s, yc, ic in skipped_cfgs)
         lf.warning(
-            "Skipping {} config{} — YAML stem ≠ input.path (manual copy?): {}",
+            "Skipping {} config{} — YAML stem ≠ raw.path (manual copy?): {}",
             len(skipped_cfgs),
             "" if len(skipped_cfgs) == 1 else "s",
             details,
@@ -894,7 +903,7 @@ def sugar_expand_m(cfg_dict: dict[str, Any]) -> None:
     Parameters
     ----------
     cfg_dict
-        Configuration dict (e.g. ``cfg.input`` or ``cfg.filter``).
+        Configuration dict (e.g. ``cfg.raw`` or ``cfg.processing.nan_out``).
         Modified in-place.
     """
 
@@ -917,8 +926,8 @@ def sugar_expand_m(cfg_dict: dict[str, Any]) -> None:
 
 def sugar_condense_lim_date(cfg_dict: Mapping[str, Any]) -> Mapping[str, Any]:
     # """initialise program state, convert types."""
-    # if cfg.input.path is None:
-    #     raise ValueError("input.path must be provided")
+    # if cfg.raw.path is None:
+    #     raise ValueError("raw.path must be provided")
 
     # # Build cfg_in: resolve input config, run sugar merge + M expansion
     # cfg_in = OmegaConf.to_container(cfg.input, resolve=True)
@@ -949,7 +958,7 @@ def main_init(
 
     Steps (in order):
       1. logs config summary (non-empty values only, debug level)
-      2. Early return for sentinel ``program.return_`` values.
+      2. Early return for sentinel ``control.execution.return_`` values.
       3. ``ini2dict(cfg)`` — converts ``DictConfig`` → plain ``dict``, applying
          name-driven type conversions (see :func:`utils2ini2dict`):
 
@@ -963,14 +972,16 @@ def main_init(
          - ``*_dict`` → ``dict`` (colon-split, recursive fix)
          - ``min_*`` / ``max_*`` / ``fixed_*`` / ``float_*`` (catch-all) → ``float``
 
-      4. Sugar expansion: ``M`` shorthand → ``Mx/My/Mz`` in min/max dicts.
-       5. ``min_date``/``max_date`` → merged into ``time_ranges``.
-       6. Inverted ``time_ranges`` pairs (``start > end``) → dropped with a
-          warning (full-file load fallback; dropped pairs stashed as
-          ``_dropped_time_ranges`` for post-load min/max reporting).
-       7. ``PathLayout`` resolves output paths (``db_path``, ``not_joined_db_path``,
-         ``raw_db_path``, ``text_path``) and writes them into **both** the original
-         ``cfg.out`` DictConfig **and** the returned ``cfg_t["out"]`` dict.
+      4. Sugar expansion: ``M`` shorthand → ``Mx/My/Mz`` in the load DROP and
+         process NaN-out limit pairs.
+      5. ``min_date``/``max_date`` → merged into ``raw.time_ranges``.
+      6. ``Period`` fields validated; inverted ``time_ranges`` pairs
+         (``start > end``) dropped with a warning (full-file load fallback;
+         dropped pairs stashed as ``_dropped_time_ranges`` for post-load
+         min/max reporting).
+      7. ``PathLayout`` resolves output paths (raw archive, proc DBs, text)
+         at their model paths in **both** the composed DictConfig and the
+         returned typed dict.
 
     Parameters
     ----------
@@ -984,18 +995,18 @@ def main_init(
         the original ``DictConfig``.
     """
     try:
-        conf_, ignored_keys = to_omegaconf.to_omegaconf_merge_compatible(cfg, schema.Config)
+        conf_, ignored_keys = to_omegaconf.to_omegaconf_merge_compatible(cfg, config.Config)
         conf_ignored = {}
         for k0, v0 in cfg.items():
             if k0 not in ignored_keys:
                 continue
             if isinstance(v0, (DictConfig, ListConfig)):
-                # Structured extras (e.g. calibration `proc`) arrive as OmegaConf
-                # nodes — plain containers or ruamel cannot represent them.
-                v0 = OmegaConf.to_container(v0, resolve=True)
+                # Structured extras (e.g. linked calibration documents) arrive as
+                # OmegaConf nodes — normalize enums/paths so ruamel can represent them.
+                v0 = to_omegaconf.to_omegaconf_compatible_types(OmegaConf.to_container(v0, resolve=True))
                 v0 = {k1: v1 for k1, v1 in v0.items() if v1}
-            elif isinstance(v0, PurePath):
-                v0 = str(v0)
+            else:
+                v0 = to_omegaconf.to_omegaconf_compatible_types(v0)
             conf_ignored[k0] = v0
         ru = config_yaml._ry()
         with StringIO() as s:
@@ -1006,51 +1017,59 @@ def main_init(
             msg = s.getvalue()
         lf.debug(msg)
     except MissingMandatoryValue as e:
-        lf.error(utils.errors.standard_error_info(e))
-        raise utils.errors.Ex_nothing_done()
+        lf.error(errors.standard_error_info(e))
+        raise errors.Ex_nothing_done()
 
-    if not cfg.program.return_:
-        print("Can not initialise: provide non empty program.return_ value")
+    if not cfg.control.execution.return_:
+        print("Can not initialise: provide non empty control.execution.return_ value")
         return cfg
-    elif cfg.program.return_ == schema.Return.CFG_FROM_ARGS:
+    elif cfg.control.execution.return_ == config.Return.CFG_FROM_ARGS:
         return cfg
 
-    hydra.verbose = cfg.program.verbose == "DEBUG"
     print("\n" + init.this_prog_basename(__file__) if __file__ else program_name, end=" started. ")
     try:
         cfg_t = init.ini2dict(cfg)
     except MissingMandatoryValue as e:
-        lf.error(utils.errors.standard_error_info(e))
-        raise utils.errors.Ex_nothing_done()
+        lf.error(errors.standard_error_info(e))
+        raise errors.Ex_nothing_done()
     except Exception:
         lf.exception("startup error")
 
-    sugar_expand_m(cfg_t["input"])
-    sugar_condense_lim_date(cfg_t["input"])
+    # ── One-time normalisation of the typed model ──────────────────────
+    read = cfg_t["raw"]
+    # M shorthand in the two limit pairs: load-stage DROP bounds and process NaN-out.
+    sugar_expand_m(read)
+    sugar_expand_m(cfg_t["processing"]["nan_out"])
+    # min_date/max_date sugar → time_ranges.
+    sugar_condense_lim_date(read)
+    # Period fields validate at startup instead of failing deep inside a write.
+    config.validate_period(
+        cfg_t["processing"]["pressure"].get("bad_p_at_bursts_starts_period"),
+        "processing.pressure.bad_p_at_bursts_starts_period",
+    )
+    config.validate_period(cfg_t["write"]["tsv"].get("split_period"), "write.tsv.split_period")
 
     # Drop inverted time_ranges pairs (start > end match nothing downstream).
     # Fall back to full-file load for their scope and stash the dropped pairs so
     # run_processing can report file min/max in the warning.
-    if tr := cfg_t["input"].get("time_ranges"):
+    if tr := read.get("time_ranges"):
         valid_tr, dropped_tr = time_corr.drop_inverted_pairs(tr)
         if dropped_tr:
             dropped_str = "; ".join(f"{s} → {e}" for s, e in dropped_tr)  # plain text for logs
             lf.warning(
                 "Inverted time_ranges {} ignored for {} — full-file load to determine min/max",
                 dropped_str,
-                cfg_t["input"].get("path", "?"),
+                read.get("path", "?"),
             )
-            cfg_t["input"]["time_ranges"] = valid_tr
+            read["time_ranges"] = valid_tr
             cfg_t["_dropped_time_ranges"] = dropped_str
 
-    # Resolve output paths: raw_db_path, text_path, not_joined_db_path, db_path.
-    # PathLayout operates on the original DictConfig; copy results to cfg_t["out"].
+    # Resolve output paths (raw_db, proc DBs, text) at their model paths.
+    # Both the composed DictConfig (later phases read it) and the plain typed
+    # dict returned downstream receive the resolved values.
     try:
-        paths.PathLayout.from_cfg(cfg.input, cfg.out).apply_to_cfg(cfg.out)
-        for entity_name in paths.PathLayout.SCHEMA:
-            key = f"{entity_name}_path"
-            if (resolved := getattr(cfg.out, key, None)) is not None:
-                cfg_t["out"][key] = resolved
+        paths.PathLayout.from_cfg(cfg).apply_to_cfg(cfg)
+        paths.PathLayout.from_cfg(cfg_t).apply_to_cfg(cfg_t)
     except (ValueError, OSError) as e:
         lf.debug("PathLayout resolution skipped: {}", e)
 
@@ -1109,3 +1128,4 @@ def caller_info(skip: int = 0) -> Caller:
     )
 
     return Caller(name, package, file, frm.f_code.co_name, frm.f_lineno)
+

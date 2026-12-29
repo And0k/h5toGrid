@@ -5,6 +5,7 @@ Edit lifecycle hooks (begin/end/cancel) + coef date machinery.
 
 from __future__ import annotations
 
+import tkinter.font as tkfont
 from contextlib import suppress
 from datetime import datetime
 from typing import Any
@@ -14,6 +15,7 @@ from utils import log_init
 from tcm import _meta_pairs
 from tcm_gui._cell_spec import display_date, edit_text, iso_secs, parse_float
 
+from .._browse_button import COEF_FILETYPES, DATA_FILETYPES
 from .._i18n import STRINGS as _S
 from ..cli_cfg import NO_DEFAULT
 from .tint import _DATE_COL
@@ -160,7 +162,8 @@ class SheetEditMixin:
             # default — works for time_ranges, metadata, coefs, paths, scalars.
             # Coef date cells are excluded: their row default is the coefficient
             # matrix, not a date.
-            if not str(self.sh.get_cell_data(int_row, event.column) or "").strip():
+            # ``0.0`` is a real value, not empty — never ``or ""`` a stored cell.
+            if not str(v if (v := self.sh.get_cell_data(int_row, event.column)) is not None else "").strip():
                 is_coef_date = (
                     event.column == _DATE_COL - self.DATA_COL_BASE
                     and m.get("has_date")
@@ -175,15 +178,25 @@ class SheetEditMixin:
         ri = self._internal_row(iid) if m.get("browse") else None
         if self._mgr is not None and ri is not None:
             self._mgr.attach(ri, 0, iid=iid)
-            # Row-specific browse button status hint:
-            # input.coefs (path) → short files hint (manager overlay is files-only);
-            # other rows (input.path) → static hint from ConfigSheet init.
+            # Row-specific browse mode (singleton overlay — reset per row):
+            # coef source path → files by default, Shift → directory, coef
+            # filetypes/hints; other rows (raw.path) → files-only data dialog.
             if (ov := self._mgr._ov) is not None:
-                ov._status_hint = (
-                    _S["browse_btn.status_files"]
-                    if m.get("key") == "path" or m.get("path") == "input.coefs"
-                    else self._status_hint
-                )
+                if m.get("key") == "coefs":
+                    ov._shift_selects_dir = True
+                    ov._files_only = False
+                    ov._filetypes = COEF_FILETYPES
+                    ov._dir_title = _S["dialog.coefs_dir"]
+                    ov._files_title = _S["dialog.coefs_files"]
+                    ov._status_hint = _S["browse_btn.status_dir"]
+                    ov._status_hint_files = _S["browse_btn.status_files"]
+                else:
+                    ov._shift_selects_dir = False
+                    ov._files_only = True
+                    ov._filetypes = DATA_FILETYPES
+                    ov._dir_title = ""
+                    ov._status_hint = self._status_hint
+                    ov._status_hint_files = ""
         if prefill is not None:
             return prefill  # wins over the browse reroute — fixes empty path cells
         if ri is not None:
@@ -195,8 +208,8 @@ class SheetEditMixin:
 
     def _on_end_edit_cell(self, event) -> None:
         """Detach browse button (any row); reroute overflow edits to col 0;
-        reload input.coefs.path if changed; auto-update parent coef date when
-        a coef value is edited."""
+        reload the coef source if its path changed; auto-update parent coef date
+        when a coef value is edited."""
         if self._mgr is not None:
             self._mgr.detach()
         iid = self._iid_at_row(event.row)
@@ -216,12 +229,8 @@ class SheetEditMixin:
                 )
             )
             c = 0
-        # Trigger coef reload for coefs path edits (key="path" old child or key="coefs" new node)
-        if (
-            (m.get("key") == "path" or m.get("path") == "input.coefs")
-            and val.strip()
-            and self._mgr is not None
-        ):
+        # Trigger coef reload for coef source path edits.
+        if m.get("key") == "coefs" and val.strip() and self._mgr is not None:
             self.sh.after_idle(lambda p=val: self._mgr.notify_path_changed(p))
         # Auto-update parent coef date when a coef value (not date) is edited
         dc = _DATE_COL - self.DATA_COL_BASE
@@ -254,6 +263,16 @@ class SheetEditMixin:
             # direct date edit → keep max in coefs node in sync
             self._recompute_coefs_date()
         self._apply_end_edit_style(event, col=c)
+        # Live plot bands follow min/max limit edits (cells are the live source).
+        if str(m.get("path") or "").startswith(
+            ("raw.min.", "raw.max.", "processing.nan_out.min.", "processing.nan_out.max.")
+        ):
+
+            def _refresh_limit_bands():
+                with suppress(Exception):
+                    self._render_traces(reset_view=False)
+
+            self.sh.after_idle(_refresh_limit_bands)
         # Instant-apply boxes + re-validate — single after_idle per commit
         do_validate = m.get("check")
 
@@ -363,6 +382,44 @@ class SheetEditMixin:
             for c in range(min(self._own_cols(m), len(vals))):
                 if (normalized := display_date(self._cell_str(iid, c))) and normalized != str(vals[c]):
                     self.sh.set_cell_data(r, c, normalized, redraw=False)
+
+    def _open_text_editor_wide(self, *args: Any, **kwargs: Any) -> bool:
+        """``MainTable.open_text_editor`` wrapper: fit the editor frame to its text on open."""
+        opened = self._mt_open_editor_orig(*args, **kwargs)
+        if opened:
+            with suppress(Exception):
+                self._fit_open_text_editor()
+        return opened
+
+    def _fit_open_text_editor(self) -> None:
+        """Widen the open editor to its text (capped at the canvas right edge), top shown.
+
+        tksheet opens the editor exactly cell-sized (``wrap="char"``) and scrolls
+        to the last wrapped line (``yview_moveto(1)``): at some column widths only
+        the last few characters stay visible (a timestamp's fraction tail reads
+        as ``000``).  Widening the frame synchronously in the open event rewraps
+        the text to the frame width before the first paint, so the full value
+        shows and typing at the end stays visible.
+        """
+        mt = self.sh.MT
+        win, tx = mt.text_editor.window, mt.text_editor.window.tktext
+        if not (text := tx.get("1.0", "end-1c")).strip():
+            return
+        font = tkfont.Font(root=tx, font=tuple(self.sh.ops.table_font))
+        need = max(font.measure(line) for line in text.splitlines()) + 12  # caret + padding
+        c = mt.text_editor.coords[1]
+        cell_w = mt.col_positions[c + 1] - mt.col_positions[c] + 1  # width tksheet just set
+        if need <= cell_w:
+            return  # fits the cell already: single line, nothing wrapped away
+        win.update_idletasks()  # settle geometry before reading positions (stale widths lie)
+        root = win.winfo_toplevel()
+        avail = max(cell_w, root.winfo_width() - (win.winfo_rootx() - root.winfo_rootx()))
+        target = min(need, avail)
+        win.config(width=target)
+        win.update_idletasks()  # rewrap at the new width before scrolling to the top line
+        tx.yview_moveto(0)
+        tx.xview_moveto(0)
+        _lf.debug("text editor fit: need={} cell={}px frame->{}px avail={}", need, cell_w, target, avail)
 
     def _after_column_resize(self) -> None:
         """Called after a column resize drag ends — update last-column stretch and scrollbars."""

@@ -104,6 +104,9 @@ _HUNK = re.compile(
 )  # old start, removed, new start, added, reasons
 _META = re.compile(rb"# (\w+)=(.*)")  # provenance line of a diff header
 _EMPTY = np.empty(0, dtype=np.uint8)
+_PROCESS_START = (
+    time.time()
+)  # staged tmp files older than this belong to dead sessions (see `_sweep_stale_staged`)
 _LOCKS: dict[pathlib.Path, threading.Lock] = {}  # one cleaner at a time per destination (process-wide)
 _LOCKS_GUARD = threading.Lock()
 
@@ -164,6 +167,12 @@ class Fmt:
     ``keep_head`` (optional) keeps only that many last head lines in the clean file ⇒ older ones are
     flagged `Why.HEAD` and removed. The parse still skips all of them.
 
+    ``head_lines`` (optional) replaces the whole head area in the clean file ⇒ the source head lines
+    leave as one ``head`` diff hunk (restore/`patch -R` reproduce the original head, bad bytes
+    sanitised to ``?`` as everywhere) and the file is rewritten, never renamed/truncated. The
+    in-stream parse still uses the source head/`n_head` ⇒ give ``ncols`` explicitly. Mutually
+    exclusive with ``keep_head``; ignored by `refilter_csv` (it only drops data lines).
+
     ``row`` (bytes regex, optional) enables trimming ⇒ for a flagged, LF-terminated line the valid prefix
     recovered by :func:`csv_io.correct.recover_line` is kept and the trailing junk is cut. The prefix must
     still obey the byte/field rules. Unterminated tail lines are never trimmed.
@@ -176,6 +185,7 @@ class Fmt:
     drop_unterminated: bool = True  # last line without LF ⇒ possibly truncated ⇒ drop
     row: bytes | re.Pattern | None = None  # valid-row pattern ⇒ trim junk after it instead of dropping
     keep_head: int | None = None  # None ⇒ keep all head lines; else keep the last ones only
+    head_lines: tuple[bytes, ...] | None = None  # replacement head ⇒ each entry one LF-terminated line
 
     def __post_init__(self):
         assert self.ncols or self.n_head, "ncols is required when n_head == 0"
@@ -183,6 +193,8 @@ class Fmt:
             assert self.n_head and 1 <= self.keep_head <= self.n_head, (
                 f"keep_head needs 1 <= keep_head <= n_head: {self.keep_head=} {self.n_head=}"
             )
+        if self.head_lines is not None:
+            assert self.keep_head is None, "head_lines replaces the head area ⇒ keep_head must be None"
 
     @property
     def ascii_only(self) -> bool:
@@ -438,6 +450,55 @@ def _replaced(st: Lines) -> int:
     )
 
 
+def _head_lines_of(head: bytes) -> list[bytes]:
+    """Head bytes ⇒ LF-terminated lines (the scanner guarantees the head ends at an LF)."""
+    return [ln + b"\n" for ln in head.split(b"\n")[:-1]]
+
+
+def _plus_lines(line: bytes) -> list[bytes]:
+    """One replacement entry ⇒ its physical LF-terminated lines (an unterminated tail stays whole)."""
+    parts = line.split(b"\n")
+    return [*(p + b"\n" for p in parts[:-1]), *([parts[-1]] if parts[-1] else [])]
+
+
+def _head_content(ln: bytes) -> bytes:
+    """One LF-terminated head line without its terminator (a lone CR stays content)."""
+    return ln[:-2] if ln.endswith(b"\r\n") else ln[:-1]
+
+
+def _sanitised_head_line(ln: bytes) -> bytes:
+    """Head line as the diff shows it ⇒ content through `_SAN` (bad bytes ⇒ ``?``) + terminator."""
+    return _head_content(ln).translate(_SAN) + (b"\r\n" if ln.endswith(b"\r\n") else b"\n")
+
+
+def _sanitised_head(head: bytes) -> bytes:
+    """Source head as a head-hunk ``minus`` shows it ⇒ every line sanitised."""
+    return b"".join(map(_sanitised_head_line, _head_lines_of(head)))
+
+
+def _head_bad_bytes(head: bytes) -> int:
+    """Head bytes `_SAN` turns into ``?`` in the diff (⇒ the `bytes_replaced` meta)."""
+    return sum(len(_head_content(ln).translate(None, delete=_ASCII_OK)) for ln in _head_lines_of(head))
+
+
+def _clean_head(st: Lines, fmt: Fmt) -> bytes | None:
+    """Replacement head bytes ⇒ `None` when unset or identical to the source head (fast paths stay)."""
+    if fmt.head_lines is None:
+        return None
+    head = b"".join(ln if ln.endswith(b"\n") else ln + b"\n" for ln in fmt.head_lines)
+    return head if head != st.head else None
+
+
+def _probe_head(head: bytes) -> bytes:
+    """Head bytes for a pandas probe/staged parse ⇒ lone CRs neutralised to ``?``.
+
+    Pandas counts a lone CR as a row break, so a head line containing one (glued records) would
+    shift every ``skiprows``/row count by one; replacing it keeps the LF-line accounting exact.
+    The head is skipped by the parse anyway ⇒ its content here does not matter.
+    """
+    return re.sub(rb"\r(?!\n)", b"?", head)
+
+
 def _label(flags: int) -> str:
     return "+".join(m.name.lower() for m in Why(flags))
 
@@ -471,14 +532,19 @@ class _DiffWriter:
     def hunk(
         self, first: int, why: int, minus: Sequence[tuple[bytes, bool]], plus: Sequence[bytes] = ()
     ) -> None:
-        """Append one hunk ⇒ ``minus`` = (original line, unterminated), ``plus`` = clean replacements."""
+        """Append one hunk ⇒ ``minus`` = (original line, unterminated), ``plus`` = clean replacements.
+
+        A ``plus`` entry may hold several LF-terminated lines (a merged head replacement, see
+        `_merge_hunks`) ⇒ it is written as one ``+`` line per physical line.
+        """
         first -= self._line_offset
-        new = first - self._gone + bool(plus)  # 1-based start of the replacements, else lines before
-        self._out.append(f"@@ -{first + 1},{len(minus)} +{new},{len(plus)} @@ {_label(why)}\n".encode())
-        self._gone += len(minus) - len(plus)
+        plus_lines = [part for line in plus for part in _plus_lines(line)]
+        new = first - self._gone + bool(plus_lines)  # 1-based start of the replacements, else lines before
+        self._out.append(f"@@ -{first + 1},{len(minus)} +{new},{len(plus_lines)} @@ {_label(why)}\n".encode())
+        self._gone += len(minus) - len(plus_lines)
         for t, open_ in minus:
             self._out += [b"-", t, *([b"\n", _NO_EOL] if open_ else [])]
-        self._out += [b"+" + line for line in plus]
+        self._out += [b"+" + line for line in plus_lines]
 
     def bytes(self, meta: dict[str, object] | None = None) -> bytes:
         """The diff as written so far ⇒ *meta*, when given, replaces the header provenance."""
@@ -493,6 +559,7 @@ def _unidiff(
     meta: dict[str, object],
     line_offset: int = 0,
     head_added: Sequence[bytes] = (),
+    head_repl: tuple[Sequence[bytes], Sequence[bytes]] | None = None,
 ) -> bytes:
     """Unified ``-U0`` diff orig→clean ⇒ one hunk per run of flagged lines (``@@ -L,n +K,m @@ reasons``).
 
@@ -502,11 +569,18 @@ def _unidiff(
     bigger file: the part's clean file starts with the same head, so offset = part line start − head).
     Leading ``#`` lines are skipped by patch(1) as garbage/comments ⇒ carry provenance. CRLF terminators
     are kept verbatim, unterminated last line ⇒ ``\\ No newline at end of file``.
+    *head_repl* ``(minus, plus)`` ⇒ a leading ``head`` hunk replacing the whole source head area
+    (part 1 of a split commit, see `Fmt.head_lines`); never combined with *head_added*.
     """
     out = _DiffWriter(name=name, meta=meta, line_offset=line_offset, head_added=head_added)
+    if head_repl is not None:
+        minus, plus = head_repl
+        out.hunk(0, Why.HEAD.value, [(ln, False) for ln in minus], list(plus))
     san, open_ = _sanitised(st), (st.stops == st.ce).tolist()
     runs = np.split(np.arange(st.line.size), np.flatnonzero(np.ediff1d(st.line) > 1) + 1)
     for run in runs:
+        if not run.size:  # a part segment without flagged lines ⇒ no hunks (only a possible head hunk)
+            continue
         lines = st.line[run].tolist()
         out.hunk(
             lines[0],
@@ -570,6 +644,7 @@ def _merge_hunks(hunks: list[Hunk], st: Lines) -> tuple[Lines, list[bytes]]:
       `_unidiff` fuses it with a neighbouring hunk when the original line numbers touch.
     Old lines carry the (already sanitised) text of the ``-`` lines; which ``-`` line a ``+`` replaced is not
     recorded and not needed ⇒ the first ``m`` lines of a hunk take its ``m`` surviving replacements in order.
+    More replacements than removed lines (a head replacement) ⇒ joined onto the first removed line.
     A head-addition hunk (part files) is returned separately ⇒ `_unidiff(head_added=…)`; it does not shift
     the original line numbers.
     """
@@ -590,12 +665,15 @@ def _merge_hunks(hunks: list[Hunk], st: Lines) -> tuple[Lines, list[bytes]]:
     line, text, why, trim = [], [], [], {}
     for i, h in enumerate(hunks):
         plus = [t for j, t in enumerate(h.plus) if j not in gone[i]]
+        # A head replacement may add lines (more `+` than `-`) ⇒ they ride on the first `-` line as
+        # one multi-line trim entry (`_DiffWriter.hunk` writes it back per physical line).
+        reps = [b"".join(plus)] if len(plus) > len(h.minus) > 0 else plus
         for j, t in enumerate(h.minus):
             line.append(h.first + j)
             text.append(t)
-            why.append(((h.why & _NOT_TRIM) | extra[i]) | (Why.TRIM.value if j < len(plus) else 0))
-            if j < len(plus):
-                trim[h.first + j] = plus[j]
+            why.append(((h.why & _NOT_TRIM) | extra[i]) | (Why.TRIM.value if j < len(reps) else 0))
+            if j < len(reps):
+                trim[h.first + j] = reps[j]
     free = np.flatnonzero(~inside)  # survivors dropped now
     shift = np.r_[0, np.cumsum(net)][np.searchsorted(at + added, st.line[free], side="right")]
     text += [st.text[p] for p in free.tolist()]
@@ -746,7 +824,7 @@ def _locate(path: pathlib.Path, st: Lines, *, read: Callable, n_head: int, line_
         assert off.size - 1 == free.size, (
             f"block {k}: {off.size - 1} survivor rows ≠ {free.size} line numbers"
         )
-        probe = _block_probe(read, head=st.head, body=body, off=off)
+        probe = _block_probe(read, head=_probe_head(st.head), body=body, off=off)
         hits.append(free[_bisect(probe, n=free.size)])
     hit = np.concatenate([np.empty(0, dtype=np.int64), *hits])
     return hit[hit >= line_lo]  # a partly skipped block may re-report earlier lines
@@ -872,6 +950,7 @@ def _commit_parts(
     name_for: Callable[[int, pd.DataFrame], pathlib.Path] | None,
     dest: pathlib.Path,
     diff: pathlib.Path,
+    head: bytes | None = None,
 ) -> list[pathlib.Path]:
     """Write one clean file + undo patch per row range of the frame (one original file).
 
@@ -883,9 +962,13 @@ def _commit_parts(
     only after every part verified.
     """
     n_head_off = _line_offset(path, st, n_head)
-    head_clean = b"".join(
-        _splice_range(
-            path, st, byte_lo=0, byte_hi=n_head_off, repl=lambda p: st.trim.get(st.line[p].item(), b"")
+    head_clean = (
+        head
+        if head is not None  # `Fmt.head_lines` ⇒ every part starts with the replacement head
+        else b"".join(
+            _splice_range(
+                path, st, byte_lo=0, byte_hi=n_head_off, repl=lambda p: st.trim.get(st.line[p].item(), b"")
+            )
         )
     )
     orig_stem = path.stem if diff is None else diff.name.split("(", 1)[0]
@@ -910,11 +993,16 @@ def _commit_parts(
         st_p = _slice_lines(st, line_lo, line_hi)
         removed, trimmed = int(st_p.line.size) - len(st_p.trim), len(st_p.trim)
         replaced = _replaced(st_p)
+        owns_head = head is not None and i == 0  # part 1's diff carries the head-replacement hunk
+        if owns_head:
+            removed += len(_head_lines_of(st.head))
+            trimmed += len(_head_lines_of(head_clean))
+            replaced += _head_bad_bytes(st.head)
         meta = {
             "tool": "csv_io.clean",
             "part": f"{i + 1}/{n_parts}",
             "restore": f'patch -R --binary -o "{path.name}" "{dest_p.name}" -i "{diff_p.name}"',
-            "orig_size": len(head_clean) + byte_hi - byte_lo,
+            "orig_size": (len(st.head) if owns_head else len(head_clean)) + byte_hi - byte_lo,
             "clean_size": len(head_clean)
             + byte_hi
             - byte_lo
@@ -926,7 +1014,7 @@ def _commit_parts(
             "bytes_replaced": replaced,
         }
         head_added = (
-            head_clean.splitlines(keepends=True)
+            _head_lines_of(head_clean)
             if i and head_clean.endswith(b"\n")  # later parts: restore drops their own head
             else ()
         )
@@ -935,8 +1023,15 @@ def _commit_parts(
                 st_p,
                 name=path.name,
                 meta=meta,
-                line_offset=line_lo - n_head,
+                # part 1 keeps absolute numbering (its head hunk included); later parts re-base on
+                # their own head, whose clean line count may differ from the source `n_head`
+                line_offset=line_lo - n_head if i == 0 else line_lo - len(_head_lines_of(head_clean)),
                 head_added=head_added,
+                head_repl=(
+                    ([_sanitised_head_line(ln) for ln in _head_lines_of(st.head)], _head_lines_of(head_clean))
+                    if owns_head
+                    else None
+                ),
             )
         )
         with tmp_clean.open(mode="wb") as f:
@@ -955,11 +1050,17 @@ def _commit_parts(
                 _restore_stream(_file_blocks(tmp_clean), tmp_diff.read_bytes()),
                 itertools.chain(
                     # part 1 owns the head; later parts' restore drops their own head again
-                    _splice_range(path, st, byte_lo=0, byte_hi=n_head_off, repl=san) if i == 0 else (),
+                    (
+                        [_sanitised_head(st.head)]
+                        if head is not None
+                        else _splice_range(path, st, byte_lo=0, byte_hi=n_head_off, repl=san)
+                    )
+                    if i == 0
+                    else (),
                     _splice_range(path, st, byte_lo=byte_lo, byte_hi=byte_hi, repl=san),
                 ),
             )
-        except IndexError, ValueError, RuntimeError:
+        except (IndexError, ValueError, RuntimeError):
             verified = False
         if not verified:
             qdir = path.parent / "quarantine"
@@ -1043,8 +1144,17 @@ class _Stage:
     ⇒ truncate + rename (0 bytes of data); otherwise the verified rewrite.
     """
 
-    def __init__(self, path: pathlib.Path, *, dest: pathlib.Path, diff: pathlib.Path, zero_diff: bool):
+    def __init__(
+        self,
+        path: pathlib.Path,
+        *,
+        dest: pathlib.Path,
+        diff: pathlib.Path,
+        zero_diff: bool,
+        head: bytes | None = None,
+    ):
         self.path, self.dest, self.diff, self.zero_diff = path, dest, diff, zero_diff
+        self._head = head  # replacement head bytes (≠ source head) ⇒ no rename/truncate fast path
         self._writer: _DiffWriter | None = None
         self._clean_f: typing.BinaryIO | None = None
         self._clean_p: pathlib.Path | None = None
@@ -1091,6 +1201,18 @@ class _Stage:
 
     def _write(self, st: Lines, up_to: int) -> None:
         """Splice source ``[written, up_to)`` into the clean temp and append its hunks."""
+        if self._written == 0 and self._head is not None:  # replacement head precedes every data line
+            self._clean_f.write(self._head)
+            src = _head_lines_of(st.head)
+            self._writer.hunk(
+                0,
+                Why.HEAD.value,
+                [(_sanitised_head_line(ln), False) for ln in src],
+                _head_lines_of(self._head),
+            )
+            self._written = min(len(src), up_to)
+            if self._written >= up_to:
+                return
         p0, p1 = np.searchsorted(st.line, [self._written, up_to]).tolist()
         byte_lo, byte_hi = (self._offset(st, ln) for ln in (self._written, up_to))
         self._clean_f.writelines(
@@ -1115,24 +1237,42 @@ class _Stage:
 
     def _meta(self, st: Lines) -> dict[str, object]:
         """Provenance of the diff ⇒ final totals (stream mode learns VALID lines late)."""
+        src_head, clean_head = (st.head, self._head) if self._head is not None else (b"", b"")
         return {
             "tool": "csv_io.clean",
             "restore": f'patch -R --binary -o "{self.path.name}" "{self.dest.name}" -i "{self.diff.name}"',
             "orig_size": st.size,
-            "clean_size": st.size - sum(map(len, st.text)) + sum(map(len, st.trim.values())),
+            "clean_size": st.size
+            - len(src_head)
+            + len(clean_head)
+            - sum(map(len, st.text))
+            + sum(map(len, st.trim.values())),
             "lines": st.n_lines,
-            "removed": int(st.line.size) - len(st.trim),
-            "trimmed": len(st.trim),
-            "bytes_replaced": _replaced(st),
+            "removed": int(st.line.size) - len(st.trim) + len(_head_lines_of(src_head)),
+            "trimmed": len(st.trim) + len(_head_lines_of(clean_head)),
+            "bytes_replaced": _replaced(st) + _head_bad_bytes(src_head),
         }
 
     def _verified(self, kept: Iterable[np.ndarray], diff: bytes, st: Lines) -> bool:
         """Round trip ⇒ restore(kept, diff) must reproduce the sanitised original (block-wise)."""
         try:
-            return _same_bytes(
-                _restore_stream(kept, diff), _splice(self.path, st, repl=_sanitised(st).__getitem__)
+            reference = (
+                itertools.chain(
+                    [_sanitised_head(st.head)],
+                    _splice_range(
+                        self.path,
+                        st,
+                        byte_lo=len(st.head),
+                        byte_hi=st.size,
+                        repl=_sanitised(st).__getitem__,
+                    ),
+                )
+                if self._head
+                is not None  # the diff's head hunk restores the head sanitised, like flagged lines
+                else _splice(self.path, st, repl=_sanitised(st).__getitem__)
             )
-        except IndexError, ValueError, RuntimeError:  # malformed diff (hunk beyond EOF, short hunk)
+            return _same_bytes(_restore_stream(kept, diff), reference)
+        except (IndexError, ValueError, RuntimeError):  # malformed diff (hunk beyond EOF, short hunk)
             return False
 
     def _quarantine(self, diff: bytes | None = None) -> None:
@@ -1162,10 +1302,14 @@ class _Stage:
             and lines[-1] == st.n_lines - 1
             and (len(lines) == lines[-1] - lines[0] + 1)
         )
-        if lines and self._writer is None and in_place:  # survivors = prefix ⇒ no data written
-            return self._truncate(st)
+        if lines and self._writer is None and in_place and self._head is None:
+            return self._truncate(st)  # survivors = prefix ⇒ no data written (a replaced head rewrites)
         self.advance(st, st.n_lines, final=True)
         if self._writer is not None:
+            return self._rewrite(st)
+        if self._head is not None:  # head-only change ⇒ no flagged line ever staged it
+            self._open()
+            self._write(st, st.n_lines)
             return self._rewrite(st)
         self.diff.unlink(missing_ok=True)  # stale undo-patch would mislead
         os.replace(self.path, dst=self.dest)
@@ -1265,6 +1409,7 @@ def _clean_stream(
         yield from read(dest, chunksize=chunksize)
         return
     st = _collect(_source(path, size=size, need_lf=fmt.n_head), fmt=fmt, size=size)
+    head_repl = _clean_head(st, fmt) if not read_only else None  # an existing @ is never rewritten
     if fmt.row is not None:  # junk after a valid row ⇒ keep the row, cut the junk
         st.trim.update(_salvage(st, fmt=fmt))
         st.why[np.searchsorted(st.line, np.fromiter(st.trim, dtype=np.int64))] |= Why.TRIM.value
@@ -1281,10 +1426,12 @@ def _clean_stream(
     )
     if st.n_lines <= fmt.n_head:  # empty or header-only file ⇒ nothing to parse
         try:
-            df = read(io.BytesIO(st.head))  # keep the header's column names
+            df = read(io.BytesIO(_probe_head(st.head)))  # keep the header's column names
         except (*_PARSE_ERRORS, NotImplementedError):  # pandas internals on odd headers
             df = pd.DataFrame()
-        _Stage(path, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff).finish(st)
+        _Stage(
+            path, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff, head=head_repl
+        ).finish(st)
         yield df
         return
     if st.lone_cr or not fmt.ascii_only:
@@ -1294,7 +1441,7 @@ def _clean_stream(
     idx, df_t = np.empty(0, dtype=np.int64), None
     while st.trim:
         idx = np.fromiter(sorted(st.trim), dtype=np.int64)
-        probe = _trim_probe(read_buf, head=st.head, trim=st.trim, idx=idx)
+        probe = _trim_probe(read_buf, head=_probe_head(st.head), trim=st.trim, idx=idx)
         try:
             df_t = probe(0, idx.size)
         except _PARSE_ERRORS:
@@ -1308,6 +1455,18 @@ def _clean_stream(
                 idx[hit[0]] + 1,
             )
         else:
+            if df_t.shape[0] == idx.size:
+                break
+            # Row accounting drifted (pandas counted a lone CR as a break somewhere) ⇒ trims are
+            # optional salvage: drop them into the diff instead of killing the whole clean.
+            lf.warning(
+                "{}: trimmed probe returned {} rows for {} lines ⇒ trims dropped",
+                path.name,
+                df_t.shape[0],
+                idx.size,
+            )
+            st = _flag_more(path, st, idx, 0)  # TRIM cleared, replacements dropped ⇒ plain drops
+            df_t = None
             break
     if df_t is not None:
         assert df_t.shape[0] == idx.size, f"pandas rows {df_t.shape[0]} ≠ trimmed lines {idx.size}"
@@ -1393,7 +1552,7 @@ def _clean_stream(
             if staged is not None:
                 staged.unlink(missing_ok=True)
 
-    stage = _Stage(path, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff)
+    stage = _Stage(path, dest=dest, diff=diff or diff_path(path, dest), zero_diff=zero_diff, head=head_repl)
     edge = _STREAM_EDGE_ROWS
     hold = edge if drop_at is not None else 0  # rows kept back for the edge decisions
     held: list[tuple[pd.DataFrame, np.ndarray]] = []
@@ -1474,7 +1633,7 @@ def _clean_stream(
         text = st.trim.get(line)
         if text is None:
             text = _extract(path, st, np.array([line], dtype=np.int64))[3][0]
-        return read(io.BytesIO(st.head + text))
+        return read(io.BytesIO(_probe_head(st.head) + text))
 
     try:
         for df, lines, hi in _merged():
@@ -1522,6 +1681,7 @@ def _clean_stream(
                     name_for=name_for,
                     dest=dest,
                     diff=diff or diff_path(path, dest),
+                    head=head_repl,
                 )
             mode = "parts"
         elif read_only:  # an existing @ is never rewritten ⇒ repairs stay in memory
@@ -1544,16 +1704,35 @@ def _clean_stream(
 
     marks.append(time.perf_counter())
     lf.log(
-        logging.WARNING if st.line.size else logging.INFO,
+        logging.WARNING if st.line.size or head_repl is not None else logging.INFO,
         "{}: {} rows={} dropped={} trimmed={} why={} t={:.3f} s",
         path.name,
         mode,
         n_rows,
-        int(st.line.size) - len(st.trim),
-        len(st.trim),
+        int(st.line.size) - len(st.trim) + (len(_head_lines_of(st.head)) if head_repl is not None else 0),
+        len(st.trim) + (len(_head_lines_of(head_repl)) if head_repl is not None else 0),
         census(),
         marks[-1] - marks[0],
     )
+
+
+def _sweep_stale_staged(path: pathlib.Path) -> None:
+    """Delete ``*.parse.tmp`` orphans of *path* left by dead sessions (mtime before this process).
+
+    A staged file whose cleanup ``finally`` never ran (process/thread killed mid-load) would
+    otherwise litter the data directory forever. Files created by this process are never touched
+    (concurrent loads of the same source stay safe); a file still locked by another process is
+    skipped. Best-effort ⇒ every failure is ignored.
+    """
+    prefix = f"{path.name}."
+    for stale in path.parent.iterdir():
+        if not (stale.name.startswith(prefix) and stale.name.endswith(".parse.tmp")):
+            continue
+        try:
+            if stale.stat().st_mtime < _PROCESS_START:
+                stale.unlink()
+        except OSError:
+            pass
 
 
 def _staged_survivors(path: pathlib.Path, st: Lines) -> pathlib.Path:
@@ -1562,11 +1741,14 @@ def _staged_survivors(path: pathlib.Path, st: Lines) -> pathlib.Path:
     The unique name matters: concurrent loads of one file (plot page + pipeline) must never
     share a temp path, or their writes and cleanups collide on Windows.
     """
+    _sweep_stale_staged(path)
     fd, name = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".parse.tmp")
     tmp = pathlib.Path(name)
     try:
         with os.fdopen(fd, "wb") as f:
-            f.writelines(_splice(path, st, repl=lambda p: b""))
+            # the staged head is skipped by line count ⇒ neutralise its lone CRs (see `_probe_head`)
+            f.write(_probe_head(st.head))
+            f.writelines(_splice_range(path, st, byte_lo=len(st.head), byte_hi=st.size, repl=lambda p: b""))
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
@@ -1644,6 +1826,8 @@ def _refilter(
     """
     assert parse or validate is None, "validate needs the parsed frame"
     assert PREFIX in clean.name, f"{clean.name} is not a corrected {PREFIX}-file produced by clean_csv"
+    if fmt.head_lines is not None:  # head replacement is a clean-commit contract, not a drop
+        lf.warning("{}: Fmt.head_lines ignored by refilter (it applies to clean commits only)", clean.name)
     diff = _undo_diff(clean)
     try:
         old = diff.read_bytes()
@@ -1673,7 +1857,7 @@ def _refilter(
     if parse:
         if st.n_lines <= fmt.n_head:  # header-only file ⇒ nothing to parse
             try:
-                df = read(io.BytesIO(st.head))
+                df = read(io.BytesIO(_probe_head(st.head)))
             except (*_PARSE_ERRORS, NotImplementedError):  # pandas internals on odd headers
                 df = pd.DataFrame()
         else:
@@ -1734,7 +1918,7 @@ def _refilter(
     kept = _prefix(_read_blocks(clean, st.bounds), cut) if in_place else _file_blocks(tmp_clean)
     try:
         verified = _same_bytes(_restore_stream(kept, new_diff), _restore_stream(_file_blocks(clean), old))
-    except IndexError, ValueError, RuntimeError:  # malformed diff ⇒ same verdict
+    except (IndexError, ValueError, RuntimeError):  # malformed diff ⇒ same verdict
         verified = False
     if not verified:
         for p in (tmp_clean, tmp_diff):

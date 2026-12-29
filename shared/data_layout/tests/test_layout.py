@@ -84,12 +84,18 @@ def test_parse_device_id_prefix_vs_fullmatch():
 
 @pytest.mark.parametrize(
     ("device_id", "expected"),
-    [("i_03", "i3"), ("i_b27", "ib27"), ("w01", "w1")],
+    [("i_03", "i3"), ("i_b27", "ib27"), ("w01", "w1"), ("07", "i7")],
 )
 def test_normalize_device_id(device_id, expected):
     assert dli.normalize_device_id(device_id) == expected, (
         f"{device_id=!r}: normalized id mismatch - expected {expected!r}"
     )
+
+
+def test_normalize_bare_number_defaults_to_inclinometer_unless_validated():
+    """Bare numbers (e.g. after ``#`` in file names) default to ``i``; ``validate`` rejects them."""
+    assert dli.normalize_device_id("1") == "i1"
+    assert dli.normalize_device_id("07", validate=True) is None
 
 
 def test_constants_roles():

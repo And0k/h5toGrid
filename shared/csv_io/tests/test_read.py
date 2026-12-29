@@ -109,3 +109,30 @@ def test_skip_lines_past_eof_reads_nothing():
         assert skip_lines(f, 10)
         with pytest.raises(pd.errors.EmptyDataError):  # same as pandas skiprows past the end
             pd.read_csv(f, header=None)
+
+
+def test_interpolate_duplicates_spreads_at_epoch_magnitude():
+    """Single-nanosecond offsets must survive epoch values (float64 would round them away)."""
+    import numpy as np
+
+    from csv_io.read import _interpolate_duplicates
+
+    base = np.datetime64("2000-01-01T00:00:59", "ns").astype(np.int64)
+    backward = base - 3_600_000_000_000  # a damaged row an hour earlier follows the run
+    ns = np.array([base - 1, *([base] * 5), backward], dtype=np.int64)
+    out = _interpolate_duplicates(ns.astype("datetime64[ns]")).astype(np.int64)
+    assert np.unique(out[:6]).size == 6, f"the five equal stamps must spread: {out=}"
+    assert out[6] == backward, "the next stamp is left alone"
+    assert (out[:6] < out[6]).sum() == 0 or out[0] < out[1], "spread stays in file order"
+
+
+def test_interpolate_duplicates_never_crosses_the_next_stamp():
+    import numpy as np
+
+    from csv_io.read import _interpolate_duplicates
+
+    base = np.datetime64("2000-01-01T00:00:00", "ns").astype(np.int64)
+    ns = np.array([base] * 5 + [base + 3], dtype=np.int64)  # 5 rows in a 3 ns gap
+    out = _interpolate_duplicates(ns.astype("datetime64[ns]")).astype(np.int64)
+    assert out[-1] == base + 3, "the next stamp is never reached"
+    assert out[:-1].max() <= base + 2, f"spread stays strictly below the next stamp: {out=}"

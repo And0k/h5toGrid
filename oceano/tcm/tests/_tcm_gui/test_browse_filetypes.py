@@ -11,7 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from tcm import policy, schema
+from tcm import config, policy
 from tcm_gui._browse_button import BrowseOverlay, search_files_title
 
 
@@ -26,7 +26,7 @@ def io_policy(monkeypatch):
     """Force the live I/O policy (``h5`` on/off) read by the title."""
 
     def _set(h5: bool) -> None:
-        monkeypatch.setattr(policy, "io", lambda: policy.IOPolicy(request=schema.UseH5.AUTO, available=h5))
+        monkeypatch.setattr(policy, "io", lambda: policy.IOPolicy(request=config.UseH5.AUTO, available=h5))
 
     return _set
 
@@ -66,6 +66,20 @@ def test_no_filetypes_omits_option(monkeypatch):
     monkeypatch.setattr("tkinter.filedialog.askopenfilenames", lambda **kw: captured.update(kw) or ())
     _overlay(filetypes=None)._browse()
     assert "filetypes" not in captured, f"Tk crashes on filetypes=None: {captured}"
+
+
+def test_shift_selects_dir_defaults_to_files(monkeypatch):
+    """``shift_selects_dir=True`` (coefs/search mapping): no Shift → files dialog, Shift → directory."""
+    opened: list[str] = []
+    monkeypatch.setattr("tkinter.filedialog.askopenfilenames", lambda **kw: opened.append("files") or ())
+    monkeypatch.setattr("tkinter.filedialog.askdirectory", lambda **kw: opened.append("dirs") or "")
+    ov = BrowseOverlay(MagicMock(), MagicMock(), lambda: "", dir_title="dirs", shift_selects_dir=True)
+    monkeypatch.setattr("tcm_gui._browse_button._is_shift_pressed", lambda: False)
+    ov._browse()
+    assert opened == ["files"], f"no Shift must open the files dialog by default: {opened=}"
+    monkeypatch.setattr("tcm_gui._browse_button._is_shift_pressed", lambda: True)
+    ov._browse()
+    assert opened == ["files", "dirs"], f"Shift held must switch to the directory dialog: {opened=}"
 
 
 def test_filetypes_forwarded_when_given(monkeypatch):

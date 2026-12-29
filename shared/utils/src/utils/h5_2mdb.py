@@ -16,7 +16,7 @@ from hdf5_pandas import h5
 def insert(in_path, out_path, in_tbl=None, out_tbl=None, time_add=None,
            odbc_conn_str='DRIVER=Microsoft Access Driver (*.mdb, *.accdb);DBQ={out_path};',
            cols=None, time_ranges=None):
-    """
+    r"""
 
     :param in_path:
     :param out_path:

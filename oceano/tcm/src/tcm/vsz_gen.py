@@ -16,7 +16,7 @@ encode what :mod:`veusz_helpers` loader draws
   ceil(n/500_000)``) — name-encoded per ``re_dt`` sibling ``d{decimation}``.
 
 Only stub names are generated; never drawer/loader logic. Called after outputs
-persist (gated on ``program.return_``/``overwrite_db`` by the caller).
+persist (gated on ``control.execution.return_``/``overwrite_db`` by the caller).
 """
 
 from __future__ import annotations
@@ -55,12 +55,12 @@ STUB_BODY = (
     "sys.path[:0] = [str(parent)] + os.environ.get('PYTHONPATH', '').split(os.pathsep)\n"
     'run_module("vsz_loader", locals(), run_name=__name__)'
 )
-#: Allowed ``out.vsz_targets`` tokens (per-output opt-in; all False = disabled).
+#: Allowed ``write.veusz`` tokens (per-output opt-in; all False = disabled).
 TARGET_ORDER = ("raw", "proc", "diagnostics")
 
 
 def enabled_targets(vsz_targets: Any) -> list[str]:
-    """``out.vsz_targets`` bool group (dataclass/dict/OmegaConf) → enabled names.
+    """``write.veusz`` bool group (dataclass/dict/OmegaConf) → enabled names.
 
     Legacy list/tuple/set inputs are accepted too (pure planner tests and old
     callers), but the structured config stores one bool per target.
@@ -162,7 +162,7 @@ def write_planned(proc_dir: Path, raw_dir: Path, planned: Mapping[str, list[str]
 
 
 def generate(proc_dir, raw_dir, spans, n_points=None, targets=None, combined_pcids=None) -> list[Path]:
-    """Plan + write stubs; ``targets`` opt-in per ``out.vsz_targets`` (``None``/``[]`` → no-op)."""
+    """Plan + write stubs; ``targets`` opt-in per ``write.veusz`` (``None``/``[]`` → no-op)."""
     wanted = enabled_targets(targets)
     if not wanted:
         return []
@@ -176,16 +176,20 @@ def spans_from_run_yamls(dir_cfgs: Path, cfgs: Mapping[str, list[str]]) -> dict[
     """Per-file ``(t_start, t_end)`` windows per pcid from run YAMLs (no NC reads).
 
     :param dir_cfgs: ``cfg_proc/run/`` dir; :param cfgs: ``{pcid: [stems]}`` as in :func:`run`.
-    :return: ``{pcid: [(t0, t1), …]}`` ISO strings (``input.time_ranges`` first/last pairs).
+    :return: ``{pcid: [(t0, t1), …]}`` ISO strings (``raw.time_ranges`` first/last pairs).
     """
     from omegaconf import OmegaConf  # lazy: keeps module import light
+
+    from tcm import config_migrate
 
     out: dict[str, list[tuple[str, str]]] = {}
     for pcid, stems in (cfgs or {}).items():
         for stem in stems:
             try:
-                y = OmegaConf.load(Path(dir_cfgs) / f"{stem}.yaml")
-                if (tr := (y.get("input", {}).get("time_ranges") if y else None)) and len(tr) >= 2:
+                y = config_migrate.migrate_if_legacy(
+                    OmegaConf.load(Path(dir_cfgs) / f"{stem}.yaml"), source=stem
+                )
+                if (tr := ((y or {}).get("raw") or {}).get("time_ranges")) and len(tr) >= 2:
                     out.setdefault(pcid, []).append((str(tr[0]), str(tr[-1])))
             except OSError:
                 lf.exception("read failed for {}", stem)

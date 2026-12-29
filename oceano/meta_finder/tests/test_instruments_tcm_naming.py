@@ -93,6 +93,40 @@ def test_corrected_for_is_specific_not_probe_wide(tmp_path):
     assert tcm.corrected_for(raw) == a, "the only file of the core resolves"
 
 
+def test_raw_for_resolves_corrected_name_to_raw_sibling(tmp_path):
+    """A config may reference ``@`` before the corrected file exists: probe the raw sibling."""
+    raw = tmp_path / "INKL_P11.TXT"
+    raw.write_text("x", encoding="utf-8")
+    assert tcm.raw_for(tmp_path / "@i_p11.txt") == raw, "missing corrected name resolves to the raw file"
+    assert tcm.raw_for(raw) == raw, "a raw path resolves to itself"
+    assert tcm.raw_for(tmp_path / "@i_p12.txt") is None, "no sibling with that core: no guess"
+
+
+def test_raw_for_is_specific_not_probe_wide(tmp_path):
+    """Two raw spellings of one core are ambiguous: no guess (mirror of corrected_for)."""
+    (tmp_path / "INKL_B28.txt").write_text("x", encoding="utf-8")
+    (tmp_path / "i_b28.txt").write_text("x", encoding="utf-8")
+    assert tcm.raw_for(tmp_path / "@i_b28.txt") is None, "two raw siblings without a hint are ambiguous"
+
+
+def test_probe_text_file_resolves_missing_corrected_name(tmp_path):
+    """Probing ``@i_1.txt`` (absent) reads edges/columns from the raw sibling."""
+    from meta_finder.data_proc_funcs import probe_text_file
+
+    (tmp_path / "I_001.TXT").write_text(
+        "yyyy,mm,dd,HH,MM,SS,Ax,Ay,Az,Mx,My,Mz,Battery,Temp\n"
+        "2024,01,01,00,00,00,1,2,3,4,5,6,12.5,25.0\n"
+        "2024,01,01,00,00,01,1,2,3,4,5,6,12.5,25.0\n",
+        encoding="utf-8",
+    )
+    probe = probe_text_file(tmp_path / "@i_1.txt")
+    assert probe is not None and probe.time_info, "missing corrected name must probe the raw sibling"
+    assert probe.time_info[0] == "2024-01-01 00:00:00" and probe.time_info[1] == "2024-01-01 00:00:01", (
+        f"edges must come from the raw file: {probe.time_info=}"
+    )
+    assert "Ax" in probe.columns, f"columns must come from the raw file: {probe.columns=}"
+
+
 def test_non_probe_name_is_left_alone(tmp_path):
     """A name without a probe number (info_devices.yaml) is never normalized or listed."""
     info = tmp_path / "info_devices.yaml"

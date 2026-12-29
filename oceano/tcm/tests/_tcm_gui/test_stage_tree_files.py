@@ -47,7 +47,7 @@ def tree(root):
 
 
 def _plan(tree: StageTree) -> None:
-    tree.reset(["load", "coefs", "proc", "write"], ["NC", "TSV"])
+    tree.reset(["raw", "coefs", "proc", "write"], ["NC", "TSV"])
 
 
 @pytest.mark.parametrize(
@@ -122,6 +122,21 @@ def test_journal_proc_noavg_group_is_existing(tree, tmp_path):
 
     assert tree.item("s4:NC", "text") == "NC \U0001f9ca", (
         "an existing pcid group in proc_noAvg must not read as a missing file"
+    )
+
+
+def test_missing_at_with_raw_sibling_is_not_missing(tree, tmp_path, caplog):
+    """A planned ``@`` file absent while its raw sibling exists is generatable, not missing."""
+    (tmp_path / "INKL_090.TXT").write_text("x", encoding="utf-8")
+    at = tmp_path / "@i_90.txt"
+    _plan(tree)
+    with caplog.at_level(logging.WARNING, logger="tcm_gui.stage_tree"):
+        tree.set_expected_files("s1", [str(at)])
+    assert tree.item("s1", "tags") != ("warning",), (
+        f"missing @ with a raw sibling must not warn: {tree.item('s1', 'tags')=}"
+    )
+    assert not any("expected file(s) missing" in r.getMessage() for r in caplog.records), (
+        f"no missing-file warning may fire: {[r.getMessage() for r in caplog.records]!r}"
     )
 
 
@@ -210,7 +225,7 @@ def test_missing_logged_path_uses_the_documented_root(tmp_path, stage, suffix, r
 
 
 def test_logged_files_attach_to_the_matching_rows(tree, tmp_path):
-    """After a journal restore, saved/read names populate Load.Read/Write rows."""
+    """After a journal restore, saved/read names populate Raw/Write rows."""
     source = tmp_path / "i90.TXT"
     source.write_text("x", encoding="utf-8")
     nc = tmp_path / "proc.nc"
@@ -223,8 +238,8 @@ def test_logged_files_attach_to_the_matching_rows(tree, tmp_path):
         "\n".join(
             (
                 "[# Probe i90]",
-                f"[## Probe i90{HIER}Load] Loading {source.name}",
-                f"[### Probe i90{HIER}Load{HIER}Read] reading",
+                f"[## Probe i90{HIER}Raw] Loading {source.name}",
+                f"[### Probe i90{HIER}Raw{HIER}Time correction] reading",
                 f"[## Probe i90{HIER}Write]",
                 f"[### Probe i90{HIER}Write{HIER}NC] Stored processed in {nc} (group=x)",
                 f"[### Probe i90{HIER}Write{HIER}TSV] Saved TSV i90 to {tsv.name}",
@@ -238,19 +253,19 @@ def test_logged_files_attach_to_the_matching_rows(tree, tmp_path):
 
     tree.set_files_from_log(reader, "i90", [str(tmp_path)])
 
-    assert tree.item("s1:read", "text") == "Read \u25aa", "existing non-planned input uses ▪"
+    assert tree.item("s1", "text") == "Raw \u25aa", "existing non-planned input uses ▪"
     assert tree.item("s4:NC", "text") == "NC \U0001f9ca", "existing planned NetCDF uses 🧊"
     assert tree.item("s4:TSV", "text") == "TSV \U0001f4c4", "existing planned TSV uses 📄"
 
 
-def test_planned_raw_nc_attaches_to_coefficients_save(tree, tmp_path):
-    """The raw archive is owned by Coefficients›Save, not Write›NC."""
+def test_planned_raw_nc_attaches_to_raw_save(tree, tmp_path):
+    """The raw archive is owned by Raw›Save, not Write›NC."""
     raw = _write_nc(tmp_path / "240730.raw.nc")
     _plan(tree)
 
     tree.set_planned_files([raw], raw_nc=[raw])
 
-    assert tree.item("s2:save", "text") == "Save \U0001f9ca", (
+    assert tree.item("s1:save", "text") == "Save \U0001f9ca", (
         "existing planned raw archive uses the NetCDF glyph on its writer row"
     )
     assert tree.files_at("s4:NC") == [], "the raw archive must not be grouped with Write NC outputs"
@@ -272,7 +287,7 @@ def test_planned_groups_attach_without_a_journal(tree, tmp_path):
         groups={"input": [source], "nc": [nc], "tsv": [tsv], "vsz": [vsz]},
     )
 
-    assert tree.item("s1:read", "text") == "Read \U0001f4c4", "planned input must show on Load›Read"
+    assert tree.item("s1", "text") == "Raw \U0001f4c4", "planned input must show on Raw›Read"
     assert tree.item("s4:NC", "text") == "NC \U0001f9ca", "planned NC must show without journal"
     assert tree.item("s4:TSV", "text") == "TSV \U0001f4c4", "planned TSV must show without journal"
     assert tree.files_at("s4") == [str(vsz)], "planned VSZ belongs to the Write row"
@@ -323,13 +338,13 @@ def test_reset_can_keep_planned_groups(tree, tmp_path):
     _plan(tree)
     tree.set_planned_files([nc], groups={"nc": [nc]})
 
-    tree.reset(["load", "coefs", "proc", "write"], ["NC"], preserve_planned=True)
+    tree.reset(["raw", "coefs", "proc", "write"], ["NC"], preserve_planned=True)
 
     assert tree.files_at("s4:NC") == [str(nc)], "preserve_planned must reattach the NC group"
 
 
-def test_journal_raw_nc_attaches_to_coefficients_save_under_raw_root(tree, tmp_path):
-    """A Coefficients›Save line names the raw archive; it resolves under the raw anchor."""
+def test_journal_raw_nc_attaches_to_raw_save_under_raw_root(tree, tmp_path):
+    """A Raw›Save line names the raw archive; it resolves under the raw anchor."""
     data = tmp_path / "data"
     raw_dir, text_dir = data / "_raw", data / "text_output"
     raw_dir.mkdir(parents=True)
@@ -341,7 +356,7 @@ def test_journal_raw_nc_attaches_to_coefficients_save_under_raw_root(tree, tmp_p
             (
                 "[# Probe i90]",
                 f"[## Probe i90{HIER}Coefficients]",
-                f"[### Probe i90{HIER}Coefficients{HIER}Save] Coefs saved to {name}//incl_p5: 3 datasets",
+                f"[### Probe i90{HIER}Raw{HIER}Save] Coefs saved to {name}//incl_p5: 3 datasets",
             )
         ),
         encoding="utf-8",
@@ -357,14 +372,14 @@ def test_journal_raw_nc_attaches_to_coefficients_save_under_raw_root(tree, tmp_p
         FileRoots(raw=(str(raw_dir),), text=(str(text_dir),), db=(str(data),)),
     )
 
-    assert tree.files_at("s2:save") == [str(expected)], "raw archive must resolve under the raw anchor"
-    assert tree.item("s2:save", "text") == "Save \U0001f4a0", (
+    assert tree.files_at("s1:save") == [str(expected)], "raw archive must resolve under the raw anchor"
+    assert tree.item("s1:save", "text") == "Save \U0001f4a0", (
         "planned missing journal raw NC uses the journal diamond"
     )
 
 
 def test_coefficients_save_ignores_the_coef_source_h5(tree, tmp_path):
-    """Stage-level coef-source names must not land on Coefficients›Save."""
+    """Stage-level coef-source names must not land on Raw›Save."""
     data = tmp_path / "data"
     raw_dir = data / "_raw"
     raw_dir.mkdir(parents=True)
@@ -379,7 +394,7 @@ def test_coefficients_save_ignores_the_coef_source_h5(tree, tmp_path):
                 "[# Probe i90]",
                 f"[## Probe i90{HIER}Coefficients] Coef sources for incl76: from file={source_h5} (0)",
                 f"[### Probe i90{HIER}Coefficients{HIER}Prepare] preparing",
-                f"[### Probe i90{HIER}Coefficients{HIER}Save] Coefs saved to {name}//incl_p5: 3 datasets",
+                f"[### Probe i90{HIER}Raw{HIER}Save] Coefs saved to {name}//incl_p5: 3 datasets",
             )
         ),
         encoding="utf-8",
@@ -391,9 +406,7 @@ def test_coefficients_save_ignores_the_coef_source_h5(tree, tmp_path):
 
     tree.set_files_from_log(reader, "i90", FileRoots(raw=(str(raw_dir),), db=(str(data),)))
 
-    assert tree.files_at("s2:save") == [str(expected)], (
-        "only files written by Coefficients›Save belong on its row"
-    )
+    assert tree.files_at("s1:save") == [str(expected)], "only files written by Raw›Save belong on its row"
 
 
 @pytest.mark.parametrize(

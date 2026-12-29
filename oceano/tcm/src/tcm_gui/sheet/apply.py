@@ -12,6 +12,7 @@ from typing import Any, Final
 
 from utils import log_init
 
+from .instant_calib import TIME_RANGES_PATHS, TRIGGER_PATHS
 from .tint import _DATE_PH_COL
 
 _lf = log_init.LoggingStyleAdapter(__name__)
@@ -23,7 +24,7 @@ class SheetApplyMixin:
     """Instant-apply trigger boxes: read/pending state, checkbox rendering, clear/write."""
 
     def _calib_iid(self, path: str) -> Any | None:
-        """Row iid for Hydra *path* (e.g. ``input.calib.g0xyz``), else None."""
+        """Row iid for model *path* (e.g. ``coefficients.corrections.zeroing.g0xyz``)."""
         return next((iid for iid, m in self._meta.items() if m.get("path") == path), None)
 
     def _coef_iid(self, key: str) -> Any | None:
@@ -62,15 +63,233 @@ class SheetApplyMixin:
         from tcm_gui.sheet.instant_calib import COORDS_N, G0XYZ_N
 
         if kind == "g0xyz":
-            iid = self._calib_iid("input.calib.g0xyz")
+            iid = self._calib_iid(TRIGGER_PATHS["g0xyz"])
             cells = [self._cell_str(iid, j) for j in range(G0XYZ_N)] if iid is not None else [""] * G0XYZ_N
             return {"g0xyz": cells}
         if kind == "coordinates":
-            cid = self._calib_iid("input.calib.coordinates")
+            cid = self._calib_iid(TRIGGER_PATHS["coordinates"])
             coords = [self._cell_str(cid, j) for j in range(COORDS_N)] if cid is not None else [""] * COORDS_N
             return {"coordinates": coords}
-        aid = self._calib_iid("input.calib.azimuth_add")
+        aid = self._calib_iid(TRIGGER_PATHS["azimuth_add"])
         return {"azimuth_add": self._cell_str(aid, 0) if aid is not None else ""}
+
+    def get_calib_time_ranges(self, kind: str) -> list[str]:
+        """Live provenance window cells for trigger *kind* (non-empty only)."""
+        iid = self._calib_iid(TIME_RANGES_PATHS[kind])
+        if iid is None:
+            return []
+        return [v for j in range(self._own_cols(self._meta[iid])) if (v := self._cell_str(iid, j))]
+
+    def _clear_g0xyz_computed(self) -> None:
+        """Forget the window-computed ``g0xyz`` defaults (values become manual)."""
+        self._g0xyz_computed = None
+        self._g0xyz_window = None
+        self._g0xyz_failed_window = None
+
+    def _repaint_g0xyz_fg(self) -> None:
+        """Restyle every ``g0xyz`` cell against the current defaults (un-blues manual values)."""
+        if (gid := self._calib_iid(TRIGGER_PATHS["g0xyz"])) is not None:
+            for col in range(3):
+                self._apply_edit_value(gid, col, self._cell_str(gid, col))
+
+    def _is_computed_g0xyz_value(self, col: int, text: str) -> bool:
+        """True when *text* still equals the window-computed default of *col*."""
+        from tcm_gui._cell_spec import parse_float
+
+        computed = getattr(self, "_g0xyz_computed", None)
+        value = parse_float(text)
+        return bool(
+            computed is not None and col < len(computed) and value is not None and value == computed[col]
+        )
+
+    def _g0xyz_cells_match(self, computed: tuple[float, float, float] | None) -> bool:
+        """True when the live ``g0xyz`` cells still parse to the computed vector."""
+        import math
+
+        from tcm_gui.sheet.instant_calib import parse_g0xyz
+
+        if computed is None:
+            return False
+        with suppress(Exception):
+            vals = parse_g0xyz(self.get_instant_cells("g0xyz")["g0xyz"])  # type: ignore[arg-type]
+            return len(vals) == len(computed) and all(
+                math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12) for a, b in zip(vals, computed, strict=True)
+            )
+        return False
+
+    def _plot_accel_ds(self):
+        """Minimal ``Ax/Ay/Az`` dataset from the merged plot page, else ``None``."""
+        import numpy as np
+
+        data = getattr(self, "_plot_data", None)
+        if data is None or not getattr(data, "time", np.empty(0)).size:
+            return None
+        if not all(k in (getattr(data, "raw", None) or {}) for k in ("Ax", "Ay", "Az")):
+            return None
+        import xarray as xr
+
+        return xr.Dataset(
+            {k: ("time", np.asarray(data.raw[k], dtype=float)) for k in ("Ax", "Ay", "Az")},
+            coords={"time": data.time},
+        )
+
+    def _zeroing_window_means(self, ranges: list[str]) -> tuple[float, float, float] | None:
+        """Channel means over *ranges* from the loaded plot data, else ``None``.
+
+        Reuses the pipeline selection/means (:func:`tcm._xr.coefs.accel_mean_from_data`)
+        on a minimal dataset built from the merged plot page's raw channels.
+        """
+        import numpy as np
+
+        from tcm._xr.coefs import accel_mean_from_data
+
+        if (ds := self._plot_accel_ds()) is None:
+            return None
+        with suppress(Exception):
+            if (means := accel_mean_from_data(ds, list(ranges))) is not None and np.all(np.isfinite(means)):
+                return tuple(float(v) for v in np.asarray(means).ravel()[:3])
+        return None
+
+    def zeroing_check(self, ranges: list[str], Rz_old: Any, Rz_new: Any) -> tuple[str, bool] | None:
+        """Before/after Θ and mean ``Gx``/``Gy`` over *ranges* under old/new ``Rz``.
+
+        Raw ``Ax/Ay/Az`` are data — ``Rz`` never changes them; it only rotates
+        the calibrated ``G`` (``Rz`` folded into ``Ag``, the pipeline's own
+        ``calibrated_components``).  Returns ``(message, improved)`` where
+        *improved* means Θ and both |mean Gx|, |mean Gy| shrank; ``None``
+        when the window holds no loaded samples to judge.
+        """
+        import numpy as np
+
+        if len(ranges) < 2 or (ds := self._plot_accel_ds()) is None:
+            return None
+        Ag, Cg = self.current_coef("Ag"), self.current_coef("Cg")
+        if Ag is None or Cg is None:
+            return None
+        from tcm._xr.filters import apply_load_time_ranges
+        from tcm._xr.physical import calibrated_components
+
+        ds_sel = apply_load_time_ranges(ds, list(ranges))
+        if ds_sel.sizes.get("time", 0) == 0:
+            return None
+
+        def stats(Rz: Any) -> tuple[float, float, float]:
+            cc = calibrated_components(
+                ds_sel, coefs={"Ag": np.asarray(Rz, dtype=float) @ np.asarray(Ag, dtype=float), "Cg": Cg}
+            )
+            G = cc["Gxyz"]
+            return (
+                float(np.nanmean(np.degrees(np.asarray(cc["incl"].values, dtype=float)))),
+                float(np.nanmean(np.asarray(G.isel(axis=0).values, dtype=float))),
+                float(np.nanmean(np.asarray(G.isel(axis=1).values, dtype=float))),
+            )
+
+        before, after = stats(Rz_old), stats(Rz_new)
+        improved = after[0] < before[0] and abs(after[1]) < abs(before[1]) and abs(after[2]) < abs(before[2])
+        if improved:
+            msg = (
+                f"Zeroing check over {list(ranges)} improved (before > after): Θ {before[0]:.3g}° > {after[0]:.3g}°, "
+                f"|mean Gx| {abs(before[1]):.3g} > {abs(after[1]):.3g}, |mean Gy| {abs(before[2]):.3g} > {abs(after[2]):.3g}"
+            )
+        else:
+            msg = (
+                f"Zeroing check over {list(ranges)} (before → after): Θ {before[0]:.3g}° → {after[0]:.3g}°, "
+                f"mean Gx {before[1]:+.3g} → {after[1]:+.3g}, mean Gy {before[2]:+.3g} → {after[2]:+.3g}"
+                " — not improved!"
+            )
+        return msg, improved
+
+    def recompute_zeroing_g0xyz(self) -> None:
+        """Recompute ``g0xyz`` from the zeroing window; computed values are defaults.
+
+        Fires when ``zeroing.time_ranges`` is filled/cleared (cell commit, plot
+        fill, or bulk paste via ``_post_write_refresh``) and at least one
+        complete pair is present: the channel means over the window replace
+        the ``g0xyz`` cells and become their blue defaults
+        (``_g0xyz_computed`` + window
+        stamp, read by ``_default_for_cell``).  An emptied/incomplete window
+        merely unmarks the defaults (values stay, now manual); a window with
+        no loaded samples warns once per distinct window and leaves values.
+        """
+        gid = self._calib_iid(TRIGGER_PATHS["g0xyz"])
+        if gid is None:
+            return
+        ranges = tuple(self.get_calib_time_ranges("g0xyz"))
+        if len(ranges) < 2:
+            if getattr(self, "_g0xyz_computed", None) is not None:
+                self._clear_g0xyz_computed()
+                with suppress(Exception):
+                    self._repaint_g0xyz_fg()
+            return
+        if ranges == getattr(self, "_g0xyz_failed_window", None):
+            return  # already warned for this exact window
+        if ranges == getattr(self, "_g0xyz_window", None) and self._g0xyz_cells_match(
+            getattr(self, "_g0xyz_computed", None)
+        ):
+            return  # already computed for this window and cells still hold it
+        if (means := self._zeroing_window_means(list(ranges))) is None:
+            self._g0xyz_failed_window = ranges
+            self._clear_g0xyz_computed()
+            self._g0xyz_failed_window = ranges
+            with suppress(Exception):
+                self._repaint_g0xyz_fg()
+            _lf.warning("Zeroing window {}: no loaded Ax/Ay/Az samples — g0xyz unchanged", list(ranges))
+            self._sync_apply_boxes()
+            return
+        self._g0xyz_computed, self._g0xyz_window = means, ranges
+        self._g0xyz_failed_window = None
+        for col, value in enumerate(means):
+            self._write_cell(gid, col, value)
+        self._sync_apply_boxes()
+        # Plain detail line only: the [## User›Calib] boundary belongs solely to
+        # the instant-checkbox apply (App._on_instant_apply).
+        _lf.info(
+            "Zeroing g0xyz recomputed from time_ranges {}: [{:.6g}, {:.6g}, {:.6g}]", list(ranges), *means
+        )
+
+    def _mark_zeroing_window(self) -> None:
+        """Show bulk-written zeroing bounds on the plot like click fills (markers + coloured journal).
+
+        Paste/undo bypass plot clicks, so their bounds would otherwise be
+        invisible (the shade stays raw).  Each distinct window tuple marks
+        once; clearing the window re-arms marking for the next paste.
+        """
+        import numpy as np
+
+        ranges = tuple(self.get_calib_time_ranges("g0xyz"))
+        if ranges == getattr(self, "_zeroing_marked_window", None):
+            return
+        if not ranges:
+            self._zeroing_marked_window = None
+            return
+        tp = getattr(self, "_time_plot", None)
+        if tp is None:
+            return
+        self._zeroing_marked_window = ranges
+        for bound in ranges:
+            with suppress(Exception):
+                xo = np.datetime64(bound, "ns")
+                tp._mark_and_log(float(xo.astype("int64") / 1e9), xo)
+        with suppress(Exception):
+            tp._request()
+
+    def reset_zeroing_time_ranges(self) -> None:
+        """Reset the zeroing window after a manual ``g0xyz`` edit.
+
+        The edited vector no longer describes the window it was computed
+        from, so the window cells clear and the computed-default marking
+        drops (the manual values stay, un-blued).
+        """
+        self._clear_g0xyz_computed()
+        tid = self._calib_iid(TIME_RANGES_PATHS["g0xyz"])
+        if tid is None:
+            return
+        for col in range(self._own_cols(self._meta[tid])):
+            if self._cell_str(tid, col):
+                self._write_cell(tid, col, "")
+        with suppress(Exception):
+            self._repaint_g0xyz_fg()  # manual values are no longer defaults: un-blue them
+        self._sync_apply_boxes()
 
     def apply_pending(self, kind: str) -> bool:
         """True when trigger *kind* is complete and awaits instant apply."""
@@ -95,7 +314,7 @@ class SheetApplyMixin:
         return _ic.add_state(cells["azimuth_add"])  # type: ignore[arg-type]
 
     def calib_blocking(self) -> bool:
-        """True when an incomplete trigger blocks Run (precedent: bad input.path)."""
+        """True when an incomplete trigger blocks Run (precedent: bad raw.path)."""
         return any(self.apply_state(k) == "incomplete" for k in _INSTANT_KINDS)
 
     def _apply_anchor(self, kind: str) -> tuple[Any, int] | None:
@@ -103,12 +322,9 @@ class SheetApplyMixin:
         from tcm_gui.sheet.instant_calib import G0XYZ_N
 
         if kind == "g0xyz":
-            iid = self._calib_iid("input.calib.g0xyz")
+            iid = self._calib_iid(TRIGGER_PATHS["g0xyz"])
             return (iid, G0XYZ_N) if iid is not None else None
-        if kind == "coordinates":
-            iid = self._calib_iid("input.calib.coordinates")
-        else:
-            iid = self._calib_iid("input.calib.azimuth_add")
+        iid = self._calib_iid(TRIGGER_PATHS[kind])
         if iid is None:
             return None
         max_col = int(self._meta[iid].get("max_col") or 1)
@@ -185,7 +401,7 @@ class SheetApplyMixin:
         from tcm_gui.sheet.instant_calib import COORDS_N, G0XYZ_N
 
         width = {"g0xyz": G0XYZ_N, "coordinates": COORDS_N}.get(kind, 1)
-        iid = self._calib_iid(f"input.calib.{kind}")
+        iid = self._calib_iid(TRIGGER_PATHS[kind])
         return [(iid, col) for col in range(width)] if iid is not None else []
 
     def _raw_cell(self, iid: Any, col: int) -> tuple[bool, Any]:
@@ -252,12 +468,16 @@ class SheetApplyMixin:
         self._recompute_coefs_date()
 
     def write_instant_rz(self, Rz: Any) -> None:
-        """Write 3×3 *Rz* into coefs rows, stamp date, clear g0xyz.
+        """Write 3×3 *Rz* into coefs rows, stamp date, clear ``g0xyz`` *and* its window.
 
-        Cells store the full-precision matrix (the number formatter shows the
-        rounded text); the same value is held in ``_coef_overrides`` for
-        write-back while the cells still match it. Programmatic writes bypass
-        ``end_edit_cell``, so tint/validation/label state is refreshed here.
+        The apply consumes both zeroing settings: raw ``Ax/Ay/Az`` (and their
+        window means) are data the new ``Rz`` cannot change, so nothing is
+        recomputed afterwards — the window cells clear with the trigger, in
+        the same undo step.  Cells store the full-precision matrix (the number
+        formatter shows the rounded text); the same value is held in
+        ``_coef_overrides`` for write-back while the cells still match it.
+        Programmatic writes bypass ``end_edit_cell``, so tint/validation/label
+        state is refreshed here.
         """
         import numpy as _np
 
@@ -267,6 +487,10 @@ class SheetApplyMixin:
         children = (self._meta[pid].get("children") or [])[:3]
         cells = [(child, col) for child in children for col in range(3)]
         cells += [(pid, _DATE_PH_COL), *self._trigger_cells("g0xyz")]
+        window_cells: list[tuple[Any, int]] = []
+        if (tid := self._calib_iid(TIME_RANGES_PATHS["g0xyz"])) is not None:
+            window_cells = [(tid, col) for col in range(self._own_cols(self._meta[tid]))]
+            cells += window_cells
         with self._calib_undo(cells):
             self._coef_overrides["Rz"] = {"value": arr.tolist()}
             for i, child in enumerate(children):
@@ -274,6 +498,10 @@ class SheetApplyMixin:
                     self._write_cell(child, col, float(arr[i, col]))
             self._update_coef_date(pid)
             self.clear_instant_trigger("g0xyz")
+            for iid, col in window_cells:
+                if self._cell_str(iid, col):
+                    self._write_cell(iid, col, "")
+            self._clear_g0xyz_computed()
         self._sync_apply_boxes()
         with suppress(Exception):
             self.sh.redraw()
@@ -285,7 +513,7 @@ class SheetApplyMixin:
         stamp the date here so the change is visible (normal, not default blue)
         and persisted as a calibration update on Run.
         """
-        iid = self._calib_iid("input.coefs.azimuth_shift_deg") or self._coef_iid("azimuth_shift_deg")
+        iid = self._coef_iid("azimuth_shift_deg")
         if iid is None:
             raise KeyError("azimuth_shift_deg coef row absent")
         full = float(value)

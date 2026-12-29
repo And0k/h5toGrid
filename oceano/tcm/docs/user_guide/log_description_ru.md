@@ -10,7 +10,7 @@
 14:49:48|run|Config generation: regenerating 1 stale configs
 ```
 
-При запуске `processing.run()` обнаружены устаревшие конфиги — YAML-файлы в `cfg_proc/run/`, чьё поле `input.path` указывает на несуществующий файл. Генерация запущена для их обновления. См. `config_yaml.find_stale_cfgs()`.
+При запуске `processing.run()` обнаружены устаревшие конфиги — YAML-файлы в `cfg_proc/run/`, чьё поле `raw.path` указывает на несуществующий файл. Генерация запущена для их обновления. См. `config_yaml.find_stale_cfgs()`.
 
 Если скан остановлен из GUI (Run на приостановленном скане → «Прервать Scan» или «Запустить Run»), в журнал пишется `Scan cancelled by user`: конвейер снимается на ближайшей контрольной точке (`csv_load._pause_point` → `ProcessingCancelled`), без диалога ошибки; выбранный Run стартует после остановки рабочего потока.
 
@@ -29,7 +29,7 @@ i90: INKL_090.TXT
 
 `config_yaml.gen_metadata()` сгруппировал найденные файлы по нормализованному имени `(model, number)`; `eager=True` — диапазоны времени и burst прочитаны из файлов сразу (иначе пишутся заготовки конфигов, заполняемые при выборе строки).
 
-При генерации конфигураций (edge-row режим) каждый путь разрешается через `resolve_csv_source()`: если `@`-файл уже есть, читается он (сырой игнорируется); иначе сырой файл корректируется при первом чтении. Здесь все файлы уже `@`-префиксированы, поэтому запись не выполняется. См. [§CSV correction](../project_developer_guide/CLI.md#csv-correction).
+При генерации конфигураций (edge-row режим) каждый путь разрешается через `resolve_csv_source()`: если `@`-файл уже есть, читается он (сырой игнорируется); иначе сырой файл корректируется при первом чтении. Здесь все файлы уже `@`-префиксированы, поэтому запись не выполняется. См. [§CSV correction](../reference/io_formats.md#csv-correction).
 
 ---
 
@@ -37,7 +37,7 @@ i90: INKL_090.TXT
 
 ```
 14:49:48|loaded_tcm|Time 25-12-04 18:17 – 05-02 16:51 (2 values) converted [file=@i_64.txt]
-14:49:48|prep_cfg_for_probe|Coefs for i64: paths=[calibration.h5, yaml_export], date=2025-06-23 12:50:24
+14:49:48|prep_cfg_for_probe|Coefs for i64: paths=[coefficients.path document], date=2025-06-23 12:50:24
 ```
 
 Для каждого датчика при генерации конфига читаются первая и последняя строки CSV для получения диапазона времени (2 значения → `time_ranges`). Затем загружаются калибровочные коэффициенты. `paths` — цепочка источников (см. [§Coefficient loading](../project_developer_guide/CLI.md#coefficient-loading)). `date` — дата калибровки из найденного набора коэффициентов.
@@ -61,7 +61,7 @@ i90: INKL_090.TXT
 
 Аналогично для `INKL_090.TXT` → `221103_0752@i_90.txt` (здесь файл целый, поэтому только переименование). Оба файла `i64` уже были `@`-префиксированы на предыдущих запусках.
 
-Если окно `input.time_ranges` исключает все данные, а конфиг только что сгенерирован Scan-ом (рядом нет `- backup`/`- original` YAML), программа исправляет себя: `input.time_ranges [...] excluded all data of ... ⇒ corrected to [...] (no backup)` — YAML перезаписывается из диапазона данных, загрузка повторяется один раз. Отредактированный вручную конфиг никогда не перезаписывается: будет предупреждение и обычный отказ.
+Если окно `raw.time_ranges` исключает все данные, а конфиг только что сгенерирован Scan-ом (рядом нет `- backup`/`- original` YAML), программа исправляет себя: `raw.time_ranges [...] excluded all data of ... ⇒ corrected to [...] (no backup)` — YAML перезаписывается из диапазона данных, загрузка повторяется один раз. Отредактированный вручную конфиг никогда не перезаписывается: будет предупреждение и обычный отказ.
 
 ---
 
@@ -81,10 +81,28 @@ i90: INKL_090.TXT
 Для i90: файл `info_devices` содержит диапазон `[2025-12-05T04:30:20, 2026-03-12T22:11:03]`. Но YAML-конфиг `251204_1800@i_090.yaml` уже имеет `time_ranges` `[2025-12-04T18:00:19, ...]` — начало **раньше** метаданных на ~10 часов. Конфиг не изменён (его диапазон шире). Предупреждение — повод проверить, корректен ли диапазон. Аналогичные предупреждения для i64 и i67 — у всех конфиги уже настроены с более широким диапазоном, чем в метаданных.
 
 ```
-14:50:19|run|Orphan configs (stale config(s): i67: 251204_1823@i_067.yaml) — run with specific input.ids to ignore
+14:50:19|run|Orphan configs (stale config(s): i67: 251204_1823@i_067.yaml) — run with specific +ids to ignore
 ```
 
-Найден YAML-конфиг `251204_1823@i_067.yaml` для `i67`, но его `input.path` ссылается на несуществующий файл. Это «orphan config» (устаревший). Предупреждение указывает **имя файла** — конвейер сам его никогда не удаляет; при необходимости удалите вручную или запустите с явным указанием `input.ids`. При запуске `input.ids=[i90, i67]` этот orphan не блокирует обработку — i67 будет обработан через другой конфиг (см. ниже).
+Найден YAML-конфиг `251204_1823@i_067.yaml` для `i67`, но его `raw.path` ссылается на несуществующий файл. Это «orphan config» (устаревший). Предупреждение указывает **имя файла** — конвейер сам его никогда не удаляет; при необходимости удалите вручную или запустите с явным указанием `+ids`. При запуске `+ids=[i90, i67]` этот orphan не блокирует обработку — i67 будет обработан через другой конфиг (см. ниже).
+
+Отсутствующий скорректированный файл, которому существует сырой сиблинг, — не stale, а обычное состояние до первого чтения; об этом пишется INFO-строка с обоими именами:
+
+```
+14:52:21|find_stale_cfgs|Config 261216_0927@i_p11: B:/.../@i_p11.txt does not exist — dated file with this suffix will be generated from B:/.../INKL_P11.TXT on first full read
+```
+
+Без калибровочных коэффициентов (только значения по умолчанию схемы) обработка прибора останавливается сразу после записи raw-архива: вычисленные выходы (`.proc*.nc`, TSV) не пишутся, финальная строка журнала — WARNING с причиной:
+
+```
+21:06:27|run_processing|Skipped processing for i_p16: no calibration coefficients (schema defaults only) — raw data saved, computed outputs (.proc*.nc/.tsv) not written
+```
+
+Если же указанное имя не соответствует никаким существующим сырым данным (и в raw-NC нет записи), конфиг помечается stale с WARNING:
+
+```
+14:52:21|find_stale_cfgs|Config 251204_1823@i_067: B:/.../@i_67.txt matches no existing raw data — stale config (kept, excluded)
+```
 
 ---
 
@@ -95,7 +113,7 @@ i90: INKL_090.TXT
 14:50:19|process_loading_yaml|[1/3] probe i90 (from "251204_1800@i_90.yaml")
 ```
 
-`cli.process_loading_yaml()` запускает обработку. 2 датчика (i90, i67) из 3 доступных (i64 не в `input.ids`). Формат `[N/M]` показывает прогресс по YAML-конфигам (M = общее число конфигураций); для i67 два конфига (`@i_067.yaml` и `@i_67.yaml`), устаревший будет пропущен с предупреждением. Перед запуском конфиги фильтруются (см. [какие имена YAML обнаруживаются и используются](../reference/io_formats.md#config-file-matching)): явные маркеры `-calib`, `-backup…`, `-original…` исключаются по умолчанию и обрабатываются только при явном выборе; несовпадение имён стема и `input.path` даёт `Skipping N config(s) — YAML stem ≠ input.path (manual copy?)`. Файлы при этом не удаляются.
+`cli.process_loading_yaml()` запускает обработку. 2 датчика (i90, i67) из 3 доступных (i64 не в `+ids`). Формат `[N/M]` показывает прогресс по YAML-конфигам (M = общее число конфигураций); для i67 два конфига (`@i_067.yaml` и `@i_67.yaml`), устаревший будет пропущен с предупреждением. Перед запуском конфиги фильтруются (см. [какие имена YAML обнаруживаются и используются](../reference/io_formats.md#config-file-matching)): явные маркеры `-calib`, `-backup…`, `-original…` исключаются по умолчанию и обрабатываются только при явном выборе; несовпадение имён стема и `raw.path` даёт `Skipping N config(s) — YAML stem ≠ raw.path (manual copy?)`. Файлы при этом не удаляются.
 
 ```
 TCM processing started.
@@ -137,7 +155,7 @@ TCM processing started.
 14:50:52|_remove_outliers_combined|bilateral spikes: 6038 at ['2025-12-04T20:50:40', ...]
 ```
 
-Этап удаления выбросов `_remove_outliers_combined()`. Двусторонний тест (bilateral): точка — выброс, если её отклонение от ожидаемого положения превышает порог `corr_time_outlier_threshold_s` (по умолчанию 0.6 с) **и** слева, **и** справа. Найдено 6038 выбросов. Времена — первые 10 моментов начала выбросов.
+Этап удаления выбросов `_remove_outliers_combined()`. Двусторонний тест (bilateral): точка — выброс, если её отклонение от ожидаемого положения превышает порог `raw.time_correction.outlier_threshold_s` (по умолчанию 0.6 с) **и** слева, **и** справа. Найдено 6038 выбросов. Времена — первые 10 моментов начала выбросов.
 
 ```
 14:50:52|_correct_time|Removed 0.1% = (0 overlong + 6038 spike + 0 backward)/4100020
@@ -175,7 +193,7 @@ TCM processing started.
 - **NOT_MONO** (6038) — немонотонные после snap (те же, что и SPIKE — интерполированные позиции)
 - **SPIKE** (6038) — удалённые двусторонние выбросы
 
-> При поблочной загрузке (`input.blocksize`): каждый блок вызывает
+> При поблочной загрузке (`raw.blocksize`): каждый блок вызывает
 > `save_time_corr_diagnostics` на тот же файл.  NPZ **дополняется**
 > (append-merge): индексы сдвигаются на `n` предыдущего блока, массивы
 > конкатенируются, `n` суммируется.  Итоговое событие в логе показывает
@@ -190,14 +208,14 @@ TCM processing started.
 14:50:59|csv_process|Values (6038) outside range: 2025-12-04 18:41:24, 2025-12-04 18:51:38, ... (first 10 distinct)
 ```
 
-После коррекции времени часть строк попала за пределы `time_ranges` (или была отброшена фильтрами `input.min`/`input.max`). Показаны первые 10 уникальных моментов. Функция `csv_process()` в `csv_load.py`.
+После коррекции времени часть строк попала за пределы `time_ranges` (или была отброшена фильтрами `raw.min`/`raw.max`). Показаны первые 10 уникальных моментов. Функция `csv_process()` в `csv_load.py`.
 
 ---
 
 ### i90: Загрузка и сохранение
 
 ```
-14:51:08|processing.run_processing|[# Probe i90›Load done] @i_90.TXT: *.txt 8 vars, 4093982 rows
+14:51:08|processing.run_processing|[# Probe i90›Raw done] @i_90.TXT: *.txt 8 vars, 4093982 rows
 ```
 
 Загрузка завершена: 8 переменных (`Ax, Ay, Az, Mx, My, Mz, Battery, Temp`), 4 093 982 строки.
@@ -219,7 +237,7 @@ TCM processing started.
 14:51:18|process_loading_yaml|[2/3] probe i67 (from "251204_1823@i_067.yaml")
 TCM processing started.
 14:51:18|_clean|@i_64.TXT: read-only rows=… dropped=0
-14:51:18|process_loading_yaml|[2/3] i67: source file missing — likely stale config ({path}\@i_067.TXT). Delete old YAML or run with correct input.ids
+14:51:18|process_loading_yaml|[2/3] i67: source file missing — likely stale config ({path}\@i_067.TXT). Delete old YAML or run with correct +ids
 ```
 
 YAML `251204_1823@i_067.yaml` ссылается на `@i_067.TXT`, но файл не найден. Обработка пропущена. Это **тот самый** orphan config из предупреждения выше. Второй конфиг `251204_1823@i_67.yaml` (с другим именем файла, но тем же pcid i67) будет обработан следующим.
@@ -271,7 +289,7 @@ TCM processing started.
 
 ```
 14:52:23|csv_process|Values (1093) outside range: ... (first 10 distinct)
-14:52:24|processing.run_processing|[# Probe i67›Load done] @i_67.TXT: *.txt 8 vars, 5722297 rows
+14:52:24|processing.run_processing|[# Probe i67›Raw done] @i_67.TXT: *.txt 8 vars, 5722297 rows
 ```
 
 После объединения сегментов и фильтрации: 5 722 297 строк.
@@ -309,12 +327,12 @@ TCM processing started.
 Перед терминальной границей `[# Done]` выполняется объединение датчиков
 (`tcm.processing._combine_probes`, этап `combine`); его исход всегда пишется в
 лог на уровне INFO: причина пропуска
-(`Combine skipped — out.db_path not configured` / `… no positive out.dt_bins (noAvg is per-probe only)` /
+(`Combine skipped — write.nc.db_path not configured` / `… no positive processing.binning.dt_bins (noAvg is per-probe only)` /
 `… avg file … not found`), цель запуска с именем файла
 (`Combine N probes → …proc.nc`) и итог со счётчиками
 (`Combine complete: N group(s) merged, M combined TSV → …proc.nc`); сбой
 логируется как `Combine failed` и не убирает границу `[# Done]`.
-В GUI строки `out.db_path` / `out.avg_db_path` / `out.dt_bins` подсвечиваются
+В GUI строки `write.nc.db_path` / `write.nc.avg_db_path` / `processing.binning.dt_bins` подсвечиваются
 цветом предупреждения, пока их значения выключают объединение
 (см. [Process logs](processing.md#combined-multi-probe-output)).
 
@@ -338,7 +356,7 @@ GUI восстанавливает его как «прервано», а `journ
 завершённый прогон.
 
 Оба запрошенных датчика обработаны успешно.
- i64 не обрабатывался (не в `input.ids`). i67 потерпел неудачу на первом конфиге (`@i_067.TXT` — файл отсутствует), но успешно обработан через второй конфиг (`@i_67.TXT`). Счётчик по **distinct pcid**: i67 = ok (хотя один stem failed, другой succeeded).
+ i64 не обрабатывался (не в `+ids`). i67 потерпел неудачу на первом конфиге (`@i_067.TXT` — файл отсутствует), но успешно обработан через второй конфиг (`@i_67.TXT`). Счётчик по **distinct pcid**: i67 = ok (хотя один stem failed, другой succeeded).
 
 ---
 

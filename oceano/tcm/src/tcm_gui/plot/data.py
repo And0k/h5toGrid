@@ -15,6 +15,7 @@ import numpy as np
 import pandas as pd
 from utils import log_init
 
+from tcm import config, to_omegaconf
 from tcm._xr import physical
 from tcm._xr.plot import decimate as _decimate
 from tcm._xr.plot import decimate_arrays as _decimate_arrays
@@ -32,8 +33,26 @@ def _span_text(a: float, b: float) -> str:
 class PlotSource(StrEnum):
     """Which dataset the legend and plot display."""
 
-    RAW = "raw"
-    LIVE_CALC = "live calc"
+    RAW = "raw"  # raw channels of the original input file (exactly that file)
+    LIVE_TXT = "live calc txt"  # computed channels of the original text file
+    RAW_NC = "raw nc"  # raw channels of the covering raw NC (text input only)
+    LIVE_CALC = "live calc"  # computed channels of the best raw source (raw NC pair)
+
+    @property
+    def is_raw(self) -> bool:
+        """Raw-channel entries, one per source file (the pairs' first member)."""
+        return self in (PlotSource.RAW, PlotSource.RAW_NC)
+
+    @property
+    def is_live(self) -> bool:
+        """Computed (live-calc) entries, one per source file (the pairs' second member)."""
+        return self in (PlotSource.LIVE_CALC, PlotSource.LIVE_TXT)
+
+    @property
+    def is_original(self) -> bool:
+        """Entries reading the original input file exactly (the text pair)."""
+        return self in (PlotSource.RAW, PlotSource.LIVE_TXT)
+
     OUTPUT = "output"
     CUSTOM = "custom"
 
@@ -78,10 +97,10 @@ CHANNEL_LABELS: dict[str, str] = {
     "Vabs": "|V|",
     "Direction": "Ψ°",
     "Inclination": "θ°",
-    "GsumMinus1": "|G| -1",
+    "GsumMinus1": "|G| - 1",
     "Ax": "Gx",
     "Ay": "Gy",
-    "Az - 1": "Gz -1",
+    "Az - 1": "Gz - 1",
     "Mx": "Hx",
     "My": "Hy",
     "Mz": "Hz",
@@ -168,10 +187,10 @@ def plot_data_from_bundle(bundle, cfg: object = None, *, max_points: int | None 
         time = time[order]
         raw = {k: v[order] for k, v in raw.items()}
         computed = {k: v[order] for k, v in computed.items()}
-    cfg_in = cfg if isinstance(cfg, dict) else {}
-    path = cfg_in.get("input", {}).get("path") if isinstance(cfg_in.get("input"), dict) else None
+    cfg_map = cfg if isinstance(cfg, dict) else {}
+    path = to_omegaconf.select_path(cfg_map, "raw.path")
     data = PlotData(
-        path=Path(str(path or cfg_in.get("path") or "")),
+        path=Path(str(path or "")),
         time=time,
         raw=raw,
         computed=computed,
@@ -198,7 +217,9 @@ def plot_data_from_dataset(ds, cfg_in: dict) -> PlotData | None:
     """Build plot arrays from Run's ``xr.Dataset`` via the shared bundle path."""
     if ds is None:
         return None
-    bundle = physical.plot_bundle(ds, coefs=(cfg_in or {}).get("coefs") or {})
+    coefs = config.flatten_prepare(to_omegaconf.select_path(cfg_in, "coefficients"))
+    cfg_processing = to_omegaconf.select_path(cfg_in, "processing")
+    bundle = physical.plot_bundle(ds, coefs=coefs, cfg_processing=cfg_processing)
     return plot_data_from_bundle(bundle, cfg_in)
 
 

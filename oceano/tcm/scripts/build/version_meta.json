@@ -1,7 +1,7 @@
 {
   "name": "TCM",
   "product": "tcm_gui",
-  "version": "2026.12+noh5-tcm-gui",
+  "version": "2026.12+bin-optim-tcm",
   "filevers": [
     2026,
     12,

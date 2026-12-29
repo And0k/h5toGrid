@@ -16,10 +16,19 @@ from csv_io import clean as csv_clean
 from csv_io import time_corr
 from data_layout import archive_paths as layout_ap
 from meta_finder.instruments import tcm as tcm_instrument
-from omegaconf import OmegaConf
 from utils import log_init
 
-from tcm import _constants, csv_load, format, incl_calc, metadata, schema, stage_ctx
+from tcm import (
+    _constants,
+    config,
+    config_migrate,
+    csv_load,
+    format,
+    incl_calc,
+    metadata,
+    stage_ctx,
+    to_omegaconf,
+)
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -35,13 +44,25 @@ def clear_scan_probes() -> None:
 
 
 def scan_probes() -> dict[Path, Any]:
-    """Return the current per-scan ``{input.path: TextFileProbe}`` cache."""
+    """Return the current per-scan ``{raw.path: TextFileProbe}`` cache."""
     return dict(_SCAN_PROBES)
 
 
 def probe_for_path(path) -> Any | None:
-    """Look up a probe by an exact input path (raw or corrected spelling)."""
-    return _SCAN_PROBES.get(Path(path)) if path else None
+    """Look up a probe by input path, falling back to raw/corrected spellings.
+
+    The cache is keyed by the discovered raw name; a config referencing the
+    ``@`` name (or vice versa) must still hit the same probe.
+    """
+    if not path:
+        return None
+    p = Path(path)
+    if (probe := _SCAN_PROBES.get(p)) is not None:
+        return probe
+    for alt in (corrected_source_path(p), tcm_instrument.raw_for(p)):
+        if alt is not None and (probe := _SCAN_PROBES.get(Path(alt))) is not None:
+            return probe
+    return None
 
 
 def corrected_source_path(
@@ -131,8 +152,9 @@ def extracted_time_ranges(t_st: str | None, t_en: str | None, pcid: str, src: st
 
 
 def _set_binary_time_ranges(cfg1: MutableMapping[str, Any], path: Path, table: str, pcid: str) -> None:
-    """Set ``input.time_ranges`` from the shared binary edge reader when it is empty."""
-    if cfg1["input"].get("time_ranges"):
+    """Set ``raw.time_ranges`` from the shared binary edge reader when it is empty."""
+    read = cfg1["raw"]
+    if read.get("time_ranges"):
         return  # an existing window is the user's crop
     try:
         from meta_finder.binary_processor import extract_time_range_from_binary_table as _edges
@@ -140,24 +162,50 @@ def _set_binary_time_ranges(cfg1: MutableMapping[str, Any], path: Path, table: s
         if edges := _edges(path, table):
             start, end, _, _ = edges
             if ranges := extracted_time_ranges(start, end, pcid, Path(path).name):
-                cfg1["input"]["time_ranges"] = ranges
+                read["time_ranges"] = ranges
     except Exception:
         lf.debug("Binary time-edge read failed for %s:%s", path, table, exc_info=True)
 
 
 def _apply_corrected_input_path(cfg1: Any, pcid: str | None = None) -> Any:
-    """Mutate ``cfg1['input']['path']`` to its corrected counterpart in place.
+    """Mutate ``cfg1['load']['read']['path']`` to its corrected counterpart in place.
 
     Resolution is by probe identity only (exact name, existing date prefix, or
-    the unique corrected file of the core) — never from ``input.time_ranges``:
-    the window is the user's crop, not the data file's identity.
+    the unique corrected file of the core) — never from ``time_ranges``:
+    the window is the user's crop, not the data file's identity.  The predicted
+    name carries the dated prefix of the probe's first row (the canonical
+    corrected name the first read will create), so the YAML points at the
+    exact expected file; an already existing corrected file still wins.
     """
     if not isinstance(cfg1, MutableMapping):
         return cfg1
-    if not isinstance((inp := cfg1.get("input")), MutableMapping) or "path" not in inp:
+    if not isinstance(read := to_omegaconf.select_path(cfg1, "raw"), MutableMapping):
         return cfg1
-    inp["path"] = corrected_source_path(inp.get("path"), pcid if pcid is not None else inp.get("text_type"))
+    if "path" not in read:
+        return cfg1
+    probe = _SCAN_PROBES.get(Path(str(read.get("path"))))
+    prefix = (
+        tcm_instrument.date_prefix(probe.time_info[0])
+        if probe is not None and getattr(probe, "time_info", None)
+        else None
+    )
+    read["path"] = corrected_source_path(
+        read.get("path"), pcid if pcid is not None else read.get("text_type"), date_prefix=prefix or None
+    )
     return cfg1
+
+
+def set_generated_binning(cfg1: MutableMapping[str, Any], cfg: Mapping[str, Any]) -> None:
+    """Copy the run's binning into a generated config (``dt_bins`` only)."""
+    cfg1["processing"]["binning"]["dt_bins"] = to_omegaconf.select_path(
+        cfg, "processing.binning.dt_bins", [0, 2, 600, 3600, 7200]
+    )
+
+
+def keep_explicit_only_fields(cfg1: MutableMapping[str, Any]) -> None:
+    """Drop fields generated configs must not pin (explicit-only policy / derived)."""
+    cfg1["write"].get("nc", {}).pop("overwrite_db", None)
+    cfg1["processing"]["binning"].pop("dt_min_binning_proc", None)
 
 
 def prep_cfg_for_probe(
@@ -170,54 +218,42 @@ def prep_cfg_for_probe(
     """Build probe-specific config with coefficients.
 
     :param pcid: Probe output Column ID (e.g. ``"i_01"``).
-    :param cfg_in_for_probes: per-probe overrides keyed by pcid.
-    :param cfg_in_common: input config common to all probes.
-    :param cfg: top-level config dict (``cfg["input"]``, ``cfg["out"]``, ``cfg["filter"]``).
-    :param path_csv: if set, overrides ``cfg1["input"]["path"]``; :func:`gen_metadata`
+    :param cfg_in_for_probes: per-probe overrides of the ``raw`` section.
+    :param cfg_in_common: ``raw`` section common to all probes.
+    :param cfg: top-level unified config (``load``, ``coefficients``, ``processing``, ``write``).
+    :param path_csv: if set, overrides ``raw.path``; :func:`gen_metadata`
         later resolves it to the corrected ``@``-prefixed counterpart when available.
-    :return: ``cfg1`` dict with keys ``input``, ``out``, ``filter``, and loaded coefs.
+    :return: nested ``cfg1`` with ``load``/``coefficients``/``processing``/``write``
+        and loaded coefs nested under ``coefficients``.
     """
+    read = {**dict(cfg_in_common), **dict(cfg_in_for_probes.get(pcid) or {})}
 
-    # Merge with deep coefs handling: per-probe coefs.path overrides common
-    per_probe = cfg_in_for_probes.get(pcid, {})
-    cfg_in = {**cfg_in_common.copy(), **per_probe}
-    # Deep merge for coefs dict (path + overrides)
-    if "coefs" in cfg_in_common or "coefs" in per_probe:
-        merged_coefs = {**(cfg_in_common.get("coefs") or {}), **(per_probe.get("coefs") or {})}
-        # OmegaConf containers → plain dict for consistent merging
-        if OmegaConf.is_config(merged_coefs):
-            merged_coefs = OmegaConf.to_container(merged_coefs, resolve=True)
-        cfg_in["coefs"] = merged_coefs
-
-    # Preserve source path before it is consumed by get_coefs_from_cfg
-    _coefs_path = (cfg_in.get("coefs") or {}).get("path") if isinstance(cfg_in.get("coefs"), dict) else None
-
-    # Build coefs dict: explicit coefs.path → class default → yaml_export dir.
-    # The yaml_export fallback lets ``dist/tcm_proc`` packaging (without the
-    # bundled ``calibration.h5`` file) load coefs silently from exported YAMLs.
-    loaded_coefs = incl_calc.coefs.get_coefs_from_cfg(cfg_in, pcid)
+    coefficients = to_omegaconf.section(cfg, "coefficients")
+    # Resolve coefs: source document → coefficients overrides (explicit wins).
+    loaded_coefs = incl_calc.coefs.get_coefs_from_cfg(coefficients, pcid)
     # Keep the source locator so it does not vanish after Run: explicit path
     # wins, otherwise the class-default source (calibration.h5 / yaml_export)
     # is recorded, matching where the shown coefs were actually loaded from.
     loaded_coefs["path"] = (
-        _coefs_path
-        if _coefs_path is not None
-        else schema.ConfigInCoefs_InclProc.__dataclass_fields__["path"].default
+        coefficients.get("path")
+        if coefficients.get("path") is not None
+        else config.ConfigCoefficients.__dataclass_fields__["path"].default
     )
-    cfg_in["coefs"] = loaded_coefs
+    coefficients_out = {**coefficients, **config.nest_prepare(loaded_coefs)}
 
     # Override path with the selected source path if provided.
     if path_csv is not None:
-        cfg_in["path"] = path_csv
+        read["path"] = path_csv
 
     # Expand glob "incl*" to the concrete raw table name for this probe
-    if cfg_in.get("tables") and cfg_in["tables"][0] == "incl*":
-        cfg_in["tables"] = [format.pcid_to_raw_name(pcid)]
+    if read.get("tables") and read["tables"][0] == "incl*":
+        read["tables"] = [format.pcid_to_raw_name(pcid)]
 
     return {
-        "input": cfg_in,
-        "out": dict(cfg["out"]),
-        "filter": dict(cfg["filter"]),
+        "raw": read,
+        "coefficients": coefficients_out,
+        "processing": dict(cfg.get("processing") or {}),
+        "write": dict(cfg.get("write") or {}),
     }
 
 
@@ -243,7 +279,7 @@ def _probe_text_file(path_csv: Path, averaging_interval: Any) -> Any | None:
 def _fill_probe_metadata(cfg1: MutableMapping[str, Any], pcid: str, path_csv: Path, probe: Any) -> None:
     """Copy extracted edges/burst from *probe* into *cfg1* and log the summary.
 
-    The data window fills ``input.time_ranges`` only when it is empty: an
+    The data window fills ``raw.time_ranges`` only when it is empty: an
     existing window is the user's crop (default written at generation, trimmed
     by hand) and is never overwritten by a probe.
     """
@@ -252,8 +288,9 @@ def _fill_probe_metadata(cfg1: MutableMapping[str, Any], pcid: str, path_csv: Pa
         return
     t_st, t_en, burst_dt, bursts_t = info
     if tr := extracted_time_ranges(t_st, t_en, pcid, path_csv.name):
-        if not cfg1["input"].get("time_ranges"):
-            cfg1["input"]["time_ranges"] = tr
+        read = cfg1["raw"]
+        if not read.get("time_ranges"):
+            read["time_ranges"] = tr
     if burst_dt != "-" or bursts_t != "-":
         lf.info("Burst for {}: burst_dt={} bursts_t={} (from {})", pcid, burst_dt, bursts_t, path_csv.name)
     else:
@@ -268,10 +305,11 @@ def probe_loose_cfgs(
 ) -> Iterator[tuple[MutableMapping[str, Any], str]]:
     """Probe each loose text file once and yield ``(cfg1, pcid)``.
 
-    Fills ``input.time_ranges`` from the shared sample, logs burst metadata and
-    caches the probe under the source path for scan/page reuse.  ``pcid`` is the
-    final output identity: ``cfg.out.table`` overrides the file-derived one when
-    set.  A failing file is logged and skipped, never aborting the scan.
+    Fills ``raw.time_ranges`` from the shared sample, logs burst metadata
+    and caches the probe under the source path for scan/page reuse.  ``pcid`` is
+    the final output identity: ``raw.pcid_override`` wins over the
+    file-derived one when set.  A failing file is logged and skipped, never
+    aborting the scan.
     """
     avg = cfg_in_common.get("averaging_interval")
     for key, files in merged_loose.items():
@@ -285,23 +323,11 @@ def probe_loose_cfgs(
                     _SCAN_PROBES[Path(path_csv)] = probe
                     _fill_probe_metadata(cfg1, pcid, path_csv, probe)
 
-                # output pcid: an explicit out.table identity wins over the file one
-                if cfg["out"]["table"]:
-                    pcid = format.to_pcid_from_name(cfg["out"]["table"])
-                cfg1["out"]["dt_bins"] = cfg["out"].get("dt_bins", [0, 2, 600, 3600, 7200])
-
-                # Fields outside the structured config or enforced as explicit-only
-                for field in (
-                    "tables",
-                    "nfiles",
-                    "temp_db_path",
-                    "overwrite_db",
-                    "b_del_temp_db",
-                    "b_incremental_update",
-                ):
-                    cfg1["out"].pop(field, None)
-                for field in ("dt_min_binning_proc", "b_insert_separator", "cfgFile"):
-                    cfg1["input"].pop(field, None)
+                # output pcid: an explicit pcid override identity wins over the file one
+                if pcid_override := to_omegaconf.select_path(cfg, "raw.pcid_override"):
+                    pcid = format.to_pcid_from_name(pcid_override)
+                set_generated_binning(cfg1, cfg)
+                keep_explicit_only_fields(cfg1)  # explicit-only fields stay out of generated configs
 
                 yield cfg1, pcid
             except Exception:
@@ -318,7 +344,7 @@ def _iso_seconds(value: Any) -> str | None:
         return None
     try:
         dt = datetime.fromisoformat(str(value))
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return None
     return dt.replace(tzinfo=None).isoformat(timespec="seconds")
 
@@ -384,7 +410,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
     and maximum end across sources.
 
     Bidirectional fill: if device metadata provides ``time_range`` [6,7] and the run
-    YAML's ``input.time_ranges`` is missing or has <2 elements, absent ends are
+    YAML's ``raw.time_ranges`` is missing or has <2 elements, absent ends are
     filled from metadata (existing elements are never overwritten).
 
     :param dev_dir: directory to search for ``info_devices`` metadata file.
@@ -428,9 +454,10 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                     continue  # explicit-only configs (calib/backup/original) are not synced
                 cfg_path = (dir_cfgs / stem).with_suffix(".yaml")
                 try:
-                    cfg_cur = ry.load(cfg_path)
-                    tr_existing = (cfg_cur or {}).get("input", {}).get("time_ranges")
-                    # Bidirectional: device time_range → input.time_ranges for absent ends
+                    cfg_cur = config_migrate.migrate_if_legacy(ry.load(cfg_path), source=stem)
+                    read_cur = (cfg_cur or {}).get("raw") or {}
+                    tr_existing = read_cur.get("time_ranges")
+                    # Bidirectional: device time_range → raw.time_ranges for absent ends
                     if (
                         time_ranges_devmeta[0]
                         and time_ranges_devmeta[-1]
@@ -452,7 +479,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                             else:
                                 filled.append(time_ranges_devmeta[-1])
                         if filled != (tr_existing or []):
-                            cfg_cur.setdefault("input", {})["time_ranges"] = filled
+                            cfg_cur.setdefault("raw", {})["time_ranges"] = filled
                             _write_run_yaml(cfg_path, cfg_cur)
                             updated_stems.append(stem)
                             sync_result[stem] = {"status": "written", "meta_tr": time_ranges_devmeta}
@@ -470,7 +497,7 @@ def sync_yamls_devmeta_and_hydra(dev_dir, dir_cfgs, cfgs: dict[str, list[str]]):
                         if broader:
                             broader_stems[stem] = tr_existing
                         continue
-                    cfg_cur.setdefault("input", {})["time_ranges"] = time_ranges_devmeta
+                    cfg_cur.setdefault("raw", {})["time_ranges"] = time_ranges_devmeta
                     _write_run_yaml(cfg_path, cfg_cur)
                     updated_stems.append(stem)
                     sync_result[stem] = {"status": "written", "meta_tr": time_ranges_devmeta}

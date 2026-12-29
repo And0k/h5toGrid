@@ -43,10 +43,11 @@ import xarray as xr
 from meta_finder import data_proc_funcs as dpf
 from utils import log_init
 
-from tcm import _constants
+from tcm import _constants, config
 from tcm._xr import coefs as xr_coefs
 from tcm._xr import dataset, physical
 from tcm._xr import io as xr_io
+from tcm.to_omegaconf import select_path
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -330,8 +331,7 @@ def _expanded_limits(cfg: Mapping | None) -> dict[str, dict]:
 def processing_signature(
     coefs: Mapping | None,
     coef_zeroing_matrix: np.ndarray | None,
-    cfg_filter: Mapping | None,
-    cfg_in: Mapping | None,
+    cfg: Mapping | None,
     *,
     include_window: bool = False,
 ) -> str:
@@ -347,26 +347,28 @@ def processing_signature(
     coefs = dict(coefs or {})
     for metadata_key in ("dates", "date", "path"):
         coefs.pop(metadata_key, None)
-    cfg_in = dict(cfg_in or {})
-    input_cfg = {"min": cfg_in.get("min"), "max": cfg_in.get("max")}
-    filter_limits = _expanded_limits(cfg_filter)
-    coefs_cfg = cfg_in.get("coefs") if isinstance(cfg_in.get("coefs"), Mapping) else {}
+    read = select_path(cfg, "raw") or {}
+    processing = select_path(cfg, "processing") or {}
+    filter_limits = _expanded_limits(processing.get("nan_out"))
     input_signature: dict[str, object] = {
-        **_expanded_limits(input_cfg),
-        "dt_min_binning_proc": cfg_in.get("dt_min_binning_proc"),
+        **_expanded_limits({"min": read.get("min"), "max": read.get("max")}),
+        "dt_min_binning_proc": (processing.get("binning") or {}).get("dt_min_binning_proc"),
     }
     if include_window:
-        input_signature["time_ranges"] = cfg_in.get("time_ranges")
+        input_signature["time_ranges"] = read.get("time_ranges")
     payload: dict[str, object] = {
         "coefs": coefs,
         "coef_zeroing_matrix": coef_zeroing_matrix,
         "filter": {
             "min": filter_limits.get("min", {}),
             "max": filter_limits.get("max", {}),
-            "bad_p_at_bursts_starts_period": (cfg_filter or {}).get("bad_p_at_bursts_starts_period", ""),
+            "bad_p_at_bursts_starts_period": (processing.get("pressure") or {}).get(
+                "bad_p_at_bursts_starts_period"
+            )
+            or "",
         },
         "input": input_signature,
-        "calc_version": coefs_cfg.get("calc_version") or coefs.get("calc_version"),
+        "calc_version": select_path(cfg, "coefficients.Vabs.version") or coefs.get("calc_version"),
     }
     encoded = json.dumps(_signature_value(payload), sort_keys=True, separators=(",", ":"))
     return hashlib.sha1(encoded.encode("utf-8")).hexdigest()
@@ -520,11 +522,11 @@ def decimate_arrays(
 # --------------------------------------------------------------------------- #
 
 
-def _merge_coefs(cfg_in: dict, pcid: str, coefs: dict | None, embedded: dict | None) -> dict:
+def _merge_coefs(cfg_prepare: Mapping, pcid: str, coefs: dict | None, embedded: dict | None) -> dict:
     if coefs is None:
         from tcm.incl_calc.coefs import get_coefs_from_cfg
 
-        coefs = get_coefs_from_cfg(cfg_in, pcid)
+        coefs = get_coefs_from_cfg(cfg_prepare, pcid)
     if embedded:
         coefs = {**coefs, **{k: v for k, v in embedded.items() if v is not None}}
     return coefs
@@ -535,7 +537,7 @@ class _Preparer:
 
     def __init__(
         self,
-        cfg_in: dict,
+        cfg: Mapping,
         coefs: dict | None,
         embedded: dict | None,
         pcid: str,
@@ -546,8 +548,9 @@ class _Preparer:
         if prepared_coefs is not None:
             self.coefs, self.matrix, self._done = prepared_coefs, coef_zeroing_matrix, True
             return
-        self._raw_coefs = _merge_coefs(cfg_in, pcid, coefs, embedded)
-        self._calib = {k: v for k, v in (cfg_in.get("calib") or {}).items() if v}
+        prepare = select_path(cfg, "coefficients") or {}
+        self._raw_coefs = _merge_coefs(prepare, pcid, coefs, embedded)
+        self._calib = config.correction_kwargs(prepare.get("corrections"))
         self._done = not self._calib
         self.coefs = self._raw_coefs
         self.matrix: np.ndarray | None = None
@@ -562,13 +565,13 @@ class _Preparer:
 def _bundle_arrays(
     ds: xr.Dataset,
     preparer: _Preparer,
-    cfg_filter: dict | None,
+    cfg_processing: Mapping | None,
 ) -> tuple[np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
     coefs, matrix = preparer.prepare(ds)
     bundle = physical.plot_bundle(
         ds,
         coefs=coefs,
-        cfg_filter=cfg_filter,
+        cfg_processing=cfg_processing,
         coef_zeroing_matrix=matrix,
     )
     return bundle["time"], bundle["raw"], bundle["computed"]
@@ -628,7 +631,7 @@ def _decimate_dataset(ds: xr.Dataset, max_points: int) -> xr.Dataset:
 
 def _sample_raw(
     path: Path,
-    cfg_in: dict,
+    cfg_raw: Mapping,
     ranges: tuple[str, str] | None,
     text_type: str,
     tbl: str,
@@ -637,15 +640,13 @@ def _sample_raw(
     """Load a bounded sample covering *ranges* (empty Dataset when no ranges)."""
     if not ranges:
         return xr.Dataset(), None
-    cfg = {
-        **cfg_in,
-        "time_ranges": [ranges[0], ranges[1]],
-        "blocksize": page_rows,
-    }
-    cfg.pop("row_offset", None)
-    cfg.pop("row_count", None)
+    read = dict(cfg_raw.get("read") or {})
+    read.update(time_ranges=[ranges[0], ranges[1]], blocksize=page_rows)
+    read.pop("row_offset", None)
+    read.pop("row_count", None)
+    cfg = {**cfg_raw, "read": read}
     src = _first_source_file(path) if path.is_dir() else path
-    ds, embedded = xr_io.load_raw(src, tbl=tbl, text_type=text_type, cfg_in=cfg, chunk_time=page_rows)
+    ds, embedded = xr_io.load_raw(src, tbl=tbl, text_type=text_type, cfg_raw=cfg, chunk_time=page_rows)
     if ds is None or ds.sizes.get("time", 0) == 0:
         return xr.Dataset(), embedded
     return _decimate_dataset(ds, page_rows), embedded
@@ -653,7 +654,7 @@ def _sample_raw(
 
 def prepare_plot_coefs(
     path: str | Path,
-    cfg_in: dict | None = None,
+    cfg: Mapping | None = None,
     *,
     pcid: str = "",
     text_type: str | None = None,
@@ -663,20 +664,23 @@ def prepare_plot_coefs(
     """Resolve/prepare coefs once per file for paging (cached).
 
     The sample covers the union of ``time_ranges_zeroing``/``time_ranges_azimuth``,
-    else ``input.time_ranges``; with no data-dependent calib it is empty (manual
-    coefs only).  The viewport is deliberately not part of this choice: panning
-    must reuse the same prepared coefs instead of reopening the source.  Uses the
-    shared :func:`tcm._xr.coefs.resolve_prepared_coefs` so paged values match Run.
+    else ``raw.time_ranges``; with no data-dependent calib it is empty
+    (manual coefs only).  The viewport is deliberately not part of this choice:
+    panning must reuse the same prepared coefs instead of reopening the source.
+    Uses the shared :func:`tcm._xr.coefs.resolve_prepared_coefs` so paged values
+    match Run.
     """
     src = Path(path)
-    cfg_in = dict(cfg_in or {})
-    text_type = text_type or (pcid[:1] if pcid else cfg_in.get("text_type") or "i")
-    calib = {k: v for k, v in (cfg_in.get("calib") or {}).items() if v}
+    cfg = dict(cfg or {})
+    read = select_path(cfg, "raw") or {}
+    prepare = select_path(cfg, "coefficients") or {}
+    text_type = text_type or (pcid[:1] if pcid else read.get("text_type") or "i")
+    calib = config.correction_kwargs(prepare.get("corrections"))
     ranges = None
     if calib.get("time_ranges_zeroing") or calib.get("time_ranges_azimuth"):
         ranges = _calib_ranges(calib)
-        if ranges is None and cfg_in.get("time_ranges"):
-            tr = [str(v) for v in cfg_in["time_ranges"] if v]
+        if ranges is None and read.get("time_ranges"):
+            tr = [str(v) for v in read["time_ranges"] if v]
             ranges = (tr[0], tr[-1]) if len(tr) >= 2 else None
 
     key = (
@@ -685,8 +689,7 @@ def prepare_plot_coefs(
         pcid,
         text_type,
         tbl,
-        _digest(cfg_in.get("coefs") or {}),
-        _digest(calib),
+        _digest(prepare),
         ranges,
     )
     with _COEFS_LOCK:
@@ -694,10 +697,8 @@ def prepare_plot_coefs(
             _COEFS_CACHE.move_to_end(key)
             return hit
     page_rows = (window.page_rows if window else 200_000) or 200_000
-    ds, embedded = _sample_raw(src, cfg_in, ranges, text_type, tbl, page_rows)
-    coefs, matrix, _dates, msg = xr_coefs.resolve_prepared_coefs(
-        cfg_in, pcid, ds, coefs_from_file=embedded, calib=calib
-    )
+    ds, embedded = _sample_raw(src, cfg.get("raw") or {}, ranges, text_type, tbl, page_rows)
+    coefs, matrix, _dates, msg = xr_coefs.resolve_prepared_coefs(cfg, pcid, ds, coefs_from_file=embedded)
     with _COEFS_LOCK:
         _COEFS_CACHE[key] = (coefs, matrix)
         _COEFS_CACHE.move_to_end(key)
@@ -720,12 +721,11 @@ def _chunk_budget(max_points: int, n_chunks: int) -> int:
 
 def _load_csv(
     path: str | Path,
-    cfg_in: dict,
+    cfg: Mapping,
     window: PlotWindow,
     pcid: str,
     text_type: str,
     coefs: dict | None,
-    cfg_filter: dict | None,
     *,
     prepared_coefs: dict | None = None,
     coef_zeroing_matrix: np.ndarray | None = None,
@@ -734,19 +734,19 @@ def _load_csv(
 ) -> _PageData:
     row_mode = window.row_offset is not None and (window.row_count or 0) <= window.page_rows
     preroll = min(max(0, window.preroll_rows), window.row_offset or 0) if row_mode else 0
-    cfg = dict(cfg_in)
+    read = dict(select_path(cfg, "raw") or {})
+    tc = dict(select_path(cfg, "raw.time_correction") or {})
     # Plotting is read-only: never snap timestamps (which also disables the
     # diagnostic NPZ/plot) and never create corrected @-files in the raw dir.
-    cfg["corr_time_mode"] = "interpolate_dup_time"  # display keeps every row: equal stamps are spread apart
-    cfg["path_save_diagnostics"] = ""  # a pure read must not create cfg_proc/diagnostics
-    cfg["b_correct_raw"] = False
+    tc["mode"] = config.TimeCorrectionMode.INTERPOLATE_DUP  # display keeps every row
+    read["path_save_diagnostics"] = ""  # a pure read must not create cfg_proc/diagnostics
+    read["b_correct_raw"] = False
     if row_mode:
         # The slice itself is the selection: never filter by time_ranges here.
-        cfg.pop("time_ranges", None)
-        cfg.pop("min_date", None)
-        cfg.pop("max_date", None)
-        cfg["row_offset"] = int(window.row_offset or 0) - preroll
-        cfg["blocksize"] = int(window.row_count or window.page_rows) + preroll
+        for key in ("time_ranges", "min_date", "max_date"):
+            read.pop(key, None)
+        read["row_offset"] = int(window.row_offset or 0) - preroll
+        read["blocksize"] = int(window.row_count or window.page_rows) + preroll
         # Preroll is context for panning, not part of the visible display budget:
         # give it its own allowance so a 100-row zoom is never M4-decimated.
         budget = window.max_points + preroll if window.max_points > 0 else 0
@@ -756,15 +756,17 @@ def _load_csv(
         # time_ranges" hint for every skipped chunk and risk a YAML
         # self-correction.  The loop below bounds the read instead.
         for key in ("time_ranges", "min_date", "max_date"):
-            cfg.pop(key, None)
-        cfg["blocksize"] = window.page_rows
+            read.pop(key, None)
+        read["blocksize"] = window.page_rows
         # Per chunk, not split by the whole-file chunk count: a narrow time window
         # touches only a few chunks and must not be starved to a handful of points.
         # The final concat decimates the union to max_points.
         budget = window.max_points
+    cfg_read = {**cfg, "raw": {**read, "time_correction": tc}}
+    cfg_processing = select_path(cfg, "processing")
 
     preparer = _Preparer(
-        cfg_in,
+        cfg,
         coefs,
         None,
         pcid,
@@ -783,7 +785,7 @@ def _load_csv(
     # after it, but only the chunks it touches are kept (no range mask).
     t_start = None if window.time_start is None else np.datetime64(str(window.time_start))
     t_end = None if window.time_end is None else np.datetime64(str(window.time_end))
-    for ds_chunk, _meta in dataset.open_csv_chunks(path, text_type=text_type, cfg_in=cfg):
+    for ds_chunk, _meta in dataset.open_csv_chunks(path, text_type=text_type, cfg_raw=cfg_read["raw"]):
         if cancel is not None and cancel.is_set():
             break
         rows_after = int(ds_chunk.attrs.get("csv_n_rows") or rows_before + ds_chunk.sizes.get("time", 0))
@@ -793,7 +795,7 @@ def _load_csv(
             ds_chunk.attrs.get("csv_n_rows_chunk") or ds_chunk.sizes.get("time", 0)
         )
         filled = max(filled, rows_after)
-        t, raw, comp = _bundle_arrays(ds_chunk, preparer, cfg_filter)
+        t, raw, comp = _bundle_arrays(ds_chunk, preparer, cfg_processing)
         if t.size and not row_mode:
             if t_end is not None and t[0] > t_end:
                 break  # the rest of the file is past the window
@@ -872,12 +874,11 @@ def _iter_nc_blocks(ds: xr.Dataset, page_rows: int):
 
 def _load_nc_like(
     path: str | Path,
-    cfg_in: dict,
+    cfg: Mapping,
     window: PlotWindow,
     pcid: str,
     text_type: str,
     coefs: dict | None,
-    cfg_filter: dict | None,
     tbl: str,
     *,
     lazy: bool,
@@ -886,6 +887,7 @@ def _load_nc_like(
     cancel: threading.Event | None = None,
 ) -> _PageData:
     ds = None
+    cfg_processing = select_path(cfg, "processing")
     try:
         if lazy:
             ds, embedded = dataset.open_nc(
@@ -895,22 +897,26 @@ def _load_nc_like(
                 with_coefs=prepared_coefs is None,  # prepared coefs make /coef/ redundant
             )
         else:  # HDF5: pandas read is not lazily slicable — window drops rows post-read
-            cfg_h5 = {**cfg_in, "time_ranges": [window.time_start, window.time_end]}
+            read = {
+                **(select_path(cfg, "raw") or {}),
+                "time_ranges": [window.time_start, window.time_end],
+            }
+            cfg_h5 = {**cfg, "raw": read}
             ds, embedded = xr_io.load_raw(
-                path, tbl=tbl, text_type=text_type, cfg_in=cfg_h5, chunk_time=window.page_rows
+                path, tbl=tbl, text_type=text_type, cfg_raw=cfg_h5, chunk_time=window.page_rows
             )
         if ds is None or ds.sizes.get("time", 0) == 0:
             return _PageData(*_empty_bundle())
         if window.time_start or window.time_end:
             try:
                 ds = ds.sel(time=slice(window.time_start, window.time_end))
-            except KeyError, TypeError:
+            except (KeyError, TypeError):
                 pass
         if ds.sizes.get("time", 0) == 0:
             return _PageData(*_empty_bundle())
 
         preparer = _Preparer(
-            cfg_in,
+            cfg,
             coefs,
             embedded,
             pcid,
@@ -935,7 +941,7 @@ def _load_nc_like(
                 break
             if block.sizes.get("time", 0) == 0:
                 continue
-            t, raw, comp = _bundle_arrays(block, preparer, cfg_filter)
+            t, raw, comp = _bundle_arrays(block, preparer, cfg_processing)
             orig_count += t.size
             t, raw, comp = _decimate_bundle(t, raw, comp, budget)
             if t.size:
@@ -1000,7 +1006,7 @@ def _cache_key(
     prepared_coefs: dict | None = None,
     coef_zeroing_matrix: np.ndarray | None = None,
     *,
-    cfg_filter: dict | None = None,
+    cfg_processing: Mapping | None = None,
     text_type: str | None = None,
 ) -> tuple:
     return (
@@ -1016,7 +1022,7 @@ def _cache_key(
         window.preroll_rows,
         None if prepared_coefs is None else _digest(prepared_coefs),
         None if coef_zeroing_matrix is None else _digest(coef_zeroing_matrix),
-        _digest(cfg_filter or {}),
+        _digest(cfg_processing or {}),
         text_type,
     )
 
@@ -1179,7 +1185,7 @@ def load_processed_plot_page(
         if window.time_start or window.time_end:
             try:
                 ds = ds.sel(time=slice(window.time_start, window.time_end))
-            except KeyError, TypeError, ValueError:
+            except (KeyError, TypeError, ValueError):
                 lf.warning("Output plot time slice failed for {}: {}", src.name, window, exc_info=True)
                 return _empty_plot_page()
         if ds.sizes.get("time", 0) == 0:
@@ -1225,7 +1231,7 @@ def load_processed_plot_page(
             page.time_bounds,
         )
         return page
-    except OSError, KeyError, ValueError, TypeError:
+    except (OSError, KeyError, ValueError, TypeError):
         lf.warning("Output plot unavailable for {} group={}", src, tbl, exc_info=True)
         return _empty_plot_page()
     finally:
@@ -1303,7 +1309,7 @@ def _probe_row_time(path: Path, skip: int) -> str | None:
             skiprows=range(1, skip + 1) if skip else None,  # data rows only: keep the header
             low_memory=False,
         )
-    except OSError, ValueError, TypeError:
+    except (OSError, ValueError, TypeError):
         return None
     if frame.empty:
         return None
@@ -1380,7 +1386,7 @@ def load_processed_tsv_page(
     try:
         start = pd.Timestamp(window.time_start) if window.time_start else None
         end = pd.Timestamp(window.time_end) if window.time_end else None
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         start = end = None
 
     times: list[np.ndarray] = []
@@ -1410,7 +1416,7 @@ def load_processed_tsv_page(
                 low_memory=False,
                 skiprows=range(1, skip + 1) if skip else None,  # data rows only: keep the header
             )
-        except OSError, ValueError, TypeError:
+        except (OSError, ValueError, TypeError):
             lf.warning("TSV output unavailable: {}", path, exc_info=True)
             continue
         seen_rows += skip
@@ -1505,14 +1511,13 @@ def load_processed_tsv_page(
 
 def load_plot_page(
     path: str | Path,
-    cfg_in: dict | None = None,
+    cfg: Mapping | None = None,
     window: PlotWindow | None = None,
     *,
     pcid: str = "",
     text_type: str | None = None,
     tbl: str = "",
     coefs: dict | None = None,
-    cfg_filter: dict | None = None,
     prepared_coefs: dict | None = None,
     coef_zeroing_matrix: np.ndarray | None = None,
     use_cache: bool = True,
@@ -1530,9 +1535,11 @@ def load_plot_page(
     ----------
     path
         Source file (CSV/TXT/NC/HDF5).
-    cfg_in
-        Resolved ``input`` config (plain dict).  ``time_ranges`` is overridden
-        with *window*; ``coefs`` may hold calibrated coefficients.
+    cfg
+        The unified config (plain mapping).  Its ``raw.time_ranges`` is
+        overridden with *window*, ``load``/``coefficients`` drive the
+        reader and coefficient resolution, ``processing.nan_out`` thresholds
+        are applied.
     window
         View window; ``None`` means an open full range.
     pcid
@@ -1543,23 +1550,21 @@ def load_plot_page(
         NC/HDF5 group/table.
     coefs
         Pre-resolved coefficients.  When ``None`` they are resolved from
-        ``cfg_in`` via :func:`tcm.incl_calc.coefs.get_coefs_from_cfg`.
+        ``coefficients`` via :func:`tcm.incl_calc.coefs.get_coefs_from_cfg`.
     prepared_coefs
         Already prepared coefs from :func:`prepare_plot_coefs`; skips the
         per-page zeroing/azimuth pass.
     coef_zeroing_matrix
         Matrix paired with *prepared_coefs*.
-    cfg_filter
-        Process-stage thresholds (``filter.max`` is applied).
     use_cache
         Return a cached page when unchanged (bounded point budget).
     on_partial
         Called with a cumulative preview after each loaded CSV chunk (grows
         left to right); the final page follows.  Never called on a cache hit.
     """
-    cfg_in = dict(cfg_in or {})
+    cfg = dict(cfg or {})
     window = window or PlotWindow()
-    text_type = text_type or (pcid[:1] if pcid else cfg_in.get("text_type") or "i")
+    text_type = text_type or (pcid[:1] if pcid else select_path(cfg, "raw.text_type") or "i")
     src = Path(path)
 
     key = _cache_key(
@@ -1567,7 +1572,7 @@ def load_plot_page(
         window,
         prepared_coefs,
         coef_zeroing_matrix,
-        cfg_filter=cfg_filter,
+        cfg_processing=select_path(cfg, "processing"),
         text_type=text_type,
     )
     if use_cache and (hit := _cache_get(key)) is not None:
@@ -1588,12 +1593,11 @@ def load_plot_page(
     if suffix in _constants.EXT_CSV:
         data = _load_csv(
             src,
-            cfg_in,
+            cfg,
             window,
             pcid,
             text_type,
             coefs,
-            cfg_filter,
             prepared_coefs=prepared_coefs,
             coef_zeroing_matrix=coef_zeroing_matrix,
             cancel=cancel,
@@ -1605,12 +1609,11 @@ def load_plot_page(
         with _NC_LOCK:  # one HDF5 open/read/close at a time across plot workers
             data = _load_nc_like(
                 src,
-                cfg_in,
+                cfg,
                 window,
                 pcid,
                 text_type,
                 coefs,
-                cfg_filter,
                 tbl,
                 lazy=suffix in _constants.EXT_NC,
                 prepared_coefs=prepared_coefs,

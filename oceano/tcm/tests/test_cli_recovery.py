@@ -18,10 +18,10 @@ def _write_probe(tmp_path: Path) -> tuple[DictConfig, Path]:
     run_dir = tmp_path / "cfg_proc" / "run"
     run_dir.mkdir(parents=True)
     (run_dir / "@i_01.yaml").write_text(
-        f"# @package _global_\ninput:\n  path: '{source}'\n",
+        f"# @package _global_\nraw:\n    path: '{source}'\n",
         encoding="utf-8",
     )
-    base_cfg = OmegaConf.create({"input": {"path": str(source)}, "out": {}, "program": {}})
+    base_cfg = OmegaConf.create({"raw": {"path": str(source)}})
     return base_cfg, run_dir
 
 

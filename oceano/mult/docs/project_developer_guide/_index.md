@@ -12,8 +12,8 @@ choices, visualization inventory — is in [`../reference/`](../reference/_index
 | [Preview plot](preview_plot.md) | the filtered/baseline overlay, derived column list, one variable at a time | `mult/preview_plot.py` |
 | [Lab session](lab.md) | the loaded window, the generation that keeps a stale preview off screen, the coalesced request slot | `mult/lab.py` |
 | [Time-window selector](selector.md) | three region channels on one time axis, one table | `mult/selector.py` |
-| [Filter panel](filter_panel.md) | process thresholds, despike apex, the `filter`-block editor, promote to run YAML | `mult/filter_panel.py` |
-| [Instant calibration — triggers](calibration_triggers.md) | `g0xyz → Rz`, `coords/add → shift`, the tri-state and its apply cell, the `input.calib` patch | `mult/calib_state.py` |
+| [Filter panel](filter_panel.md) | process thresholds, despike apex, the `processing.nan_out` editor, promote to run YAML | `mult/filter_panel.py` |
+| [Instant calibration — triggers](calibration_triggers.md) | `g0xyz → Rz`, `coords/add → shift`, the tri-state and its apply cell, the `coefficients.corrections` patch | `mult/calib_state.py` |
 | [Instant calibration — fit](calibration_fit.md) | the fit kernel and promote-to-YAML | `mult/calib_fit.py` |
 | [Calibration ellipsoid pane](calib_pane.md) | the measured-slow fit, off-thread and coalesced, the surface, the thinned cloud | `mult/calib_pane.py` |
 | [Scan → run shell](shell.md) | discovery, background job, the 300 ms session tick, pause, log tail | `mult/shell.py` |

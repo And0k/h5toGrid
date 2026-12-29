@@ -16,7 +16,7 @@ never knows about widgets.
 |---|---|
 | `ds_raw` | the loaded window — `None` until the first load |
 | `coefs` | coefficients the adopted result reported |
-| `cfg_filter` | thresholds the current preview ran with |
+| `cfg_processing` | the `processing` stage the current preview ran with |
 | `regions` | the selector's per-channel `Regions` (its own state, not a copy) |
 | `result` | the last **adopted** `PreviewResult` |
 | `generation` | bumped by every change that invalidates a result |
@@ -29,16 +29,17 @@ never knows about widgets.
 `PreviewRequest`. `cfg` is the same composed dict Run reads, so a previewed velocity is the
 velocity Run computes.
 
-Coefficients go through `tcm.incl_calc.coefs.get_coefs_from_cfg` — the lab does not resolve
-gains a second way. `out.raw_db_path` may serve the window instead of the raw file, but only
+Coefficients go through `tcm.incl_calc.coefs.get_coefs_from_cfg` on
+`coefficients` — the lab does not resolve gains a second way.
+`raw.save.raw_db_path` may serve the window instead of the raw file, but only
 under the pipeline's own raw-NC fast-path conditions, whose rule and helpers
 (`_load_raw_nc_if_covered`, `_source_file_in_nc_log`) are tcm's
 ([§`run_processing(cfg)`](../../../tcm/docs/project_developer_guide/CLI.md#run_processingcfg--single-file-processing)).
 
-Why a binary `input.path` takes precedence over `out.raw_db_path` rather than competing with it,
-and why `_EXT_BINARY` is imported from `tcm.processing` instead of copied:
+Why a binary `raw.path` takes precedence over `raw.save.raw_db_path` rather than
+competing with it, and why `_EXT_BINARY` is imported from `tcm.processing` instead of copied:
 [§The raw-database fast path is the pipeline's rule, not the lab's](../reference/decisions.md#the-raw-database-fast-path-is-the-pipelines-rule-not-the-labs).
-Field: [§`out.raw_db_path`](../../../tcm/docs/reference/config_reference.md#out--output-configuration).
+Field: [§`raw.save.raw_db_path`](../../../tcm/docs/reference/config_reference.md#rawsave).
 
 ## Off-thread preview
 

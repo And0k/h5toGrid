@@ -81,20 +81,21 @@ def test_reload_processed_clean_tab(tmp_path):
     yaml_path = tmp_path / f"{stem}.yaml"
     yaml_path.write_text(
         "# @package _global_\n"
-        "input:\n"
-        "  path: 'data/@i_01.txt'\n"
-        "  coefs:\n"
+        "raw:\n"
+        "    path: 'data/@i_01.txt'\n"
+        "coefficients:\n"
         "    Rz: [[1,0,0],[0,1,0],[0,0,1]]\n"
-        "    date: '2024-06-13T12:00:05'\n",
+        "    dates:\n"
+        "      date: '2024-06-13T12:00:05'\n",
         encoding="utf-8",
     )
     prev_cfg = {
-        "input": {
-            "path": "data/@i_01.txt",
-            "coefs": {"Rz": "old"},
-            "calib": {"g0xyz": [1.0, 2.0, 3.0]},
+        "raw": {"path": "data/@i_01.txt"},
+        "coefficients": {
+            "Rz": "old",
+            "corrections": {"zeroing": {"g0xyz": [1.0, 2.0, 3.0]}},
         },
-        "filter": {"max": {"M": 5.0}},
+        "processing": {"nan_out": {"max": {"M": 5.0}}},
         "_page_stem": stem,
     }
     sheet = _ReloadSheet(prev_cfg)
@@ -104,15 +105,17 @@ def test_reload_processed_clean_tab(tmp_path):
     assert reload.reload_tab_after_run(app, stem, sheet, {"i01"}) is True
     assert sheet.loaded is not None, f"{test_description}: clean processed tab did not reload"
     merged, kwargs = sheet.loaded
-    assert "calib" not in merged["input"], (
-        f"{test_description}: consumed calib survived reload, got {merged['input'].get('calib')!r}"
+    assert "corrections" not in merged["coefficients"], (
+        f"{test_description}: consumed calib survived reload, got "
+        f"{merged['coefficients'].get('corrections')!r}"
     )
-    assert "filter" not in merged, (
-        f"{test_description}: key deleted on disk must disappear, got {merged.get('filter')!r}"
+    assert "processing" not in merged, (
+        f"{test_description}: key deleted on disk must disappear, got {merged.get('processing')!r}"
     )
-    assert merged["input"]["coefs"]["date"] == "2024-06-13T12:00:05", (
-        f"{test_description}: stamped date lost, got {merged['input']['coefs']!r}"
-    )
+    # The loader may hand the stamp back as datetime or ISO text; compare the moment.
+    assert str(merged["coefficients"]["dates"]["date"]).replace(" ", "T") == (
+        "2024-06-13T12:00:05"
+    ), f"{test_description}: stamped date lost, got {merged['coefficients']!r}"
     assert kwargs["metadata"] is None and kwargs["metadata_path"] is None, (
         f"{test_description}: reload must omit unavailable metadata, got {kwargs!r}"
     )
@@ -155,7 +158,7 @@ def test_reload_skips_guarded_tabs(tmp_path, dirty, metadata_dirty, processed, t
     stem = "@i_01"
     yaml_path = tmp_path / f"{stem}.yaml"
     yaml_path.write_text("# @package _global_\ninput:\n  path: 'data/@i_01.txt'\n", encoding="utf-8")
-    sheet = _ReloadSheet({"input": {}}, dirty=dirty, metadata_dirty=metadata_dirty)
+    sheet = _ReloadSheet({"raw": {}}, dirty=dirty, metadata_dirty=metadata_dirty)
     app = _reload_app({stem: yaml_path})
 
     assert reload.reload_tab_after_run(app, stem, sheet, processed) is False

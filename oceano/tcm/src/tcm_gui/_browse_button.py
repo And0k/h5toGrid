@@ -35,7 +35,7 @@ from ._i18n import STRINGS as _S
 
 
 def _data_exts() -> set[str]:
-    """Current effective data extensions (respects ``program.use_h5`` via :func:`tcm.policy.effective_data_exts`)."""
+    """Current effective data extensions (respects ``control.execution.use_h5`` via :func:`tcm.policy.effective_data_exts`)."""
     return _policy.effective_data_exts()
 
 
@@ -54,7 +54,7 @@ def search_files_title() -> str:
     """Browse title for the unrestricted search field, listing the live data extensions.
 
     Resolved at dialog-open time (the overlay accepts callable titles), so the
-    list follows ``program.use_h5`` × runtime availability instead of a static
+    list follows ``control.execution.use_h5`` × runtime availability instead of a static
     ``*.txt/csv/tsv`` snapshot.
     """
     exts = "/".join(sorted(e.lstrip(".") for e in _data_exts()))
@@ -65,7 +65,7 @@ COEF_FILETYPES = [(_S["dialog.filter_coefs"], "*.h5 *.nc *.yaml"), (_S["dialog.f
 # Top PathField: no type restriction - any file is accepted and the pipeline decides
 # by content (data, archive of it, or a YAML config pointing to it).
 SEARCH_FILETYPES = None
-# ConfigSheet input.path: data files only — no YAML configs.
+# ConfigSheet raw.path: data files only — no YAML configs.
 DATA_FILETYPES = [(_S["dialog.filter_data"], _DATA_GLOB), (_S["dialog.filter_all"], "*.*")]
 
 _LBL_DIR = _S["browse.dir_label"]  # no-Shift default: browse directory
@@ -99,6 +99,25 @@ def _pointer_inside(w) -> bool:
         return 0 <= x - w.winfo_rootx() < w.winfo_width() and 0 <= y - w.winfo_rooty() < w.winfo_height()
     except TclError:
         return False
+
+
+def _alive(w) -> bool:
+    """True iff *w* exists in Tk — destroyed widgets (page/tab teardown) read as dead.
+
+    Bare ``winfo_ismapped()``/geometry calls on a destroyed widget raise
+    ``TclError: bad window path name``; callbacks bound on the toplevel or
+    scheduled via ``after`` can fire after their host page died, so every
+    hover/overlay probe goes through this guard first.
+    """
+    try:
+        return w is not None and bool(w.winfo_exists())
+    except TclError:
+        return False
+
+
+def _mapped(w) -> bool:
+    """True iff *w* exists and is mapped — the dead-widget-safe ``winfo_ismapped``."""
+    return _alive(w) and w.winfo_ismapped()
 
 
 def browse_button_height(parent) -> int:

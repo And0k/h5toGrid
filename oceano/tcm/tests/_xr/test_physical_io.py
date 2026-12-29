@@ -14,6 +14,7 @@ from tcm import _constants
 from tcm._xr import io as xr_io
 from tcm._xr.calc import binning
 from tcm._xr.coefs import save_coefs_to_nc
+from tcm._xr import dataset as _dataset_mod
 from tcm._xr.dataset import merge_probes, open_csv, open_nc
 from tcm._xr.physical import _null_first2_per_period, add_vabs_vdir, process
 from tcm.processing import process_inmemory
@@ -82,6 +83,34 @@ class TestToPhysical:
         """No-avg result contains velocity columns."""
         ds = process(sensor_ds, coefs=identity_coefs, dt_bins=[timedelta(0)])[0]
         assert set(_VELOCITY_COLS) <= ds.data_vars.keys()
+
+    def test_schema_default_coefs_skip_computation(self, sensor_ds):
+        """Defaults-only coefficients: raw channels survive, velocity/pressure never computed."""
+        test_description = "schema-default coefficients disable computed outputs"
+        from tcm import config
+
+        defaults = {
+            k: (np.asarray(v, dtype=float) if isinstance(v, list) else v)
+            for k, v in config.coef_defaults().items()
+            if k not in ("dates", "date", "path")
+        }
+        ds = process(
+            sensor_ds,
+            coefs=defaults,
+            cfg_processing={"nan_out": {"max": {"g_minus_1": 0.001, "h_minus_1": 0.001}}},
+            dt_bins=[timedelta(0)],
+        )[0]
+        assert ds is not None, f"{test_description}: no output dataset"
+        assert not (set(_VELOCITY_COLS) & set(ds.data_vars)), (
+            f"{test_description}: velocity computed from defaults: {sorted(ds.data_vars)}"
+        )
+        assert "Pressure" not in ds.data_vars, f"{test_description}: pressure computed from defaults"
+        assert set(_RAW_COLS) <= set(ds.data_vars), (
+            f"{test_description}: raw channels lost: {sorted(ds.data_vars)}"
+        )
+        assert bool(np.isfinite(ds["Ax"].values).all()), (
+            f"{test_description}: computed nan_out must not touch raw-sampled channels"
+        )
 
     def test_no_avg_raw_columns_removed(self, sensor_ds, identity_coefs):
         """No-avg result has raw columns removed."""
@@ -296,6 +325,22 @@ class TestOpenNc:
         """chunk_time parameter chunks the time dimension."""
         ds, _ = open_nc(nc_data_file, tbl="incl_01", chunk_time=50)
         assert ds.chunks is not None and ds.chunks["time"] == (50, 50)
+
+    def test_transient_open_failure_retries(self, nc_data_file, mocker):
+        """A transient h5netcdf AttributeError on open is retried, not fatal."""
+        real_open = xr.open_dataset
+        calls = {"n": 0}
+
+        def flaky_open(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise AttributeError("'NoneType' object has no attribute '_h5group' (simulated)")
+            return real_open(*args, **kwargs)
+
+        mocker.patch.object(_dataset_mod.xr, "open_dataset", side_effect=flaky_open)
+        ds, _ = open_nc(nc_data_file, tbl="incl_01")
+        assert calls["n"] == 2
+        assert ds.sizes["time"] == 100
 
 
 # --------------------------------------------------------------------------- #

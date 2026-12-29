@@ -134,8 +134,8 @@ def commit_data_edges(
     """Rename a corrected data file (and its undo diff) from its own first data row.
 
     The ``@`` prefix always follows the first valid data row (falling back to
-    *edges*), never ``input.time_ranges``.  When *yaml_path* is the run YAML of
-    this data, its ``input.path`` always follows the renamed data; its stored
+    *edges*), never ``raw.time_ranges``.  When *yaml_path* is the run YAML of
+    this data, its ``raw.path`` always follows the renamed data; its stored
     window and its own name move only while the window is still the auto default
     (empty, or prefixed like the old data name) — a real user crop keeps both.
     Same-directory renames only, no copies.  Returns the (possibly unchanged)
@@ -188,7 +188,7 @@ def commit_data_edges(
         except Exception:  # noqa: BLE001 - a broken YAML must not abort the repair
             lf.warning("{}: unreadable run YAML ⇒ kept", yaml_path.name, exc_info=True)
             return data
-        inp = doc.get("input") or {}
+        inp = doc.get("raw") or {}
         stored = inp.get("time_ranges") or []
         patch: dict[str, Any] = {}
         if (
@@ -210,7 +210,7 @@ def commit_data_edges(
             )
             config_yaml.update_run_yaml(
                 yaml_path,
-                {"input": patch},
+                {"raw": patch},
                 backup=False,
                 target_path=new_yaml if new_yaml != yaml_path else None,
             )

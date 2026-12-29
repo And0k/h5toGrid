@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
+from time import sleep
 from typing import Any
 
 import pandas as pd
@@ -74,7 +75,7 @@ def open_csv(
     path: str | Path | Sequence[str | Path],
     *,
     text_type: str = "i",
-    cfg_in: Mapping[str, Any] | None = None,
+    cfg_raw: Mapping[str, Any] | None = None,
     chunk_time: int | None = None,
 ) -> xr.Dataset:
     """Load raw inclinometer CSV file(s) into a single :class:`xarray.Dataset`.
@@ -88,8 +89,8 @@ def open_csv(
         Glob pattern (e.g. ``_raw/*i*.txt``) or explicit file path(s).
     text_type
         Probe model letter (``'i'``, ``'p'``, ``'b'``, ``'d'``, ``'w'``).
-    cfg_in
-        Optional overrides merged into ``csv_load.cfg_default["in"]``.
+    cfg_raw
+        The ``load`` section of the unified config (read + time correction).
     chunk_time
         If given, chunk the ``time`` dimension into blocks of this size.
 
@@ -97,17 +98,14 @@ def open_csv(
     -------
     xr.Dataset
     """
-    from tcm import csv_load
-
     csv_files_dict, text_type = _resolve_csv_files_dict(path, text_type)
-    cfg_merged = {**csv_load.cfg_default["in"], **(cfg_in or {})}
-    cfg_merged["text_type"] = text_type
+    cfg = _load_cfg_with_text_type(cfg_raw, text_type)
 
     # Collect all chunks into one DataFrame, then convert
     frames: list[pd.DataFrame] = []
     for df, (_i1_pid, _pid, _path_csv) in csv_load.load_from_csv_gen(
         csv_files_dict=csv_files_dict,
-        cfg_in=cfg_merged,
+        cfg_raw=cfg,
     ):
         if df is not None and len(df):
             frames.append(df)
@@ -122,6 +120,11 @@ def open_csv(
     return dataframe_to_ds(df_all, chunk_time=chunk_time)
 
 
+def _load_cfg_with_text_type(cfg_raw: Mapping[str, Any] | None, text_type: str) -> dict[str, Any]:
+    """Copy the raw section and pin ``text_type`` to the resolved probe letter."""
+    return {**(cfg_raw or {}), "text_type": text_type}
+
+
 # --------------------------------------------------------------------------- #
 # CSV → Dataset (chunked generator)
 # --------------------------------------------------------------------------- #
@@ -131,7 +134,7 @@ def open_csv_chunks(
     path: str | Path | Sequence[str | Path],
     *,
     text_type: str = "i",
-    cfg_in: Mapping[str, Any] | None = None,
+    cfg_raw: Mapping[str, Any] | None = None,
     chunk_time: int | None = None,
 ) -> Iterator[tuple[xr.Dataset, tuple[int, str, Path]]]:
     """Yield ``(xr.Dataset, (i1_pid, pcid, path_csv))`` per CSV chunk.
@@ -146,8 +149,8 @@ def open_csv_chunks(
         Glob pattern or explicit file path(s).
     text_type
         Probe model letter.
-    cfg_in
-        Optional overrides merged into ``csv_load.cfg_default["in"]``.
+    cfg_raw
+        The ``load`` section of the unified config (read + time correction).
     chunk_time
         If given, chunk each yielded Dataset's ``time`` dimension.
 
@@ -156,14 +159,12 @@ def open_csv_chunks(
     tuple[xr.Dataset, tuple[int, str, Path]]
         ``(ds, (i1_pid, pcid, path_csv))`` — one per CSV chunk.
     """
-    # CSV: merge csv_load defaults
-    cfg_merged = {**csv_load.cfg_default["in"], **(cfg_in or {})}
-    cfg_merged.setdefault("text_type", text_type)
-    csv_files_dict, cfg_merged["text_type"] = _resolve_csv_files_dict(path, text_type)
+    csv_files_dict, text_type = _resolve_csv_files_dict(path, text_type)
+    cfg = _load_cfg_with_text_type(cfg_raw, text_type)
 
     for df, meta in csv_load.load_from_csv_gen(
         csv_files_dict=csv_files_dict,
-        cfg_in=cfg_merged,
+        cfg_raw=cfg,
     ):
         if df is None or not len(df):
             continue
@@ -210,8 +211,27 @@ def open_nc(
 
     chunks = {"time": chunk_time} if chunk_time else None
 
-    # xr.open_dataset with group= reads the NC4 group as a Dataset
-    ds = xr.open_dataset(path, engine=engine, chunks=chunks, group=tbl or None)
+    # xr.open_dataset with group= reads the NC4 group as a Dataset.  Opening
+    # can fail transiently (AttributeError from h5netcdf internals, OSError
+    # from a still-flushing/locked file right after a write) — retry briefly,
+    # then fall back to the other NC engine before giving up.
+    ds = None
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            ds = xr.open_dataset(path, engine=engine, chunks=chunks, group=tbl or None)
+            break
+        except (AttributeError, OSError) as exc:
+            last_exc = exc
+            lf.debug("open_nc attempt {} for {} failed: {}", attempt + 1, path, exc)
+            sleep(0.2 * (attempt + 1))
+    if ds is None:
+        alt_engine = "netcdf4" if engine == "h5netcdf" else "h5netcdf"
+        try:
+            ds = xr.open_dataset(path, engine=alt_engine, chunks=chunks, group=tbl or None)
+            lf.debug("open_nc fell back to engine {} for {}", alt_engine, path)
+        except (AttributeError, OSError) as alt_exc:
+            raise last_exc or alt_exc
 
     # Ensure time is a coordinate (may be stored as a variable)
     if "time" in ds and "time" not in ds.coords:

@@ -180,7 +180,7 @@ elif method == 'one_file':              # METHOD 2
 elif method == 'file_for_each_coord':
     # We will construct filename from date, source name excluding source area coordinates info, and point's coordinates
     filename_part_time = f'{times[0]:%y%m%d_%H%M}'.replace('_0000', '')
-    filename_part_source= re.sub('_?area\([^)]*\)', '', file_path.stem)
+    filename_part_source= re.sub(r'_?area\([^)]*\)', '', file_path.stem)
 
     for ilat, lat in enumerate(latitudes):
         for ilon, lon in enumerate(longitudes):

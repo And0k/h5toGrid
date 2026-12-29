@@ -2,7 +2,7 @@
 
 How `p`-type probes convert raw pressure counts into physical pressure — the
 temperature-compensated 2-D polynomial
-[`input.coefs.P_t`](../reference/config_reference.md#inputcoefs--calibration-coefficients).
+[`coefficients.P_t`](../reference/config_reference.md#inputcoefs--calibration-coefficients).
 
 The polynomial is evaluated as `numpy.polynomial.polynomial.polyval2d(u, t, P_t)`:
 

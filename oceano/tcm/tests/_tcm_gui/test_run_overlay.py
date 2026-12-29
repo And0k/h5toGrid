@@ -71,10 +71,8 @@ class _FakePlot:
 class _FakeSheet(SheetPlotMixin):
     def __init__(self, path, *, plot_cfg=None, use_h5="auto") -> None:
         self._cfg = {
-            "input": {"path": str(path)},
-            "filter": {},
-            "out": {},
-            "program": {"plot": dict(plot_cfg or {}), "use_h5": use_h5},
+            "raw": {"path": str(path)},
+            "control": {"execution": {"use_h5": use_h5}, "plot": dict(plot_cfg or {})},
         }
         self.sh = _FakeSh()
         self._init_plot()
@@ -220,7 +218,7 @@ def test_output_guard_auto_skips_and_on_forces(tmp_path, mocker):
     assert sheet._plot_output_available is False and "needs" in sheet._plot_output_reason, (
         f"auto guard must expose a reason: {sheet._plot_output_reason=}"
     )
-    sheet._cfg["program"]["plot"]["run_overlay"] = "on"
+    sheet._cfg["control"]["plot"]["run_overlay"] = "on"
     sheet._recompute_output_state()
     assert sheet._plot_output_available is True, "explicit on must bypass the RAM guard"
 
@@ -331,10 +329,10 @@ def test_discover_output_sources_lists_existing_tsv_after_scan(tmp_path):
     text = tmp_path / "20240101_bin0s@i01_20240101.tsv"
     text.write_text("Time\tv\tu\n2024-01-01T00:00:00\t1\t2\n", encoding="ascii")
     cfg = {
-        "input": {"path": str(tmp_path / "@i01.txt")},
-        "out": {"text_path": str(tmp_path), "dt_bins": [0], "dt_bins_min_save_text": 0},
-        "filter": {},
-        "program": {"use_h5": "off"},
+        "raw": {"path": str(tmp_path / "@i01.txt")},
+        "write": {"tsv": {"text_path": str(tmp_path)}},
+        "processing": {"binning": {"dt_bins": [0], "dt_bins_min_save_text": 0}},
+        "control": {"execution": {"use_h5": "off"}},
     }
     sources = discover_output_sources(cfg, "i01")
     assert any(source.kind == "tsv" and source.paths[0] == text for source in sources), (
@@ -350,15 +348,13 @@ def test_tsv_is_automatic_only_without_nc(tmp_path):
     text = tmp_path / "20240101_bin0s@i01_20240101.tsv"
     text.write_text("Time\tv\tu\n2024-01-01T00:00:00\t1\t2\n", encoding="ascii")
     cfg = {
-        "input": {"path": str(tmp_path / "@i01.txt")},
-        "out": {
-            "not_joined_db_path": str(nc),
-            "text_path": str(tmp_path),
-            "dt_bins": [0],
-            "dt_bins_min_save_text": 0,
+        "raw": {"path": str(tmp_path / "@i01.txt")},
+        "write": {
+            "nc": {"not_joined_db_path": str(nc)},
+            "tsv": {"text_path": str(tmp_path)},
         },
-        "filter": {},
-        "program": {"use_h5": "auto"},
+        "processing": {"binning": {"dt_bins": [0], "dt_bins_min_save_text": 0}},
+        "control": {"execution": {"use_h5": "auto"}},
     }
     if not plan.resolve(cfg).has_nc:
         pytest.skip("HDF5 backend unavailable")
@@ -366,12 +362,12 @@ def test_tsv_is_automatic_only_without_nc(tmp_path):
     assert sources[0].kind == "nc" and sources[0].bin_s == 0, (
         f"equally resolved noAvg NC must beat TSV, not be replaced by newer TSV: {sources=}"
     )
-    cfg["out"]["not_joined_db_path"] = str(tmp_path / "missing.proc_noAvg.nc")
+    cfg["write"]["nc"]["not_joined_db_path"] = str(tmp_path / "missing.proc_noAvg.nc")
     sources = discover_output_sources(cfg, "i01")
     assert [source.kind for source in sources] == ["tsv"], (
         f"TSV must remain the fallback when no NC result exists: {sources=}"
     )
-    cfg["program"]["use_h5"] = "off"
+    cfg["control"]["execution"]["use_h5"] = "off"
     sources = discover_output_sources(cfg, "i01")
     assert [source.kind for source in sources] == ["tsv"], f"no_h5 must fall back to TSV: {sources=}"
 
@@ -383,15 +379,13 @@ def test_best_resolution_precedes_nc_kind(tmp_path):
     text = tmp_path / "20240101_bin0s@i01_20240101.tsv"
     text.write_text("Time\tv\tu\n2024-01-01T00:00:00\t1\t2\n", encoding="ascii")
     cfg = {
-        "input": {"path": str(tmp_path / "@i01.txt")},
-        "out": {
-            "avg_db_path": str(avg),
-            "text_path": str(tmp_path),
-            "dt_bins": [0, 60],
-            "dt_bins_min_save_text": 0,
+        "raw": {"path": str(tmp_path / "@i01.txt")},
+        "write": {
+            "nc": {"avg_db_path": str(avg)},
+            "tsv": {"text_path": str(tmp_path)},
         },
-        "filter": {},
-        "program": {"use_h5": "on"},
+        "processing": {"binning": {"dt_bins": [0, 60], "dt_bins_min_save_text": 0}},
+        "control": {"execution": {"use_h5": "on"}},
     }
     sources = discover_output_sources(cfg, "i01")
     assert sources[0].kind == "tsv" and sources[0].bin_s == 0, (
@@ -428,12 +422,12 @@ def test_relative_out_path_resolves_like_stage_tree(tmp_path):
     input_path = tmp_path / "r" / "@i01.txt"
     input_path.parent.mkdir(parents=True)
     cfg = {
-        "input": {"path": str(input_path)},
-        "out": {"not_joined_db_path": "relative.proc_noAvg.nc", "dt_bins": [0]},
-        "filter": {},
-        "program": {"use_h5": "on"},
+        "raw": {"path": str(input_path)},
+        "write": {"nc": {"not_joined_db_path": "relative.proc_noAvg.nc"}},
+        "processing": {"binning": {"dt_bins": [0]}},
+        "control": {"execution": {"use_h5": "on"}},
     }
-    expected = paths.PathLayout.from_cfg(cfg["input"], cfg["out"]).resolve("not_joined_db")
+    expected = paths.PathLayout.from_cfg(cfg).resolve("not_joined_db")
     _output_nc(expected, "i01")
     sources = discover_output_sources(cfg, "i01")
     assert any(source.paths[0] == expected for source in sources), (
@@ -460,7 +454,8 @@ def test_source_options_include_result_file(tmp_path):
     text = tmp_path / "20240101_bin0s@i01_20240101.tsv"
     text.write_text("Time\tv\tu\n2024-01-01T00:00:00\t1\t2\n", encoding="ascii")
     sheet = _FakeSheet(tmp_path / "@i01.txt", plot_cfg={"run_overlay": "on"}, use_h5="off")
-    sheet._cfg["out"] = {"text_path": str(tmp_path), "dt_bins": [0], "dt_bins_min_save_text": 0}
+    sheet._cfg["write"] = {"tsv": {"text_path": str(tmp_path)}}
+    sheet._cfg["processing"] = {"binning": {"dt_bins": [0], "dt_bins_min_save_text": 0}}
     sheet._recompute_output_state()
     options = sheet._plot_source_options()
     assert PlotSource.RAW in options and PlotSource.LIVE_CALC in options, f"{options=}"
@@ -474,7 +469,8 @@ def test_no_h5_still_offers_existing_tsv_result(tmp_path):
     text = tmp_path / "20240101_bin0s@i01_20240101.tsv"
     text.write_text("Time\tv\tu\n2024-01-01T00:00:00\t1\t2\n", encoding="ascii")
     sheet = _FakeSheet(tmp_path / "@i01.txt", plot_cfg={"run_overlay": "on"}, use_h5="off")
-    sheet._cfg["out"] = {"text_path": str(tmp_path), "dt_bins": [0], "dt_bins_min_save_text": 0}
+    sheet._cfg["write"] = {"tsv": {"text_path": str(tmp_path)}}
+    sheet._cfg["processing"] = {"binning": {"dt_bins": [0], "dt_bins_min_save_text": 0}}
     sheet._recompute_output_state()
     assert sheet._plot_output_available is True, "TSV must remain available without HDF5"
     assert any(

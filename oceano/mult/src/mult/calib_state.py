@@ -9,7 +9,7 @@ the Run pipeline call are called directly:
 * :func:`tcm._xr.coefs.get_coef_zeroing_matrix` — ``g0xyz`` → ``Rz``
 * :func:`tcm.incl_calc.coefs.get_coef_azimuth_shift` — ``coordinates``/``azimuth_add`` → shift
 
-The *window* triggers (``time_ranges_zeroing``/``time_ranges_azimuth``) are not
+The *window* triggers (``zeroing.time_ranges``/``azimuth.time_ranges``) are not
 handled here: they need the loaded preview window and belong to
 :func:`mult.preview.recompute`, which already forwards ``calib`` to
 :func:`tcm._xr.coefs.prepare_coefs`.
@@ -37,8 +37,13 @@ NAN = float("nan")
 #: to :func:`mult.preview.recompute` (Tk: ``tcm_gui.sheet.instant_calib``).
 KINDS: tuple[str, ...] = ("g0xyz", "coordinates", "azimuth_add")
 
-#: The dotted config path each kind lives at — the sheet row that hosts its checkbox.
-KIND_PATHS: dict[str, str] = {kind: f"input.calib.{kind}" for kind in KINDS}
+#: The dotted config path each kind lives at (under the one-shot corrections) —
+#: the sheet row that hosts its checkbox.
+KIND_PATHS: dict[str, str] = {
+    "g0xyz": "coefficients.corrections.zeroing.g0xyz",
+    "coordinates": "coefficients.corrections.azimuth.coordinates",
+    "azimuth_add": "coefficients.corrections.azimuth.azimuth_add",
+}
 
 
 def _finites(values: Sequence[Any]) -> bool:
@@ -78,7 +83,7 @@ def states(triggers: Triggers) -> dict[str, str]:
 
 
 def read_triggers(cfg: Any) -> Triggers:
-    """The session's ``input.calib.*`` → :class:`Triggers` (NaN where unset).
+    """The session's ``coefficients.corrections`` → :class:`Triggers` (NaN where unset).
 
     The config sheet is the only input surface, so this reads what the sheet wrote — and the
     host hands over the row's **dict**, which ``OmegaConf.select`` cannot read on its own
@@ -92,10 +97,10 @@ def read_triggers(cfg: Any) -> Triggers:
         values = list(OmegaConf.select(cfg, dotted, default=()) or ())
         return tuple(float(v) if v is not None and np.isfinite(float(v)) else NAN for v in values[:n])
 
-    add = OmegaConf.select(cfg, "input.calib.azimuth_add", default=None)
+    add = OmegaConf.select(cfg, KIND_PATHS["azimuth_add"], default=None)
     return Triggers(
-        g0xyz=_floats("input.calib.g0xyz", G0XYZ_N),
-        coordinates=_floats("input.calib.coordinates", COORDS_N),
+        g0xyz=_floats(KIND_PATHS["g0xyz"], G0XYZ_N),
+        coordinates=_floats(KIND_PATHS["coordinates"], COORDS_N),
         azimuth_add=float(add) if add is not None else NAN,
     )
 
@@ -121,7 +126,7 @@ def apply(kind: str, triggers: Triggers, coefs: Any) -> Any:
 
 @dataclass(frozen=True, slots=True)
 class Triggers:
-    """``input.calib`` trigger values — NaN means "not set" (an empty Tk cell).
+    """``coefficients.corrections`` trigger values — NaN means "not set" (an empty Tk cell).
 
     ``windows`` are the selector's regions, kept as ISO pairs so a patch can be
     built without consulting the config tree.
@@ -189,26 +194,36 @@ def azimuth_shift(base: float, triggers: Triggers, data_date: datetime | None = 
 
 
 def calib_patch(triggers: Triggers) -> dict[str, Any]:
-    """Lab triggers → the ``input.calib`` one-shot block for the YAML patch.
+    """Lab triggers → the ``coefficients.corrections`` one-shot patch.
 
-    Unset triggers are **omitted** rather than written as empty: ``input.calib`` is
-    consume-once, so an explicit ``[]``/``0`` would clear a block a later Run still
+    Unset triggers are **omitted** rather than written as empty: the block is
+    consume-once, so an explicit ``[]``/``0`` would clear a trigger a later Run still
     needs (same reasoning as :meth:`mult.selector.Regions.patch`).
     """
-    patch: dict[str, Any] = {}
-    if triggers.g0xyz_ready:
-        patch["g0xyz"] = [float(v) for v in triggers.g0xyz]
-    if triggers.coords_ready:
-        patch["coordinates"] = [float(v) for v in triggers.coordinates]
-    if triggers.add_ready:
-        patch["azimuth_add"] = float(triggers.azimuth_add)
-    for key, windows in (
-        ("time_ranges_zeroing", triggers.time_ranges_zeroing),
-        ("time_ranges_azimuth", triggers.time_ranges_azimuth),
-    ):
-        if windows:
-            patch[key] = [[start, end] for start, end in windows]
-    return patch
+    zeroing = {
+        key: value
+        for key, value in (
+            ("g0xyz", [float(v) for v in triggers.g0xyz] if triggers.g0xyz_ready else None),
+            (
+                "time_ranges",
+                [[start, end] for start, end in triggers.time_ranges_zeroing] or None,
+            ),
+        )
+        if value
+    }
+    azimuth = {
+        key: value
+        for key, value in (
+            ("coordinates", [float(v) for v in triggers.coordinates] if triggers.coords_ready else None),
+            ("azimuth_add", float(triggers.azimuth_add) if triggers.add_ready else None),
+            (
+                "time_ranges",
+                [[start, end] for start, end in triggers.time_ranges_azimuth] or None,
+            ),
+        )
+        if value
+    }
+    return {key: body for key, body in (("zeroing", zeroing), ("azimuth", azimuth)) if body}
 
 
 def to_prepare_coefs(triggers: Triggers) -> dict[str, Any]:

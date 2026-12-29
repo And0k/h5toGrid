@@ -53,7 +53,7 @@ def _clean_ctx():
     clear()
 
 
-_STAGE_PLAN = [Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.WRITE]
+_STAGE_PLAN = [Stage.RAW, Stage.COEFS, Stage.PROC, Stage.WRITE]
 
 
 def _set_plan() -> None:
@@ -335,14 +335,14 @@ class TestImmediatePublication:
         try:
             _set_plan()
             set_probe("i90", 1, 1, 2, 1)
-            set_stage(1, "load")
+            set_stage(1, "raw")
             captured.clear()
-            set_sublevel("read", chunk=2, chunk_total=10)
-            assert ("stage", 2, 10, "read") in captured, (
+            set_sublevel("time_correction", chunk=2, chunk_total=10)
+            assert ("stage", 2, 10, "time_correction") in captured, (
                 f"sublevel must publish the leaf bar immediately: {captured!r}"
             )
             overall = next(row[1] for row in captured if row[0] == "overall")
-            assert overall.endswith(f"1/3.{THIN}Read{HIER}Chunk 2/10"), (
+            assert overall.endswith(f"1/3.{THIN}Time correction{HIER}Chunk 2/10"), (
                 f"overall must carry the indexed sublevel and chunk: {overall!r}"
             )
         finally:
@@ -373,7 +373,7 @@ class TestImmediatePublication:
         pb.set_runtime(mock_rt)
         try:
             set_probe("i90", 1, 1, 1, 1)
-            set_stage_plan(6, [Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.NC, Stage.TSV, Stage.NC])
+            set_stage_plan(6, [Stage.RAW, Stage.COEFS, Stage.PROC, Stage.NC, Stage.TSV, Stage.NC])
             captured.clear()
             tick(Stage.NC, chunk=2, chunk_total=4)
             overall = next(row[1] for row in captured if row[0] == "overall")

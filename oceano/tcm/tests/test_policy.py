@@ -1,4 +1,4 @@
-"""IOPolicy resolution matrix — program.use_h5 × runtime availability (tcm/policy.py)."""
+"""IOPolicy resolution matrix — control.execution.use_h5 × runtime availability (tcm/policy.py)."""
 
 from __future__ import annotations
 
@@ -7,13 +7,12 @@ import logging
 import pytest
 from omegaconf import OmegaConf
 
-from tcm import _constants, policy
+from tcm import _constants, config, policy
 from tcm.policy import H5DisabledError, H5Mode, IOPolicy
-from tcm.schema import UseH5
 
 
 def _cfg(use_h5: str):
-    return OmegaConf.create({"program": {"use_h5": use_h5}})
+    return OmegaConf.create({"control": {"execution": {"use_h5": use_h5}}})
 
 
 class TestResolve:
@@ -49,7 +48,7 @@ class TestResolve:
         assert any("use_h5=prefer" in r.message for r in caplog.records)
 
     def test_default_missing_program(self, monkeypatch):
-        """Absent program.use_h5 composes as auto."""
+        """Absent control.execution.use_h5 composes as auto."""
         monkeypatch.setattr(_constants, "H5_AVAILABLE", True)
         assert IOPolicy.resolve(OmegaConf.create({})).h5
 
@@ -57,36 +56,36 @@ class TestResolve:
 class TestDataExts:
     def test_h5_exts(self):
         """Enabled policy admits CSV + HDF5 + NC."""
-        assert IOPolicy(UseH5.AUTO, True).data_exts >= {".nc", ".h5"}
+        assert IOPolicy(config.UseH5.AUTO, True).data_exts >= {".nc", ".h5"}
 
     def test_no_h5_csv_only(self):
         """Disabled policy admits CSV only (search skips binary)."""
-        assert IOPolicy(UseH5.OFF, True).data_exts == _constants.EXT_CSV
+        assert IOPolicy(config.UseH5.OFF, True).data_exts == _constants.EXT_CSV
 
 
 class TestGuards:
     def test_require_nc_ok(self):
         """Enabled policy passes through."""
-        assert IOPolicy(UseH5.AUTO, True).require_nc("op") is None
+        assert IOPolicy(config.UseH5.AUTO, True).require_nc("op") is None
 
     def test_require_nc_missing_dep(self):
         """Missing libs raise ImportError even when requested."""
         with pytest.raises(ImportError, match="h5py/netCDF4 are unavailable"):
-            IOPolicy(UseH5.AUTO, False).require_nc("op")
+            IOPolicy(config.UseH5.AUTO, False).require_nc("op")
 
     def test_require_nc_disabled(self):
         """Explicit off raises H5DisabledError (config choice, not missing dep)."""
         with pytest.raises(H5DisabledError, match="use_h5=off"):
-            IOPolicy(UseH5.OFF, True).require_nc("op")
+            IOPolicy(config.UseH5.OFF, True).require_nc("op")
 
     def test_allow_nc_logs_skip_once(self, caplog):
         """allow_nc returns False + INFO skip line under off; silent under auto-missing."""
         with caplog.at_level(logging.DEBUG, logger="tcm.policy"):
-            assert IOPolicy(UseH5.OFF, True).allow_nc("op") is False
+            assert IOPolicy(config.UseH5.OFF, True).allow_nc("op") is False
         assert any("NC/HDF5 skipped" in r.message for r in caplog.records)
         with caplog.at_level(logging.DEBUG, logger="tcm.policy"):
             caplog.clear()
-            assert IOPolicy(UseH5.AUTO, False).allow_nc("op") is False
+            assert IOPolicy(config.UseH5.AUTO, False).allow_nc("op") is False
         assert not [r for r in caplog.records if "NC/HDF5 skipped" in r.message]
 
 
@@ -100,7 +99,7 @@ class TestContextIsolation:
     def test_token_restore(self):
         """ContextVar token reset restores the prior value (cross-suite pollution guard)."""
         before = policy.io()
-        token = policy._io.set(IOPolicy(UseH5.OFF, True))
+        token = policy._io.set(IOPolicy(config.UseH5.OFF, True))
         assert not policy.io().h5
         policy._io.reset(token)
         assert policy.io() is before
@@ -108,7 +107,7 @@ class TestContextIsolation:
     def test_init_io_from_cfg(self, monkeypatch):
         """init_io resolves + installs; effective_data_exts follows."""
         monkeypatch.setattr(_constants, "H5_AVAILABLE", True)
-        token = policy._io.set(IOPolicy(UseH5.OFF, True))
+        token = policy._io.set(IOPolicy(config.UseH5.OFF, True))
         try:
             policy.init_io(_cfg("auto"))
             assert policy.io().h5

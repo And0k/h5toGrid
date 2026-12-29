@@ -1,4 +1,4 @@
-"""Tests for tcm.cli, tcm.schema ConfigStore registration, and bundled config accessibility."""
+"""Tests for tcm.cli, tcm.config ConfigStore registration, and bundled config accessibility."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ class TestParseDataPath:
                 id="positional-first",
             ),
             pytest.param(
-                ["prog", "some/path", "program.return_=generate"], "some/path", 2, id="with-override"
+                ["prog", "some/path", "control.execution.return_=end"], "some/path", 2, id="with-override"
             ),
         ],
     )
@@ -80,18 +80,18 @@ class TestParseDataPath:
             "prog",
             "B:/data/251201_ABP64@i",
             "t-chain/inclinometer/_raw/file.txt",
-            "filter.corr_time_mode=false",
+            "raw.time_correction.mode=mask",
         ]
         path_in, remaining = parse_data_path(argv)
         assert "," in str(path_in), f"Comma missing in reconstructed path: {path_in}"
-        assert "filter.corr_time_mode=false" in remaining, f"Flag lost from remaining: {remaining}"
+        assert "raw.time_correction.mode=mask" in remaining, f"Flag lost from remaining: {remaining}"
 
 
 class TestHydraArgvQuoting:
-    """input.path is injected directly into DictConfig, bypassing Hydra's override parser."""
+    """raw.path is injected directly into DictConfig, bypassing Hydra's override parser."""
 
     def test_input_path_not_in_hydra_argv(self, tmp_path):
-        """input.path must NOT appear in Hydra argv — injected via OmegaConf instead."""
+        """raw.path must NOT appear in Hydra argv — injected via OmegaConf instead."""
         from tcm.cli import _build_hydra_argv
 
         data_dir = tmp_path / "data"
@@ -99,9 +99,9 @@ class TestHydraArgvQuoting:
 
         argv = _build_hydra_argv(data_dir)
 
-        input_path_arg = next((a for a in argv if "input.path" in a), None)
+        input_path_arg = next((a for a in argv if "raw.path" in a), None)
         assert input_path_arg is None, (
-            f"input.path must not appear in Hydra argv (bypasses ANTLR parser), got: {input_path_arg}"
+            f"raw.path must not appear in Hydra argv (bypasses ANTLR parser), got: {input_path_arg}"
         )
 
     def test_searchpath_in_hydra_argv(self, tmp_path):
@@ -169,7 +169,7 @@ class TestHydraArgvQuoting:
         ],
     )
     def test_input_path_injected_via_overrides(self, tmp_path, path_str):
-        """input.path injected into overrides dict for any path — OmegaConf merge bypasses ANTLR."""
+        """raw.path injected into overrides dict for any path — OmegaConf merge bypasses ANTLR."""
         from tcm.cli import _prepare_overrides
 
         path_in = Path(path_str)
@@ -177,19 +177,23 @@ class TestHydraArgvQuoting:
 
         result = _prepare_overrides(path_in, overrides)
 
-        assert result["input"]["path"] == Path(path_str).as_posix(), f"input.path not in overrides: {result}"
+        assert result["raw"]["path"] == Path(path_str).as_posix(), (
+            f"raw.path not in overrides: {result}"
+        )
 
     def test_input_path_merges_with_existing_overrides(self, tmp_path):
-        """Existing overrides are preserved when input.path is injected."""
+        """Existing overrides are preserved when raw.path is injected."""
         from tcm.cli import _prepare_overrides
 
         path_in = tmp_path / "data" / "file.txt"
-        overrides = {"filter": {"min": 0.1}}
+        overrides = {"processing": {"nan_out": {"min": {"M": 0.1}}}}
 
         result = _prepare_overrides(path_in, overrides)
 
-        assert result["input"]["path"] == path_in.as_posix(), f"input.path not in overrides: {result}"
-        assert result["filter"]["min"] == 0.1, f"Existing override lost: {result}"
+        assert result["raw"]["path"] == path_in.as_posix(), (
+            f"raw.path not in overrides: {result}"
+        )
+        assert result["processing"]["nan_out"]["min"]["M"] == 0.1, f"Existing override lost: {result}"
 
 
 class TestBundledConfigAccessible:
@@ -212,10 +216,11 @@ class TestBundledConfigAccessible:
 
 
 class TestConfigStoreRegistration:
-    """tcm.schema must register structured config groups with Hydra ConfigStore."""
+    """tcm.config must register structured config groups with Hydra ConfigStore."""
 
     @staticmethod
     def _cs_repo():
+        import tcm.config  # noqa: F401 — registration side effect
         from hydra.core.config_store import ConfigStore
 
         return ConfigStore.instance().repo
@@ -223,10 +228,11 @@ class TestConfigStoreRegistration:
     @pytest.mark.parametrize(
         "group",
         [
-            pytest.param("input", id="input/base"),
-            pytest.param("out", id="out/base"),
-            pytest.param("filter", id="filter/base"),
-            pytest.param("program", id="program/base"),
+            pytest.param("raw", id="raw/base"),
+            pytest.param("coefficients", id="coefficients/base"),
+            pytest.param("processing", id="processing/base"),
+            pytest.param("write", id="write/base"),
+            pytest.param("control", id="control/base"),
         ],
     )
     def test_group_registered(self, group):
@@ -257,7 +263,7 @@ class TestFlagBypass:
         monkeypatch.setattr("sys.argv", ["prog", "--cfg", "job"])
         assert cli.call_in_raw_dir(fun, exit_on_error=False) is None
         fun.assert_not_called()
-        assert "input:" in capsys.readouterr().out
+        assert "raw:" in capsys.readouterr().out
 
     def test_no_path_no_flag_usage_error(self, monkeypatch, capsys):
         """Bare prog with no path → friendly usage error, not FileNotFoundError."""

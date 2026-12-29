@@ -35,9 +35,11 @@ def test_a_measured_cruise_directory_is_recognised_as_a_parent() -> None:
 
 
 def test_lightweight_row_empties_time_ranges_but_keeps_the_rest() -> None:
-    row = scan_probe.lightweight_row("s", {"input": {"path": "a", "time_ranges": ["x"]}, "out": {}})
-    assert row["cfg"]["input"]["time_ranges"] == []
-    assert row["cfg"]["input"]["path"] == "a"
+    row = scan_probe.lightweight_row(
+        "s", {"raw": {"path": "a", "time_ranges": ["x"]}, "write": {}}
+    )
+    assert row["cfg"]["raw"]["time_ranges"] == []
+    assert row["cfg"]["raw"]["path"] == "a"
 
 
 def test_discover_anchors_returns_the_single_raw_dir(tmp_path) -> None:

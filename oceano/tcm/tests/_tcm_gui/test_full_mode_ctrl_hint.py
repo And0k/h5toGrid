@@ -245,6 +245,119 @@ class TestFullModeCommit:
         cs.load.assert_called_once()
         assert cs.load.call_args.kwargs["full"] is True
 
+    def test_nc_coefs_reload_logs_user_coefs_stage(self, tmp_path, caplog):
+        """A chosen ``*.nc`` fills the cfg and journals ``User›Coefs`` (pcid-form group included)."""
+        import logging
+
+        import numpy as np
+
+        from tcm import stage_ctx
+        from tcm._xr.coefs import save_coefs_to_nc
+        from tcm_gui.app import App
+
+        # Comma inside the directory name (``261217@ip7,11-18-stand``): the
+        # joined-path split must not truncate it to ``…/261217@ip7``.
+        nc_path = tmp_path / "261217@ip7,11-18-stand" / "probe.raw.nc"
+        nc_path.parent.mkdir(parents=True)
+        # Stored under the pcid form — the GUI asks by tbl form (incl90).
+        save_coefs_to_nc(
+            nc_path,
+            "i90",
+            {"Ag": np.eye(3) * 0.002, "Cg": np.array([11.0, 12.0, 13.0]), "date": "2024-01-02T03:04:05"},
+            pcid="i90",
+        )
+        app = App.__new__(App)
+        app._full_mode = True
+        app._maybe_switch_to_full_mode = lambda: True
+        cs = SimpleNamespace(_cfg={"coefficients": {}}, load=MagicMock())
+        app._pages = {"i90": cs}
+
+        filt = stage_ctx.StageContextFilter()
+        stage_ctx._lf.addFilter(filt)
+        token = stage_ctx.begin_section("User", "edit configs and plots")
+        try:
+            with caplog.at_level(logging.INFO, logger="tcm.stage_ctx"):
+                App._set_coefs_and_reload(app, "i90", str(nc_path))
+        finally:
+            stage_ctx.end_section(token)
+            stage_ctx._lf.removeFilter(filt)
+
+        # The reload merges the NC layer for display, then restores the
+        # pre-reload YAML baseline: loaded coefs must diff as changed leaves
+        # at bundle save (persisted to the run YAML), not pose as saved state.
+        assert cs._cfg["coefficients"] == {}, (
+            f"baseline must stay pre-reload after the display merge: {cs._cfg['coefficients']=}"
+        )
+        records = [
+            r for r in caplog.records if getattr(r, "stage_prefix", "") == f"User{stage_ctx.HIER}Coefs"
+        ]
+        assert records, f"no User›Coefs boundary in {[r.getMessage() for r in caplog.records]!r}"
+        message = records[-1].getMessage()
+        assert "probe.raw.nc" in message and "Ag" in message, (
+            f"Coefs stage must name source+keys: {message!r}"
+        )
+        cs.load.assert_called_once()
+
+    def test_nc_without_coef_group_logs_unchanged(self, tmp_path, caplog):
+        """No coef group in the chosen NC: ``User›Coefs`` says values unchanged (no silent defaults)."""
+        import logging
+
+        import h5py
+
+        from tcm import stage_ctx
+        from tcm_gui.app import App
+
+        nc_path = tmp_path / "empty.nc"
+        with h5py.File(nc_path, "w") as f:
+            f.create_dataset("incl90/time", data=[0.0, 1.0])
+        app = App.__new__(App)
+        app._full_mode = True
+        app._maybe_switch_to_full_mode = lambda: True
+        cs = SimpleNamespace(
+            _cfg={"coefficients": {"Ag": [[1, 0, 0], [0, 1, 0], [0, 0, 1]]}}, load=MagicMock()
+        )
+        app._pages = {"i90": cs}
+
+        filt = stage_ctx.StageContextFilter()
+        stage_ctx._lf.addFilter(filt)
+        token = stage_ctx.begin_section("User", "edit configs and plots")
+        try:
+            with caplog.at_level(logging.INFO, logger="tcm.stage_ctx"):
+                App._set_coefs_and_reload(app, "i90", str(nc_path))
+        finally:
+            stage_ctx.end_section(token)
+            stage_ctx._lf.removeFilter(filt)
+
+        assert cs._cfg["coefficients"]["Ag"] == [[1, 0, 0], [0, 1, 0], [0, 0, 1]], (
+            "a coef-less NC must not overwrite displayed values with defaults"
+        )
+        assert any(
+            "no coefficient group loaded" in r.getMessage()
+            for r in caplog.records
+            if getattr(r, "stage_prefix", "") == f"User{stage_ctx.HIER}Coefs"
+        ), f"missing unchanged notice in {[r.getMessage() for r in caplog.records]!r}"
+
+
+def test_split_joined_paths_keeps_comma_inside_single_path(tmp_path):
+    """Drive-aware split: comma-in-dir single path, absolute multi-join, relative list."""
+    from tcm_gui.app.pages import _split_joined_paths
+
+    single = tmp_path / "261217@ip7,11-18-stand" / "261217.raw.nc"
+    single.parent.mkdir(parents=True)
+    single.touch()
+    other = tmp_path / "other.raw.nc"
+    other.touch()
+    assert _split_joined_paths(str(single)) == [str(single)], (
+        "an existing path containing a comma is one path, never truncated at the comma"
+    )
+    assert _split_joined_paths(f"{single},{other}") == [str(single), str(other)], (
+        "a multi-select join splits only at the comma before the next drive"
+    )
+    assert _split_joined_paths("a.nc,b.nc") == ["a.nc", "b.nc"], (
+        "a relative multi-list (joined string cannot exist) keeps the naive split"
+    )
+    assert _split_joined_paths(str(other)) == [str(other)]
+
 
 class TestOverlayCtrlPoll:
     def test_ctrl_transition_fires_callback_and_republishes(self, monkeypatch):

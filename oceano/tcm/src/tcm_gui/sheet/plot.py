@@ -7,10 +7,11 @@ at their own true time axis — never remapped.  Navigation is approximate and
 iterative: :class:`tcm._xr.plot.RowTimeMap` anchors are refined after every page
 and at most one corrective retry follows a gesture.
 
-The legend's source selector chooses the displayed data: raw channels or
-computed channels of the base page, or the persisted processed output.  Output
-pages are loaded lazily for the visible window and cached separately, so they
-never evict the base page.
+The legend's source selector chooses the displayed data: raw and computed
+(live-calc) channels per source file — of the original file always, and of the
+covering raw NC additionally when the original is text — or the persisted
+processed output.  Output pages are loaded lazily for the visible window and
+cached separately, so they never evict the base page.
 """
 
 from __future__ import annotations
@@ -23,13 +24,15 @@ from dataclasses import replace
 from pathlib import Path
 from queue import Empty, Queue
 from tkinter import filedialog
+from typing import Final
 
 import numpy as np
 from meta_finder import data_proc_funcs as dpf
 from utils import log_init
 
-from tcm import _constants, config_yaml, paths, recovery, schema, stage_ctx
+from tcm import _constants, config, config_yaml, paths, recovery, stage_ctx
 from tcm import format as tcm_format
+from tcm.to_omegaconf import select_path
 from tcm._xr.plot import (
     PlotPage,
     PlotWindow,
@@ -43,6 +46,7 @@ from tcm._xr.plot import (
 )
 from tcm_gui import _threads as gui_threads
 from tcm_gui import memory as gui_memory
+from tcm_gui._cell_spec import parse_float
 from tcm_gui._i18n import STRINGS as _S
 from tcm_gui.plot import (
     COMPUTED_CHANNEL_ORDER,
@@ -51,6 +55,7 @@ from tcm_gui.plot import (
     PlotSource,
     SheetTimePlot,
     add_res_span,
+    channel_label,
     channel_names,
     count_within,
     default_selection,
@@ -78,6 +83,32 @@ _PLOT_STALL_S = 120.0  # no page/preview for this long: stop claiming the plot i
 _MISSING_MIN_FRACTION = 0.01  # an unloaded edge sliver below this share of the view is ignored
 _PLOT_IO_RETRY_DELAYS_S = (1.0, 2.0, 5.0)  # transient drive/handle IO (Errno 22, sharing violation)
 _PLOT_IO_RETRIES = 3
+#: Live-bad reason key → short selector-suffix key (the explanatory cause, not a generic "bad").
+_LIVE_BAD_SHORT: Final[dict[str, str]] = {
+    "plot.source.live_bad_no_coefs": "plot.source.live_bad_short_no_coefs",
+    "plot.source.live_bad_empty": "plot.source.live_bad_short_empty",
+}
+
+
+def _deep_overlay(base: Mapping, patch: Mapping) -> dict:
+    """Recursive plain-dict overlay (patch wins per leaf; dicts merge key-wise)."""
+    out = dict(base or {})
+    for key, value in (patch or {}).items():
+        out[key] = (
+            _deep_overlay(out[key], value)
+            if isinstance(value, Mapping) and isinstance(out.get(key), Mapping)
+            else value
+        )
+    return out
+
+
+#: Journal copy of the live-bad reasons: English literals only (GUI/i18n.md — logs are never localized).
+_LIVE_BAD_LOG: Final[dict[str, str]] = {
+    "plot.source.live_bad_no_coefs": (
+        "no calibration coefficients (defaults only) - live calculation yields nothing; showing raw channels"
+    ),
+    "plot.source.live_bad_empty": "live calculation produced no finite computed channels - showing raw channels",
+}
 
 
 def _ordered_edge(edge: list[str] | None) -> tuple[str, str] | None:
@@ -91,7 +122,7 @@ def _ordered_edge(edge: list[str] | None) -> tuple[str, str] | None:
         return None
     try:
         first, last = np.datetime64(edge[0], "ns"), np.datetime64(edge[-1], "ns")
-    except TypeError, ValueError:
+    except (TypeError, ValueError):
         return None
     return (edge[0], edge[-1]) if first < last else None
 
@@ -128,6 +159,7 @@ class SheetPlotMixin:
         self._plot_window: PlotWindow | None = None
         self._plot_target_window: PlotWindow | None = None
         self._plot_requested_window: PlotWindow | None = None
+        self._plot_request_path: str | None = None  # file the in-flight/last base load reads
         self._plot_request_job = None
         self._plot_held_item = None  # a settled page kept back while a drag is in flight
         self._plot_stale_parts: tuple = ()  # view parts being reloaded (tinted under the data)
@@ -151,6 +183,9 @@ class SheetPlotMixin:
         self._plot_token = 0
         self._plot_touch = time.monotonic()  # last page/preview activity of the base load
         self._plot_queue: Queue = Queue()
+        self._plot_errors: dict[
+            int, str
+        ] = {}  # token → worker failure line, logged by the poll on the Tk thread
         self._plot_poll_job = None
         self._plot_refresh_job = None
         self._plot_pending_view = None  # view applied to the next created plot (tab switch)
@@ -184,6 +219,9 @@ class SheetPlotMixin:
         self._plot_output_loading = False
         self._plot_output_requested: PlotWindow | None = None
         self._plot_output_key: tuple | None = None
+        self._plot_output_bad: dict[str, str] = {}  # source cache key -> why it yields nothing
+        self._plot_live_bad: str = ""  # i18n reason key: live calc yields no computed channels
+        self._plot_output_done: set[tuple] = set()  # (cache key, span) fully asked without data
         self._plot_output_probe: tuple[float, float] | None = None  # a hole requested exactly
         self._plot_output_cancel = threading.Event()
         self._plot_output_token = 0
@@ -306,6 +344,7 @@ class SheetPlotMixin:
         self._cancel_output_worker()
         self._destroy_time_plot()
         self._plot_data = None
+        self._plot_request_path = None
         self._plot_page = None
         self._plot_window = None
         self._plot_target_window = None
@@ -338,7 +377,7 @@ class SheetPlotMixin:
 
     # ---- paged mode ------------------------------------------------------------------------------------
     def _plot_path(self):
-        return ((getattr(self, "_cfg", {}) or {}).get("input") or {}).get("path")
+        return select_path(getattr(self, "_cfg", {}) or {}, "raw.path")
 
     def _base_load_path(self):
         """Prefer the raw NC when it already holds this probe's data.
@@ -356,10 +395,10 @@ class SheetPlotMixin:
         load_path = path
         try:
             cfg = getattr(self, "_cfg", {}) or {}
-            out = cfg.get("out") or {}
-            layout = paths.PathLayout.from_cfg(cfg.get("input") or {}, out)
+            layout = paths.PathLayout.from_cfg(cfg)
+            save = (cfg.get("raw") or {}).get("save") or {}
             raw_path = (
-                None if "raw_db_path" in out and not out.get("raw_db_path") else layout.resolve("raw_db")
+                None if "raw_db_path" in save and not save.get("raw_db_path") else layout.resolve("raw_db")
             )
             pcid = self._plot_pcid(Path(key))
             if (
@@ -373,15 +412,77 @@ class SheetPlotMixin:
         self._plot_base_cache = (key, load_path)
         return load_path
 
+    def _has_raw_nc(self) -> bool:
+        """A covering raw NC distinct from a text original exists for this probe.
+
+        Only then are there two files to offer: the original text and the raw NC
+        the fast path reads.  A binary (NC/HDF5) original or no covering raw NC
+        leaves the single ``raw`` entry reading its own file.
+        """
+        path, best = self._plot_path(), self._base_load_path()
+        return bool(
+            path
+            and best
+            and str(best) != str(path)
+            and Path(str(path)).suffix.lower() in _constants.EXT_CSV
+            and Path(str(best)).suffix.lower() in _constants.EXT_BINARY
+        )
+
+    def _raw_nc_group(self) -> str:
+        """NC group (table) of this probe in the raw archive, ``""`` when unknown."""
+        pcid = self._plot_pcid(self._plot_path())
+        return tcm_format.pcid_to_raw_name(pcid) if pcid else ""
+
+    def _load_path_for(self, source: object):
+        """File a base source reads: the original file for the text pair, else the best raw source.
+
+        Entries come in raw + live-calc pairs per source file.  ``raw`` and
+        ``live txt`` always read exactly the labelled original (``raw.path``),
+        so a text source is parsed as text (raw channels, or computed ones)
+        even when a covering raw NC exists; the raw-NC and live-calc entries
+        read the resolved best file (raw NC when it holds this probe, else the
+        original).
+        """
+        if isinstance(source, PlotSource) and source.is_original:
+            return self._plot_path()
+        return self._base_load_path() or self._plot_path()
+
+    def _active_load_path(self):
+        """File the active base source reads (see :meth:`_load_path_for`)."""
+        return self._load_path_for(self._plot_source)
+
+    def _requested_load_path(self):
+        """File of the load whose page is being applied (its request already stamped it)."""
+        return self._plot_request_path or self._active_load_path() or self._plot_path()
+
+    def _raw_fallback_source(self) -> PlotSource:
+        """Raw-channel twin of the live-calc file: raw NC when present, else the original."""
+        return PlotSource.RAW_NC if self._has_raw_nc() else PlotSource.RAW
+
+    def _live_twin_of(self, source: object) -> PlotSource:
+        """Live entry paired with a raw entry's file (``RAW`` → text live when split)."""
+        return (
+            PlotSource.LIVE_TXT if source is PlotSource.RAW and self._has_raw_nc() else PlotSource.LIVE_CALC
+        )
+
+    def _raw_twin_of(self, source: object) -> PlotSource:
+        """Raw entry paired with a live entry's file (``live txt`` → ``raw``)."""
+        return (
+            PlotSource.RAW
+            if isinstance(source, PlotSource) and source.is_original
+            else self._raw_fallback_source()
+        )
+
     def _invalidate_base_cache(self) -> None:
         self._plot_base_cache = None
+        self._plot_request_path = None
 
     def _active_kind(self, *, output: bool) -> str:
         """File kind of the running load, read from the source the selector shows."""
         if output:
             source = self._plot_output_source or self._legacy_output_source()
             return self._kind_of(source.paths[0]) if source is not None and source.paths else "TSV"
-        return self._kind_of(self._base_load_path() or self._plot_path())
+        return self._kind_of(self._active_load_path() or self._plot_path())
 
     def _sync_plot_busy(self) -> None:
         """Mirror paging activity to the stage-progress indicator.
@@ -485,26 +586,24 @@ class SheetPlotMixin:
         self._plot_held_item = None
         self._plot_target_window = None
         self._plot_requested_window = None
+        self._plot_request_path = None
         self._plot_token += 1
         self._sync_plot_busy()
 
     def _cfg_input(self) -> dict:
-        return dict((getattr(self, "_cfg", {}) or {}).get("input") or {})
-
-    def _cfg_filter(self) -> dict:
-        return dict((getattr(self, "_cfg", {}) or {}).get("filter") or {})
+        return dict(select_path(getattr(self, "_cfg", {}) or {}, "raw") or {})
 
     # ---- persisted-output source -----------------------------------------------------------------------
     def _output_cfg(self) -> dict:
-        plot = ((getattr(self, "_cfg", {}) or {}).get("program") or {}).get("plot")
+        plot = select_path(getattr(self, "_cfg", {}) or {}, "control.plot")
         return dict(plot) if isinstance(plot, Mapping) else {}
 
     def _output_mode(self) -> str:
-        return str(self._output_cfg().get("run_overlay") or schema.RunOverlay.AUTO)
+        return str(self._output_cfg().get("run_overlay") or config.RunOverlay.AUTO)
 
     def _output_min_free_mb(self) -> int:
         value = self._output_cfg().get("run_overlay_min_free_mb")
-        default = schema.ConfigPlot().run_overlay_min_free_mb
+        default = config.PlotOutputControl().run_overlay_min_free_mb
         return int(value if value is not None else default)
 
     def _output_missing_reason(self) -> str:
@@ -524,12 +623,12 @@ class SheetPlotMixin:
     def _output_guard(self) -> tuple[bool, str]:
         """Apply the configured RAM reserve before offering the output source."""
         mode = self._output_mode()
-        if mode == schema.RunOverlay.OFF:
-            return False, "disabled by program.plot.run_overlay"
+        if mode == config.RunOverlay.OFF:
+            return False, "disabled by control.plot.run_overlay"
         n_channels = max(len(COMPUTED_CHANNEL_ORDER), len(RAW_CHANNEL_ORDER))
         required = gui_memory.estimate_output_bytes(_PAGE_ROWS, n_channels)
         min_free = gui_memory.mb_to_bytes(self._output_min_free_mb())
-        force = mode == schema.RunOverlay.ON
+        force = mode == config.RunOverlay.ON
         ok, reason = gui_memory.check_budget(required, min_free, force=force)
         if ok and force and not self._plot_output_warned:
             _lf.warning("Output plot forced for {} despite the RAM guard ({})", self._plot_path(), reason)
@@ -566,6 +665,9 @@ class SheetPlotMixin:
         )
         sources = tuple(dict.fromkeys((*discovered, *self._plot_custom_sources)))
         self._plot_output_sources = sources
+        keys = {str(source.cache_key) for source in sources}
+        self._plot_output_bad = {k: v for k, v in self._plot_output_bad.items() if k in keys}
+        self._plot_output_done = {d for d in self._plot_output_done if d[0] in keys}
         if not sources:
             self._plot_output_source = None
             self._plot_output_path = None
@@ -595,19 +697,55 @@ class SheetPlotMixin:
         """Best raw file name used by live calculation (raw NC when present)."""
         return Path(str(self._base_load_path() or self._plot_path() or "")).name
 
+    def _live_label_name(self, source: object) -> str:
+        """File name a live entry reads: the original for ``live txt``, else the best file."""
+        return (
+            self._base_source_label()
+            if isinstance(source, PlotSource) and source.is_live and source.is_original
+            else self._live_source_label()
+        )
+
+    def _live_option_label(self, name: str) -> str:
+        """Live-entry selector label: ``from source: <name>`` plus the shared bad suffix."""
+        suffix = (
+            f" ({_S.get(_LIVE_BAD_SHORT.get(key, ''), _S.get('plot.source.bad', 'bad'))})"
+            if (key := self._live_is_bad())
+            else ""
+        )
+        return self._source_label("plot.source.live_calc", name) + suffix
+
+    def _raw_nc_source_label(self) -> str:
+        """Raw archive name with this probe's group: ``<name>.raw.nc/<group>``."""
+        name = Path(str(self._base_load_path() or "")).name
+        return f"{name}/{group}" if (group := self._raw_nc_group()) else name
+
     def _plot_source_options(self) -> dict[object, str]:
-        """All discovered sources with localized ``kind: file name`` labels."""
+        """All discovered sources with localized ``kind: file name`` labels.
+
+        The output entries stay listed even when a source is blocked or known
+        bad: the selector is the user's escape hatch, a bad TSV must never hide
+        the raw options or itself (the bad one carries a marker instead).
+        """
+        # Bad entries carry the short cause ("no coefficients", "no data"), never a generic mark.
+        # The live-bad suffix lands on both live entries alike: one mark, both pairs.
+        live_label = self._live_option_label(self._live_source_label())
+        # Raw + live-calc pairs per source file, added simultaneously: the text
+        # pair reads the original, the NC pair the covering archive (only when
+        # both files exist); a binary original has just its own pair.
         options: dict[object, str] = {
             PlotSource.RAW: self._source_label("plot.source.raw", self._base_source_label()),
-            PlotSource.LIVE_CALC: self._source_label("plot.source.live_calc", self._live_source_label()),
         }
-        if self._plot_output_available:
-            options.update(
-                {
-                    source: self._source_label("plot.source.result", source.name)
-                    for source in self._plot_output_sources
-                }
-            )
+        if self._has_raw_nc():
+            options[PlotSource.LIVE_TXT] = self._live_option_label(self._base_source_label())
+            options[PlotSource.RAW_NC] = self._source_label("plot.source.raw", self._raw_nc_source_label())
+        options[PlotSource.LIVE_CALC] = live_label
+        options.update(
+            {
+                source: self._source_label("plot.source.result", source.name)
+                + (f" ({self._bad_short(reason)})" if (reason := self._output_is_bad(source)) else "")
+                for source in self._plot_output_sources
+            }
+        )
         options[PlotSource.CUSTOM] = _S.get("plot.source.custom", "other processed file…")
         return options
 
@@ -621,7 +759,10 @@ class SheetPlotMixin:
         return self._plot_source or PlotSource.LIVE_CALC
 
     def _plot_legend_reason(self) -> str:
-        """One-line output explanation only when an output is expected or active."""
+        """Paragraph-per-source explanation when a source failed or is unavailable."""
+        bad = "\n\n".join(d for d in (self._live_bad_detail(), self._output_bad_detail()) if d)
+        if bad:
+            return bad  # a source that yielded nothing explains itself, naming the source
         if self._plot_output_available:
             return ""
         if (
@@ -632,17 +773,155 @@ class SheetPlotMixin:
             return self._plot_output_reason
         return ""
 
+    def _output_bad_details(self) -> dict[object, str]:
+        """Bad sources as ``<kind> plot <name>: <reason>`` keyed by source.
+
+        The wording is the log's, so the message names the source it belongs
+        to: the legend shows it over the blank panel area and over that source's
+        row in the open selector list.  A fallback to live calculation clears
+        the active output but not the bad mark, so the active source joins
+        the list even when it is not among the offered outputs.  A live source
+        that yields no computed channels joins under its own key the same way.
+        """
+        sources = list(self._plot_output_sources)
+        if (active := self._plot_output_source or self._legacy_output_source()) is not None:
+            if active not in sources:
+                sources.insert(0, active)
+        template = _S.get("plot.source.bad_detail", "Output plot {name}: {reason}")
+        details = {
+            source: template.format(name=source.name, reason=bad)
+            for source in sources
+            if (bad := self._output_is_bad(source))
+        }
+        # Both live entries carry the one mark, each naming its own file.
+        details.update(
+            {live: detail for live in PlotSource if live.is_live and (detail := self._live_bad_detail(live))}
+        )
+        return details
+
+    def _output_bad_detail(self) -> str:
+        """Every bad output source (see ``_output_bad_details``), one paragraph each."""
+        return "\n\n".join(
+            detail
+            for source, detail in self._output_bad_details().items()
+            if not (isinstance(source, PlotSource) and source.is_live)
+        )
+
+    # ---- live-calc source that yields nothing (bad like a dead output) --------------------------------
+
+    def _live_is_bad(self) -> str:
+        """Why live calculation cannot be plotted | ``""`` (an i18n reason key)."""
+        return getattr(self, "_plot_live_bad", "") or ""
+
+    def _live_bad_detail(self, source: object = None) -> str:
+        """``Live calculation <name>: <reason>`` for the legend, ``""`` when healthy.
+
+        ``source`` picks the file named (default: the active source — the text
+        original for ``live txt``, the best file otherwise).
+        """
+        if not (key := self._live_is_bad()):
+            return ""
+        template = _S.get("plot.source.live_bad_detail", "Live calculation {name}: {reason}")
+        return template.format(
+            name=self._live_label_name(self._plot_source if source is None else source),
+            reason=_S.get(key, key),
+        )
+
+    def _edited_coefficients(self) -> dict | None:
+        """Loaded coefficients overlaid with live sheet edits | ``None`` when nothing changed.
+
+        Cell edits live ahead of the ``_cfg`` baseline until Run write-back;
+        the preview calculation must see them (changed leaves + dates +
+        corrections triggers), exactly as Run will.
+        """
+        try:
+            base = select_path(getattr(self, "_cfg", {}) or {}, "coefficients") or {}
+            flat = self.get_edited_coefs()
+            if dates := self.get_edited_dates():  # assign first: a walrus in the value would read unbound
+                flat = {**flat, "dates": dates}
+            edited = _deep_overlay(base, config.nest_prepare(flat))
+            if corrections := ((self.get_edited_full().get("coefficients") or {}).get("corrections")):
+                edited = _deep_overlay(edited, {"corrections": corrections})
+        except Exception:  # noqa: BLE001 - a failed overlay falls back to the baseline, never breaks paging
+            _lf.debug("coef edit overlay failed", exc_info=True)
+            return None
+        return edited if edited != base else None
+
+    def _live_bad_reason_key(self, data) -> str:
+        """i18n reason: defaults-only coefs, or computed channels without finite samples."""
+        if channel_names(data, raw=False):
+            return "plot.source.live_bad_empty"
+        flat = config.flatten_prepare(select_path(getattr(self, "_cfg", {}) or {}, "coefficients") or {})
+        return (
+            "plot.source.live_bad_no_coefs"
+            if config.coefs_are_defaults(flat)
+            else "plot.source.live_bad_empty"
+        )
+
+    def _note_live_page(self, data) -> None:
+        """Mark live calc bad when a preview/settled page yields no computed channels.
+
+        Analogous to ``_mark_output_bad``: warn once, keep the mark (suffix +
+        hover reason), and unless the user picked live calc, fall back to the
+        raw channels already in the same page.  A healthy page clears the mark
+        from any base source — values edited into the sheet since the fallback
+        make live calc usable again, and an auto-fallback returns to it.
+        """
+        if self._plot_source is PlotSource.OUTPUT or data is None or not data.time.size:
+            return
+        if not channel_names(data, raw=True):
+            return  # no raw channels either: not a live-calc verdict
+        finite = False
+        with suppress(Exception):
+            finite = any(
+                bool(np.isfinite(np.asarray(data.computed[n], dtype=float)).any())
+                for n in channel_names(data, raw=False)
+                if n in data.computed
+            )
+        if finite:
+            was_bad = bool(self._plot_live_bad)
+            self._plot_live_bad = ""
+            if (
+                was_bad
+                and self._plot_source is not None
+                and self._plot_source.is_raw
+                and not self._plot_source_user
+            ):
+                # coefficients arrived: back to this raw entry's own live twin
+                self._set_plot_source(self._live_twin_of(self._plot_source), auto=True)
+            return
+        if self._plot_source is None or not self._plot_source.is_live:
+            return  # raw chosen on purpose: empty computed is expected, keep any mark
+        reason = self._live_bad_reason_key(data)
+        if self._plot_live_bad != reason:
+            self._plot_live_bad = reason
+            _lf.warning(
+                "Live plot {}: {}",
+                self._live_label_name(self._plot_source),
+                _LIVE_BAD_LOG.get(reason, reason),
+            )
+        if not self._plot_source_user:
+            self._set_plot_source(self._raw_twin_of(self._plot_source), auto=True)
+
     def _ensure_plot_source(self) -> None:
         """Pick output by default; fall back to live calculation when unavailable.
 
         Only an untouched view auto-switches, and only to the best source that
-        spans this sheet's ``input.time_ranges`` (within its period/bin): a source
+        spans this sheet's ``raw.time_ranges`` (within its period/bin): a source
         covering just one edge would replace the base plot with a misleading
         partial one.
         """
+        if self._plot_source is PlotSource.RAW_NC and not self._has_raw_nc():
+            self._plot_source = PlotSource.RAW  # the raw NC is gone: its twin is the original file
+        if self._plot_source is PlotSource.LIVE_TXT and not self._has_raw_nc():
+            self._plot_source = PlotSource.LIVE_CALC  # no split pair: live calc is the original itself
         if not self._plot_source_user and self._plot_output_available and self._plot_output_sources:
             covering = next(
-                (source for source in self._plot_output_sources if self._source_covers_cfg(source)),
+                (
+                    source
+                    for source in self._plot_output_sources
+                    if not self._output_is_bad(source) and self._source_covers_cfg(source)
+                ),
                 None,
             )
             if covering is not None:
@@ -653,7 +932,17 @@ class SheetPlotMixin:
                     self._plot_output_source = covering
                     self._plot_output_path = covering.paths[0]
         if self._plot_source is None:
-            self._plot_source = PlotSource.LIVE_CALC
+            # A live source already known to yield nothing is never auto-picked.
+            self._plot_source = self._raw_fallback_source() if self._live_is_bad() else PlotSource.LIVE_CALC
+        if self._plot_source is PlotSource.OUTPUT and not self._plot_source_user and self._output_is_bad():
+            self._leave_bad_output()  # a source that yields nothing loses to the base plot
+        if (
+            self._plot_source is not None
+            and self._plot_source.is_live
+            and not self._plot_source_user
+            and self._live_is_bad()
+        ):
+            self._set_plot_source(self._raw_twin_of(self._plot_source), auto=True)
         if self._plot_source is PlotSource.OUTPUT:
             if not self._plot_output_available or not self._plot_output_sources:
                 self._cancel_output_worker()
@@ -666,7 +955,7 @@ class SheetPlotMixin:
                 self._plot_output_path = self._plot_output_source.paths[0]
 
     def _plot_source_raw(self) -> bool:
-        return self._plot_source is PlotSource.RAW
+        return self._plot_source is not None and self._plot_source.is_raw
 
     def _plot_visible_data(self):
         """Data backing the selected source (base page until output has channels)."""
@@ -814,7 +1103,9 @@ class SheetPlotMixin:
             _lf.debug("output page: covered, no request (fine={})", fine)
             return
         key = (source.cache_key, window.time_start, window.time_end)
-        if key == self._plot_output_key and (self._plot_output_loading or self._plot_output_data is not None):
+        if key == self._plot_output_key and (
+            self._plot_output_loading or self._plot_output_data is not None or key in self._plot_output_done
+        ):
             _lf.debug("output page: same window already requested {}..{}", window.time_start, window.time_end)
             return
         if self._plot_output_loading:
@@ -932,7 +1223,10 @@ class SheetPlotMixin:
             return
         if page is None:
             self._clear_output_data()
-            self._plot_output_reason = "output load failed"
+            self._plot_output_reason = (
+                f"load failed for {window.time_start}..{window.time_end} - see the traceback"
+            )
+            self._plot_output_done.add((self._output_source_key(), window.time_start, window.time_end))
             self._render_traces(reset_view=False)
             self._consume_pending_fit_y()
         elif not page.time.size:
@@ -940,19 +1234,21 @@ class SheetPlotMixin:
                 # A hole probe found nothing: keep what is drawn and stop asking for it
                 self._resolve_output_probe(None)
                 self._refresh_plot_tint()
-                self._plot_output_reason = "no processed data in this window"
+                self._plot_output_reason = self._output_empty_reason(window)
                 self._consume_pending_fit_y()
                 self._top_up_output()  # another hole may still be open
                 return
             self._clear_output_data()
-            self._plot_output_reason = "no processed data in this window"
+            self._mark_output_bad(window, self._output_empty_reason(window))
             self._render_traces(reset_view=False)
             self._consume_pending_fit_y()
         else:
             data = plot_data_from_page(page, self._plot_output_path)
             if data is None or not channel_names(data, raw=False):
                 self._clear_output_data()
-                self._plot_output_reason = "no channels in output"
+                self._mark_output_bad(
+                    window, "no plottable channels - a wider window will not help, pick another source"
+                )
                 self._consume_pending_fit_y()
                 self._notify_plot_ready()
                 return
@@ -983,6 +1279,75 @@ class SheetPlotMixin:
             # look missing forever: the ping-pong), and the same hole is asked only
             # once until the next gesture.
             self._top_up_output()
+
+    def _output_source_key(self) -> str:
+        """Cache key of the active output source (``""`` when none)."""
+        source = self._plot_output_source or self._legacy_output_source()
+        return "" if source is None or not source.paths else str(source.cache_key)
+
+    def _bad_short(self, reason: str) -> str:
+        """Short selector suffix for a bad source: the cause, not a generic mark."""
+        if reason.startswith("no processed data"):
+            return _S.get("plot.source.bad_short_no_data", "no data")
+        if reason.startswith("no plottable channels"):
+            return _S.get("plot.source.bad_short_no_channels", "no channels")
+        return reason.partition(" - ")[0].strip() or _S.get("plot.source.bad", "bad")
+
+    def _output_is_bad(self, source: OutputSource | None = None) -> str:
+        """Why *source* (default: the active output) cannot be plotted | ``""``."""
+        source = source or self._plot_output_source or self._legacy_output_source()
+        if source is None or not source.paths:
+            return ""
+        return self._plot_output_bad.get(str(source.cache_key), "")
+
+    def _output_empty_reason(self, window: PlotWindow) -> str:
+        """Why an output page is empty: the window, the source's range, and what can be done.
+
+        The facts only - the window yielded no rows and the source's head/tail
+        span is what it is; naming a "hole" or promising that panning helps
+        would guess about rows nobody has seen.
+        """
+        span = f"{window.time_start}..{window.time_end}"
+        source = self._plot_output_source or self._legacy_output_source()
+        bounds = source_time_bounds(source) if source is not None and source.paths else None
+        if bounds is None or bounds.start is None or bounds.end is None:
+            return f"no processed data in {span}"
+        d0, d1 = (np.datetime_as_string(v, unit="s") for v in (bounds.start, bounds.end))
+        w0, w1 = (np.datetime64(v, "ns") for v in (window.time_start, window.time_end))
+        if w1 < bounds.start or w0 > bounds.end:
+            return (
+                f"no processed data in {span} - source holds {d0}..{d1}: widen the window or reset the view"
+            )
+        if bounds.covers(window.time_start, window.time_end):
+            return f"no processed data in {span} - source holds {d0}..{d1}: pick another source or widen"
+        return f"no processed data in {span} - that spans all of {d0}..{d1}: pick another source"
+
+    def _mark_output_bad(self, window: PlotWindow, reason: str) -> None:
+        """Remember that the active output yields nothing: warn once and leave it for a better source.
+
+        The empty span is recorded too, so the same window is not asked again in a
+        loop until the next gesture or a manual source pick.
+        """
+        self._plot_output_reason = reason
+        key = self._output_source_key()
+        self._plot_output_done.add((key, window.time_start, window.time_end))
+        source = self._plot_output_source or self._legacy_output_source()
+        if key and self._plot_output_bad.get(key) != reason:
+            self._plot_output_bad[key] = reason
+            _lf.warning("Output plot {}: {}", source.name, reason)
+        self._leave_bad_output()
+
+    def _leave_bad_output(self) -> None:
+        """Switch away from an output that yields nothing, unless the user picked it."""
+        if self._plot_source_user or self._plot_source is not PlotSource.OUTPUT:
+            return
+        better = next((s for s in self._plot_output_sources if not self._output_is_bad(s)), None)
+        if better is not None and better is not self._plot_output_source:
+            self._plot_output_source, self._plot_output_path = better, better.paths[0]
+            self._request_output_page()
+            return
+        # No usable output left: the base plot is the best available source.
+        self._set_plot_source(PlotSource.LIVE_CALC, auto=True)
 
     def _top_up_output(self) -> None:
         """Ask for the first hole of the view at the needed resolution, once per hole.
@@ -1044,18 +1409,25 @@ class SheetPlotMixin:
         self._ensure_time_plot(fit_y=not self._plot_fit_y_pending)
         self._notify_plot_ready()
 
-    def _set_plot_source(self, source: PlotSource | OutputSource, *, propagate: bool = True) -> None:
+    def _set_plot_source(
+        self, source: PlotSource | OutputSource, *, propagate: bool = True, auto: bool = False
+    ) -> None:
         """Switch raw / live-calc / any persisted output while keeping the view.
 
         ``propagate`` announces the final state to the app, which copies it to
         the other tabs where showing it needs no read (``_adopt_plot_state``).
+        ``auto`` is the fallback from an output that yields nothing: it never
+        marks the choice as the user's and never collapses the metadata.
         """
-        self._plot_action()
+        if not auto:
+            self._plot_action()
         if source is PlotSource.CUSTOM:
             self._open_custom_plot_source()
             return
         active_output = source if isinstance(source, OutputSource) else self._plot_output_source
         mode = PlotSource.OUTPUT if isinstance(source, OutputSource) else PlotSource(source)
+        if not auto and mode.is_live:
+            self._plot_live_bad = ""  # a manual pick retries live calc (re-marked if still empty)
         if mode is PlotSource.OUTPUT:
             if not self._plot_output_available:
                 return
@@ -1077,10 +1449,23 @@ class SheetPlotMixin:
             self._clear_output_data()
         elif mode is PlotSource.OUTPUT:
             self._cancel_plot_worker()  # the base read no longer owns the plot
+        elif (
+            self._plot_loading
+            and self._plot_request_path
+            and str(self._load_path_for(mode)) != self._plot_request_path
+        ):
+            # Raw (text) <-> raw NC switch mid-load: the in-flight page is the other
+            # file and must never land under the new label (same-window dedup below
+            # would otherwise keep it).
+            self._cancel_plot_worker()
         self._plot_source = mode
         self._plot_output_source = active_output if mode is PlotSource.OUTPUT else None
         self._plot_output_path = self._plot_output_source.paths[0] if self._plot_output_source else None
-        self._plot_source_user = True
+        if not auto:
+            self._plot_source_user = True
+            self._plot_output_done.clear()  # a manual pick retries what settled empty
+            if active_output is not None:
+                self._plot_output_bad.pop(str(active_output.cache_key), None)
         self._sync_plot_selection(reset=True)  # each source has its own first-two default
         if mode is PlotSource.OUTPUT:
             self._request_output_page()
@@ -1091,6 +1476,10 @@ class SheetPlotMixin:
             and (window := self._window_for_view(self._time_plot.xlim)) is not None
         ):
             self._request_page(window, reset_view=False)
+            pending = self._plot_loading
+        elif auto and self._plot_path() and (window := self._initial_window(self._plot_path())) is not None:
+            # Auto fallback with no canvas yet (the dead output never drew): load the base page.
+            self._request_page(window, reset_view=True)
             pending = self._plot_loading
         else:
             pending = False
@@ -1110,8 +1499,10 @@ class SheetPlotMixin:
     def _adopt_plot_state(self, source, selected: set[str]) -> None:
         """Copy another tab's legend state where showing it needs no file read here.
 
-        Base sources share the loaded base page (raw and computed channels come
-        from one ``PlotPage``), so any tab holding it can switch instantly.  An
+        Base sources over the same file share the loaded base page (raw and
+        computed channels come from one ``PlotPage``), so a tab holding that
+        file's page can switch among them instantly; the text original and the
+        raw NC are different files, so neither adopts the other's page.  An
         output is adopted only when this tab already shows that very source.
         The channel boxes are plain state and always copied: with no page loaded
         they are intersected when the next page arrives, so a box checked in one
@@ -1143,9 +1534,15 @@ class SheetPlotMixin:
             if self._plot_output_source != source:
                 return False  # another result file: never switch it in from a copy
             self._plot_source = PlotSource.OUTPUT
-        elif source in (PlotSource.RAW, PlotSource.LIVE_CALC):
+        elif isinstance(source, PlotSource) and (source.is_raw or source.is_live):
             if self._plot_data is None:
                 return False  # no base page in memory: adopting would read the file
+            loaded = Path(str(getattr(self._plot_data, "path", "") or ""))
+            wanted = self._load_path_for(source)
+            if wanted and loaded.name and loaded != Path(str(wanted)):
+                return False  # the held page is the other file (text vs raw NC): never relabel it
+            if isinstance(source, PlotSource) and source.is_live and self._live_is_bad():
+                return False  # this tab knows live calc yields nothing here
             self._plot_source = source
         else:
             return False
@@ -1168,8 +1565,24 @@ class SheetPlotMixin:
         ranges = [str(v) for v in (self._cfg_input().get("time_ranges") or []) if v]
         return (ranges[0], ranges[-1]) if len(ranges) >= 2 else None
 
+    def _cfg_time_ranges_epoch(self) -> tuple[float, float] | None:
+        """Configured ``raw.time_ranges`` window as canvas epoch seconds, or ``None``.
+
+        Reads the **live** sheet cells (``_sheet_time_ranges``), not the
+        committed ``_cfg``: picks/cell edits land in the cells first, so the
+        menu jump must target what the user just set, not the on-disk window.
+        """
+        ranges = [str(v) for v in self._sheet_time_ranges() if v and str(v).strip()]
+        if len(ranges) < 2:
+            return None
+        try:
+            lo, hi = (float(np.datetime64(v, "ns").astype("int64") / 1e9) for v in (ranges[0], ranges[-1]))
+        except (TypeError, ValueError):
+            return None
+        return (min(lo, hi), max(lo, hi)) if np.isfinite(lo + hi) and lo != hi else None
+
     def _source_covers_cfg(self, source: OutputSource) -> bool:
-        """True when *source* spans ``input.time_ranges`` within its period/bin.
+        """True when *source* spans ``raw.time_ranges`` within its period/bin.
 
         A missing bound or a partial overlap is not coverage: the automatic
         switch must never replace a fuller base plot with a narrower output.
@@ -1209,7 +1622,7 @@ class SheetPlotMixin:
         if isinstance(md, (list, tuple)) and len(md) >= 10:
             try:
                 burst_dt, bursts_t = float(md[8]), float(md[9])
-            except TypeError, ValueError:
+            except (TypeError, ValueError):
                 pass  # placeholder ("?") or absent
             else:
                 if bursts_t > 0 and 0 < burst_dt < bursts_t:
@@ -1223,7 +1636,7 @@ class SheetPlotMixin:
         cfg_in = self._cfg_input()
         tr = self._cfg_time_ranges()
         max_points = self._max_points()
-        if not self._is_text(self._base_load_path() or path):
+        if not self._is_text(self._active_load_path() or path):
             return PlotWindow(
                 time_start=tr[0] if tr else None,
                 time_end=tr[1] if tr else None,
@@ -1231,12 +1644,13 @@ class SheetPlotMixin:
                 page_rows=_PAGE_ROWS,
             )
 
-        edge = getattr(self, "_edge_time_range", None) or getattr(self, "_data_time_ranges", None)
+        # Seed from the widest known edges (union), not the generated-config window.
+        pair = tuple(self._epoch_to_iso(v) for v in ext) if (ext := self._full_plot_xlim()) else None
         row_map = get_row_time_map(path)
         self._apply_burst_density(row_map)
         total = estimate_total_rows(path, cfg_in.get("skiprows", 0))
         self._plot_total_rows = total
-        if row_map.is_empty and (pair := _ordered_edge(edge)):
+        if row_map.is_empty and pair and _ordered_edge(pair):
             row_map.seed(*pair, total)  # a stale/inverted scan edge must not poison the map
         row_offset, row_count = 0, min(_PAGE_ROWS, max(max_points, total))
         if tr and (span := row_map.rows_for_span(tr[0], tr[1])) and span[1] - span[0] >= 2:
@@ -1296,12 +1710,23 @@ class SheetPlotMixin:
         if not path:
             self._sync_plot_busy()
             return
-        load_path = self._base_load_path() or path
-        # A GUI preview must never snap timestamps or write diagnostics/@-files.
-        cfg_in = {**self._cfg_input(), "corr_time_mode": False, "b_correct_raw": False}
-        cfg_filter = self._cfg_filter()
+        load_path = self._active_load_path() or path
+        self._plot_request_path = str(load_path)
+        # A GUI preview must never snap timestamps or write diagnostics/@-files:
+        # the read overrides ride on the unified config's raw section.
+        raw_cfg = self._cfg_input()
+        tc = {**(raw_cfg.get("time_correction") or {}), "mode": config.TimeCorrectionMode.OFF}
+        read = {**raw_cfg, "b_correct_raw": False, "time_correction": tc}
+        cfg_run = {
+            **(getattr(self, "_cfg", {}) or {}),
+            "raw": read,
+        }
+        # Uncommitted coefficient edits (tksheet cells ahead of the baseline)
+        # drive the preview calculation, exactly as they will on Run write-back.
+        if (edited := self._edited_coefficients()) is not None:
+            cfg_run = {**cfg_run, "coefficients": edited}
         pcid = self._plot_pcid(path)
-        text_type = pcid[:1] or cfg_in.get("text_type") or "i"
+        text_type = pcid[:1] or read.get("text_type") or "i"
         tbl = tcm_format.pcid_to_raw_name(pcid) if pcid else ""
         self._plot_loading = True
         self._plot_touch = time.monotonic()  # a fresh request restarts the stall window
@@ -1330,31 +1755,35 @@ class SheetPlotMixin:
                 # gesture/decision is the section, this is its plain detail line.
                 _lf.info("load page at {}", where)
                 prepared, matrix = prepare_plot_coefs(
-                    load_path, cfg_in, pcid=pcid, text_type=text_type, tbl=tbl
+                    load_path, cfg_run, pcid=pcid, text_type=text_type, tbl=tbl
                 )
                 if cancel.is_set():
                     return
-                signature = processing_signature(prepared, matrix, cfg_filter, cfg_in)
+                signature = processing_signature(prepared, matrix, cfg_run)
                 page = self._load_page_with_io_retry(
                     load_path,
-                    cfg_in,
+                    cfg_run,
                     window,
                     pcid=pcid,
                     text_type=text_type,
                     tbl=tbl,
-                    cfg_filter=cfg_filter,
                     prepared_coefs=prepared,
                     coef_zeroing_matrix=matrix,
                     cancel=cancel,
                     on_partial=_preview,
                 )
             except MemoryError:  # a real OOM: pandas internals in a traceback add nothing
-                _lf.warning(
-                    "plot page failed for {}: not enough memory - reduce the page rows", Path(str(path)).name
+                self._plot_errors[token] = (
+                    f"plot page failed for {Path(str(load_path)).name}: not enough memory - reduce the page rows"
                 )
                 page, signature = None, None
-            except Exception:  # noqa: BLE001 - a bad page hides the plot, never the sheet
-                _lf.exception("plot page failed for {}", Path(str(path)).name)
+            except Exception as exc:  # noqa: BLE001 - a bad page hides the plot, never the sheet
+                # The traceback goes to the file log here; the poll re-logs a one-line ERROR on the
+                # Tk thread so the failure is visible in App._log even if this thread dies after.
+                _lf.exception("plot page failed for {}", Path(str(load_path)).name)
+                self._plot_errors[token] = (
+                    f"plot page failed for {Path(str(load_path)).name}: {type(exc).__name__}: {exc}"
+                )
                 page, signature = None, None
             if cancel.is_set():
                 return
@@ -1363,7 +1792,7 @@ class SheetPlotMixin:
         gui_threads.spawn(_work)
         self._schedule_plot_poll()
 
-    def _load_page_with_io_retry(self, load_path, cfg_in, window, *, cancel: threading.Event, **kwargs):
+    def _load_page_with_io_retry(self, load_path, cfg, window, *, cancel: threading.Event, **kwargs):
         """Load one plot page, retrying transient drive/handle IO failures (Errno 22, sharing violation).
 
         Concurrent loads of one big CSV can contend on the drive or its staging file; a blip must
@@ -1371,7 +1800,7 @@ class SheetPlotMixin:
         """
         for attempt in range(_PLOT_IO_RETRIES + 1):
             try:
-                return load_plot_page(load_path, cfg_in, window, **kwargs)
+                return load_plot_page(load_path, cfg, window, **kwargs)
             except OSError as exc:
                 if not recovery.is_recoverable_io(exc) or cancel.is_set() or attempt == _PLOT_IO_RETRIES:
                     raise
@@ -1406,7 +1835,12 @@ class SheetPlotMixin:
             return
         if self._plot_loading and time.monotonic() - self._plot_touch > _PLOT_STALL_S:
             # A worker that never reports back must not pin the indicator forever.
-            _lf.warning("plot page: no result for {} s - clearing the busy state", int(_PLOT_STALL_S))
+            _lf.error(
+                "plot page: no result for {} s for {} - clearing the busy state"
+                " (the load may still be running in the background)",
+                int(_PLOT_STALL_S),
+                Path(str(self._plot_path() or "?")).name,
+            )
             self._plot_loading = False
             self._plot_held_item = None
             self._sync_plot_busy()
@@ -1455,10 +1889,12 @@ class SheetPlotMixin:
                 self._schedule_plot_poll()
             return
         if self._plot_run_active:
+            self._plot_errors.pop(token, None)  # superseded by the run ⇒ its failure is not news
             self._plot_loading = False
             self._sync_plot_busy()
             return
         if token != self._plot_token:
+            self._plot_errors.pop(token, None)  # a newer request superseded this load (and its failure)
             if self._plot_target_window is not None:
                 self._flush_plot_request()
             if self._plot_loading:
@@ -1469,6 +1905,8 @@ class SheetPlotMixin:
         self._plot_loading = False
         self._sync_plot_busy()
         if page is None or not page.time.size:
+            if (err := self._plot_errors.pop(token, None)) is not None:
+                _lf.error("{}", err)  # the worker's failure, surfaced on the Tk thread (App._log)
             if self._plot_target_window is not None and not self._same_plot_view(
                 self._plot_target_window, requested
             ):
@@ -1656,7 +2094,7 @@ class SheetPlotMixin:
         One path for base CSV and persisted-output previews (*output*): the same
         merge, follow and render rules, only the data holder and its file differ.
         """
-        data = plot_data_from_page(page, self._plot_output_path if output else self._plot_path())
+        data = plot_data_from_page(page, self._plot_output_path if output else self._requested_load_path())
         if data is None or not data.time.size:
             return
         if not output and self._plot_source is PlotSource.OUTPUT:
@@ -1669,6 +2107,8 @@ class SheetPlotMixin:
         # still merge in _apply_page/_poll_output_page so a sparse page never erases
         # drawn data.
         old = self._plot_output_data if output else self._plot_data
+        if old is not None and Path(str(old.path)) != Path(str(data.path)):
+            old = None  # a different file (text <-> raw NC): its preview replaces, never merges
         if not self._plot_data_changed(old, data):
             return  # the preview added nothing new: a render would redraw identical lines
         tp = self._time_plot
@@ -1693,6 +2133,7 @@ class SheetPlotMixin:
             self._recompute_output_state()  # output sources may appear with the base page
         self._ensure_plot_source()
         self._sync_plot_selection()
+        self._note_live_page(merged)
         if xlim is not None and self._plot_follow_data:  # initial/reset view: follow the data
             x0, x1 = (float(v) for v in sorted(xlim))
             with suppress(Exception):
@@ -1736,14 +2177,18 @@ class SheetPlotMixin:
         ``consume_fit=False`` keeps a source-switch Y fit pending while a
         corrective page is still queued.
         """
-        data = plot_data_from_page(page, self._plot_path())
+        data = plot_data_from_page(page, self._requested_load_path())
         if data is None:
             return
         self._plot_page_signature = signature
         # A sparse page (approximate paging over bursts) must not erase samples the
         # previous page already drew inside the view; overlap merges, a real move replaces.
         # A finer page first drops the coarser samples under it: never mix resolutions.
+        # A page of another file (text <-> raw NC switch) replaces wholesale: merging
+        # would keep samples of the file the selector no longer names.
         old = self._plot_data
+        if old is not None and Path(str(old.path)) != Path(str(data.path)):
+            old = None
         self._plot_data = merge_pages(
             replace_span(old, data),
             data,
@@ -1754,6 +2199,7 @@ class SheetPlotMixin:
         self._recompute_output_state()
         self._ensure_plot_source()
         self._sync_plot_selection()
+        self._note_live_page(self._plot_data)
         self._refresh_plot_tint()  # the finer page settled: re-tint only what is still missing
         self._render_traces(reset_view=reset_view)
         if consume_fit and self._plot_source is not PlotSource.OUTPUT:
@@ -1947,6 +2393,37 @@ class SheetPlotMixin:
             with suppress(Exception):
                 self._time_plot.fit_y()
 
+    def _plot_limit_bands(self, data) -> tuple[tuple[str, float | None, float | None], ...]:
+        """Live ``(label, min, max)`` bands for selected channels from sheet cells.
+
+        Raw mode reads the ``raw.min``/``raw.max`` cells; computed mode reads
+        ``processing.nan_out`` (``M`` expands to Mx/My/Mz, ``g_minus_1``/
+        ``h_minus_1`` alias to ``GsumMinus1``/``HsumMinus1``).  Cells are the
+        live source — bands follow tksheet edits without a reload.
+        """
+        raw_mode = self._plot_source_raw()
+        groups = ("raw.min", "raw.max") if raw_mode else ("processing.nan_out.min", "processing.nan_out.max")
+        limits: dict[str, dict[str, float]] = {"min": {}, "max": {}}
+        for iid, m in self._meta.items():
+            path = str(m.get("path") or "")
+            for group, side in ((groups[0], "min"), (groups[1], "max")):
+                if path.startswith(group + ".") and (val := parse_float(self._cell_str(iid, 0))) is not None:
+                    limits[side][path[len(group) + 1 :]] = val
+        for side in limits.values():
+            if "M" in side:
+                for axis in ("Mx", "My", "Mz"):
+                    side.setdefault(axis, side["M"])
+        aliases = {"GsumMinus1": "g_minus_1", "HsumMinus1": "h_minus_1"}
+        bands = []
+        for name in channel_names(data, raw=raw_mode):
+            if name not in self._plot_selected:
+                continue
+            key = aliases.get(name, name)
+            lo, hi = limits["min"].get(key), limits["max"].get(key)
+            if lo is not None or hi is not None:
+                bands.append((channel_label(name, raw=raw_mode), lo, hi))
+        return tuple(bands)
+
     def _render_traces(self, *, reset_view: bool = False, fit_y: bool = False, notify: bool = True) -> None:
         """Re-apply the active traces; ``notify=False`` skips the legend/ready refresh.
 
@@ -1968,20 +2445,38 @@ class SheetPlotMixin:
         else:
             with suppress(Exception):
                 self._time_plot.set_series(traces, reset_view=reset_view)
-        if (extent := self._full_plot_xlim()) is not None:
-            with suppress(Exception):
-                self._time_plot.set_data_extent(xlim=extent)
+        self._apply_plot_extent()
         if self._time_plot is not None:
             with suppress(Exception):
                 self._time_plot.set_expected_x(self._plot_expected_xlim())  # fill ends where loading ends
+            with suppress(Exception):
+                self._time_plot.set_limit_bands(self._plot_limit_bands(data))
         if fit_y and not self._plot_interacting() and self._time_plot is not None:
             with suppress(Exception):
                 self._time_plot.fit_y()
         if notify:
             self._notify_plot_ready()
 
+    def _apply_plot_extent(self) -> None:
+        """Push the widest known source edges onto the canvas navigation extent.
+
+        Called on every render and when a late lazy fill seeds the file edges
+        (``_apply_lazy_fill``): edges landing after the first page must still
+        widen home/limits, or navigation stays pinned to the first page.
+        """
+        if self._time_plot is not None and (extent := self._full_plot_xlim()) is not None:
+            with suppress(Exception):
+                self._time_plot.set_data_extent(xlim=extent)
+
     def _full_plot_xlim(self) -> tuple[float, float] | None:
-        """Full source time extent when scan metadata knows both edges."""
+        """Full source time extent: the union of every known edge pair.
+
+        ``_edge_time_range`` is the generated config's window (possibly a user
+        crop, narrower than the file) and ``_data_time_ranges`` the scan
+        snapshot's file edges; taking the first hit would pin navigation to
+        the crop.  The union is the widest known source span either way.
+        """
+        spans: list[tuple[float, float]] = []
         for values in (
             getattr(self, "_edge_time_range", None),
             getattr(self, "_data_time_ranges", None),
@@ -1993,18 +2488,21 @@ class SheetPlotMixin:
                     x0, x1 = (
                         float(np.datetime64(v, "ns").astype("int64") / 1e9) for v in (parts[0], parts[-1])
                     )
-                except TypeError, ValueError:
+                except (TypeError, ValueError):
                     continue
                 if np.isfinite(x0 + x1) and x0 < x1:
-                    return min(x0, x1), max(x0, x1)
-        return None
+                    spans.append((min(x0, x1), max(x0, x1)))
+        if not spans:
+            return None
+        return min(s[0] for s in spans), max(s[1] for s in spans)
 
     def _create_time_plot(self, traces, *, reset_view: bool = True) -> None:
         try:
             self._time_plot = SheetTimePlot(
                 self.sh,
                 traces,
-                ranges_iid=self._time_ranges_iid() or "input.time_ranges",
+                ranges_iid=self._time_ranges_iid,  # resolved per sync: rebuilds mint fresh iids
+                pick_iid=self._selected_time_ranges_iid,  # selected corrections row wins the click
                 on_change=self._on_plot_change,
                 on_hover=self._on_plot_hover,
                 log_line=self._on_plot_log,
@@ -2013,6 +2511,7 @@ class SheetPlotMixin:
                 on_link=self.on_plot_link,
                 link_state=self.plot_link_state,
                 link_available=self.plot_link_available,
+                time_ranges_x=self._cfg_time_ranges_epoch,
             )
             self._time_plot.set_blocked(self._plot_run_active)
             if (view := self._plot_pending_view) is not None:  # tab-switch restore, before any page reset
@@ -2084,6 +2583,7 @@ class SheetPlotMixin:
         self._plot_fit_y_pending = False  # a new user gesture wins over a deferred source fit
         self._plot_retry_used = False
         self._plot_verified_at = None  # a new gesture restarts the view top-up chain
+        self._plot_output_done.clear()  # and re-asks spans that settled empty
         self._plot_view_dirty = True
         current = tuple(float(v) for v in sorted(xlim))
         previous, self._plot_last_xlim = self._plot_last_xlim, current
@@ -2261,7 +2761,7 @@ class SheetPlotMixin:
         """Where the active source can still load, or ``None`` for no limit.
 
         An output source has its own bounds.  The base source has none: the plot
-        reads the whole file, not ``input.time_ranges`` (that window is for Run
+        reads the whole file, not ``raw.time_ranges`` (that window is for Run
         only), and the source extent already bounds the pending fill.
         """
         if self._plot_source is not PlotSource.OUTPUT:
@@ -2286,7 +2786,7 @@ class SheetPlotMixin:
             return None
         x0, x1 = (float(v) for v in sorted(xlim))
         max_points = self._max_points()
-        if not self._is_text(self._base_load_path() or path):
+        if not self._is_text(self._active_load_path() or path):
             return PlotWindow(
                 time_start=self._epoch_to_iso(x0),
                 time_end=self._epoch_to_iso(x1),
@@ -2346,8 +2846,14 @@ class SheetPlotMixin:
         self._notify_plot_source()
 
     def _on_plot_change(self, _cells: list) -> None:
-        """Repaint sheet state after the plot writes into ``input.time_ranges``."""
-        for name in ("_apply_time_ranges_tint", "_apply_validations", "_apply_node_label_colors"):
+        """Repaint sheet state after the plot writes a time_ranges row (raw shade or click target)."""
+        for name in (
+            "_apply_time_ranges_tint",
+            "_apply_validations",
+            "_apply_node_label_colors",
+            "recompute_zeroing_g0xyz",
+            "_sync_apply_boxes",
+        ):
             with suppress(Exception):
                 getattr(self, name)()
         with suppress(Exception):

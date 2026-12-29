@@ -15,8 +15,8 @@ Design record: [build order](_index.md#build-order-and-status) and
    same pre-fit filter the pipeline applies.
 3. `tcm.calibration.pipeline.calibrate_pipeline` with the caller's `PipelineConfig`.
 
-`PipelineConfig` **is** the Hydra schema type (`ConfigProcCalib = PipelineConfig`, the
-[`proc.calib` group](../../../tcm/docs/reference/config_reference.md#proc--per-entry-point-processing-parameters-optional)),
+`PipelineConfig` **is** the type of the
+[`extensions.calibration.fit` document](../../../tcm/docs/reference/config_reference.md#proc--per-entry-point-processing-parameters-optional),
 so the `robust` / `weighted` / `mad_threshold` / `n_iterations` sliders bind straight to it with no
 translation layer. The returned `CalibrationResult` carries `gain`, `bias`, `inlier_mask`,
 `n_inliers`/`n_outliers` and residual percentiles — everything the deferred 3D pane needs, and
@@ -40,8 +40,9 @@ for the accelerometer group, `Ah`/`Ch` for the inclinometer (`COEF_SUFFIX`), the
 [`tcm.incl_calc.coefs.get_coefs_from_cfg` reads back](../../../tcm/docs/reference/config_reference.md#inputcoefs--calibration-coefficients).
 
 `promote(yaml_path, coefs_changed, date=...)` delegates to
-`tcm.config_yaml.update_coefs_in_run_yaml` — one write that merges under `input.coefs`, stamps
-`input.coefs.dates` and the optional overall `date`, and consumes the one-shot `input.calib` block.
+`tcm.config_yaml.update_coefs_in_run_yaml` — one write that merges under `coefficients`,
+stamps `coefficients.dates` and the optional overall `date`, and consumes the one-shot
+`coefficients.corrections` block.
 The writer's contract is [§`update_coefs_in_run_yaml`](../../../tcm/docs/reference/config_yaml.md#update-coefs-in-run-yaml):
 a failed promotion is deliberately a no-op that leaves the triggers for retry. `mult` adds no rule
 of its own to it.
@@ -59,4 +60,4 @@ Plotly fidelity is judged insufficient.
 `tests/test_calib_fit.py`: triple extraction and its `KeyError` on a missing column,
 recovery of a known SPD gain, full inliers with small residuals, pipeline knobs reaching the
 kernel, despike on a spiked window, per-channel coefficient names, and both promotion
-outcomes (coefs written + calib consumed; empty promotion leaves the file byte-identical).
+outcomes (coefs written + corrections consumed; empty promotion leaves the file byte-identical).

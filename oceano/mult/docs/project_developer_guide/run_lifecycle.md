@@ -50,12 +50,13 @@ rule: the gate stops the pipeline at its own checkpoints, and a scan or a previe
 
 `write_configs(entries)` writes **dirty rows only**, through
 `tcm.config_yaml.update_run_yaml` ([§`update_run_yaml`](../../../tcm/docs/reference/config_yaml.md#update-run-yaml))
-— one deep-merge per file, so untouched keys (`input.coefs.path`, hand-written comments) survive. A
-row whose YAML is gone is skipped rather than created: the pipeline owns the file set.
+— one deep-merge per file, so untouched keys (`coefficients.path`, hand-written
+comments) survive. A row whose YAML is gone is skipped rather than created: the pipeline owns
+the file set.
 
 `config_patch(cfg)` is the whole edited config (the sheet edits a resolved config,
-so every leaf is the user's state) minus `program`/`defaults`/`hydra` — Hydra
-composition artifacts that must never be written back.
+so every leaf is the user's state) minus `control`/`defaults`/`hydra` — per-invocation
+and Hydra composition artifacts that must never be written back.
 
 The metadata half is M5's grouped write: `metadata.group_for_write` (value dedup,
 absent-file creation) then `metadata.write_metadata` (merge, write, report).
@@ -79,8 +80,9 @@ inputs. `split_result` reads only the two leading lists.
   would discard them.
 
 `compose_reload_cfg(prev, disk)` deep-merges the on-disk YAML over the scan-time
-config and **drops `input.calib` when the disk no longer has it** — the triggers
-are one-shot, consumed on success ([§`input.calib` → `input.coefs`](../../../tcm/docs/user_guide/processing.md#inputcalib--inputcoefs)),
+config and **drops `coefficients.corrections` when the disk no longer has it** —
+the triggers are one-shot, consumed on success
+([§`coefficients.corrections` → `coefficients`](../../../tcm/docs/user_guide/processing.md#coefficientspreparecorrections--coefficientsprepare)),
 and leaving them on screen invites a second application. It is ported from
 `tcm_gui.app.reload` — that module's package imports `tksheet`, so the merge is
 restated over the headless-safe `tcm.config_yaml._deep_merge` and pinned by a test.

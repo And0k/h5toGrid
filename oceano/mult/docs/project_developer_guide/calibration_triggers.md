@@ -11,19 +11,19 @@ dropped is the decision
 
 Every trigger computes through tcm's own `prepare_coefs`; what each field produces and the order
 the layers compose in is
-[§`input.calib` → `input.coefs`](../../../tcm/docs/user_guide/processing.md#inputcalib--inputcoefs).
+[§`coefficients.corrections` → `coefficients`](../../../tcm/docs/user_guide/processing.md#coefficientspreparecorrections--coefficientsprepare).
 This module calls the same two entry points the Tk sheet and Run call:
 
 | Step | Call |
 |---|---|
 | `g0xyz → Rz` | `tcm._xr.coefs.get_coef_zeroing_matrix` |
 | `coords/add → shift` | `tcm.incl_calc.coefs.get_coef_azimuth_shift` |
-| window triggers | `tcm._xr.coefs.prepare_coefs`, via `mult.preview.recompute` (which already forwards `calib`) |
+| window triggers | `tcm._xr.coefs.prepare_coefs`, via `mult.preview.recompute` (which already forwards `corrections`) |
 
 ## `Triggers`
 
-A frozen dataclass of the five `input.calib` fields (`ConfigInCalib_InclProc`), with NaN
-meaning "not set". Readiness is three properties:
+A frozen dataclass of the five `coefficients.corrections` fields
+(`CorrectionsConfig`), with NaN meaning "not set". Readiness is three properties:
 
 - `g0xyz_ready` — three finite numbers.
 - `coords_ready` — a finite `[lat, lon]` pair.
@@ -37,9 +37,9 @@ the caller decides whether that is a disabled control or a failed apply) and
 ## The tri-state and the apply cell
 
 The Tk sheet gives each trigger row a checkbox. Here the checkbox **is a cell**: the
-config sheet already lists `input.calib.*` as dotted rows, so the three trigger rows
-get three extra columns — `trigger` (the kind, read-only), `note` (the tri-state,
-read-only) and `apply` (the checkbox). No separate control, no new pane.
+config sheet already lists `coefficients.corrections.*` as dotted rows, so the
+three trigger rows get three extra columns — `trigger` (the kind, read-only), `note`
+(the tri-state, read-only) and `apply` (the checkbox). No separate control, no new pane.
 
 | `note` | Meaning | Apply |
 |---|---|---|
@@ -50,8 +50,8 @@ read-only) and `apply` (the checkbox). No separate control, no new pane.
 - `state(triggers, kind)` / `states(triggers)` compute the tri-state over floats.
   A scalar has no half-typed state: NaN and the `0` default are both `empty` — zero
   is the schema default, not an unfinished trigger.
-- `read_triggers(cfg)` reads the session's `input.calib.*`, so the sheet is the only
-  input surface and `states()` is what `run_lifecycle.pre_run` gates on.
+- `read_triggers(cfg)` reads the session's `coefficients.corrections.*`, so the
+  sheet is the only input surface and `states()` is what `run_lifecycle.pre_run` gates on.
 - `apply(kind, triggers, coefs)` is the one call the checkbox makes: `rz()` for
   `g0xyz`, `azimuth_shift()` for the other two, returning new coefficients or `None`
   when the trigger is not ready.
@@ -73,10 +73,12 @@ base on every tick instead of accumulated — both recorded under
 
 ## Patches
 
-`calib_patch` → the `input.calib` one-shot block; `to_prepare_coefs` → the same values as
-`prepare_coefs` keyword arguments. Both **omit** unset triggers rather than writing empty
-values: an explicit `[]`/`0` would clear a block a later Run still needs, and the block is
-consumed on persistence ([§`input.calib`](../../../tcm/docs/reference/config_reference.md#inputcalib--process-stage-calibration-correction))
+`calib_patch` → the nested `coefficients.corrections` one-shot patch
+(`zeroing`/`azimuth`); `to_prepare_coefs` → the same values as `prepare_coefs` keyword
+arguments. Both **omit** unset triggers rather than writing empty values: an explicit
+`[]`/`0` would clear a block a later Run still needs, and the block is consumed on
+persistence
+([§`coefficients.corrections`](../../../tcm/docs/reference/config_reference.md#inputcalib))
 — the same reasoning as `mult.selector.Regions.patch`.
 
 ## Tests

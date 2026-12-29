@@ -31,27 +31,33 @@ from .._browse_button import (
     COEF_FILETYPES,
     DATA_FILETYPES,
     BrowseOverlay,
+    _alive,
     _is_shift_pressed,
+    _mapped,
     _pointer_inside,
 )
 from .._i18n import STRINGS as _S
 from .._i18n import fmt_status
+from .instant_calib import TRIGGER_PATHS
 from .patch import _base
 from .tint import _COMBINE_ROW_WARN
 
 _INTENT_MS: Final[int] = 120  # hover-intent delay for the floated PathField (ms)
 
-# Coef rows with ``has_date=True`` fall back to the generic ``input.coefs.dates``
+# Coef rows with ``has_date=True`` fall back to the generic ``coefficients.dates``
 # doc short ("Per-component calibration dates").  Map coef key → i18n key so the
 # status shows a component-specific label instead (e.g. "Accelerometer
 # calibration date" for Ag, whose date cell is shared by Cg).
 _COEF_DATE_LABELS: dict[str, str] = {
-    "Ag": "input.coefs.date.accelerometer",
-    "Ah": "input.coefs.date.magnetometer",
-    "Rz": "input.coefs.date.alignment",
-    "P_t": "input.coefs.date.pressure",
-    "kVabs": "input.coefs.date.velocity",
+    "Ag": "coefficients.dates.accelerometer",
+    "Ah": "coefficients.dates.magnetometer",
+    "Rz": "coefficients.dates.alignment",
+    "P_t": "coefficients.dates.pressure",
+    "kVabs": "coefficients.dates.velocity",
 }
+
+#: Coef source path row (browse cell + its help keys).
+_COEFS_PATH: Final = "coefficients.path"
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -133,21 +139,26 @@ class SheetHoverMixin:
         cands: list[str] = []
         if not tree and m.get("has_date"):
             cands += [f"{path}.date", f"{path}.dates"]
-            if (par := m.get("parent")) and (pp := self._meta.get(par, {}).get("path")):
-                cands += [f"{pp}.dates", f"{pp}.date"]
+            if par := m.get("parent"):
+                pp = self._group_path(par)
+                if pp:
+                    cands += [f"{pp}.dates", f"{pp}.date"]
         if path:
-            # `input.path` lives in the `input` node's own cell (col 0), not as a
-            # separate child row — its field docs must show on data-cell hover
-            # (tree=False), but the tree column (tree=True) must show the section
-            # `## input` so children never affect the parent. Other containers
-            # (e.g. `coefs` with literal `path` child `input.coefs.path`) never
-            # get the `.path` suffix — leaf row `path="input.coefs.path"` shows
-            # its own `### input.coefs.path` docs via `cands=[path]`.
-            if not tree and path == "input":
-                cands += [f"{path}.path", path]
-            else:
-                cands.append(path)
+            # Every node keeps its own model path: groups show their section
+            # docs on tree hover, leaves their field docs on data hover.
+            cands.append(path)
         return cands
+
+    def _group_path(self, iid: Any) -> str:
+        """Model path of a container row, locator tail stripped.
+
+        A group row renders its ``path`` leaf in the same row, so its meta path
+        is the locator (``coefficients.path``) while its children's docs hang
+        off the group itself (``coefficients.dates``).
+        """
+        path = str(self._meta.get(iid, {}).get("path") or "")
+        head, _, tail = path.rpartition(".")
+        return head if tail in ("path", "dates", "date") else path
 
     def _on_tree_motion(self, event) -> None:
         """Hover over tree column (index canvas) — show help for that node.
@@ -181,28 +192,27 @@ class SheetHoverMixin:
             self.on_hover_status(str(m.get("key") or m.get("label") or m.get("path") or ""), False)
 
     def _coefs_status_hint(self) -> str:
-        """Mode-aware status hint for ``input.coefs`` (path) browse button.
+        """Mode-aware status hint for the coef source path browse button.
 
-        General = ``### `input.coefs.path` `` short body (pre-``####``) from
-        ``config_reference.md``; suffix = mode-specific GUI hint from ``STR``
-        (``input.coefs.path.status.dir/files``).  Shift held → ``file`` mode;
-        default → ``dir`` mode.  Same augmentation pattern as ``path_field``
-        and ``time_ranges.hover.*``.
+        General = ``### `coefficients.path` `` short body
+        (pre-``####``) from ``config_reference.md``; suffix = mode-specific GUI
+        hint from ``STR`` (``coefficients.path.status.dir/files``).
+        Default → ``file`` mode; Shift held → ``dir`` mode (``shift_selects_dir``,
+        as the search path).  Same augmentation pattern as ``path_field`` and
+        ``time_ranges.hover.*``.
         """
 
         def _suffix_for(m: str) -> str:
-            if v := _S.get(f"input.coefs.path.status.{m}s"):
+            if v := _S.get(f"{_COEFS_PATH}.status.{m}s"):
                 return str(v)
             return ""
 
-        mode = "file" if _is_shift_pressed() else "dir"
+        mode = "dir" if _is_shift_pressed() else "file"
         # Doc general (fallback to _NO_MODE when mode-specific section absent)
         base = ""
-        if (h := _help.help_for_path("input.coefs.path", mode=mode)) and isinstance(h.body, str) and h.body:
+        if (h := _help.help_for_path(_COEFS_PATH, mode=mode)) and isinstance(h.body, str) and h.body:
             base = str(h.body)
-        elif (ge := _help.help_for_path("input.coefs.path")) and isinstance(
-            getattr(ge, "body", None), Mapping
-        ):
+        elif (ge := _help.help_for_path(_COEFS_PATH)) and isinstance(getattr(ge, "body", None), Mapping):
             raw = ge.body.get(_help._NO_MODE)  # type: ignore[attr-defined]
             if isinstance(raw, _help.ModeBody):
                 base = raw.short
@@ -215,10 +225,10 @@ class SheetHoverMixin:
             return base
         if suffix:
             return suffix
-        return _S["browse_btn.status_files" if mode == "file" else "browse_btn.status"]
+        return _S["browse_btn.status_files" if mode == "file" else "browse_btn.status_dirs"]
 
     def _on_shift_toggle(self, _event) -> None:
-        """Re-publish status when Shift is pressed/released while hovering input.coefs (path).
+        """Re-publish status when Shift is pressed/released while hovering the coef source path.
 
         Gate: ``_status_iid`` is only set while the pointer is actively on a
         row (cleared by ``_clear_status`` on leave/blank-area) — unlike
@@ -226,10 +236,15 @@ class SheetHoverMixin:
         The ``_pointer_in_field`` branch covers the case where the pointer
         stepped onto the browse button or floated PathField.
         """
+        # Belt-and-suspenders over the <Destroy> unbind: a handler already
+        # queued while the host page was being torn down must stay a no-op
+        # on the dead sheet instead of probing destroyed widgets.
+        if not _alive(getattr(self, "sh", None)):
+            return
         iid = self._status_iid
         if iid is None:
             return
-        if self._meta.get(iid, {}).get("key") not in ("path", "coefs"):
+        if self._meta.get(iid, {}).get("key") != "coefs":
             return
         # Pointer on the hover button → its poll (_update_icon) re-publishes
         # the button-specific hint on this transition; publishing the row
@@ -239,6 +254,23 @@ class SheetHoverMixin:
         if not (self._pointer_in_field() or _pointer_inside(self.sh.MT)):
             return
         self._publish_status(iid)
+
+    def _on_sheet_destroy(self, event) -> None:
+        """``<Destroy>`` on the sheet widget itself: drop the toplevel Shift binds.
+
+        The Shift handlers live on the toplevel (focus-independent pointer
+        check), so they outlive the sheet when its page/tab is destroyed —
+        every rescan/tab-remove would otherwise accumulate one more stale
+        handler firing on dead widgets.  Descendant destroys (the floated
+        field, tksheet internals) share the event — only ``sh`` itself counts.
+        """
+        if event.widget is not self.sh:
+            return
+        root = self.sh.winfo_toplevel()
+        for seq, funcid in getattr(self, "_shift_binds", {}).items():
+            with suppress(TclError):
+                root.unbind(seq, funcid)
+        self._shift_binds = {}
 
     def _f1_anchor(self) -> str:
         """Anchor of the ``config_reference`` section F1 should open.
@@ -251,7 +283,7 @@ class SheetHoverMixin:
         the readme.  Resolution fans :meth:`_help_candidates` (paired
         metadata rows try every split label) then walks ``meta["parent"]`` —
         child rows of an undocumented node inherit their ancestor's section
-        (``Ag[0]`` → ``input.coefs.Ag`` → the ``input.coefs`` group).
+        (``Ag[0]`` → ``coefficients.Ag`` → the ``sensors`` group).
         ``help_for_path`` strips array indices; ``entry.anchor`` is the
         GitHub-style slug mirroring ``browser/web/viewer.js::slugify``.
         ``""`` when nothing documents the chain — the App then opens the
@@ -264,7 +296,7 @@ class SheetHoverMixin:
         """F1 candidate ordering — node's own path first for metadata rows.
 
         Status text uses :meth:`_help_candidates` (metadata.X first).  F1
-        prefers the specific field (e.g. ``input.time_ranges``) over the
+        prefers the specific field (e.g. ``raw.time_ranges``) over the
         generic ``metadata.time_ranges`` — the same row documents the field,
         not the metadata group.
         """
@@ -298,7 +330,7 @@ class SheetHoverMixin:
         Scans every ``###`` section of the field (mode-tagged or modeless)
         plus the field-level block; a tooltip exists ⟺ some section carries a
         ``Detailed`` block.  Section short bodies and group prose never arm
-        the dwell — regression: every coef row showed the ``input.coefs``
+        the dwell — regression: every coef row showed the ``coefficients``
         group text instead of nothing.  Returns ``""`` — the caller skips arming.
 
         A bare ``### Detailed`` heading (no backticks, e.g. the RU doc's
@@ -321,7 +353,7 @@ class SheetHoverMixin:
         ``###`` section lead-in text below the table, falls back to the table
         row last cell) → ``key`` → ``label`` → ``path``.  The ``time_ranges``
         row appends the *live* sync detail from :meth:`_time_ranges_detail`;
-        ``input.coefs`` (path) shows Shift-toggled dir/file content.
+        the coef source path shows Shift-toggled dir/file content.
         Tree-column hover is handled by ``_on_tree_motion`` which always uses
         the section-level path.
 
@@ -344,7 +376,7 @@ class SheetHoverMixin:
         if col is not None and (boxes := getattr(self, "_apply_boxes", None)):
             for _kind, _box in boxes.items():
                 if _box.get("iid") == iid and _box.get("col") == col:
-                    _pre = f"input.calib.{_kind}"
+                    _pre = TRIGGER_PATHS[_kind]
                     _state = _box.get("state") or ("ready" if _box.get("pending") else "empty")
                     if _state == "ready":
                         self._hover_detail = _S.get(f"{_pre}.apply.detailed", "")
@@ -355,8 +387,8 @@ class SheetHoverMixin:
                         self.on_hover_status(_S.get(f"{_pre}.apply.status.incomplete", ""), True)
                         return
 
-        # time_ranges: doc short + live sync detail — recomputed, never cached
-        if m.get("label") == "time_ranges" or str(m.get("path") or "") == "input.time_ranges":
+        # raw.time_ranges: doc short + live sync detail — recomputed, never cached
+        if str(m.get("path") or "") == "raw.time_ranges":
             sync = self._time_ranges_detail()
             for cand in self._help_candidates(iid, tree=False, col=col):
                 if cand and (h := _help.help_for_path(cand)) and (txt := _help.section_body_short(h)):
@@ -390,19 +422,20 @@ class SheetHoverMixin:
                 self.on_hover_status(sync, False)
             return
 
-        # Mode-aware: input.coefs (path) shows dir/file content from config_reference.md
-        # instead of the table-row short text.  Shift toggles mode.  For the
-        # coefs node also append the GUI behaviour and recorded date suffixes.
-        if ident in ("path", "coefs") and (txt := self._coefs_status_hint()):
-            detail = self._resolve_detail("input.coefs.path")
-            if gui_detailed := _S.get("input.coefs.path.detailed.gui", ""):
+        # Mode-aware: the coef source path shows dir/file content from
+        # config_reference.md instead of the table-row short text.  Shift toggles
+        # mode.  For the coefs node also append the GUI behaviour and recorded
+        # date suffixes.
+        if ident == "coefs" and (txt := self._coefs_status_hint()):
+            detail = self._resolve_detail(_COEFS_PATH)
+            if gui_detailed := _S.get(f"{_COEFS_PATH}.detailed.gui", ""):
                 detail = f"{detail} {gui_detailed}".strip() if detail else gui_detailed
             self._hover_detail = detail
             # status GUI behaviour
-            if gui_status := _S.get("input.coefs.path.status.gui", ""):
+            if gui_status := _S.get(f"{_COEFS_PATH}.status.gui", ""):
                 txt = f"{txt} {gui_status}".strip()
-            if ident == "coefs" and (coefs_date := m.get("_coefs_date")):
-                if suffix := fmt_status(_S.get("input.coefs.date.status", ""), date=coefs_date):
+            if coefs_date := m.get("_coefs_date"):
+                if suffix := fmt_status(_S.get("coefficients.dates.status", ""), date=coefs_date):
                     txt = f"{txt} {suffix}".strip()
             self.on_hover_status(txt, True)
             return
@@ -424,14 +457,14 @@ class SheetHoverMixin:
                     return
                 # Append coefs date suffix when hovering the coefs node
                 if m.get("key") == "coefs" and (coefs_date := m.get("_coefs_date")):
-                    suffix = fmt_status(_S.get("input.coefs.date.status", ""), date=coefs_date)
+                    suffix = fmt_status(_S.get("coefficients.dates.status", ""), date=coefs_date)
                     if suffix:
                         self.on_hover_status(f"{txt} {suffix}".strip(), True)
                         return
                 # Pending calib triggers hint at the instant-apply checkbox.
                 # Ready → apply suffix; incomplete → fill-in suffix; empty → doc only.
                 _path = str(m.get("path") or "")
-                _kind = _path.rsplit(".", 1)[-1] if _path.startswith("input.calib.") else None
+                _kind = _path.rsplit(".", 1)[-1] if _path.startswith("coefficients.corrections.") else None
                 if _kind not in ("g0xyz", "coordinates", "azimuth_add"):
                     _kind = None
                 if _kind is not None:
@@ -439,7 +472,7 @@ class SheetHoverMixin:
                     with suppress(Exception):
                         _state = str(self.apply_state(_kind))
                     if _state in ("ready", "incomplete"):
-                        _pre = f"input.calib.{_kind}"
+                        _pre = TRIGGER_PATHS[_kind]
                         _key = f"{_pre}.status.gui" if _state == "ready" else f"{_pre}.status.incomplete"
                         if sfx := _S.get(_key, ""):
                             txt = f"{txt} {sfx}".strip()
@@ -480,7 +513,7 @@ class SheetHoverMixin:
 
         # Content changed under the pointer (edit commit / browse) —
         # re-sync the overlay's content-aware align (ghost left, path right).
-        if (f := self._hover_field) is not None and f.winfo_ismapped():
+        if _mapped(f := self._hover_field):
             f.update_idletasks()
             self._sync_floated_align()
 
@@ -495,7 +528,7 @@ class SheetHoverMixin:
             self._metadata_path = text
             if Path(text).expanduser().is_file():
                 self.sh.after_idle(lambda p=text: self._reload_metadata_from(p))
-        elif (m.get("key") == "path" or m.get("path") == "input.coefs") and self._mgr is not None and text:
+        elif m.get("key") == "coefs" and self._mgr is not None and text:
             self.sh.after_idle(lambda: self._mgr.notify_path_changed(text))
         # Re-validate the written cell after browse — red fg if its check fails.
         if m.get("check"):
@@ -543,7 +576,9 @@ class SheetHoverMixin:
         """The single PathField instance for the text surface + a separate
         ``BrowseOverlay`` button at the sheet's right edge.  Both are
         created lazily on first browse hover.  Focus is opt-in."""
-        if self._hover_field is None:
+        # A destroyed field (host page torn down) reads as absent — recreate
+        # field + button pair instead of reusing dead widget references.
+        if not _alive(self._hover_field):
             f = _path_field.PathField(
                 self.sh,
                 align="w",  # floated field: left-aligned like the cell it covers
@@ -612,8 +647,8 @@ class SheetHoverMixin:
         self._field_row = hit_row  # stored for expand-on-edit
         self._field_y = fallback_y
         # Reconfigure browse button for the current row type.
-        # input.coefs (path) → dir+file (coefs), metadata root → file-only *.yaml, others → data files.
-        is_coefs = self._meta.get(iid, {}).get("key") in ("path", "coefs")
+        # coef source path → dir+file (coefs), metadata root → file-only *.yaml, others → data files.
+        is_coefs = self._meta.get(iid, {}).get("key") == "coefs"
         is_meta_path = bool(self._meta.get(iid, {}).get("is_metadata_root"))
         if self._hover_btn is not None:
             if is_coefs:
@@ -621,11 +656,14 @@ class SheetHoverMixin:
                 self._hover_btn._files_title = _S["dialog.coefs_files"]
                 self._hover_btn._filetypes = COEF_FILETYPES
                 self._hover_btn._files_only = False
+                # Files by default; Shift held → directory (search-path mapping).
+                self._hover_btn._shift_selects_dir = True
                 self._hover_btn._save_mode = False
                 self._hover_btn._save_ext = ""
-                self._hover_btn._status_hint = _S["browse_btn.status"]
+                self._hover_btn._status_hint = _S["browse_btn.status_dir"]
                 self._hover_btn._status_hint_files = _S["browse_btn.status_files"]
             elif is_meta_path:
+                self._hover_btn._shift_selects_dir = False
                 self._hover_btn._dir_title = ""
                 self._hover_btn._files_title = _S.get("dialog.metadata_file", _S["dialog.coefs_files"])
                 self._hover_btn._filetypes = [("YAML", "*.yaml"), (_S["dialog.filter_all"], "*.*")]
@@ -635,6 +673,7 @@ class SheetHoverMixin:
                 self._hover_btn._status_hint = _S.get("metadata.status", self._status_hint)
                 self._hover_btn._status_hint_files = ""
             else:
+                self._hover_btn._shift_selects_dir = False
                 self._hover_btn._dir_title = ""
                 self._hover_btn._files_title = _S["dialog.data_files"]
                 self._hover_btn._filetypes = DATA_FILETYPES
@@ -771,7 +810,7 @@ class SheetHoverMixin:
             cb()
         if self._hover_btn is not None:
             self._hover_btn.hide()
-        if (f := self._hover_field) is not None and f.winfo_ismapped():
+        if _mapped(f := self._hover_field):
             f.place(**self._field_full_width_kw())
             f.update_idletasks()
 
@@ -792,7 +831,7 @@ class SheetHoverMixin:
         self._restore_hover_placement()
 
     def _restore_hover_placement(self) -> None:
-        if (f := self._hover_field) is not None and f.winfo_ismapped() and not f._editing:
+        if _mapped(f := self._hover_field) and not f._editing:
             val = self._hover_read()
             f.place(**self._field_place_kw(self._field_row, self._field_y, val))
             f.update_idletasks()
@@ -817,7 +856,7 @@ class SheetHoverMixin:
         if self._field_show_job is not None:
             self.sh.after_cancel(self._field_show_job)
             self._field_show_job = self._field_pending = None
-        field_mapped = self._hover_field is not None and self._hover_field.winfo_ismapped()
+        field_mapped = _mapped(self._hover_field)
         btn_visible = self._hover_btn is not None and self._hover_btn.visible
         if self._field_hide_job is None and (field_mapped or btn_visible):
             self._field_hide_job = self.sh.after(_INTENT_MS, self._do_field_hide)
@@ -846,7 +885,7 @@ class SheetHoverMixin:
                 setattr(self, attr, None)
         self._field_pending = None
         if (f := self._hover_field) is not None:
-            if f.winfo_ismapped():
+            if _mapped(f):
                 f.place_forget()
             if f._editing:
                 f.cancel_edit()
@@ -859,9 +898,15 @@ class SheetHoverMixin:
             self.sh.after_cancel(job)
 
     def _pointer_in_field(self) -> bool:
-        """True when the pointer is inside the floated PathField or its browse button."""
+        """True when the pointer is inside the floated PathField or its browse button.
+
+        Dead-widget safe: after the host page is destroyed the floated field
+        no longer exists — ``_mapped`` reads that as False instead of raising
+        ``TclError`` (regression: Shift on the plot page crashed here via the
+        toplevel-bound ``_on_shift_toggle`` of an already-destroyed sheet).
+        """
         f = self._hover_field
-        if f is not None and f.winfo_ismapped() and _pointer_inside(f):
+        if _mapped(f) and _pointer_inside(f):
             return True
         btn = self._hover_btn
         return btn is not None and btn.visible and btn._button is not None and _pointer_inside(btn._button)
@@ -918,12 +963,10 @@ class SheetHoverMixin:
             return
 
         f = self._hover_field
-        if iid == self._field_iid and (
-            (f is not None and f.winfo_ismapped()) or self._field_show_job is not None
-        ):
+        if iid == self._field_iid and (_mapped(f) or self._field_show_job is not None):
             self._cancel_field_hide_job()  # motion over target vetoes pending hide
             # During editing the field is at full width — don't shrink it back.
-            if f is not None and f.winfo_ismapped() and not f._editing:
+            if _mapped(f) and not f._editing:
                 val = self._hover_read()
                 if f.get() != val:
                     f.set(val)  # cell may have changed underneath (editor commit, deletion)

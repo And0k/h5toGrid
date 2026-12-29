@@ -243,6 +243,14 @@ class TestTimeRangesBoundary:
         assert out == ["2000-01-01T00:00:00", "2000-01-01T01:00:00"], f"ISO seconds expected: {out=!r}"
         assert all(type(v) is str for v in out), f"no np.str_ past the boundary: {list(map(type, out))}"
 
+    def test_mixed_fractional_bounds_parse_and_format(self) -> None:
+        """Whole+fractional ISO mix parses per element (format inference would fail)."""
+        r = parse_time_ranges(["2000-01-01T00:00:00.6", "2000-01-01T01:00:00", None])
+        assert str(r[0]) == "2000-01-01T00:00:00.600000000", f"fraction must survive parse: {r=}"
+        assert format_time_ranges(r) == ["2000-01-01T00:00:00.6", "2000-01-01T01:00:00", None], (
+            "fraction preserved trimmed, whole seconds plain"
+        )
+
     def test_empty_round_trip(self) -> None:
         assert format_time_ranges(parse_time_ranges(None)) == [], "open window stays empty"
 

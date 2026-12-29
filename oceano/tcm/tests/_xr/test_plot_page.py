@@ -15,7 +15,7 @@ import pytest
 import xarray as xr
 
 import tcm.processing as _processing
-from tcm import config_yaml, schema
+from tcm import config, config_yaml
 from tcm._xr import io as xr_io
 from tcm._xr import physical, storage
 from tcm._xr import plot as xr_plot
@@ -150,14 +150,28 @@ def test_load_plot_page_nc_window_and_decimation(tmp_path):
     ds.to_netcdf(path, group="incl_p01")
 
     win = PlotWindow(max_points=400, page_rows=1000)
-    page = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_p01", tbl="incl_p01", coefs=_COEFS)
+    page = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_p01",
+        tbl="incl_p01",
+        coefs=_COEFS,
+    )
     assert page.time.size <= 400
     assert page.decimated is True
     assert "Ve" in page.computed and "Vn" in page.computed
     assert page.time.size == page.computed["Ve"].size == page.raw["Ax"].size
 
     # cached page is returned unchanged
-    again = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_p01", tbl="incl_p01", coefs=_COEFS)
+    again = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_p01",
+        tbl="incl_p01",
+        coefs=_COEFS,
+    )
     assert again is page
 
 
@@ -169,7 +183,7 @@ def test_plot_page_skips_embedded_coefs_with_prepared(tmp_path, mocker):
     open_nc = mocker.patch.object(xr_plot.dataset, "open_nc", return_value=(_sensor_ds(10), None))
     page = load_plot_page(
         path,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(max_points=100, page_rows=100),
         pcid="i_p01",
         tbl="incl_p01",
@@ -201,7 +215,13 @@ def test_load_plot_page_nc_time_slice(tmp_path):
     ds.to_netcdf(path, group="incl_p01")
     win = PlotWindow(time_start="2024-01-01T00:10:00", time_end="2024-01-01T00:20:00", max_points=0)
     page = load_plot_page(
-        path, {"coefs": _COEFS}, win, pcid="i_p01", tbl="incl_p01", coefs=_COEFS, use_cache=False
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_p01",
+        tbl="incl_p01",
+        coefs=_COEFS,
+        use_cache=False,
     )
     assert 590 <= page.time.size <= 610
     assert page.time_bounds[0].startswith("2024-01-01T00:10")
@@ -220,7 +240,13 @@ def test_load_plot_page_nc_window_below_budget_not_decimated(tmp_path):
         page_rows=1000,
     )
     page = load_plot_page(
-        path, {"coefs": _COEFS}, win, pcid="i_p01", tbl="incl_p01", coefs=_COEFS, use_cache=False
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_p01",
+        tbl="incl_p01",
+        coefs=_COEFS,
+        use_cache=False,
     )
     assert page.time.size == 10, f"a small NC window must stay full resolution: {page.time.size=}"
     assert page.decimated is False, "a small NC window must not be decimated"
@@ -242,7 +268,14 @@ def test_nc_plot_page_closes_its_dataset(tmp_path, mocker):
 
     ds = _DS()
     mocker.patch.object(xr_plot.dataset, "open_nc", return_value=(ds, None))
-    page = load_plot_page(path, {"coefs": _COEFS}, PlotWindow(), pcid="i01", coefs=_COEFS, use_cache=False)
+    page = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        PlotWindow(),
+        pcid="i01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
     assert page.time.size == 0
     assert ds.closes == 1, "every opened NC dataset must be closed before the worker returns"
 
@@ -294,7 +327,13 @@ def test_nc_loaders_serialize_hdf5_access(tmp_path, mocker):
         threading.Thread(
             target=_run,
             args=(
-                lambda: load_plot_page(path, {"coefs": _COEFS}, PlotWindow(), pcid="i01", use_cache=False),
+                lambda: load_plot_page(
+                    path,
+                    {"coefficients": config.nest_prepare(_COEFS)},
+                    PlotWindow(),
+                    pcid="i01",
+                    use_cache=False,
+                ),
             ),
         ),
         threading.Thread(
@@ -312,7 +351,7 @@ def test_nc_loaders_serialize_hdf5_access(tmp_path, mocker):
 
 def test_return_plot_writes_nothing(pipeline_env, mock_pipeline, mocker):
     cfg = pipeline_env.cfg
-    cfg.program.return_ = schema.Return.PLOT  # before mock_pipeline builds the main_init dict
+    cfg.control.execution.return_ = config.Return.PLOT  # before mock_pipeline builds the main_init dict
     mock_pipeline(cfg, pipeline_env, mocker)
     mocker.patch.object(_processing.progress_bridge, "get_runtime", return_value=None)
 
@@ -336,8 +375,12 @@ def test_prepare_plot_coefs_is_cached_per_file(tmp_path, mocker):
         "tcm._xr.coefs.prepare_coefs",
         return_value=(dict(_COEFS), None, {}, "test"),
     )
-    first = prepare_plot_coefs(path, {"coefs": _COEFS}, pcid="i_01", text_type="i")
-    second = prepare_plot_coefs(path, {"coefs": _COEFS}, pcid="i_01", text_type="i")
+    first = prepare_plot_coefs(
+        path, {"coefficients": config.nest_prepare(_COEFS)}, pcid="i_01", text_type="i"
+    )
+    second = prepare_plot_coefs(
+        path, {"coefficients": config.nest_prepare(_COEFS)}, pcid="i_01", text_type="i"
+    )
     assert first == second, f"cached coefs must be reused: {first=} {second=}"
     assert prepare.call_count == 1, f"prepare_coefs must run once per file: {prepare.call_count=}"
 
@@ -352,7 +395,12 @@ def test_prepare_plot_coefs_ignores_viewport(tmp_path, mocker):
         "tcm._xr.coefs.prepare_coefs",
         return_value=(dict(_COEFS), None, {}, "test"),
     )
-    cfg = {"coefs": _COEFS, "calib": {"time_ranges_zeroing": zeroing}}
+    cfg = {
+        "coefficients": {
+            **config.nest_prepare(_COEFS),
+            "corrections": {"zeroing": {"time_ranges": zeroing}},
+        }
+    }
     prepare_plot_coefs(
         path,
         cfg,
@@ -392,7 +440,12 @@ def test_prepare_plot_coefs_samples_zeroing_range(tmp_path, mocker):
     mocker.patch("tcm._xr.coefs.prepare_coefs", side_effect=_fake_prepare)
     prepare_plot_coefs(
         path,
-        {"coefs": cfg_coefs, "calib": {"time_ranges_zeroing": zeroing}},
+        {
+            "coefficients": {
+                **config.nest_prepare(cfg_coefs),
+                "corrections": {"zeroing": {"time_ranges": zeroing}},
+            }
+        },
         pcid="i_01",
         text_type="i",
     )
@@ -411,10 +464,11 @@ def test_csv_row_mode_forwards_slice_and_keeps_true_time(tmp_path, mocker):
     ds = _sensor_ds(20)
     seen: dict = {}
 
-    def _chunks(_path, *, text_type, cfg_in):
-        seen.update(cfg_in)
-        off = int(cfg_in.get("row_offset", 0))
-        cnt = int(cfg_in.get("blocksize", ds.sizes["time"]))
+    def _chunks(_path, *, text_type, cfg_raw):
+        seen.update(cfg_raw)
+        seen.update(cfg_raw.get("time_correction") or {})
+        off = int(seen.get("row_offset", 0))
+        cnt = int(seen.get("blocksize", ds.sizes["time"]))
         chunk = ds.isel(time=slice(off, off + cnt))
         chunk.attrs["csv_n_rows"] = int(chunk.sizes["time"])
         yield chunk, (1, "i_01", path)
@@ -427,10 +481,17 @@ def test_csv_row_mode_forwards_slice_and_keeps_true_time(tmp_path, mocker):
         row_count=5,
         page_rows=100,
     )
-    page = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS, use_cache=False)
+    page = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
     assert "time_ranges" not in seen, f"row mode must not filter by time: {seen=}"
     assert seen.get("row_offset") == 3 and seen.get("blocksize") == 5, f"row slice not forwarded: {seen=}"
-    assert seen.get("corr_time_mode") == "interpolate_dup_time", "plot loads must not snap timestamps"
+    assert seen.get("mode") == "interpolate_dup", "plot loads must not snap timestamps"
     assert seen.get("b_correct_raw") is False, "plot loads must not write corrected raw files"
     assert page.row_offset == 3 and page.row_count == 5 and page.filled_rows == 5, (
         f"page row metadata mismatch: {page.row_offset=} {page.row_count=} {page.filled_rows=}"
@@ -445,16 +506,23 @@ def test_csv_row_mode_preroll_is_displayed(tmp_path, mocker):
     path.write_text("x", encoding="utf-8")
     ds = _sensor_ds(20)
 
-    def _chunks(_path, *, text_type, cfg_in):
-        off = int(cfg_in["row_offset"])
-        cnt = int(cfg_in["blocksize"])
+    def _chunks(_path, *, text_type, cfg_raw):
+        off = int(cfg_raw["row_offset"])
+        cnt = int(cfg_raw["blocksize"])
         chunk = ds.isel(time=slice(off, off + cnt))
         chunk.attrs["csv_n_rows"] = int(chunk.sizes["time"])
         yield chunk, (1, "i_01", path)
 
     mocker.patch("tcm._xr.plot.dataset.open_csv_chunks", _chunks)
     win = PlotWindow(row_offset=5, row_count=5, preroll_rows=2, page_rows=100)
-    page = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS, use_cache=False)
+    page = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
     assert page.row_offset == 3 and page.row_count == 7, (
         f"preroll must extend the displayed slice: {page.row_offset=} {page.row_count=}"
     )
@@ -467,9 +535,9 @@ def test_csv_row_mode_visible_within_budget_is_not_decimated(tmp_path, mocker):
     path.write_text("x", encoding="utf-8")
     ds = _sensor_ds(140)
 
-    def _chunks(_path, *, text_type, cfg_in):
-        off = int(cfg_in["row_offset"])
-        cnt = int(cfg_in["blocksize"])
+    def _chunks(_path, *, text_type, cfg_raw):
+        off = int(cfg_raw["row_offset"])
+        cnt = int(cfg_raw["blocksize"])
         chunk = ds.isel(time=slice(off, off + cnt))
         chunk.attrs["csv_n_rows"] = int(chunk.sizes["time"])
         yield chunk, (1, "i_01", path)
@@ -482,7 +550,14 @@ def test_csv_row_mode_visible_within_budget_is_not_decimated(tmp_path, mocker):
         max_points=4000,
         page_rows=100,
     )
-    page = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS, use_cache=False)
+    page = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
     assert page.time.size == 120, f"visible rows plus preroll must stay full resolution: {page.time.size=}"
     assert page.decimated is False, "a window below the display budget must not be decimated"
 
@@ -493,14 +568,21 @@ def test_csv_row_mode_short_read_marks_eof(tmp_path, mocker):
     path.write_text("x", encoding="utf-8")
     ds = _sensor_ds(6)
 
-    def _chunks(_path, *, text_type, cfg_in):
+    def _chunks(_path, *, text_type, cfg_raw):
         chunk = ds.isel(time=slice(0, 4))
         chunk.attrs["csv_n_rows"] = 4
         yield chunk, (1, "i_01", path)
 
     mocker.patch("tcm._xr.plot.dataset.open_csv_chunks", _chunks)
     win = PlotWindow(row_offset=0, row_count=5, page_rows=100)
-    page = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS, use_cache=False)
+    page = load_plot_page(
+        path,
+        {"coefficients": config.nest_prepare(_COEFS)},
+        win,
+        pcid="i_01",
+        coefs=_COEFS,
+        use_cache=False,
+    )
     assert page.has_prev is False and page.has_next is False, (
         f"short read at row 0 is EOF: {page.has_prev=} {page.has_next=} {page.filled_rows=}"
     )
@@ -518,7 +600,7 @@ def test_load_plot_page_csv_row_slice_end_to_end(tmp_path):
     def _load(offset, count):
         return load_plot_page(
             path,
-            {"coefs": _COEFS},
+            {"coefficients": config.nest_prepare(_COEFS)},
             PlotWindow(row_offset=offset, row_count=count, page_rows=100),
             pcid="i_01",
             coefs=_COEFS,
@@ -550,7 +632,7 @@ def test_load_plot_page_csv_emits_partial_previews(tmp_path):
     previews = []
     page = load_plot_page(
         path,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(page_rows=2),
         pcid="i_01",
         coefs=_COEFS,
@@ -584,7 +666,7 @@ def test_load_plot_page_csv_streamed_anchors_refine_row_map(tmp_path):
     _write_tcm_csv(path, ts)
     page = load_plot_page(
         path,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(time_start=str(ts[3]), time_end=str(ts[6]), max_points=100, page_rows=100),
         pcid="i_01",
         coefs=_COEFS,
@@ -607,7 +689,7 @@ def test_load_plot_page_csv_chunk_budget_not_split_across_file(tmp_path):
     _write_tcm_csv(path, ts, ax=lambda i: i % 11)  # a varying channel: every bucket has a distinct min/max
     page = load_plot_page(
         path,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(time_start=str(ts[500]), time_end=str(ts[1500]), max_points=100, page_rows=100),
         pcid="i_01",
         coefs=_COEFS,
@@ -628,7 +710,7 @@ def test_load_plot_page_window_is_a_view_not_a_time_ranges_filter(tmp_path, capl
     with caplog.at_level(logging.INFO):
         page = load_plot_page(
             path,
-            {"coefs": _COEFS},
+            {"coefficients": config.nest_prepare(_COEFS)},
             PlotWindow(time_start=str(ts[300]), time_end=str(ts[320]), max_points=100, page_rows=100),
             pcid="i_01",
             coefs=_COEFS,
@@ -649,7 +731,7 @@ def test_load_plot_page_narrow_window_spends_its_budget_inside_the_window(tmp_pa
     _write_tcm_csv(path, ts, ax=lambda i: i % 7)
     page = load_plot_page(
         path,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(time_start=str(ts[900]), time_end=str(ts[960]), max_points=100, page_rows=2000),
         pcid="i_01",
         coefs=_COEFS,
@@ -668,7 +750,7 @@ def test_load_plot_page_keeps_rows_sharing_one_recorded_second(tmp_path):
     _write_tcm_csv(path, ts, ax=lambda i: i % 7)
     page = load_plot_page(
         path,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(row_offset=0, row_count=1000, page_rows=2000),
         pcid="i_01",
         coefs=_COEFS,
@@ -692,8 +774,12 @@ def test_empty_plot_page_is_not_cached(tmp_path, mocker):
 
     mocker.patch.object(xr_plot, "_load_csv", _load)
     win = PlotWindow(max_points=100, page_rows=100)
-    first = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS)
-    second = load_plot_page(path, {"coefs": _COEFS}, win, pcid="i_01", coefs=_COEFS)
+    first = load_plot_page(
+        path, {"coefficients": config.nest_prepare(_COEFS)}, win, pcid="i_01", coefs=_COEFS
+    )
+    second = load_plot_page(
+        path, {"coefficients": config.nest_prepare(_COEFS)}, win, pcid="i_01", coefs=_COEFS
+    )
     assert first.time.size == second.time.size == 0
     assert len(calls) == 2, "an empty read must not poison the page cache"
 
@@ -709,7 +795,7 @@ def test_load_plot_page_resolves_directory_source(tmp_path):
     )
     page = load_plot_page(
         raw,
-        {"coefs": _COEFS},
+        {"coefficients": config.nest_prepare(_COEFS)},
         PlotWindow(page_rows=100),
         pcid="i_01",
         coefs=_COEFS,

@@ -2,15 +2,16 @@
 #
 # Used as ``config_name="run"`` by ``python -m tcm.calibration.run`` via
 # ``cli.call_in_raw_dir``. Group nodes come from the ConfigStore registrations
-# in tcm.calibration.run (imported before Hydra composes): ConfigInCalib,
-# ConfigOutCalib, ConfigFilterCalib, ConfigProgramCalib, ConfigProcCalib.
+# of tcm.config (imported before Hydra composes); calibration parameters are the
+# linked ``extensions.calibration`` document.
 
 defaults:
-  - input: calib
-  - out: calib
-  - filter: calib
-  - program: calib
-  - proc: calib
+  - raw: base
+  - coefficients: base
+  - processing: base
+  - write: base
+  - control: base
+  - extensions/calibration: base
   # override Hydra's built-in defaults (job_logging: default, hydra_logging: default)
   # which come from hydra.conf HydraConf and are already in the virtual defaults tree.
   - override hydra/job_logging: colorlog
@@ -23,3 +24,4 @@ hydra:
   sweep:
     dir: ./cfg_proc/log
     subdir: ${now:%Y-%m-%d_%H-%M-%S}-${hydra.job.num}
+

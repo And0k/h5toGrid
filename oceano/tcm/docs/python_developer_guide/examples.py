@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from tcm import cli, config_yaml, format, processing
-from tcm.schema import Return
+from tcm.config import Return
 
 
 def _pcid_from_path(path: str | Path) -> str:
@@ -37,7 +37,7 @@ def _pcid_from_path(path: str | Path) -> str:
 def resolve_configs(data_pattern: str) -> dict[str, dict[str, Any]]:
     """Return resolved per-probe config dicts for *data_pattern*.
 
-    Uses ``program.return_=<cfg_from_args>`` so ``processing.run`` generates
+    Uses ``control.execution.return_=<cfg_from_args>`` so ``processing.run`` generates
     YAML configs and returns a 4-tuple
     ``(processed_pcids, failed_pcids, last_cfg, collected)`` where
     ``collected = [(stem, yaml_path, DictConfig), ...]``.  No data is loaded
@@ -54,28 +54,29 @@ def resolve_configs(data_pattern: str) -> dict[str, dict[str, Any]]:
     -------
     dict[str, dict]
         ``{pcid: cfg_dict}`` where each value is a plain ``dict`` with keys
-        ``"input"``, ``"out"``, ``"filter"`` — as produced by
+        ``"raw"``, ``"coefficients"``, ``"processing"``, ``"write"``, ``"control"``
+        — as produced by
         :func:`config_yaml.gen_metadata` (via :func:`scan_probe.prep_cfg_for_probe`).
 
-        ``cfg_dict["input"]`` contains resolved fields:
+        ``cfg_dict["raw"]`` contains resolved fields:
 
         - ``path`` — absolute path to the corrected data file
-        - ``coefs`` — calibration coefficients (``Ag``, ``Cg``, ``Ah``, ``Ch``, ``Rz``, ``kVabs``, …)
         - ``time_ranges`` — ``[start_iso, end_iso]`` from first/last data row
-        - ``corr_time_mode`` — time correction flag
+        - ``time_correction.mode`` — time correction policy
         - ``tables`` — resolved HDF5 table name or CSV column layout code
+        - ``coefficients`` (sibling section) — calibration coefficients (``Ag``, ``Cg``, ``Ah``, ``Ch``, ``Rz``, ``kVabs``, …)
     """
     from omegaconf import OmegaConf
 
     result = cli.call_in_raw_dir(
         processing.run,
-        input={"path": data_pattern},
-        program={"return_": Return.CFG_FROM_ARGS},
+        raw={"path": data_pattern},
+        control={"execution": {"return_": Return.CFG_FROM_ARGS}},
     )
     # result is a 4-tuple: (processed_pcids, failed_pcids, last_cfg, collected)
     collected = result[3] if result and len(result) >= 4 else []
     return {
-        _pcid_from_path(cfg_dc["input"]["path"]): OmegaConf.to_container(cfg_dc, resolve=True)
+        _pcid_from_path(cfg_dc["raw"]["path"]): OmegaConf.to_container(cfg_dc, resolve=True)
         for _stem, _yp, cfg_dc in collected
     }
 
@@ -103,8 +104,8 @@ def generate_and_save(
         Glob/regex matching data files.
     modify
         ``modify(cfg_dict) -> modified_cfg_dict`` applied to each per-probe
-        config dict read from the YAML on disk (plain ``dict`` with ``"input"``,
-        ``"out"``, ``"filter"`` keys — non-default fields only, as written by
+        config dict read from the YAML on disk (plain ``dict`` with ``"raw"``,
+        ``"coefficients"``, ``"processing"`` keys — non-default fields only, as written by
         ``save_config_to_yaml``).  Return the modified dict to overwrite the file.
 
     Returns
@@ -114,8 +115,8 @@ def generate_and_save(
     """
     cli.call_in_raw_dir(
         processing.run,
-        input={"path": data_pattern},
-        program={"return_": Return.CFG_FROM_ARGS},
+        raw={"path": data_pattern},
+        control={"execution": {"return_": Return.CFG_FROM_ARGS}},
     )
 
     run_dir = Path.cwd() / "cfg_proc" / "run"
@@ -145,7 +146,7 @@ def run_existing(
 ) -> None:
     """Process only existing ``cfg_proc/run/*.yaml`` matching *yaml_filter*.
 
-    When ``input.path`` ends in ``.yaml``, ``processing.run`` **skips config
+    When ``raw.path`` ends in ``.yaml``, ``processing.run`` **skips config
     generation** — no new YAMLs are created.  The stem (or glob/regex before
     ``.yaml``) filters existing YAMLs.
 
@@ -160,7 +161,7 @@ def run_existing(
     """
     cli.call_in_raw_dir(
         processing.run,
-        input={"path": f"{data_pattern}/cfg_proc/run/({yaml_filter}).yaml"},
+        raw={"path": f"{data_pattern}/cfg_proc/run/({yaml_filter}).yaml"},
     )
 
 
@@ -176,8 +177,8 @@ if __name__ == "__main__":
     print(f"=== Example 1: Resolve configs for {pattern!r} ===")
     cfgs = resolve_configs(pattern)
     for pcid, c in sorted(cfgs.items()):
-        print(f"  {pcid}: {c['input']['path']}")
-        if tr := c.get("input", {}).get("time_ranges"):
+        print(f"  {pcid}: {c['raw']['path']}")
+        if tr := c.get("raw", {}).get("time_ranges"):
             print(f"       time_range: {tr[0]} ... {tr[-1]}")
 
     print("\n=== Example 2: Generate (optionally modify) YAMLs ===")

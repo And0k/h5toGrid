@@ -35,7 +35,7 @@ from utils.logging_config import init_logging
 from veusz_helpers.common import vsz_func as fv
 
 # Disassembled and deleted dask-depended module:
-from .incl_h5clc_hy import h5_names_gen, incl_calc_velocity_nodask, my_argparser
+from .incl_h5clc_hy import h5_names_gen, incl_calc_velocity_nodask
 
 version = '0.1.1'
 if __name__ == '__main__':
@@ -719,7 +719,7 @@ def h5_velocity_by_intervals_gen(
                 ):  # have processed data (not averaged)
                     df = df0
                 else:  # loading source data and calculate velocity
-                    df0 = filter_nan_out(df0, cfg['filter'])
+                    df0 = h5_dask_pandas.filter_nan_out(df0, cfg['filter'])
                     df = incl_calc_velocity_nodask(df0, **coefs, cfg_filter=cfg['in'], cfg_proc=cfg['proc'])
                 data_str_range = fv.str_time_range(
                     *start_end.astype("M8[s]").tolist(), sep="_", sep_interval="-"

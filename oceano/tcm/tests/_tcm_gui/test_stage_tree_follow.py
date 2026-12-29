@@ -112,9 +112,9 @@ def test_same_cfg_followed_once():
 def test_stage_plan_backfills_thin_out_paths(tmp_path):
     """A thin simple-mode YAML still plans TSV (schema text_path default)."""
     cfg = {
-        "input": {"path": str(tmp_path / "probe.TXT")},
-        "program": {"use_h5": "on"},
-        "out": {"dt_bins": [0, 600], "dt_bins_min_save_text": 1},
+        "raw": {"path": str(tmp_path / "probe.TXT")},
+        "control": {"execution": {"use_h5": "on"}},
+        "processing": {"binning": {"dt_bins": [0, 600], "dt_bins_min_save_text": 1}},
     }
     ns = SimpleNamespace(_pages={"s": SimpleNamespace(_cfg=cfg)}, _yaml_paths={})
     ns._pcid_of = lambda stem: str(stem)
@@ -134,17 +134,14 @@ def test_planned_files_use_time_range_and_bin_suffix(tmp_path):
     probe.write_text("x", encoding="utf-8")
     text = tmp_path / "text_output"
     cfg = {
-        "input": {
+        "raw": {
             "path": str(probe),
             "time_ranges": ["2023-08-11T16:22:33", "2023-08-11T17:00:00"],
+            "save": {"raw_db_path": str(tmp_path / "240730.raw.nc")},
         },
-        "program": {"use_h5": "on"},
-        "out": {
-            "dt_bins": [0, 600],
-            "dt_bins_min_save_text": 0,
-            "text_path": str(text),
-            "raw_db_path": str(tmp_path / "240730.raw.nc"),
-        },
+        "control": {"execution": {"use_h5": "on"}},
+        "processing": {"binning": {"dt_bins": [0, 600], "dt_bins_min_save_text": 0}},
+        "write": {"tsv": {"text_path": str(text)}},
     }
     ns = SimpleNamespace(_pages={"s": SimpleNamespace(_cfg=cfg)}, _yaml_paths={})
     ns._planned_files_for = App._planned_files_for.__get__(ns)
@@ -179,9 +176,9 @@ def test_planned_raw_nc_requires_current_probe(tmp_path):
     with h5py.File(raw, "w") as file:
         file.create_group("other").create_dataset("time", data=[0])
     cfg = {
-        "input": {"path": str(probe)},
-        "program": {"use_h5": "on"},
-        "out": {"dt_bins": [0], "raw_db_path": str(raw)},
+        "raw": {"path": str(probe), "save": {"raw_db_path": str(raw)}},
+        "control": {"execution": {"use_h5": "on"}},
+        "processing": {"binning": {"dt_bins": [0]}},
     }
     ns = SimpleNamespace(_pages={"s": SimpleNamespace(_cfg=cfg)}, _yaml_paths={})
     ns._planned_files_for = App._planned_files_for.__get__(ns)

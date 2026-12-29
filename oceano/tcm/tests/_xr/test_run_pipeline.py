@@ -11,9 +11,8 @@ from pathlib import Path
 import pytest
 from omegaconf import DictConfig, OmegaConf
 
-from tcm import _constants, cli, config_yaml, processing
+from tcm import _constants, cli, config, config_yaml, processing
 import tcm.scan_probe
-from tcm.schema import Return
 
 # ---------------------------------------------------------------------------
 # Shared fixtures
@@ -41,10 +40,10 @@ def make_cfg():
         raw = project_dir / _constants.RAW_DIR_NAME
         return DictConfig(
             {
-                "input": {"path": str(raw / "*i*.txt"), "ids": ids},
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
+                "raw": {"path": str(raw / "*i*.txt")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.END}},
+                "ids": ids,
             }
         )
 
@@ -67,7 +66,7 @@ def _mock_config_yaml(mocker, *, existed=None, stale=None, save_ret=None):
 @pytest.mark.parametrize(
     ("path_val", "ids_val", "existed", "exc_type", "match"),
     [
-        pytest.param(None, None, {}, ValueError, "cfg.input.path", id="no-path"),
+        pytest.param(None, None, {}, ValueError, "raw.path", id="no-path"),
         pytest.param("/raw/i.txt", ["i99"], {"i01": ["@i_01"]}, ValueError, "no configs", id="unknown-id"),
     ],
 )
@@ -81,10 +80,9 @@ def test_run_errors(path_val, ids_val, existed, exc_type, match, tmp_path, mocke
 
     cfg = DictConfig(
         {
-            "input": {"path": path_val, "ids": ids_val},
-            "out": {},
-            "filter": {},
-            "program": {"return_": Return.END, "verbose": "INFO"},
+            "raw": {"path": path_val},
+            "control": {"execution": {"return_": config.Return.END}},
+            "ids": ids_val,
         }
     )
     _mock_config_yaml(mocker, existed=existed)
@@ -115,13 +113,12 @@ class TestRunPipeline:
         mock_sync = mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
 
         def _load_matching_stem(yaml_path):
-            """Return config with input.path stem matching the YAML stem."""
+            """Return config with raw.path stem matching the YAML stem."""
             yaml_stem = Path(yaml_path).stem.rsplit("@", 1)[-1]
             return DictConfig(
                 {
-                    "input": {"path": str(raw_dir / f"{yaml_stem}.txt")},
-                    "out": {"dt_bins": [0]},
-                    "filter": {},
+                    "raw": {"path": str(raw_dir / f"{yaml_stem}.txt")},
+                    "processing": {"binning": {"dt_bins": [0]}},
                 }
             )
 
@@ -131,7 +128,7 @@ class TestRunPipeline:
         run_dir.mkdir(parents=True)
         for stem in ("@i_01", "@i_02"):
             yaml_stem = stem.rsplit("@", 1)[-1]
-            (run_dir / f"{stem}.yaml").write_text(f"input:\n  path: {raw_dir / f'{yaml_stem}.txt'}\n")
+            (run_dir / f"{stem}.yaml").write_text(f"raw:\n    path: {raw_dir / f'{yaml_stem}.txt'}\n")
 
         processing.run(cfg)
         assert mock_proc.call_count == 2
@@ -149,16 +146,15 @@ class TestRunPipeline:
         run_dir.mkdir(parents=True)
         for stem in ("@i_01", "@i_02"):
             yaml_stem = stem.rsplit("@", 1)[-1]
-            (run_dir / f"{stem}.yaml").write_text(f"input:\n  path: {raw_dir / f'{yaml_stem}.txt'}\n")
+            (run_dir / f"{stem}.yaml").write_text(f"raw:\n    path: {raw_dir / f'{yaml_stem}.txt'}\n")
         _mock_config_yaml(mocker, existed={"i01": ["@i_01"], "i02": ["@i_02"]})
 
         def _load_matching_stem(yaml_path):
             yaml_stem = Path(yaml_path).stem.rsplit("@", 1)[-1]
             return DictConfig(
                 {
-                    "input": {"path": str(raw_dir / f"{yaml_stem}.txt")},
-                    "out": {"dt_bins": [0]},
-                    "filter": {},
+                    "raw": {"path": str(raw_dir / f"{yaml_stem}.txt")},
+                    "processing": {"binning": {"dt_bins": [0]}},
                 }
             )
 
@@ -177,10 +173,10 @@ class TestRunPipeline:
         run_dir.mkdir(parents=True)
         raw_file = raw_dir / "i_01.txt"
         backup = run_dir / "@i_01 - backup260908_150251.yaml"
-        backup.write_text(f"input:\n  path: {raw_file}\n")
+        backup.write_text(f"raw:\n    path: {raw_file}\n")
 
         def _fake_save(_cfg, _dirs, **_kwargs):  # generation writes the correctly-named config
-            (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {raw_file}\n")
+            (run_dir / "@i_01.yaml").write_text(f"raw:\n    path: {raw_file}\n")
 
         mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_fake_save)
         mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
@@ -189,7 +185,7 @@ class TestRunPipeline:
         processing.run(cfg)
 
         assert mock_proc.call_count == 1
-        assert Path(mock_proc.call_args.args[0].input.path).stem == "i_01"
+        assert Path(mock_proc.call_args.args[0].raw.path).stem == "i_01"
         assert backup.exists()  # user backup kept on disk, never processed
 
     def test_trigger_only_dir_regenerates(self, project_dir, make_cfg, mocker):
@@ -200,12 +196,12 @@ class TestRunPipeline:
         run_dir.mkdir(parents=True)
         raw_file = raw_dir / "i_01.txt"
         trigger = run_dir / "(000101_0000-i_01).yaml"
-        trigger.write_text(f"input:\n  path: {raw_file}\n")
+        trigger.write_text(f"raw:\n    path: {raw_file}\n")
         bare = run_dir / "000101_0000-i_01.yaml"
-        bare.write_text(f"input:\n  path: {raw_file}\n")
+        bare.write_text(f"raw:\n    path: {raw_file}\n")
 
         def _fake_save(_cfg, _dirs, **_kwargs):
-            (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {raw_file}\n")
+            (run_dir / "@i_01.yaml").write_text(f"raw:\n    path: {raw_file}\n")
 
         mocker.patch.object(config_yaml, "save_config_to_yaml", side_effect=_fake_save)
         mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra")
@@ -214,7 +210,7 @@ class TestRunPipeline:
         processing.run(cfg)
 
         assert mock_proc.call_count == 1, "ignored stems must not suppress regeneration"
-        assert Path(mock_proc.call_args.args[0].input.path).stem == "i_01"
+        assert Path(mock_proc.call_args.args[0].raw.path).stem == "i_01"
         assert trigger.exists() and bare.exists(), "ignored YAMLs stay untouched, never processed"
 
     def test_no_configs_exits_cleanly(self, project_dir, make_cfg, mocker):
@@ -246,9 +242,8 @@ class TestRunPipeline:
             yaml_stem = Path(yaml_path).stem.rsplit("@", 1)[-1]
             return DictConfig(
                 {
-                    "input": {"path": str(raw_dir / f"{yaml_stem}.txt")},
-                    "out": {"dt_bins": [0]},
-                    "filter": {},
+                    "raw": {"path": str(raw_dir / f"{yaml_stem}.txt")},
+                    "processing": {"binning": {"dt_bins": [0]}},
                 }
             )
 
@@ -256,7 +251,7 @@ class TestRunPipeline:
         mocker.patch.object(processing, "run_processing")
 
         run_dir.mkdir(parents=True)
-        (run_dir / "@i_01.yaml").write_text("input:\n  path: dummy\n")
+        (run_dir / "@i_01.yaml").write_text("raw:\n    path: dummy\n")
 
         processing.run(cfg)
         mock_sync.assert_called_once()
@@ -271,7 +266,7 @@ class TestRunPipeline:
         mocker,
         caplog,
     ):
-        """YAML whose stem ≠ input.path stem is skipped (manual copy/backup)."""
+        """YAML whose stem ≠ raw.path stem is skipped (manual copy/backup)."""
         cfg = make_cfg(project_dir)
         raw_dir = project_dir / _constants.RAW_DIR_NAME
         run_dir = raw_dir / "cfg_proc" / "run"
@@ -279,11 +274,11 @@ class TestRunPipeline:
 
         real_input = raw_dir / "@i_01.txt"
         real_input.write_text("data\n")  # create actual file so stale check passes
-        # Real config: stem matches input.path stem
-        (run_dir / "@i_01.yaml").write_text(f"input:\n  path: {real_input}\n")
-        # Ghost config: manually copied YAML — same input.path as the real one
+        # Real config: stem matches raw.path stem
+        (run_dir / "@i_01.yaml").write_text(f"raw:\n    path: {real_input}\n")
+        # Ghost config: manually copied YAML — same raw.path as the real one
         ghost_name = "@i_p1 \u2014 \u043a\u043e\u043f\u0438\u044f.yaml"
-        (run_dir / ghost_name).write_text(f"input:\n  path: {real_input}\n")
+        (run_dir / ghost_name).write_text(f"raw:\n    path: {real_input}\n")
 
         _mock_config_yaml(
             mocker,
@@ -295,16 +290,14 @@ class TestRunPipeline:
         # Both YAMLs point to the same real_input file (simulates copy scenario)
         cfg_for_real = DictConfig(
             {
-                "input": {"path": str(real_input)},
-                "out": {"dt_bins": [0]},
-                "filter": {},
+                "raw": {"path": str(real_input)},
+                "processing": {"binning": {"dt_bins": [0]}},
             }
         )
         cfg_for_ghost = DictConfig(
             {
-                "input": {"path": str(real_input)},
-                "out": {"dt_bins": [0]},
-                "filter": {},
+                "raw": {"path": str(real_input)},
+                "processing": {"binning": {"dt_bins": [0]}},
             }
         )
         mocker.patch(
@@ -328,27 +321,27 @@ class TestRunPipeline:
     @pytest.mark.parametrize(
         ("filter_kind", "pattern", "expected"),
         [
-            # input.path regex — matches resolved filenames i_01.txt, i_02.txt
-            pytest.param("input.path", r"i_(01|02).txt", 2, id="input.path-regex"),
-            # input.path glob — extension dot unescaped triggers glob mode
-            pytest.param("input.path", "*_01.txt", 1, id="input.path-glob"),
-            # input.path .yaml suffix regex — matches stems @i_01, @i_02
+            # raw.path regex — matches resolved filenames i_01.txt, i_02.txt
+            pytest.param("raw.path", r"i_(01|02).txt", 2, id="raw.path-regex"),
+            # raw.path glob — extension dot unescaped triggers glob mode
+            pytest.param("raw.path", "*_01.txt", 1, id="raw.path-glob"),
+            # raw.path .yaml suffix regex — matches stems @i_01, @i_02
             pytest.param("yaml_path", r"@i_(01|02)", 2, id="yaml_path-regex"),
-            # input.path .yaml suffix regex with .yaml in pattern — Path.stem strips it
+            # raw.path .yaml suffix regex with .yaml in pattern — Path.stem strips it
             pytest.param("yaml_path", r"@i_(01|02).yaml", 2, id="yaml_path-regex-yaml"),
-            # input.path .yaml suffix glob — starts with * (invalid regex → glob mode)
+            # raw.path .yaml suffix glob — starts with * (invalid regex → glob mode)
             pytest.param("yaml_path", "*_01", 1, id="yaml_path-glob"),
-            # input.path .yaml suffix glob with .yaml in pattern
+            # raw.path .yaml suffix glob with .yaml in pattern
             pytest.param("yaml_path", "*_01.yaml", 1, id="yaml_path-glob-yaml"),
         ],
     )
     def test_filter_by_pattern(self, project_dir, mocker, filter_kind, pattern, expected):
-        """Regex/glob patterns in input.path filter correctly.
+        """Regex/glob patterns in raw.path filter correctly.
 
         Creates 3 YAMLs (i01, i02, i03) and verifies that only those matching
         the pattern are processed.  YAMLs store resolved absolute paths (never
         the user's CLI pattern).  The filter matches the CLI pattern against
-        each YAML's resolved input.path filename (or stem for .yaml suffix).
+        each YAML's resolved raw.path filename (or stem for .yaml suffix).
         """
         raw_dir = project_dir / _constants.RAW_DIR_NAME
         run_dir = raw_dir / "cfg_proc" / "run"
@@ -358,13 +351,13 @@ class TestRunPipeline:
         for i in (1, 2, 3):
             stem = f"@i_{i:02d}"
             yaml_stem = stem.split("@", 1)[-1]  # "i_01", "i_02", "i_03"
-            (run_dir / f"{stem}.yaml").write_text(f"input:\n  path: {raw_dir / f'{yaml_stem}.txt'}\n")
+            (run_dir / f"{stem}.yaml").write_text(f"raw:\n    path: {raw_dir / f'{yaml_stem}.txt'}\n")
             existed.setdefault(f"i{i:02d}", []).append(stem)
 
         _mock_config_yaml(mocker, existed=existed)
 
         input_cfg: dict = {"path": str(raw_dir / "*i*.txt"), "ids": None}
-        if filter_kind == "input.path":
+        if filter_kind == "raw.path":
             input_cfg["path"] = str(raw_dir / pattern)
         else:
             # .yaml suffix → processing.run derives yaml_path from path_in.stem
@@ -372,10 +365,9 @@ class TestRunPipeline:
 
         cfg = DictConfig(
             {
-                "input": input_cfg,
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
+                "raw": input_cfg,
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.END}},
             }
         )
 
@@ -383,9 +375,8 @@ class TestRunPipeline:
             s = Path(yaml_path).stem.rsplit("@", 1)[-1]
             return DictConfig(
                 {
-                    "input": {"path": str(raw_dir / f"{s}.txt")},
-                    "out": {"dt_bins": [0]},
-                    "filter": {},
+                    "raw": {"path": str(raw_dir / f"{s}.txt")},
+                    "processing": {"binning": {"dt_bins": [0]}},
                 }
             )
 
@@ -407,17 +398,16 @@ class TestRunPipeline:
         run_dir = raw_dir / "cfg_proc" / "run"
         run_dir.mkdir(parents=True)
         (run_dir / "@i_58.yaml").write_text(
-            f"input:\n  path: {(raw_dir / '@i_58.txt').as_posix()}\n", encoding="utf-8"
+            f"raw:\n    path: {(raw_dir / '@i_58.txt').as_posix()}\n", encoding="utf-8"
         )
         (raw_dir / "I_058.TXT").write_bytes(b"")  # raw counterpart still on disk
         _mock_config_yaml(mocker, existed={"i58": ["@i_58"]})
 
         cfg = DictConfig(
             {
-                "input": {"path": (raw_dir / "I_058.TXT").as_posix(), "ids": None},
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.CFG_FROM_ARGS, "verbose": "INFO"},
+                "raw": {"path": (raw_dir / "I_058.TXT").as_posix()},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
             }
         )
         mock_proc = mocker.patch.object(processing, "run_processing")
@@ -440,18 +430,17 @@ class TestRunPipeline:
         run_dir = raw_dir / "cfg_proc" / "run"
         run_dir.mkdir(parents=True)
         corrected = ("@i_66.TXT", "@i_70.TXT")
-        (run_dir / "@i_66.yaml").write_text(f"input:\n  path: {raw_dir / corrected[0]}\n", encoding="utf-8")
-        (run_dir / "@i_70.yaml").write_text(f"input:\n  path: {raw_dir / 'I_70.TXT'}\n", encoding="utf-8")
+        (run_dir / "@i_66.yaml").write_text(f"raw:\n    path: {raw_dir / corrected[0]}\n", encoding="utf-8")
+        (run_dir / "@i_70.yaml").write_text(f"raw:\n    path: {raw_dir / 'I_70.TXT'}\n", encoding="utf-8")
         _mock_config_yaml(mocker, existed={"i66": ["@i_66"], "i70": ["@i_70"]})
         # Same normalization the GUI applies to a multi-file Browse.
         composite = f"({'|'.join(name.replace('.', '[.]') for name in corrected)})"
 
         cfg = DictConfig(
             {
-                "input": {"path": str(raw_dir / composite), "ids": None},
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.CFG_FROM_ARGS, "verbose": "INFO"},
+                "raw": {"path": str(raw_dir / composite)},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
             }
         )
         mock_proc = mocker.patch.object(processing, "run_processing")
@@ -462,6 +451,193 @@ class TestRunPipeline:
             "composite selection must keep corrected config and raw counterpart; "
             f"expected 2 calls, got {mock_proc.call_count}"
         )
+
+    def test_pattern_keeps_repaired_config_without_raw_sibling(self, project_dir, mocker):
+        """Selected raw names keep configs whose raw file the repair already consumed.
+
+        Regression: repairing ``INKL_B28.txt`` renames it to the corrected
+        ``221103_0752@i_b28.txt``; the raw.path filter then found no on-disk raw
+        sibling, the literal pattern missed the corrected path, and the second
+        selected file silently produced no config.  Identity matching on the
+        pattern literals keeps it regardless of disk state.
+        """
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (raw_dir / "I_019.TXT").write_bytes(b"")  # untouched raw counterpart
+        (raw_dir / "221103_0752@i_b28.txt").write_bytes(b"")  # repair output; INKL_B28.txt gone
+        (run_dir / "231012_1624@i19.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / 'I_019.TXT').as_posix()}\n", encoding="utf-8"
+        )
+        (run_dir / "221004_0752@i_b28.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / '221103_0752@i_b28.txt').as_posix()}\n", encoding="utf-8"
+        )
+        _mock_config_yaml(
+            mocker,
+            existed={"i19": ["231012_1624@i19"], "i_b28": ["221004_0752@i_b28"]},
+        )
+
+        cfg = DictConfig(
+            {
+                "raw": {"path": str(raw_dir / r"(I_019\.TXT|INKL_B28\.txt)")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        processing.run(cfg)
+
+        assert mock_proc.call_count == 2, (
+            "both selected files must keep their configs even after repair renamed the raw; "
+            f"expected 2 calls, got {mock_proc.call_count}"
+        )
+
+    def test_unmatched_entered_file_warns(self, project_dir, mocker, caplog):
+        """An explicitly entered file that produced no config is warned by name."""
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (raw_dir / "I_019.TXT").write_bytes(b"")
+        (run_dir / "231012_1624@i19.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / 'I_019.TXT').as_posix()}\n", encoding="utf-8"
+        )
+        _mock_config_yaml(mocker, existed={"i19": ["231012_1624@i19"]})
+
+        cfg = DictConfig(
+            {
+                "raw": {"path": str(raw_dir / r"(I_019\.TXT|INKL_B28\.txt)")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        with caplog.at_level("WARNING", logger="tcm.processing"):
+            processing.run(cfg)
+
+        assert mock_proc.call_count == 1
+        assert "INKL_B28.txt matched no config" in caplog.text, (
+            f"the unmatched entered file must be named, got:\n{caplog.text}"
+        )
+
+    def test_entered_file_matched_via_dated_spelling_stays_silent(self, project_dir, mocker, caplog):
+        """Entered raw name vs dated ``@`` in the config: identity match — DEBUG only, no warning."""
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (raw_dir / "INKL_P19.TXT").write_bytes(b"")
+        (run_dir / "261225_1005@i_p19.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / '261225_1005@i_p19.txt').as_posix()}\n", encoding="utf-8"
+        )
+        _mock_config_yaml(mocker, existed={"i_p19": ["261225_1005@i_p19"]})
+
+        cfg = DictConfig(
+            {
+                "raw": {"path": str(raw_dir / r"(INKL_P19\.TXT)")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        with caplog.at_level("DEBUG", logger="tcm.processing"):
+            processing.run(cfg)
+
+        assert mock_proc.call_count == 1
+        assert "matched no config" not in caplog.text, (
+            f"an identity match through the dated spelling must not warn, got:\n{caplog.text}"
+        )
+        assert "matched config via 261225_1005@i_p19.txt" in caplog.text, (
+            f"the debug trace must name the stored spelling that matched: {caplog.text}"
+        )
+
+    def test_unselected_config_stays_silent(self, project_dir, mocker, caplog):
+        """Configs the pattern did not select are the normal case — no warning."""
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (raw_dir / "I_019.TXT").write_bytes(b"")
+        (raw_dir / "221103_0752@i_b28.txt").write_bytes(b"")
+        (run_dir / "231012_1624@i19.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / 'I_019.TXT').as_posix()}\n", encoding="utf-8"
+        )
+        (run_dir / "221004_0752@i_b28.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / '221103_0752@i_b28.txt').as_posix()}\n", encoding="utf-8"
+        )
+        _mock_config_yaml(
+            mocker,
+            existed={"i19": ["231012_1624@i19"], "i_b28": ["221004_0752@i_b28"]},
+        )
+
+        cfg = DictConfig(
+            {
+                "raw": {"path": str(raw_dir / r"(I_019\.TXT)")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+
+        with caplog.at_level("WARNING", logger="tcm.processing"):
+            processing.run(cfg)
+
+        assert mock_proc.call_count == 1
+        assert "matched no config" not in caplog.text, (
+            f"unselected configs must not warn, got:\n{caplog.text}"
+        )
+
+    def test_replaced_entered_file_rewrites_search_pattern(self, project_dir, mocker):
+        """A repair-replaced entered file is swapped in the pattern for its corrected names.
+
+        ``INKL_B28.txt`` was consumed by the repair and split into
+        ``221103_0752@i_b28.txt`` + ``.part2``: the alternation must drop the
+        deleted raw spelling and name both parts instead (published to the GUI
+        as ``rt.search_path`` for the search field).
+        """
+        from tcm_gui.progress_bridge import set_runtime
+        from tcm_gui.runtime import Runtime
+
+        raw_dir = project_dir / _constants.RAW_DIR_NAME
+        run_dir = raw_dir / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+        (raw_dir / "I_019.TXT").write_bytes(b"")
+        (raw_dir / "221103_0752@i_b28.txt").write_bytes(b"")
+        (raw_dir / "221103_0752@i_b28.part2.txt").write_bytes(b"")
+        (run_dir / "231012_1624@i19.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / 'I_019.TXT').as_posix()}\n", encoding="utf-8"
+        )
+        (run_dir / "221004_0752@i_b28.yaml").write_text(
+            f"raw:\n    path: {(raw_dir / '221103_0752@i_b28.txt').as_posix()}\n", encoding="utf-8"
+        )
+        _mock_config_yaml(
+            mocker,
+            existed={"i19": ["231012_1624@i19"], "i_b28": ["221004_0752@i_b28"]},
+        )
+
+        cfg = DictConfig(
+            {
+                "raw": {"path": str(raw_dir / r"(I_019\.TXT|INKL_B28\.txt)")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
+            }
+        )
+        mock_proc = mocker.patch.object(processing, "run_processing")
+        rt = Runtime()
+        rt.search_path = None
+        set_runtime(rt)
+        try:
+            processing.run(cfg)
+        finally:
+            set_runtime(None)
+
+        expected = (
+            f"{raw_dir.as_posix()}/(I_019\\.TXT|221103_0752@i_b28\\.txt|221103_0752@i_b28\\.part2\\.txt)"
+        )
+        assert rt.search_path == expected, (
+            f"search pattern must name the replacements, got {rt.search_path!r}, expected {expected!r}"
+        )
+        assert mock_proc.call_count == 2, f"both surviving configs must run, got {mock_proc.call_count} calls"
 
     def test_yaml_path_composite_with_regex_specials(self, project_dir, mocker):
         """Composite ``(s1|s2).yaml`` keeps stems with literal regex specials.
@@ -476,13 +652,16 @@ class TestRunPipeline:
         run_dir.mkdir(parents=True)
         stems = ["230811_1622@i_p05-маг", "260625_1708@i_p05-zeroing(tube)"]
         for stem in stems:
-            (run_dir / f"{stem}.yaml").write_text(f"input:\n  path: {(raw_dir / 'x.txt').as_posix()}\n")
+            (run_dir / f"{stem}.yaml").write_text(f"raw:\n    path: {(raw_dir / 'x.txt').as_posix()}\n")
         _mock_config_yaml(mocker, existed={"i_p05": stems})
 
         def _load(yp):
-            s = Path(yp).stem  # full stem incl date prefix → identity-checkable input.path
+            s = Path(yp).stem  # full stem incl date prefix → identity-checkable raw.path
             return DictConfig(
-                {"input": {"path": str(raw_dir / f"{s}.txt")}, "out": {"dt_bins": [0]}, "filter": {}},
+                {
+                    "raw": {"path": str(raw_dir / f"{s}.txt")},
+                    "processing": {"binning": {"dt_bins": [0]}},
+                },
             )
 
         mocker.patch.object(OmegaConf, "load", side_effect=_load)
@@ -491,13 +670,9 @@ class TestRunPipeline:
         cfg = DictConfig(
             {
                 # Built exactly as tcm_gui.worker._run does (plain join)
-                "input": {
-                    "path": str(run_dir / f"({'|'.join(stems)}).yaml"),
-                    "ids": None,
-                },
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
+                "raw": {"path": str(run_dir / f"({'|'.join(stems)}).yaml")},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.END}},
             }
         )
 
@@ -521,10 +696,9 @@ class TestRunPipeline:
 
         cfg = DictConfig(
             {
-                "input": {"path": str(copy_file), "ids": None},
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
+                "raw": {"path": str(copy_file)},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.END}},
             }
         )
 
@@ -550,16 +724,15 @@ class TestRunPipeline:
         for stem, src in cfg_by_stem.items():
             src.parent.mkdir(parents=True, exist_ok=True)
             src.write_text("dummy\n", encoding="utf-8")
-            (run_dir / f"{stem}.yaml").write_text(f"input:\n  path: {src.as_posix()}\n", encoding="utf-8")
+            (run_dir / f"{stem}.yaml").write_text(f"raw:\n    path: {src.as_posix()}\n", encoding="utf-8")
         _mock_config_yaml(mocker, existed={"i_p05": [stems[0]], "i_p06": [stems[1]]})
 
         def _load(yp):
             stem = Path(yp).stem
             return DictConfig(
                 {
-                    "input": {"path": str(cfg_by_stem[stem])},
-                    "out": {"dt_bins": [0]},
-                    "filter": {},
+                    "raw": {"path": str(cfg_by_stem[stem])},
+                    "processing": {"binning": {"dt_bins": [0]}},
                 }
             )
 
@@ -570,10 +743,9 @@ class TestRunPipeline:
         composite = f"({'|'.join(re.escape(r) for r in rels)})"
         cfg = DictConfig(
             {
-                "input": {"path": f"{raw_dir.as_posix()}/{composite}", "ids": None},
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
+                "raw": {"path": f"{raw_dir.as_posix()}/{composite}"},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.END}},
             }
         )
 
@@ -599,13 +771,9 @@ class TestBinaryInputSkipsDiscovery:
         raw.mkdir(exist_ok=True)
         return DictConfig(
             {
-                "input": {
-                    "path": str(raw / "260624.raw.nc"),
-                    "tables": list(tables),
-                },
-                "out": {"dt_bins": [0], "dir": str(project_dir / "out")},
-                "filter": {},
-                "program": {"return_": Return.END, "verbose": "INFO"},
+                "raw": {"path": str(raw / "260624.raw.nc"), "tables": list(tables)},
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.END}},
             }
         )
 
@@ -623,13 +791,13 @@ class TestBinaryInputSkipsDiscovery:
         mock_save.assert_called_once()
         mock_sync.assert_not_called()
         mock_proc.assert_called_once()
-        assert mock_proc.call_args[0][0].input.tables == ["incl_p05"]
+        assert mock_proc.call_args[0][0].raw.tables == ["incl_p05"]
 
     @pytest.mark.parametrize("ext", sorted(processing._EXT_BINARY), ids=str)
     def test_callable_for_all_binary_exts(self, tmp_path, mocker, ext):
         """Every binary extension triggers the direct path."""
         cfg = self._cfg(tmp_path, ["incl63"])
-        cfg.input.path = cfg.input.path.replace(".nc", ext)
+        cfg.raw.path = cfg.raw.path.replace(".nc", ext)
         mocker.patch.object(processing, "run_processing")
         for name in ("get_existed_cfgs", "save_config_to_yaml"):
             mocker.patch(f"tcm.config_yaml.{name}")
@@ -647,8 +815,70 @@ class TestBinaryInputSkipsDiscovery:
         processing.run(cfg)
 
         assert mock_proc.call_count == 2
-        pinned = [list(c.args[0].input.tables) for c in mock_proc.call_args_list]
+        pinned = [list(c.args[0].raw.tables) for c in mock_proc.call_args_list]
         assert pinned == [["incl63"], ["incl64"]]
+
+    def test_scan_mode_returns_tuple_not_none(self, tmp_path, mocker):
+        """CFG_FROM_ARGS on NC falls through to the shared sweep (never None).
+
+        Regression: the binary branch bare-returned ``None``, which crashed
+        ``tcm_gui.Worker._scan`` at ``ScanResult.from_raw(None)``.  Scan must
+        also pass the concrete file to generation — binary
+        ``_gen_metadata`` maps ``Path`` over its inputs.
+        """
+        cfg = self._cfg(tmp_path, ["incl*"])
+        cfg.control.execution.return_ = config.Return.CFG_FROM_ARGS
+        mock_save = mocker.patch.object(config_yaml, "save_config_to_yaml")
+        mock_proc = mocker.patch.object(processing, "run_processing")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra", return_value={})
+
+        result = processing.run(cfg)
+
+        assert result is not None and len(result) in (4, 5)
+        assert result[3] == []  # save mocked → no YAMLs exist → nothing collected
+        mock_proc.assert_not_called()  # no configs → process_loading_yaml early-out
+        assert mock_save.call_args.args[1] == [Path(cfg.raw.path)]
+
+    def test_scan_collects_all_table_probes_best_source(self, tmp_path, mocker):
+        """Scan on a multi-probe NC collects every table probe's best config.
+
+        Regression (261217.raw.nc): only the YAML whose ``raw.path`` was the
+        NC itself survived the filename filter — probes whose existing
+        config points at their txt original were dropped.  Identity scope
+        now matches by table probe; per probe the entered-file source wins
+        over a comment-bearing txt config, and non-table probes stay out.
+        """
+        cfg = self._cfg(tmp_path, ["incl*"])
+        cfg.control.execution.return_ = config.Return.CFG_FROM_ARGS
+        raw = Path(cfg.raw.path).parent
+        nc_path = Path(cfg.raw.path)
+        nc_path.write_bytes(b"")  # concrete trigger; table list is mocked below
+        run_dir = raw / "cfg_proc" / "run"
+        run_dir.mkdir(parents=True)
+
+        def _txt(name):
+            p = raw / name
+            p.write_text("2024,06,13,12,00,00,1,2,3\n", encoding="utf-8")
+            return p
+
+        def _yaml(stem, path, extra=""):
+            (run_dir / f"{stem}.yaml").write_text(
+                f"# @package _global_\nraw:\n  path: '{path}'\n{extra}", encoding="utf-8"
+            )
+
+        _yaml("260101_0000@i_01", _txt("260101_0000@i_01.txt"))  # txt config, table probe
+        _yaml("260101_0000@i_02", nc_path, "  tables: [incl02]\n")  # NC config, table probe
+        _yaml("260101_0000@i_02-компас", _txt("260101_0000@i_02-компас.txt"))  # comment twin
+        _yaml("260101_0000@i_03", _txt("260101_0000@i_03.txt"))  # not a table probe
+
+        mocker.patch.object(config_yaml, "_discover_tables", return_value=["incl01", "incl02"])
+        mocker.patch.object(config_yaml, "save_config_to_yaml")
+        mocker.patch.object(tcm.scan_probe, "sync_yamls_devmeta_and_hydra", return_value={})
+        mocker.patch.object(processing, "run_processing", side_effect=lambda c: c)
+
+        result = processing.run(cfg)
+
+        assert sorted(stem for stem, _, _ in result[3]) == ["260101_0000@i_01", "260101_0000@i_02"]
 
 
 # ---------------------------------------------------------------------------
@@ -682,23 +912,24 @@ class TestMainEndToEnd:
 
         mock_run.assert_called_once()
         cfg = mock_run.call_args[0][0]
-        assert cfg.input.path is not None
-        assert cfg.input is not None
-        assert cfg.out is not None
-        assert cfg.filter is not None
-        assert cfg.program is not None
+        assert cfg.raw.path is not None
+        assert cfg.raw is not None
+        assert cfg.coefficients is not None
+        assert cfg.processing is not None
+        assert cfg.write is not None
+        assert cfg.control is not None
 
     @pytest.mark.parametrize(
         "extra_args,check",
         [
             pytest.param(
-                ["out.text_path=./custom"],
-                lambda cfg: "custom" in str(cfg.out.text_path),
+                ["write.tsv.text_path=./custom"],
+                lambda cfg: "custom" in str(cfg.write.tsv.text_path),
                 id="override-out-path",
             ),
             pytest.param(
-                ["input.ids=[i01]"],
-                lambda cfg: list(cfg.input.ids) == ["i01"],
+                ["+ids=[i01]"],
+                lambda cfg: list(cfg.ids) == ["i01"],
                 id="override-ids",
             ),
         ],
@@ -727,7 +958,7 @@ class TestMainEndToEnd:
         cli.call_in_raw_dir(processing.run)
         cfg = mock_run.call_args[0][0]
         # Path resolved without _raw/ — find_dir_raw_absolute falls back to parent
-        assert cfg.input.path is not None
+        assert cfg.raw.path is not None
 
     def test_main_autoassigns_raw_dir(self, tmp_path, monkeypatch, mocker, caplog):
         """main() proceeds when input lacks `_raw/` ancestor — with a warning."""
@@ -771,7 +1002,7 @@ class TestMainEndToEnd:
         )
 
     def test_empty_path_means_cwd_rejected_inside_project(self, tmp_path, monkeypatch, mocker):
-        """Empty input.path means "./" — rejected when cwd is in the project.
+        """Empty raw.path means "./" — rejected when cwd is in the project.
 
         Regression: an empty path skipped the worker in the GUI and anchored
         the pipeline at the launch cwd, creating cfg_proc/ in the repo.
@@ -782,22 +1013,22 @@ class TestMainEndToEnd:
 
         mock_run = mocker.patch.object(processing, "run")
         with pytest.raises(FileNotFoundError, match="inside the code project"):
-            cli.call_in_raw_dir(processing.run, input={"path": ""})
+            cli.call_in_raw_dir(processing.run, raw={"path": ""})
         mock_run.assert_not_called()
 
     def test_empty_path_means_cwd_allowed_outside_project(self, tmp_path, monkeypatch, mocker):
-        """Empty input.path = "./" is a legitimate scan when cwd holds data."""
+        """Empty raw.path = "./" is a legitimate scan when cwd holds data."""
         monkeypatch.chdir(tmp_path)
         monkeypatch.setattr(sys, "argv", ["prog"])
         # Project lives elsewhere — cwd is plain data territory.
         monkeypatch.setattr(_constants, "REPO_ROOT", tmp_path / "somewhere_else")
 
         mock_run = mocker.patch.object(processing, "run")
-        cli.call_in_raw_dir(processing.run, input={"path": ""})
+        cli.call_in_raw_dir(processing.run, raw={"path": ""})
         mock_run.assert_called_once()
         # "./" resolved to the real cwd before reaching the pipeline
         cfg = mock_run.call_args[0][0]
-        assert Path(cfg.input.path) == tmp_path.resolve()
+        assert Path(cfg.raw.path) == tmp_path.resolve()
 
 
 class TestSafeCfgDir:
@@ -851,7 +1082,8 @@ class TestCounterpartMatching:
         cfgdir = data_dir / "cfg_proc" / "run"
         cfgdir.mkdir(parents=True)
         (cfgdir / "@i_p1.yaml").write_text(
-            f"# @package _global_\ninput:\n  path: '{data_dir / '@i_p1.TXT'}'\nout:\n  dt_bins: [0]\n",
+            f"# @package _global_\nraw:\n    path: '{data_dir / '@i_p1.TXT'}'\n"
+            "processing:\n  binning:\n    dt_bins: [0]\n",
             encoding="utf-8",
         )
         # Non-probe YAML: get_existed_cfgs keeps it via its raw-stem fallback;
@@ -859,21 +1091,21 @@ class TestCounterpartMatching:
         notes_src = data_dir / "notes.txt"
         notes_src.write_text("dummy\n", encoding="utf-8")
         (cfgdir / "notes.yaml").write_text(
-            f"# @package _global_\ninput:\n  path: '{notes_src}'\nout:\n  dt_bins: [0]\n",
+            f"# @package _global_\nraw:\n    path: '{notes_src}'\nprocessing:\n  binning:\n    dt_bins: [0]\n",
             encoding="utf-8",
         )
         mocker.patch("tcm.config_yaml.gen_metadata", return_value=iter([]))
         mocker.patch(
             "tcm.processing.run_processing",
-            return_value=OmegaConf.create({"input": {"path": str(data_dir / "@i_p1.TXT")}}),
+            return_value=OmegaConf.create({"raw": {"path": str(data_dir / "@i_p1.TXT")}}),
         )
 
         cfg = DictConfig(
             {
-                "input": {"path": str(src), "ids": None},
-                "out": {"dt_bins": [0]},
-                "filter": {},
-                "program": {"return_": Return.CFG_FROM_ARGS, "verbose": "INFO"},
+                "raw": {"path": str(src)},
+                "ids": None,
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": config.Return.CFG_FROM_ARGS}},
             }
         )
         res = processing.run(cfg)
@@ -884,7 +1116,7 @@ class TestCounterpartMatching:
         """A non-probe YAML must not crash the metadata sync."""
         dir_cfgs = tmp_path / "run"
         dir_cfgs.mkdir()
-        (dir_cfgs / "notes.yaml").write_text("input:\n  path: x\n", encoding="utf-8")
+        (dir_cfgs / "notes.yaml").write_text("raw:\n    path: x\n", encoding="utf-8")
         result = tcm.scan_probe.sync_yamls_devmeta_and_hydra(tmp_path, dir_cfgs, {"notes": ["notes"]})
         assert result is None, "no metadata file must yield no sync result"
 
@@ -905,7 +1137,7 @@ class TestRunDirWithoutRaw:
         data_dir.mkdir()
         src = data_dir / "INKL_P01.TXT"
         src.write_text("dummy\n", encoding="utf-8")
-        cfg1 = {"input": {"path": str(src), "coefs": {}, "corr_time_mode": True}, "filter": {}}
+        cfg1 = {"raw": {"path": str(src)}, "coefficients": {}}
         mocker.patch(
             "tcm.config_yaml.gen_metadata",
             return_value=iter([(cfg1, (False, "i_p01", None))]),
@@ -914,20 +1146,20 @@ class TestRunDirWithoutRaw:
         return data_dir
 
     @staticmethod
-    def _cfg(path: str, return_: Return) -> DictConfig:
+    def _cfg(path: str, return_: config.Return) -> DictConfig:
         return DictConfig(
             {
-                "input": {"path": path, "ids": None},
-                "out": {"dt_bins": [0]},
-                "filter": {},
-                "program": {"return_": return_, "verbose": "INFO"},
+                "raw": {"path": path},
+                "ids": None,
+                "processing": {"binning": {"dt_bins": [0]}},
+                "control": {"execution": {"return_": return_}},
             }
         )
 
     def test_scan_then_yaml_trigger_run(self, data_dir, mocker):
         """Scan generates configs; Run via the (stems).yaml trigger processes them."""
         # Scan (as GUI does): CFG_FROM_ARGS discovers + generates configs without processing.
-        scan = processing.run(self._cfg(str(data_dir), Return.CFG_FROM_ARGS))
+        scan = processing.run(self._cfg(str(data_dir), config.Return.CFG_FROM_ARGS))
         run_dir = data_dir / "cfg_proc" / "run"
         stems = sorted(f.stem for f in run_dir.glob("*.yaml"))
         assert stems == ["@i_p01"], f"scan must generate the config, got {stems}"
@@ -938,9 +1170,9 @@ class TestRunDirWithoutRaw:
         # Run (worker._run): trigger = cfg_proc/run/(stems).yaml under dir_raw.
         trigger = run_dir / f"({'|'.join(stems)}).yaml"
         mock_run_processing = mocker.patch("tcm.processing.run_processing")
-        processed, failed, last_cfg, _, _rebinds = processing.run(self._cfg(str(trigger), Return.END))
+        processed, failed, last_cfg, _, _rebinds = processing.run(self._cfg(str(trigger), config.Return.END))
 
         assert processed == ["i_p01"], f"failed: {failed!r}"  # NOT [] — probe found and processed
         assert processed and not failed
         mock_run_processing.assert_called_once()
-        assert Path(last_cfg.input.path) == data_dir / "@i_p1.TXT"
+        assert Path(last_cfg.raw.path) == data_dir / "@i_p1.TXT"

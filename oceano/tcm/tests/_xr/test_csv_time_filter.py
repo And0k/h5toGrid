@@ -1,4 +1,4 @@
-"""``input.time_ranges`` handling across CSV chunks.
+"""``raw.time_ranges`` handling across CSV chunks.
 
 Two levels are covered:
 
@@ -175,7 +175,7 @@ class TestEmptyChunkSkipping:
             "path": path,
             "blocksize": 10,
             "time_ranges": ["2000-01-01 00:00:15", None],
-            "corr_time_mode": False,
+            "time_correction": {"mode": "off"},
         }
         chunks = list(csv_load.load_from_csv_gen({("i", 1): [path]}, cfg))
 
@@ -200,7 +200,7 @@ class TestEmptyChunkSkipping:
             "path": path,
             "blocksize": 10,
             "time_ranges": [None, "2000-01-01 00:00:09"],
-            "corr_time_mode": False,
+            "time_correction": {"mode": "off"},
         }
         real = csv_load.csv_process
         calls = []

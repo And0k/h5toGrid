@@ -19,14 +19,21 @@ def run_yaml(tmp_path):
     """A minimal run YAML on disk, as ``cfg_proc/run/<stem>.yaml``."""
     path = tmp_path / "i_p01.yaml"
     path.write_text(
-        yaml.safe_dump({"input": {"path": str(tmp_path / "raw.txt"), "coefs": {"path": "coefs.yaml"}}}),
+        yaml.safe_dump(
+            {
+                "raw": {"path": str(tmp_path / "raw.txt")},
+                "coefficients": {"path": "coefs.yaml"},
+            }
+        ),
         encoding="utf-8",
     )
     return path
 
 
 def _cfg(**kw) -> OmegaConf:
-    return OmegaConf.create({"input": {"path": "edited.txt", "time_ranges": ["2024-01-01T00:00:00", None]}})
+    base = {"raw": {"path": "edited.txt", "time_ranges": ["2024-01-01T00:00:00", None]}}
+    base.update(kw)
+    return OmegaConf.create(base)
 
 
 class TestGate:
@@ -41,14 +48,20 @@ class TestGate:
 class TestConfigPatch:
     def test_the_whole_edited_config_is_the_patch(self) -> None:
         patch = rl.config_patch(_cfg())
-        assert patch["input"]["path"] == "edited.txt"
-        assert patch["input"]["time_ranges"] == ["2024-01-01T00:00:00", None]
+        assert patch["raw"]["path"] == "edited.txt"
+        assert patch["raw"]["time_ranges"] == ["2024-01-01T00:00:00", None]
 
     def test_hydra_internals_are_dropped(self) -> None:
         patch = rl.config_patch(
-            OmegaConf.create({"input": {}, "program": {"return_": "end"}, "defaults": {"x": 1}})
+            OmegaConf.create(
+                {
+                    "raw": {},
+                    "control": {"execution": {"return_": "end"}},
+                    "defaults": {"x": 1},
+                }
+            )
         )
-        assert set(patch) == {"input"}
+        assert set(patch) == {"raw"}
 
 
 class TestWriteConfigs:
@@ -62,8 +75,8 @@ class TestWriteConfigs:
         (written,) = rl.write_configs([rl.ConfigWrite("i_p01", str(run_yaml), _cfg(), dirty=True)])
         assert written == str(run_yaml)
         on_disk = yaml.safe_load(run_yaml.read_text(encoding="utf-8"))
-        assert on_disk["input"]["path"] == "edited.txt"
-        assert on_disk["input"]["coefs"]["path"] == "coefs.yaml"  # merged, not replaced
+        assert on_disk["raw"]["path"] == "edited.txt"
+        assert on_disk["coefficients"]["path"] == "coefs.yaml"  # merged, not replaced
 
     def test_a_missing_yaml_is_skipped(self, tmp_path) -> None:
         entry = rl.ConfigWrite("i_p01", str(tmp_path / "gone.yaml"), _cfg(), dirty=True)
@@ -94,20 +107,28 @@ class TestPreRun:
 
 class TestReload:
     def test_a_consumed_one_shot_trigger_is_dropped(self) -> None:
-        """The pipeline consumes ``input.calib``; leaving it on screen invites a re-apply."""
+        """The pipeline consumes the corrections; leaving them on screen invites a re-apply."""
         prev = {
-            "input": {"path": "a.txt", "calib": {"g0xyz": [0.0, 0.0, 1.0]}},
-            "filter": {"max": {"g": 1.0}},
+            "coefficients": {"corrections": {"zeroing": {"g0xyz": [0.0, 0.0, 1.0]}}},
+            "processing": {"nan_out": {"max": {"g": 1.0}}},
         }
-        merged = rl.compose_reload_cfg(prev, {"input": {"path": "a.txt", "coefs": {"path": "c.yaml"}}})
-        assert "calib" not in merged["input"]
-        assert merged["input"]["coefs"] == {"path": "c.yaml"}  # the disk values win
-        assert merged["filter"]["max"]["g"] == 1.0  # untouched sections survive
+        merged = rl.compose_reload_cfg(
+            prev,
+            {
+                "raw": {"path": "a.txt"},
+                "coefficients": {"path": "c.yaml"},
+            },
+        )
+        assert "corrections" not in merged["coefficients"]
+        assert merged["coefficients"]["path"] == "c.yaml"  # the disk values win
+        assert merged["processing"]["nan_out"]["max"]["g"] == 1.0  # untouched sections survive
 
     def test_a_trigger_still_on_disk_is_kept(self) -> None:
-        prev = {"input": {"calib": {"g0xyz": [0.0, 0.0, 1.0]}}}
-        disk = {"input": {"calib": {"g0xyz": [0.0, 0.0, 2.0]}}}
-        assert rl.compose_reload_cfg(prev, disk)["input"]["calib"]["g0xyz"] == [0.0, 0.0, 2.0]
+        prev = {"coefficients": {"corrections": {"zeroing": {"g0xyz": [0.0, 0.0, 1.0]}}}}
+        disk = {"coefficients": {"corrections": {"zeroing": {"g0xyz": [0.0, 0.0, 2.0]}}}}
+        assert rl.compose_reload_cfg(prev, disk)["coefficients"]["corrections"]["zeroing"][
+            "g0xyz"
+        ] == [0.0, 0.0, 2.0]
 
     def test_a_clean_processed_row_is_reloaded(self) -> None:
         assert rl.reloadable("i_p01 - (tube)", ["i_p01"]) is True

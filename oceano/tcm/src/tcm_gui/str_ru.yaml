@@ -28,22 +28,22 @@ path_field.placeholder_files: "D:/data/_raw/(i*raw_file1[.]txt|i*raw_file2[.]txt
 path_field.placeholder_probe: "i_01_измерение.txt"
 path_field.status.dirs: "**(Пере)загружает конфигурации во вкладки**. Кнопка `Обзор` открывает диалог выбора *каталога* (для поиска в ней данных с маской по умолчанию `*i*.txt`)."
 path_field.status.files: "**(Пере)загружает конфигурации во вкладки**. Кнопка `Обзор` открывает диалог выбора индивидуальных **файлов** без ограничения типов: данных, архивов с ними или их конфигураций `{pcid}*.yaml` (путь к данным - уже у них внутри). Для выбора *каталога* нажмите с `Shift`."
-input.path.placeholder: "D:/data/_raw/@i_p5.txt"
-input.coefs.path.placeholder: "D:/cfg_proc/run/@i.yaml"
-input.coefs.path.status.dirs: "Кнопка `Обзор` открывает диалог выбора *каталога* YAML-файлов: для выбора файлов нажмите клавишу `Shift`."
-input.coefs.path.status.files: "Кнопка `Обзор` открывает диалог выбора индивидуальных **файлов**."
+raw.path.placeholder: "D:/data/_raw/@i_p5.txt"
+coefficients.path.placeholder: "D:/cfg_proc/run/@i.yaml"
+coefficients.path.status.dirs: "Кнопка `Обзор` открывает диалог выбора *каталога* YAML-файлов при нажатой клавише `Shift`."
+coefficients.path.status.files: "Кнопка `Обзор` открывает диалог выбора индивидуальных **файлов**. Для выбора каталога удерживайте `Shift`."
 # Суффикс даты узла coefs — добавляется к документному краткому тексту при наведении на узел coefs.
-input.coefs.date.status: "Запись: {date}"
+coefficients.dates.status: "Запись: {date}"
 # Специфичный статус даты для строк коэфф-тов с ячейкой даты (заменяет общий
 # "Даты калибровки по компонентам").  Ag+Cg делят ячейку даты Ag; Ah+Ch — ячейку Ah.
-input.coefs.date.accelerometer: "Дата калибровки акселерометра"
-input.coefs.date.magnetometer: "Дата калибровки магнитометра"
-input.coefs.date.alignment: "Дата калибровки совмещения"
-input.coefs.date.pressure: "Дата калибровки давления"
-input.coefs.date.velocity: "Дата калибровки скорости"
-# Поведение GUI для input.coefs.path — добавляется к краткому/детальному из config_reference_Ru.md.
-input.coefs.path.status.gui: "При вводе немедленно **заменит** все показываемые значения коэффициентов"
-input.coefs.path.detailed.gui: " При *`Запуске`* только отсутствующие значения будут загружены из указанного сдесь файла"
+coefficients.dates.accelerometer: "Дата калибровки акселерометра"
+coefficients.dates.magnetometer: "Дата калибровки магнитометра"
+coefficients.dates.alignment: "Дата калибровки совмещения"
+coefficients.dates.pressure: "Дата калибровки давления"
+coefficients.dates.velocity: "Дата калибровки скорости"
+# Поведение GUI для coefficients.path — добавляется к краткому/детальному из config_reference_Ru.md.
+coefficients.path.status.gui: "При вводе немедленно **заменит** все показываемые значения коэффициентов"
+coefficients.path.detailed.gui: " При *`Запуске`* только отсутствующие значения будут загружены из указанного сдесь файла"
 
 overall_lbl.status: "Состояние обработки: в общем и текущей конфигурации"
 run.tooltip: "Кнопка запуска"
@@ -90,7 +90,7 @@ plot.legend.tooltip: |-
   **Управление на графике** (клавиши активируются после нажатия мышью)
 
   - метка X по клику;
-  - тянуть границы input.time_ranges и добавление новых при выделении соотв. ячеек таблице;
+  - тянуть границы raw.time_ranges и добавление новых при выделении соотв. ячеек таблице;
   - панорама: тянуть/СКМ (на осях — только по ним; с `Ctrl` — X) или клавиши `←→↑↓` (с `Shift` — ×5);
   `в начало/конец —`Home`/`End`, с `Ctrl` — по X, с `Shift` — по Y; на экран — `PgUp`/`PgDn` (`Ctrl` — ×10, `Shift` — ×100, оба: — ×1000);
   - увеличение с подгонкой Y под видимые данные: тянуть с `Shift` или колесо — зум X+Y  (Ctrl — X, Shift — Y); или `+`/`-`; двойной клик на осях — их диапазон; `F` — тоже диапазон Y, весь вид - `Home` или через правое меню;
@@ -100,12 +100,24 @@ plot.legend.source.status: "Источник данных для рисунка 
 plot.source.raw: "исходный"
 plot.source.live_calc: "по исходному"
 plot.source.result: "результат"
+plot.source.bad: "плохой"
+plot.source.bad_detail: "Выходной график {name}: {reason}"
+plot.source.bad_short_no_data: "нет данных"
+plot.source.bad_short_no_channels: "нет каналов"
+plot.source.live_bad_detail: "Расчёт по исходному {name}: {reason}"
+plot.source.live_bad_short_no_coefs: "нет коэффициентов"
+plot.source.live_bad_short_empty: "нет вычисленных данных"
+plot.source.live_bad_no_coefs: "нет калибровочных коэффициентов (только значения по умолчанию) — расчёт по исходному ничего не даёт, показаны сырые каналы"
+plot.source.live_bad_empty: "расчёт по исходному не дал конечных вычисленных каналов — показаны сырые каналы"
+plot.legend.reason_suffix: "{#warning}{reason}{/}"
 plot.source.custom: "другой обработанный файл…"
 plot.source.custom_title: "Открыть обработанный источник"
 plot.source.custom_filter: "Обработанные NC/TSV"
 plot.drawing_by: "Рисую по {kind}…"
 plot.loading_hint: "график еще загружается, можете продолжать без него"
 plot.menu.link_plots: "Совместить все графики по времени"
+plot.menu.x_original_limits: "X к исходным пределам"
+plot.menu.x_to_time_ranges: "X по пределам raw.time_ranges"
 help_btn.tooltip: "Справка / О программе"
 help_btn.status: "Открыть окно «О программе» с версией и документацией"
 
@@ -178,13 +190,13 @@ sheet.export_excel: "Экспорт в Excel-калькулятор"
 # корень ``metadata`` или узел ``setup`` (см. _sheet_popup.target_label).
 sheet.insert_setup_above: "Вставить setup {target} выше"
 sheet.insert_setup_below: "Вставить setup {target} ниже"
-sheet.input.path: "Файл данных зонда — должен быть конкретным файлом (не каталог, glob, regex или YAML). Замените для обработки другого исходного файла того же зонда с параметрами текущей конфигурации"
+sheet.raw.path: "Файл данных зонда — должен быть конкретным файлом (не каталог, glob, regex или YAML). Замените для обработки другого исходного файла того же зонда с параметрами текущей конфигурации"
 # Причины отключения объединения (``{key}`` = путь строки out.*).  ``unset``
 # показывается лишь когда путь к данным уже позволяет вычислить целевой файл —
 # пустая ячейка до Scan это ожидаемый дефолт, а не ошибка.
 sheet.combine.unset: "{key} пуст — объединённый выходной файл не будет записан"
 sheet.combine.unused: "{key} не используется в этой сборке"
-sheet.combine.no_bins: "нет положительных out.dt_bins (noAvg считается только по прибору)"
+sheet.combine.no_bins: "нет положительных processing.binning.dt_bins (noAvg считается только по прибору)"
 
 # ── Button labels ─────────────────────────────────────────────────────────
 run_btn.text: "Запуск"
@@ -208,13 +220,11 @@ error.instant: "Мгновенное применение: {p}"
 instant.ok.rz: "Rz обновлена из g0xyz — сохранится при Запуске"
 instant.ok.coords: "azimuth_shift_deg обновлён из coordinates — сохранится при Запуске"
 instant.ok.add: "azimuth_shift_deg обновлён из azimuth_add — сохранится при Запуске"
-error.log.scan: "сканирование не удалось"
-error.log.run: "обработка не удалась"
 # Stage floater short error text — {msg} = "<ExcType>: <exc>"
 stage.error: 'ошибка "{msg}".'
 
 # ── Pipeline stage descriptions ───────────────────────────────────────────
-stage.load: "загрузка"
+stage.raw: "Сырые данные"
 stage.coefs: "коэффициенты"
 stage.proc: "обработка"
 stage.nc: "NetCDF (*.nc)"
@@ -227,7 +237,8 @@ stage.composing_stem: "Сборка {stem}\u2026"
 stage.loading: "Загрузка"
 stage.probe_metadata: "Определение метаданных"
 stage.file_repair: "Ремонт файла"
-stage.file_repair_chunk: "Chunk {n}/{total}"
+stage.file_repair_chunk: "Блок {n}/{total}"
+stage.file_repair_file: "Ремонт {file}"
 
 # ── Scan lifecycle ────────────────────────────────────────────────────────
 scan_stage.default: "Введите выше путь к файлам данных или директории их поиска (можно с regex/glob) или конфигурации обработки"
@@ -254,20 +265,22 @@ stage_tree.stage_hover: "Этап обработки: {name}"
 stage_tree.sub_hover: "Подуровень этого этапа: {name}"
 stage_tree.hover_subject.nc: "Запись NetCDF (NC):"
 stage_tree.hover_subject.tsv: "Запись текста (TSV):"
-stage_tree.hover_subject.read: "Чтение CSV:"
-stage_tree.hover_subject.binning_raw: "Биннинг исходных данных:"
-stage_tree.hover_subject.velocity: "Проход скорости:"
-stage_tree.hover_subject.pressure: "Проход давления:"
+stage_tree.hover_subject.raw: "Чтение сырых данных:"
+stage_tree.hover_subject.binning_raw: "Бинирование исходных данных:"
+stage_tree.hover_subject.velocity: "Скорость:"
+stage_tree.hover_subject.pressure: "Давление:"
+stage_tree.hover_subject.binning_calc: "Бинирование после расчёта:"
 stage_tree.hover_subject.combine: "Объединение проб:"
 stage_tree.hover_subject.write: "Этап записи:"
 stage_tree.hover_subject.stage: "Этап:"
 stage_tree.hover_disabled: "не создаётся текущей конфигурацией — только исторический этап; щёлкните, чтобы открыть журнал."
-stage_tree.hover_count.bins: "{n}/{total} бинов."
-stage_tree.hover_count.binning_raw: "{n}/{total} бинов с dt\u2009≤\u2009{dt_min}. Биннинг обработанных данных учитывается в Velocity/Pressure."
-stage_tree.hover_count.velocity: "{n}/{total} выходных наборов (noAvg и оба пути биннинга)."
-stage_tree.hover_count.pressure: "{n}/{total} выходных наборов; биннинг обработанных данных относится к этому проходу."
-stage_tree.hover_count.read: "объединено {n}/{total} фрагментов. Источники NetCDF/HDF5 загружаются за один проход, поэтому счётчик фрагментов не показывается."
-stage_tree.hover_count.read.no_total: "источник загружается за один проход, поэтому счётчик фрагментов не показывается."
+stage_tree.hover_count.bins: "{n}/{total} временны́х интервалов."
+stage_tree.hover_count.binning_raw: "{n}/{total} временны́х интервалов с dt\u2009≤\u2009{dt_min}. Усреднение вычисленных каналов учитывается на этапе «Бинирование после расчёта»."
+stage_tree.hover_count.velocity: "{n}/{total} выходных наборов (noAvg и оба пути бинирования)."
+stage_tree.hover_count.pressure: "{n}/{total} выходных наборов; по одному вычислению давления на выходной набор."
+stage_tree.hover_count.binning_calc: "{n}/{total} временны́х интервалов усреднено после физических вычислений."
+stage_tree.hover_count.raw: "объединено {n}/{total} фрагментов. Источники NetCDF/HDF5 загружаются одним этапом, поэтому счётчик фрагментов не показывается."
+stage_tree.hover_count.raw.no_total: "источник загружается одним этапом, поэтому счётчик фрагментов не показывается."
 stage_tree.log_header: "Loaded {file}\u203a{part} (Run #{latest})"
 stage_tree.log_footer: "End of loaded {file}\u203a{part} (Run #{latest})"
 stage_tree.log_part_probe: "Probe {pcid}"
@@ -289,21 +302,21 @@ metadata.status: "(загружены из `info_devices.yaml` при поиск
 metadata.tree_suffix: ", …"
 
 # ── Мгновенное применение калибровки (триггеры без данных) ───────────────
-input.calib.g0xyz.status.gui: "— нажмите ☑ справа чтобы обновить [Rz](config_reference_Ru.md#inputcalibg0xyz) (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
-input.calib.g0xyz.status.incomplete: "— заполните все 3 значения чтобы включить применение"
-input.calib.g0xyz.apply.status.pending: "Обновить [Rz](config_reference_Ru.md#inputcalibg0xyz) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
-input.calib.g0xyz.apply.status.incomplete: "g0xyz неполон — заполните все 3 ячейки (или очистите их)"
-input.calib.g0xyz.apply.detailed: "[Обновляет](../user_guide/configuration.md#zeroing-with-g0xyz) коэффициент [Rz](config_reference_Ru.md#inputcalibg0xyz) по Ag/Cg/g0xyz из таблицы (с очисткой тут): иначе это произойдет при *`Запуске`* с сохранением в резервный yaml"
-input.calib.coordinates.status.gui: "— нажмите ☑ справа чтобы обновить [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
-input.calib.coordinates.status.incomplete: "— заполните обе координаты (или очистите их) чтобы включить применение"
-input.calib.coordinates.apply.status.pending: "Обновить [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
-input.calib.coordinates.apply.status.incomplete: "Координаты неполны — заполните обе ячейки (или очистите их)"
-input.calib.coordinates.apply.detailed: "[Обновляет](../user_guide/configuration.md#updating-coefficients-via-zeroing) коэффициент [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) по сдвигу/coords из таблицы (с очисткой тут): иначе это произойдет при *`Запуске`* с сохранением в резервный yaml"
-input.calib.azimuth_add.status.gui: "— нажмите ☑ справа чтобы добавить поправку сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
-input.calib.azimuth_add.status.incomplete: "— введите числовую поправку (или очистите её) чтобы включить применение"
-input.calib.azimuth_add.apply.status.pending: "Обновить [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
-input.calib.azimuth_add.apply.status.incomplete: "azimuth_add не число — исправьте или очистите его"
-input.calib.azimuth_add.apply.detailed: "[Добавляет поправку](../user_guide/configuration.md#updating-coefficients-via-zeroing) к текущему коэффициенту [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) (с очисткой тут): иначе это произойдет при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.zeroing.g0xyz.status.gui: "— нажмите ☑ справа чтобы обновить [Rz](config_reference_Ru.md#inputcalibg0xyz) (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.zeroing.g0xyz.status.incomplete: "— заполните все 3 значения чтобы включить применение"
+coefficients.corrections.zeroing.g0xyz.apply.status.pending: "Обновить [Rz](config_reference_Ru.md#inputcalibg0xyz) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.zeroing.g0xyz.apply.status.incomplete: "g0xyz неполон — заполните все 3 ячейки (или очистите их)"
+coefficients.corrections.zeroing.g0xyz.apply.detailed: "[Обновляет](../user_guide/configuration.md#zeroing-with-g0xyz) коэффициент [Rz](config_reference_Ru.md#inputcalibg0xyz) по Ag/Cg/g0xyz из таблицы (с очисткой тут): иначе это произойдет при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.azimuth.coordinates.status.gui: "— нажмите ☑ справа чтобы обновить [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.azimuth.coordinates.status.incomplete: "— заполните обе координаты (или очистите их) чтобы включить применение"
+coefficients.corrections.azimuth.coordinates.apply.status.pending: "Обновить [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.azimuth.coordinates.apply.status.incomplete: "Координаты неполны — заполните обе ячейки (или очистите их)"
+coefficients.corrections.azimuth.coordinates.apply.detailed: "[Обновляет](../user_guide/configuration.md#updating-coefficients-via-zeroing) коэффициент [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) по сдвигу/coords из таблицы (с очисткой тут): иначе это произойдет при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.azimuth.azimuth_add.status.gui: "— нажмите ☑ справа чтобы добавить поправку сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.azimuth.azimuth_add.status.incomplete: "— введите числовую поправку (или очистите её) чтобы включить применение"
+coefficients.corrections.azimuth.azimuth_add.apply.status.pending: "Обновить [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) сейчас (с очисткой тут): иначе — при *`Запуске`* с сохранением в резервный yaml"
+coefficients.corrections.azimuth.azimuth_add.apply.status.incomplete: "azimuth_add не число — исправьте или очистите его"
+coefficients.corrections.azimuth.azimuth_add.apply.detailed: "[Добавляет поправку](../user_guide/configuration.md#updating-coefficients-via-zeroing) к текущему коэффициенту [`azimuth_shift_deg`](config_reference_Ru.md#inputcoefsazimuth_shift_deg) (с очисткой тут): иначе это произойдет при *`Запуске`* с сохранением в резервный yaml"
 
 # ── Tooltip ───────────────────────────────────────────────────────────────
 prog_status.tooltip: "Текущий этап обработки"
@@ -320,3 +333,7 @@ rail_ctx.switch_to_full: "Полный режим"
 rail_ctx.switch_to_simple: "Упрощённый режим"
 rail_ctx.switch_full: "Полный режим"
 rail_ctx.switch_simple: "Упрощённый режим"
+
+
+
+

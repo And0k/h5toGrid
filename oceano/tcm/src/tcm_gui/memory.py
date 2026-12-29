@@ -73,11 +73,11 @@ def check_budget(
 ) -> tuple[bool, str]:
     """Return ``(allowed, reason)`` for one output-source request.
 
-    ``force`` is the explicit ``program.plot.run_overlay: on`` choice: it
+    ``force`` is the explicit ``control.plot.run_overlay: on`` choice: it
     bypasses the guard but still lets the caller log a warning.
     """
     if force:
-        return True, "forced by program.plot.run_overlay=on"
+        return True, "forced by control.plot.run_overlay=on"
     available = available_ram_bytes()
     if available is None:
         return False, "available RAM is unknown"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -231,6 +232,31 @@ def corrected_for(path: str | PurePath, date_prefix: str | None = None) -> Path 
         len(cands),
     )
     return None
+
+
+def raw_for(path: str | PurePath) -> Path | None:
+    """The raw counterpart of **one** corrected file beside it (mirror of :func:`corrected_for`).
+
+    A config may reference the ``@`` name before the first read creates it, so
+    a corrected path whose file is absent resolves to the unique non-corrected
+    sibling sharing its normalized core stem; several candidates ⇒ ``None``
+    (never a probe-wide guess).  A non-corrected path resolves to itself when
+    it exists.
+    """
+    p = Path(path)
+    if not is_corrected_name(p):
+        return p if p.is_file() else None
+    if not p.parent.is_dir() or not has_probe_number(p.stem):
+        return None
+    core = mod_name(p.name, parse=True, add_prefix="")[1]
+    cands = [
+        f
+        for f in p.parent.glob(f"*{core.suffix}")
+        if f.is_file()
+        and not is_corrected_name(f)
+        and mod_name(f.name, parse=True, add_prefix="")[1].stem == core.stem
+    ]
+    return cands[0] if len(cands) == 1 else None
 
 
 # ``pd.to_datetime`` component name → raw byte-string date column.  Parsing integer
@@ -640,23 +666,141 @@ column_formats = ColumnFormats(format_parts_all, aliases, default_skiprows=3)
 DATA_BYTES = b"0123456789+-.eE \t"
 # Keep at most this many head lines in a corrected file (the newest ones).
 KEEP_HEADER_ROWS = 3
+# Pre-data records kept (the last ones) above the column header in a corrected file.
+KEEP_HEAD_OTHER = 2
+# Head lines inspected for the first data row (mirrors the header detector's window).
+HEAD_SCAN_ROWS = 100
 
 
-def clean_fmt(file_params: Mapping[str, Any], sep: str = ",", ncols: int | None = None) -> csv_clean.Fmt:
+def clean_head(
+    lines: Sequence[bytes], file_params: Mapping[str, Any], sep: str = ","
+) -> tuple[int | None, tuple[bytes, ...] | None]:
+    """Normalise the pre-data head of a TCM text file ⇒ ``(first data line, replacement head)``.
+
+    Lines are bytes with terminators.  The first line matching the load row regex
+    (`text_line_regex`) starts the data; every line before it is classified:
+
+    - ``HEADER`` — as many fields as the first data row and every field starts with
+      an ASCII letter (the last such line wins; an earlier *different* one counts
+      as OTHER, an earlier copy of the chosen one — same fields, spacing aside —
+      is dropped so a corrected file never carries the same header twice);
+    - ``DATA_LIKE`` — at least 6 fields, the first not letter-led and a majority of
+      fields not starting with a letter (digits/signs/junk-prefixed numbers): a
+      corrupted data row (its field count may differ — separators themselves get
+      corrupted/merged) ⇒ replaced by one ``corrected {today}`` marker line;
+    - ``OTHER`` — anything else (preamble, units, an earlier header): the last
+      `KEEP_HEAD_OTHER` ones are kept verbatim.
+
+    The clean head is ``OTHER``(≤2) + marker (only when a DATA_LIKE line existed or
+    OTHER+header would be a single line — always ≥2 lines) + the original HEADER, or
+    the synthetic header built from the load format (`header`, ``(text)`` stripped)
+    when no HEADER matched — so the next load detects the header instead of falling
+    back to the `text_type` defaults.  ``(None, None)`` ⇒ no layout/no data row in
+    the window (caller keeps the old `skiprows` policy); a replacement identical to
+    the source head ⇒ ``(data_start, None)``.  A synthetic header is refused when
+    the load layout's width disagrees with the actual data row (wrong default ⇒
+    keeping the old head is no worse, and the mismatch is logged).
+    """
+    row, canonical = file_params.get("text_line_regex"), file_params.get("header")
+    if not row or not canonical:
+        return None, None
+    pat = re.compile(row) if isinstance(row, (bytes, bytearray)) else row
+    sep_b = sep.encode()
+    content = lambda ln: ln[:-2] if ln.endswith(b"\r\n") else ln[:-1] if ln.endswith(b"\n") else ln  # noqa: E731
+    data_start = next((i for i, ln in enumerate(lines) if pat.match(content(ln))), None)
+    if data_start is None:
+        return None, None
+    ncols = len(content(lines[data_start]).split(sep_b))
+
+    def is_header(ln: bytes) -> bool:
+        """Column-name row ⇒ data width, every field starting with an ASCII letter."""
+        fs = content(ln).split(sep_b)
+        return len(fs) == ncols and all(f.strip()[:1].isalpha() for f in fs)
+
+    def is_data_like(ln: bytes) -> bool:
+        """Corrupted data row(s) ⇒ ≥6 fields, first not letter-led, majority not letter-led.
+
+        No width requirement: corrupted separators merge/split fields (10 or 25 fields for a
+        14-column row both occur in the wild), while a letter-led line (header/units/preamble
+        text) can never look like data this way.
+        """
+        fs = content(ln).split(sep_b)
+        return (
+            len(fs) >= 6
+            and not fs[0].strip()[:1].isalpha()
+            and sum(1 for f in fs if not f.strip()[:1].isalpha()) * 2 > len(fs)
+        )
+
+    pre = lines[:data_start]
+    header_idx = next((i for i in range(data_start - 1, -1, -1) if is_header(pre[i])), None)
+    # Fields of the chosen header ⇒ earlier copies of it (same fields, spacing aside) are dropped,
+    # so the clean head never repeats the same header (a device may emit it around a banner line).
+    chosen = [f.strip() for f in content(pre[header_idx]).split(sep_b)] if header_idx is not None else None
+    has_data_like = any(is_data_like(ln) for ln in pre)
+    others = [
+        ln
+        for i, ln in enumerate(pre)
+        if i != header_idx
+        and content(ln).strip()
+        and not is_data_like(ln)
+        and not (chosen is not None and [f.strip() for f in content(ln).split(sep_b)] == chosen)
+    ]
+    term = b"\r\n" if pre and pre[0].endswith(b"\r\n") else b"\n"
+    if header_idx is not None:
+        header_line = pre[header_idx]
+    else:
+        names = [c.strip() for c in str(canonical).split(sep)]
+        if len(names) != ncols:
+            lf.warning(
+                "clean_head: load layout has {} columns but data row has {} ⇒ no synthetic header",
+                len(names),
+                ncols,
+            )
+            return data_start, None
+        header_line = sep.join(c.removesuffix("(text)") for c in names).encode() + term
+    clean_lines = [*others[-KEEP_HEAD_OTHER:]]
+    if has_data_like or not clean_lines:  # marker replaces DATA_LIKE rows; also the ≥2-lines filler
+        clean_lines.append(f"corrected {datetime.now().date().isoformat()}".encode() + term)
+    clean_lines.append(header_line)
+    return data_start, (None if clean_lines == list(pre) else tuple(clean_lines))
+
+
+def clean_fmt(
+    file_params: Mapping[str, Any],
+    sep: str = ",",
+    ncols: int | None = None,
+    *,
+    head_lines: tuple[bytes, ...] | None = None,
+    n_head: int | None = None,
+) -> csv_clean.Fmt:
     """Cleaner layout for TCM text files ⇒ the header line is the last head row.
 
     ``ncols`` is the raw field count; ``None`` lets the cleaner infer it from the
-    last head line.  ``keep_head`` trims older head lines, and ``row`` enables
-    trimming junk after a valid data row.
+    last head line.  ``row`` enables trimming junk after a valid data row.
+
+    The pre-data head is normalised by `clean_head` (see its contract) whenever
+    the head bytes are available: explicitly via ``head_lines``/``n_head`` (the
+    caller read them, archives included), else via a loose ``head_path`` entry in
+    *file_params*.  A normalised head replaces `keep_head` (the cleaner rewrites
+    it as one undoable head hunk); without one, `keep_head` trims older head lines.
     """
     skiprows = int(file_params.get("skiprows") or 0)
+    if head_lines is None and n_head is None and (hp := file_params.get("head_path")):
+        try:
+            with open(hp, "rb") as f:
+                head_src = [ln for ln in itertools.islice(f, HEAD_SCAN_ROWS)]
+        except OSError:
+            head_src = []
+        n_head, head_lines = clean_head(head_src, file_params, sep)
+    n_head = skiprows if n_head is None else n_head
     return csv_clean.Fmt(
         sep=sep,
-        n_head=skiprows,
-        keep_head=min(KEEP_HEADER_ROWS, skiprows) or None,
+        n_head=n_head,
+        keep_head=None if head_lines is not None else (min(KEEP_HEADER_ROWS, n_head) or None),
         ncols=ncols,
         allowed=DATA_BYTES,
         row=file_params.get("text_line_regex"),
+        head_lines=head_lines,
     )
 
 
@@ -664,8 +808,12 @@ def format_parts_select(text_type: str) -> list[str]:
     """Default column groups for a TCM probe model in raw-file order."""
     date = "yyyy(text),mm(text),dd(text),HH(text),MM(text),SS(text)"
     return [date] + (
-        (["Ax,Ay,Az,Mx,My,Mz"] if text_type != "w" else [])
-        + (["Battery", "Temp"] if text_type in ("i", "", "b") else ["P_counts", "Temp", "TempP", "Battery"])
+        (["Ax,Ay,Az,Mx,My,Mz"] if text_type.lower() != "w" else [])
+        + (
+            ["Battery", "Temp"]
+            if text_type.lower() in ("i", "", "b")
+            else ["P_counts", "Temp", "TempP", "Battery"]
+        )
     )
 
 

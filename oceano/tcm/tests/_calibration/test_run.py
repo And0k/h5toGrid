@@ -88,8 +88,7 @@ class TestTablesValidation:
             _call(
                 nc,
                 monkeypatch,
-                input={"path": str(nc), "tables": []},
-                out={"db_paths": []},
+                raw={"path": str(nc), "tables": [], "save": {"db_paths": []}},
             )
 
     def test_unknown_table_raises(self, tmp_path, monkeypatch):
@@ -99,8 +98,7 @@ class TestTablesValidation:
             _call(
                 nc,
                 monkeypatch,
-                input={"path": str(nc), "tables": ["nope"]},
-                out={"db_paths": []},
+                raw={"path": str(nc), "tables": ["nope"], "save": {"db_paths": []}},
             )
 
 
@@ -111,8 +109,8 @@ class TestMissingChannel:
         out = _call(
             nc,
             monkeypatch,
-            input={"path": str(nc), "tables": ["incl01"], "channels": ["M", "A"]},
-            out={"db_paths": []},
+            raw={"path": str(nc), "tables": ["incl01"], "save": {"db_paths": []}},
+            extensions={"calibration": {"channels": ["M", "A"]}},
         )
         assert "M" in out["incl01"] and "A" not in out["incl01"]
 
@@ -127,8 +125,8 @@ class TestFullRun:
         out = _call(
             nc,
             monkeypatch,
-            input={"path": str(nc), "tables": ["incl01"], "channels": ["M", "A"]},
-            out={"db_paths": [str(db)]},
+            raw={"path": str(nc), "tables": ["incl01"], "save": {"db_paths": [str(db)]}},
+            extensions={"calibration": {"channels": ["M", "A"]}},
         )
         assert set(out["incl01"]) == {"M", "A"}
         np.testing.assert_allclose(out["incl01"]["M"]["A"], np.diag([1.2, 0.9, 1.0]), atol=0.05)
@@ -144,8 +142,8 @@ class TestFullRun:
         _call(
             nc,
             monkeypatch,
-            input={"path": str(nc), "tables": ["incl01"], "channels": ["M"]},
-            out={"db_paths": [str(tmp_path / "calib.nc")]},
+            raw={"path": str(nc), "tables": ["incl01"], "save": {"db_paths": [str(tmp_path / "calib.nc")]}},
+            extensions={"calibration": {"channels": ["M"]}},
         )
         import h5py
 

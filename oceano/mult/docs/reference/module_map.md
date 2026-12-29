@@ -16,7 +16,7 @@ pure UI state or composition and is marked as such.
 | `mult/filter_panel.py` | `tcm.calibration.filtering.despike_channels`; patches shaped for `tcm.config_yaml.update_run_yaml` |
 | `mult/calib_state.py` | `tcm._xr.coefs.get_coef_zeroing_matrix`, `tcm.incl_calc.coefs.get_coef_azimuth_shift`; window triggers go to `prepare_coefs` via `mult.preview.recompute` |
 | `mult/calib_fit.py` | `tcm.h5inclinometer_coef.channel_cols`, `tcm.calibration.filtering.despike_channels`, `tcm.calibration.pipeline.calibrate_pipeline` + `PipelineConfig`; promotion through `tcm.config_yaml.update_coefs_in_run_yaml` |
-| `mult/shell.py` | `tcm.cli.call_in_raw_dir` → `tcm.processing.run` (scan with `program.return_=CFG_FROM_ARGS`), `tcm.paths.find_dir_raw_absolute`, `tcm.schema.Return`; worker state from `tcm_gui.runtime.Runtime` + `tcm_gui.progress_bridge` |
+| `mult/shell.py` | `tcm.cli.call_in_raw_dir` → `tcm.processing.run` (scan with `control.execution.return_=CFG_FROM_ARGS`), `tcm.paths.find_dir_raw_absolute`, `tcm.config.Return`; worker state from `tcm_gui.runtime.Runtime` + `tcm_gui.progress_bridge` |
 | `mult/views.py` | Panel widgets only; state comes from `mult.shell`; the 300 ms tick drains results, progress and the log (rendering lives in `mult.log_view`), and installs the shared `tcm_gui.log_bridge.QueueHandler` |
 | `mult/log_view.py` | palette from `tcm_gui.theme.TAG_COLORS`/`FUNC_COLOR`, path detection from `tcm_gui._allowed_paths`; records come through the shared `QueueHandler` (no `tcm` call) |
 | `mult/status_bar.py` | `tcm_gui.theme.TAG_COLORS` only (no `tcm` call) |
@@ -25,7 +25,7 @@ pure UI state or composition and is marked as such.
 | `mult/run_lifecycle.py` | `tcm.config_yaml.update_run_yaml`/`_deep_merge`, `tcm.format.stem_to_pcid`/`to_pcid_from_name`; the reload merge is ported (the Tk source imports `tksheet`) |
 | `mult/stage_view.py` | `tcm_gui.theme.TAG_COLORS`, `tcm_gui.journal.ProbeState`, `tcm.stage_ctx`; records dispatched via `functools.singledispatch` |
 | `mult/path_bar.py` | pure helpers + `panel.widgets.FileSelector` (no `tcm` call) |
-| `mult/scan_probe.py` | `tcm.search.split_archive_path`, `tcm.anchors.collect_anchors` |
+| `mult/scan_probe.py` | `data_layout.archive_paths.split_archive_path`, `tcm.anchors.collect_anchors` |
 | `mult/tabs.py` | no `tcm` call — pure row state |
 | `mult/i18n.py` | `tcm_gui/str{,_ru}.yaml` chrome overlaid with `mult/src/mult/str{,_ru}.yaml`; `tcm_gui._i18n.resolve_lang` for detection; `Loc` is the locale handle a builder receives instead of a language |
 | `mult/instruments/registry.py` | `Instrument` Protocol; Hydra `_target_` over `conf/instrument/*.yaml` — no second plugin system |

@@ -21,6 +21,7 @@ from tcm_gui._cell_spec import (
     as_bool,
     classify_type,
     display_date,
+    edit_text,
     enum_values,
     iso_secs,
     resolve_dataclass_field,
@@ -216,8 +217,10 @@ class TestDisplayDate:
             ("2024-01-15 10:30:00", "2024-01-15 10:30:00"),
             ("15.01.2024", "2024-01-15 00:00:00"),
             (datetime(2024, 1, 15, 10, 30, 45), "2024-01-15 10:30:45"),
+            ("2024-01-15T10:30:45.600000", "2024-01-15 10:30:45.600000"),
+            (datetime(2024, 1, 15, 10, 30, 45, 600000), "2024-01-15 10:30:45.600000"),
         ],
-        ids=["iso-t", "iso-space", "european", "datetime"],
+        ids=["iso-t", "iso-space", "european", "datetime", "fraction-text", "fraction-datetime"],
     )
     def test_parseable_values(self, value, expected):
         assert display_date(value) == expected, (
@@ -226,6 +229,14 @@ class TestDisplayDate:
 
     def test_unparseable_returns_none(self):
         assert display_date("not a date") is None, "invalid values must stay available for red validation"
+
+    def test_edit_text_preserves_fraction_trimmed(self):
+        """Editor prefill shows the full time; only insignificant zeros are trimmed."""
+        import numpy as np
+
+        assert edit_text(datetime(2024, 1, 15, 10, 30, 45, 600000)) == "2024-01-15 10:30:45.6"
+        assert edit_text(datetime(2024, 1, 15, 10, 30, 45)) == "2024-01-15 10:30:45"
+        assert edit_text(np.datetime64("2024-01-15T10:30:45.600000", "ns")) == "2024-01-15T10:30:45.6"
 
 
 # ── iso_secs ────────────────────────────────────────────────────────────────
@@ -238,6 +249,12 @@ class TestIsoSecs:
         assert iso_secs("2024-01-15T10:30:00") == "2024-01-15T10:30:00"
         assert iso_secs("15.01.2024") == "2024-01-15T00:00:00"
         assert iso_secs("2024-01-15") == "2024-01-15T00:00:00"
+
+    def test_fraction_preserved_trimmed(self):
+        """Sub-second bounds are kept (never silently truncated); zeros trimmed."""
+        assert iso_secs("2024-01-15 10:30:45.600000") == "2024-01-15T10:30:45.6"
+        assert iso_secs("2024-01-15T10:30:45.500000") == "2024-01-15T10:30:45.5"
+        assert iso_secs("2024-01-15T10:30:45.123456") == "2024-01-15T10:30:45.123456"
 
     def test_unparseable_and_empty(self):
         """Unparseable → None; empties fall back via ``iso_secs(s) or s``."""

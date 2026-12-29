@@ -22,7 +22,7 @@ from tcm.states import (
 @pytest.mark.parametrize(
     "num, name, total, expected",
     [
-        pytest.param(1, "load", 4, f"1/4.{THIN}Load", id="indexed-with-total"),
+        pytest.param(1, "raw", 4, f"1/4.{THIN}Raw", id="indexed-with-total"),
         pytest.param(2, "time_correction", 3, f"2/3.{THIN}Time correction", id="humanizes-sublevel-name"),
         pytest.param(3, "NC", 3, f"3/3.{THIN}NC", id="keeps-acronym"),
         pytest.param(1, "probe i90", 0, f"1.{THIN}Probe i90", id="omits-unknown-total"),
@@ -82,13 +82,13 @@ def test_cap_touches_only_the_first_letter():
     "stages, expected",
     [
         pytest.param(
-            [Stage.LOAD, Stage.COEFS, Stage.PROC, Stage.NC, Stage.TSV, Stage.NC],
-            ["load", "coefs", "proc", "write"],
+            [Stage.RAW, Stage.COEFS, Stage.PROC, Stage.NC, Stage.TSV, Stage.NC],
+            ["raw", "coefs", "proc", "write"],
             id="collapses-persistence-passes",
         ),
         pytest.param(
-            [Stage.LOAD, Stage.COEFS, Stage.PROC],
-            ["load", "coefs", "proc"],
+            [Stage.RAW, Stage.COEFS, Stage.PROC],
+            ["raw", "coefs", "proc"],
             id="no-persistence-stage",
         ),
     ],

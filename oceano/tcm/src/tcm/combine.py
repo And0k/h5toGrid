@@ -18,6 +18,7 @@ from tcm import _constants, plan
 from tcm._proc_common import _output_nc_paths, _text_date_fmt
 from tcm._xr import io as xr_io
 from tcm._xr import nc_utils, storage
+from tcm.to_omegaconf import select_path
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -46,20 +47,21 @@ def _combine_probes(pcids: list[str], cfg: dict, *, log_completion: bool = True)
             lf.info(reason)
         return reason
 
-    cfg_out = cfg["out"]
-    _noavg_path, avg_path, combined_path = _output_nc_paths(cfg_out)
+    binning = select_path(cfg, "processing.binning") or {}
+    tsv = select_path(cfg, "write.tsv") or {}
+    _noavg_path, avg_path, combined_path = _output_nc_paths(cfg)
     if not combined_path:
-        return _skip("Combine skipped — out.db_path not configured")
+        return _skip("Combine skipped — write.nc.db_path not configured")
     # noAvg (bin 0) is per-probe only — combine needs ≥1 positive bin
-    if not (dt_bins := [dt for dt in plan.dt_bins(cfg_out) if dt > timedelta(0)]):
-        return _skip("Combine skipped — no positive out.dt_bins (noAvg is per-probe only)")
+    if not (dt_bins := [dt for dt in plan.dt_bins(binning) if dt > timedelta(0)]):
+        return _skip("Combine skipped — no positive processing.binning.dt_bins (noAvg is per-probe only)")
     if not (avg_path and avg_path.exists()):
         return _skip(
-            f"Combine skipped — avg file {avg_path.name if avg_path else '(out.avg_db_path unset)'} not found"
+            f"Combine skipped — avg file {avg_path.name if avg_path else '(write.nc.avg_db_path unset)'} not found"
         )
 
-    text_path = cfg_out.get("text_path")
-    text_columns = cfg_out.get("text_columns") or []
+    text_path = tsv.get("text_path")
+    text_columns = tsv.get("text_columns") or []
     joined = ",".join(pcids)
     probe_type = pcids[0][0] if pcids else "i"
     if any(p[0] != probe_type for p in pcids):
@@ -84,7 +86,7 @@ def _combine_probes(pcids: list[str], cfg: dict, *, log_completion: bool = True)
     # Combined TSV (for each binned result only — no noAvg combined TSV)
     n_tsv = 0
     if text_path:
-        dt_min_save = plan.dt_min_save(cfg_out)
+        dt_min_save = plan.dt_min_save(binning)
         for dt_bin in dt_bins:
             if dt_bin < dt_min_save:
                 continue
@@ -94,7 +96,7 @@ def _combine_probes(pcids: list[str], cfg: dict, *, log_completion: bool = True)
                 ds_combined = xr.open_dataset(
                     combined_path, group=combined_group, engine=_constants.nc_engine
                 )
-            except AttributeError, KeyError, OSError, ValueError:
+            except (AttributeError, KeyError, OSError, ValueError):
                 lf.debug("Combined group {} not found or malformed — skipping TSV", combined_group)
                 continue
 
@@ -107,7 +109,7 @@ def _combine_probes(pcids: list[str], cfg: dict, *, log_completion: bool = True)
             xr_io.ds_to_csv(
                 ds_combined.drop_vars(_drop_combined) if _drop_combined else ds_combined,
                 csv_out,
-                text_date_format=_text_date_fmt(cfg_out, bin_s),
+                text_date_format=_text_date_fmt(tsv, bin_s),
                 text_columns=text_columns or None,
             )
             lf.info("Saved combined TSV {} to {}", joined, csv_out)
@@ -157,7 +159,7 @@ def _combined_group_is_current(
         ds.close()
         del ds
         gc.collect()
-    except ValueError, AttributeError, KeyError, OSError:
+    except (ValueError, AttributeError, KeyError, OSError):
         return False
 
     # 2. Time-range coverage check via h5py (reads only time datasets).
@@ -195,7 +197,7 @@ def _combined_group_is_current(
                 ).astype(np.int64)
                 if t_vals[0] < combined_min or t_vals[-1] > combined_max:
                     return False
-    except OSError, KeyError, AttributeError:
+    except (OSError, KeyError, AttributeError):
         return False
 
     return True
@@ -235,7 +237,7 @@ def _merge_groups_to_combined(
         try:
             ds = xr.open_dataset(nc_path, group=grp_name, engine=_constants.nc_engine)
             groups_to_merge.append(ds.expand_dims(probe=[pcid]))
-        except AttributeError, KeyError, OSError:
+        except (AttributeError, KeyError, OSError):
             lf.debug("Group {} not found in {} — skipping for combined {}", grp_name, nc_path.name, label)
             continue
 

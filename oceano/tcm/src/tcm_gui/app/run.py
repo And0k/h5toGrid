@@ -16,11 +16,12 @@ from typing import Any
 from meta_finder.instruments import tcm as tcm_instrument
 from utils import errors, log_init
 
-from tcm import config_yaml
+from tcm import config, config_yaml, stage_ctx, to_omegaconf
 
 from .. import sheet
 from .._i18n import STRINGS as _S  # Chrome with detection of OS locale if LANG=auto
 from .._i18n import fmt_status, resolve_lang
+from ..cli_cfg import set_path
 
 _lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -45,7 +46,7 @@ def _ts_ns(value: Any) -> int | None:
         if pd.isna(ts):
             return None
         return ts.tz_localize("UTC").value if ts.tzinfo is None else ts.tz_convert("UTC").value
-    except ValueError, TypeError, OverflowError:
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -104,11 +105,11 @@ def _is_ctrl_pressed() -> bool:
 
 
 def _edited_time_bounds(
-    input_cfg: dict[str, Any], edited_patch: dict[str, Any] | None = None
+    read_cfg: dict[str, Any], edited_patch: dict[str, Any] | None = None
 ) -> tuple[Any, Any]:
     """Return time-window endpoints, preferring unsaved sheet edits."""
-    edited_input = (edited_patch or {}).get("input") or {}
-    time_ranges = list(edited_input.get("time_ranges") or input_cfg.get("time_ranges") or [])
+    edited_read = to_omegaconf.select_path(edited_patch or {}, "raw") or {}
+    time_ranges = list(edited_read.get("time_ranges") or read_cfg.get("time_ranges") or [])
     return (time_ranges[0], time_ranges[-1]) if len(time_ranges) >= 2 else (None, None)
 
 
@@ -413,15 +414,15 @@ class AppRunMixin:
     def _write_coefs(self, stem: str, cs: sheet.ConfigSheet) -> str:
         """Write sheet edits back to the run YAML — only if user changed something.
 
-        ``input.path`` + ``input.coefs`` keep their dedicated write path (flat
+        ``raw.path`` + ``coefficients`` keep their dedicated write path (flat
         coefs contract of :func:`config_yaml.update_coefs_in_run_yaml`). Every
-        other non-default leaf — ``input.calib``/``input.time_ranges`` (visible
-        in simple mode too) plus ``out``/``filter``/``proc``/``program`` — comes
+        other non-default leaf — ``coefficients.corrections``/``raw.time_ranges``
+        (visible in simple mode too) plus the remaining stage sections — comes
         from the generic :meth:`ConfigSheet.get_edited_full` (``sections=None``),
         merged by :func:`config_yaml.update_run_yaml`.
 
         :returns: the tab stem, possibly renamed when a newly generated config
-            follows its persisted ``input.time_ranges[0]`` date prefix.
+            follows its persisted ``raw.time_ranges[0]`` date prefix.
         """
         overlay_pending = bool(getattr(cs, "_newly_generated_overlay", False))
         newly_generated = bool(getattr(cs, "_newly_generated_config", False))
@@ -432,15 +433,25 @@ class AppRunMixin:
         coefs, dates, path = cs._current_state()
         coefs_date = getattr(cs, "get_coefs_date", lambda: "")()
         coefs_node: dict = dict(coefs)
+        # coefficients.path rides the dedicated write path too: a typed path
+        # edit (incl. the reload that merged its coefs into the cells) must
+        # reach the YAML, or the persisted coefs lose their source document.
+        if callable(get_coefs_path := getattr(cs, "get_edited_coefs_path", None)):
+            cell_path = get_coefs_path()
+            base_path = str(
+                to_omegaconf.select_path(getattr(cs, "_cfg", {}) or {}, "coefficients.path") or ""
+            )
+            if cell_path != base_path:
+                coefs_node["path"] = cell_path or config_yaml.RESET
         if dates:
             coefs_node["dates"] = dates
         if coefs_date:
             coefs_node["date"] = coefs_date
         patch: dict = {}
         if path:
-            patch.setdefault("input", {})["path"] = path
+            set_path(patch, "raw.path", path)
         if coefs_node:
-            patch.setdefault("input", {})["coefs"] = coefs_node
+            set_path(patch, "coefficients", config.nest_prepare(coefs_node))
         if callable(get_full := getattr(cs, "get_edited_full", None)):
             for sec, sub in (get_full(None) or {}).items():
                 if sub:
@@ -448,8 +459,8 @@ class AppRunMixin:
         if overlay_pending and not cs.is_dirty:
             # Automatic endpoint overlay is the only change — never spill
             # unrelated default-valued leaves into the YAML.
-            tr = (patch.get("input") or {}).get("time_ranges")
-            patch = {"input": {"time_ranges": tr}} if tr else {}
+            tr = to_omegaconf.select_path(patch, "raw.time_ranges")
+            patch = {"raw": {"time_ranges": tr}} if tr else {}
         if not patch:
             cs.mark_clean()
             cs._newly_generated_overlay = False
@@ -458,7 +469,7 @@ class AppRunMixin:
             return stem
         if newly_generated:
             stem = _retarget_generated_yaml(
-                self, stem, yp, (patch.get("input") or {}).get("time_ranges"), patch
+                self, stem, yp, to_omegaconf.select_path(patch, "raw.time_ranges"), patch
             )
         else:
             config_yaml.update_run_yaml(yp, patch)
@@ -477,17 +488,25 @@ class AppRunMixin:
         """Apply data-independent calib in-sheet (no YAML write — Run persists).
 
         Each trigger applies fully on its own and clears only its own cells:
-        ``g0xyz`` computes ``Rz`` from sheet Ag/Cg/g0xyz; ``coordinates``
-        shifts ``azimuth_shift_deg`` by magnetic declination; ``azimuth_add``
-        adds its manual offset. Coefs stay dirty for Run pre-write.
+        ``g0xyz`` computes ``Rz`` from sheet Ag/Cg/g0xyz and also consumes its
+        ``zeroing.time_ranges`` window; ``coordinates`` shifts
+        ``azimuth_shift_deg`` by magnetic declination; ``azimuth_add`` adds
+        its manual offset. Coefs stay dirty for Run pre-write.
         """
         from tcm_gui.sheet import instant_calib as _ic
 
         cs = self._pages.get(stem)
         if cs is None:
             return
-        tip = f"input.calib.{kind}"
+        tip = {
+            "g0xyz": "coefficients.corrections.zeroing.g0xyz",
+            "coordinates": "coefficients.corrections.azimuth.coordinates",
+        }.get(kind, "coefficients.corrections.azimuth.azimuth_add")
         try:
+            # Provenance window captured before the write clears the trigger.
+            ranges = cs.get_calib_time_ranges(kind)
+            span = ", ".join(ranges) if ranges else "unset"
+            report: tuple[str, bool] | None = None  # g0xyz before/after check, logged in the Calib section
             # Add to the *live* coefficient, never the changed-only diff: an
             # unedited loaded value is absent from get_edited_coefs().
             base = float(cs.current_coef("azimuth_shift_deg", 0) or 0)
@@ -497,17 +516,33 @@ class AppRunMixin:
                 Ag, Cg = cs.current_coef("Ag"), cs.current_coef("Cg")
                 if Ag is None or Cg is None:
                     raise KeyError("Ag/Cg coef rows absent")
-                cs.write_instant_rz(_ic.rz_from_g0xyz(g0, Ag, Cg))
+                Rz_new = _ic.rz_from_g0xyz(g0, Ag, Cg)
+                Rz_old = cs.current_coef("Rz") or [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+                cs.write_instant_rz(Rz_new)  # consumes g0xyz *and* its window; raw data unchanged
+                with suppress(Exception):
+                    report = cs.zeroing_check(ranges, Rz_old, Rz_new)
+                what = f"g0xyz={g0} zeroing time_ranges=[{span}] → Rz updated"
                 self._set_status(_S.get("instant.ok.rz", "Rz updated from g0xyz — saved on Run"))
             elif kind == "coordinates":
                 cells = cs.get_instant_cells("coordinates")["coordinates"]
                 coords = _ic.parse_coords(cells)  # type: ignore[arg-type]
-                cs.write_instant_shift(_ic.shift_with_tuning(base, None, coords), kind)
+                shift = _ic.shift_with_tuning(base, None, coords)
+                cs.write_instant_shift(shift, kind)
+                what = f"coordinates={coords} azimuth time_ranges=[{span}] → azimuth_shift_deg={shift:g}"
                 self._set_status(_S.get("instant.ok.coords", "azimuth_shift_deg updated — saved on Run"))
             else:
                 add = _ic.parse_add(cs.get_instant_cells("azimuth_add")["azimuth_add"])  # type: ignore[arg-type]
-                cs.write_instant_shift(_ic.shift_with_tuning(base, add, None), kind)
+                shift = _ic.shift_with_tuning(base, add, None)
+                cs.write_instant_shift(shift, kind)
+                what = f"azimuth_add={add} azimuth time_ranges=[{span}] → azimuth_shift_deg={shift:g}"
                 self._set_status(_S.get("instant.ok.add", "azimuth_shift_deg updated — saved on Run"))
+            # Journal the calibration as its own User sub-stage (post-success,
+            # so the boundary line never claims an apply that failed).  The
+            # User span is already open while the sheet is interactive.
+            with stage_ctx.section("Calib", "{}: {}", stem, what):
+                if report:  # before > after Θ/|Gx|/|Gy| over the window, else WARNING
+                    log_report = _lf.info if report[1] else _lf.warning
+                    log_report("{}", report[0])
         except Exception as e:
             _lf.exception("Instant apply failed")
             try:
@@ -526,9 +561,11 @@ class AppRunMixin:
         cs = self._pages.get(stem)
         if cs is None:
             return
-        input_cfg = dict((getattr(cs, "_cfg", {}) or {}).get("input") or {})
-        input_path = cs.get_edited_input_path() or str(input_cfg.get("path") or "")
-        base_coefs = dict(input_cfg.get("coefs") or {})
+        read_cfg = to_omegaconf.select_path(getattr(cs, "_cfg", {}) or {}, "raw") or {}
+        input_path = cs.get_edited_input_path() or str(read_cfg.get("path") or "")
+        base_coefs = config.flatten_prepare(
+            to_omegaconf.select_path(getattr(cs, "_cfg", {}) or {}, "coefficients")
+        )
         coefs = base_coefs
         if cs.is_dirty:
             answer = messagebox.askyesnocancel(
@@ -551,7 +588,7 @@ class AppRunMixin:
         if callable(get_full := getattr(cs, "get_edited_full", None)):
             with suppress(Exception):
                 edited_patch = get_full(None) or {}
-        time_start, time_end = _edited_time_bounds(input_cfg, edited_patch)
+        time_start, time_end = _edited_time_bounds(read_cfg, edited_patch)
 
         default_name = f"TCM_{Path(input_path).stem or stem}.xlsx" if input_path else f"TCM_{stem}.xlsx"
         output = filedialog.asksaveasfilename(
@@ -585,12 +622,15 @@ class AppRunMixin:
                 try:
                     from .. import make_xsls_calculator as xls
 
+                    # Variant follows the CSV's own columns (14/15/16); without a
+                    # CSV the builder falls back to the coefficients (P_t present).
+                    schema = xls.tcm_schema.schema_for_csv(csv_source) if csv_source else None
                     # Fast default: build an empty template, then let Power Query load
                     # rows when the workbook opens. Embedding is a slow fallback only.
                     workbook = (
-                        xls.build_workbook(coefficients=coefs, language=resolve_lang())
+                        xls.build_workbook(coefficients=coefs, language=resolve_lang(), schema=schema)
                         if coefs
-                        else xls.build_workbook(language=resolve_lang())
+                        else xls.build_workbook(language=resolve_lang(), schema=schema)
                     )
                     workbook.save(output)
                     used_power_query = False
@@ -609,6 +649,7 @@ class AppRunMixin:
                                     coefficients=coefs,
                                     language=resolve_lang(),
                                     csv_path=csv_source,
+                                    schema=schema,
                                     time_start=time_start,
                                     time_end=time_end,
                                 )
@@ -616,6 +657,7 @@ class AppRunMixin:
                                 else xls.build_workbook(
                                     language=resolve_lang(),
                                     csv_path=csv_source,
+                                    schema=schema,
                                     time_start=time_start,
                                     time_end=time_end,
                                 )

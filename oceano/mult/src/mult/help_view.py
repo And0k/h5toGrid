@@ -58,9 +58,9 @@ def entries_in(lang: str | None) -> dict[str, Any]:
 def entry_in(path: str, lang: str | None = None) -> tuple[str, str]:
     """``(short, body)`` for a dotted config *path* in *lang*; ``("", "")`` when unknown.
 
-    Array indices are stripped the way the reference is written: ``input.coefs.Ag[0]`` is
-    documented as ``input.coefs.Ag``, and the sheet shows the indexed row.  One regex, one
-    rule, both surfaces.
+    Array indices are stripped the way the reference is written:
+    ``raw.time_ranges[0]`` is documented as ``raw.time_ranges``, and the
+    sheet shows the indexed row.  One regex, one rule, both surfaces.
     """
     entry = entries_in(lang).get(_INDEX.sub("", path))
     if entry is None or not entry.short:

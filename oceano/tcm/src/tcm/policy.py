@@ -1,6 +1,6 @@
 """Resolved I/O policy for NC/HDF5 binary output.
 
-This module converts the user-facing ``program.use_h5`` selection and
+This module converts the user-facing ``control.execution.use_h5`` selection and
 runtime library availability into an immutable :class:`IOPolicy`.
 
 Consumers should depend on :class:`IOPolicy`, not on raw config values,
@@ -17,7 +17,7 @@ from enum import Enum
 from omegaconf import DictConfig, OmegaConf
 from utils import log_init
 
-from tcm import _constants, schema
+from tcm import _constants, config
 
 lf = log_init.LoggingStyleAdapter(__name__)
 
@@ -46,13 +46,13 @@ class IOPolicy:
     diagnostics can distinguish configuration choice from missing libs.
     """
 
-    request: schema.UseH5
+    request: config.UseH5
     available: bool
 
     @property
     def h5(self) -> bool:
         """Return ``True`` iff NC/HDF5 I/O may proceed."""
-        return self.available and self.request is not schema.UseH5.OFF
+        return self.available and self.request is not config.UseH5.OFF
 
     def __bool__(self) -> bool:
         return self.h5
@@ -75,8 +75,8 @@ class IOPolicy:
     @property
     def reason(self) -> str:
         """Human-readable cause of the resolved state."""
-        if self.request is schema.UseH5.OFF:
-            return "program.use_h5=off"
+        if self.request is config.UseH5.OFF:
+            return "control.execution.use_h5=off"
         if not self.available:
             return "h5py/netCDF4 unavailable"
         return "binary I/O enabled"
@@ -84,7 +84,7 @@ class IOPolicy:
     @property
     def warn_at_resolve(self) -> bool:
         """Return ``True`` iff resolution should emit a warning."""
-        return self.request is schema.UseH5.PREFER and not self.available
+        return self.request is config.UseH5.PREFER and not self.available
 
     @property
     def skip_log_level(self) -> int | None:
@@ -93,30 +93,30 @@ class IOPolicy:
             return None
 
         match self.request:
-            case schema.UseH5.OFF:
+            case config.UseH5.OFF:
                 return logging.INFO  # or WARNING if contract requires
-            case schema.UseH5.PREFER:
+            case config.UseH5.PREFER:
                 return logging.DEBUG  # already warned at resolve
             case _:
                 return None
 
     @classmethod
     def resolve(cls, cfg: DictConfig, /) -> IOPolicy:
-        """Resolve ``program.use_h5`` against runtime availability."""
-        raw = OmegaConf.select(cfg, "program.use_h5", default=schema.UseH5.AUTO)
-        request = schema.UseH5(raw)
+        """Resolve ``control.execution.use_h5`` against runtime availability."""
+        raw = OmegaConf.select(cfg, "control.execution.use_h5", default=config.UseH5.AUTO)
+        request = config.UseH5(raw)
         available = _constants.H5_AVAILABLE
 
-        if request is schema.UseH5.REQUIRE and not available:
+        if request is config.UseH5.REQUIRE and not available:
             raise ImportError(
-                "program.use_h5=require but h5py/netCDF4 are unavailable; "
-                "install HDF5 dependencies or set program.use_h5=auto/off"
+                "control.execution.use_h5=require but h5py/netCDF4 are unavailable; "
+                "install HDF5 dependencies or set control.execution.use_h5=auto/off"
             )
 
         policy = cls(request, available)
 
         if policy.warn_at_resolve:
-            lf.warning("program.use_h5=prefer but h5py/netCDF4 are unavailable — falling back to TSV-only")
+            lf.warning("control.execution.use_h5=prefer but h5py/netCDF4 are unavailable — falling back to TSV-only")
         return policy
 
     def allow_nc(self, operation: str, /) -> bool:
@@ -138,7 +138,7 @@ class IOPolicy:
         raise H5DisabledError(f"{operation}: NC/HDF5 output is disabled ({self.reason})")
 
 
-_DEFAULT_POLICY = IOPolicy(request=schema.UseH5.AUTO, available=_constants.H5_AVAILABLE)
+_DEFAULT_POLICY = IOPolicy(request=config.UseH5.AUTO, available=_constants.H5_AVAILABLE)
 
 _io: ContextVar[IOPolicy] = ContextVar("io", default=_DEFAULT_POLICY)
 

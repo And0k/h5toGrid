@@ -8,22 +8,24 @@ a ``cell_str(iid, col)`` reader, so the builder is unit-testable headless.
 Type source is the Hydra structured-config dataclass (``_config_root``),
 resolved via :func:`tcm_gui._cell_spec.resolve_dataclass_field` — never the
 ``is_string`` / ``max_col`` / ``"["`` display heuristics.  Date rows
-(``check: "sorted"`` — ``input.time_ranges``, ``input.calib.time_ranges_*``)
-are validated before writing: every value is canonicalized through
+(``check: "sorted"`` — ``raw.time_ranges``,
+``coefficients.corrections.*.time_ranges_*``) are validated before
+writing: every value is canonicalized through
 :func:`tcm_gui._cell_spec.iso_secs` (ISO ``T``-separated seconds) and a row
 holding an unparseable cell is **skipped** with a warning — the stored YAML
 value survives instead of a mixed-format list that ``pd.to_datetime`` would
 reject at load (see :func:`tcm_gui._cell_spec.iso_secs`).  Special subtrees
 keep their dedicated write paths and are skipped here:
 
-* ``input.path`` + ``input.coefs`` (matrix/date/``dates`` machinery);
+* ``raw.path`` + ``coefficients`` (matrix/date/``dates`` machinery);
 * ``metadata*`` rows — owned by the metadata node mixin;
+* linked-document (sidecar) rows;
 * coef date cells (``has_date``).
 
 All-bool dataclass rows (``bool_fields`` meta) are written field-per-cell as
 ``<path>.<field>`` overrides before the generic leaf logic runs.
 
-``int`` vs ``float`` is strict: ``out.dt_bins: list[int]`` accepts only
+``int`` vs ``float`` is strict: ``processing.binning.dt_bins: list[int]`` accepts only
 canonical int spellings — ``"600.0"`` skips the row instead of silently
 writing ``600.0`` (the old ``parse_float``-for-everything bug).
 """
@@ -52,12 +54,16 @@ _lf = log_init.LoggingStyleAdapter(__name__)
 _LEAF_RE: Final = re.compile(r"\[\d+\]")
 _MISSING: Final = object()
 _SKIP_TOP: Final = frozenset({"defaults", "hydra", "metadata"})
-_COEFS_PREFIX: Final = "input.coefs"
-_INPUT_PATH: Final = "input.path"
+#: Prefix of the coefficient subtree inside the model.
+_COEFS_PREFIX: Final = "coefficients"
+#: Subtree of ``prepare`` written through the generic patch: one-shot corrections
+#: and auto-fit trigger are ordinary editable settings, not coefficient leaves.
+_CORRECTIONS_PREFIX: Final = f"{_COEFS_PREFIX}.corrections"
+_INPUT_PATH: Final = "raw.path"
 
 
 def _base(path: str) -> str:
-    """Strip ``[i]`` indices — ``out.dt_bins[2]`` → ``out.dt_bins``."""
+    """Strip ``[i]`` indices — ``processing.binning.dt_bins[2]`` → ``…dt_bins``."""
     return _LEAF_RE.sub("", path)
 
 
@@ -224,11 +230,19 @@ def is_skipped(path: str, meta: Mapping[str, Any]) -> bool:
     """True when *path* keeps its dedicated write path (never generic)."""
     if meta.get("lazy_placeholder"):
         return True
+    if meta.get("sidecar"):
+        return True  # linked calibration document — written by its own save path
     if not path or path.startswith("_") or path.split(".", 1)[0] in _SKIP_TOP:
         return True
     if meta.get("is_metadata") or meta.get("is_metadata_root") or meta.get("has_date"):
         return True
-    return path == _INPUT_PATH or path == _COEFS_PREFIX or path.startswith(_COEFS_PREFIX + ".")
+    if path == _INPUT_PATH:
+        return True
+    if path == _COEFS_PREFIX or path.startswith(_COEFS_PREFIX + "."):
+        # Coefficient leaves use the matrix/date machinery; the corrections
+        # trigger block is a normal editable subtree.
+        return not (path == _CORRECTIONS_PREFIX or path.startswith(_CORRECTIONS_PREFIX + "."))
+    return False
 
 
 def is_leaf(root: Any, base: str, leaf: str, meta: Mapping[str, Any]) -> bool:

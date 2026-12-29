@@ -198,7 +198,7 @@ Tests: `test_numbered_dropdown_expand.py`.
 
 One reusable `PathField` instance (text surface) + a separate `BrowseOverlay`
 (button at the sheet's right edge) float over browse rows
-(`input`, `coefs.path`) on hover, replacing the former single `BrowseOverlay`.
+(`raw`, `coefficients.path`) on hover, replacing the former single `BrowseOverlay`.
 
 ### Intent-delayed show / hide
 
@@ -220,12 +220,27 @@ may drift outside its bounds).  After edit ends, `_on_field_edit_end`
 hover width and re-shows the browse button.
 
 `_hide_hover_field` unmaps the field **then** `cancel_edit()`s an open
-Entry — unmap-first makes `_restore_hover_placement`'s `winfo_ismapped`
-guard skip the place/show round-trip just undone.  The cancel is
+Entry — unmap-first makes `_restore_hover_placement`'s `_mapped` guard
+skip the place/show round-trip just undone.  The cancel is
 mandatory: an orphaned Entry holds `_editing=True` forever, and every
 `_editing`-guarded path (`_show_hover_field`, `_do_field_hide`,
 `_on_sheet_motion`) early-returns — the browse button + field overlay
 would never reappear until a new scan rebuilt the sheet.
+
+### Dead-widget safety (page/tab teardown)
+
+Host pages are destroyed on rescan (`_apply_scan_result`) and tab remove
+(`_remove_tab`) while the toplevel Shift handlers outlive them.  Contract:
+hover probes never call bare `winfo_ismapped()` — `_mapped(w)` in
+`_browse_button` is `_alive(w)` (`winfo_exists`, `TclError`-safe) ∧
+ismapped, so a destroyed field reads as unmapped; `_ensure_hover_field`
+treats a non-alive field as absent and recreates the field+button pair.
+`<Destroy>` on the sheet widget itself (not descendants) unbinds the three
+toplevel Shift funcids kept in `_shift_binds` — no handler accumulation
+across rescans — and `_on_shift_toggle` additionally alive-guards `sh`.
+Regression: Shift on the plot page raised
+`TclError: bad window path name …!pathfield` in `_pointer_in_field` via a
+dead sheet's stale `_status_iid`.
 
 ### Status bar preservation
 

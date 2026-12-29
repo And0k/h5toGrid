@@ -39,23 +39,34 @@ pixi run -e default python -m tcm_gui.make_xsls_calculator `
 ```
 
 Without `--csv`, the command creates an empty template with one formula row;
-paste measurement rows into `Data!A3:P`.
+paste measurement rows starting at `Data!A3` (the raw-column count follows
+the coefficient set: see [Output column order](#output-column-order)).
 
 ## Output column order
 
-`Data!A:P` keeps the 16 raw input columns. Power Query (or the embedded
-fallback) adds `DateTime` computed from `Year..Second`; calculated
-intermediates occupy `Data!R:AG` and stay hidden in calculation order. Visible
-outputs follow in `Data!AH:AO`:
+The workbook carries exactly the raw columns its source has — absent pressure
+columns are never drawn as placeholders. The variant is detected from the
+CSV's own columns (or, for a template without `--csv`, from whether the
+coefficient set carries a non-zero `P_t`):
+
+| variant | raw columns | pressure |
+| --- | --- | --- |
+| basic (14) | `Year..Second, Ax..Mz, Battery, Temp` | none — no `P_t` block, no `Pressure` output |
+| pressure (15) | `Year..Second, Ax..Mz, P_counts, Temp, Battery` | `P_t(P_counts, Temp)` |
+| full (16) | `Year..Second, Ax..Mz, P_counts, Temp, TempP, Battery` | `P_t(P_counts, TempP)` |
+
+Power Query (or the embedded fallback) adds `DateTime` computed from
+`Year..Second` right after the raw columns; calculated intermediates follow
+hidden in calculation order, and visible outputs come last:
 
 ```text
-inclination, Pressure, Vabs, Vdir, v, u, QC, QC_detail
+inclination, Pressure (pressure variants only), Vabs, Vdir, v, u, QC, QC_detail
 ```
 
-`DateTime` is the loaded column `Q`. This keeps every formula dependent only
-on earlier columns. The TCM TSV order is `Time, v, u, inclination, Temp,
-Pressure, Vabs, Vdir`; `Temp` remains the raw input column `N` in the
-workbook. See the authoritative
+Every formula depends only on earlier columns, and `Pressure` reads the raw
+`P_counts`/`TempP` (or `Temp`) cells directly. The TCM TSV order is `Time,
+v, u, inclination, Temp, Pressure, Vabs, Vdir` (without `Pressure` for basic
+probes). See the authoritative
 [Column order contract](../reference/config_tuning.md#column-order).
 
 ## Loading a time range
@@ -73,7 +84,7 @@ pixi run -e default python -m tcm_gui.make_xsls_calculator `
 
 `--time-start` is inclusive and `--time-end` is exclusive. `--rows` /
 `--row-start` / `--row-end` still select by measurement-row number. The GUI
-export uses `input.time_ranges[[0], [-1]]` for the same window.
+export uses `raw.time_ranges[[0], [-1]]` for the same window.
 
 ## Coefficients and language
 
@@ -82,7 +93,7 @@ export uses `input.time_ranges[[0], [-1]]` for the same window.
 switch sheet headings and descriptions; without either, the language follows
 the system locale.
 
-Coefficient loading matches the run-config `input.coefs` structure; see
+Coefficient loading matches the run-config `coefficients` structure; see
 [Configuration Reference](../reference/config_reference.md). Velocity and
 pressure formulas follow the
 [velocity computation](../methodology/velocity.md) and

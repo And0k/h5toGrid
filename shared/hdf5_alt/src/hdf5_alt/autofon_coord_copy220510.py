@@ -715,7 +715,7 @@ def proc_and_h5save(df, tbl, cfg_in, out, process, bin: Optional[str] = None, ro
         df.index += shift_to_mid
 
         if rolling_dt:
-            window_not_even = int(re.match('.*mov(\d+)bin', tbl).group(1))
+            window_not_even = int(re.match(r'.*mov(\d+)bin', tbl).group(1))
             lf.info('{}: moving average over {} bins of {}', tbl, window_not_even, bin)
             out['log']['fileName'] += f'bin{bin}'
             df = df.resample(bin, origin='epoch').mean().rolling(
@@ -923,7 +923,7 @@ def holes_prepare_to_fill(db, tbl, tbl_log,
     # df = cfg_out['db'].select(tbl, where=qstr)
 
 
-def h5.names_gen(cfg_in: Mapping[str, Any],
+def names_gen(cfg_in: Mapping[str, Any],
                  cfg_out: MutableMapping[str, Any],
                  processed_tables: bool,
                  dt_max_hole: Optional[str] = None,
@@ -1024,6 +1024,9 @@ def h5.names_gen(cfg_in: Mapping[str, Any],
         except GeneratorExit:
             print('Something wrong?')
             return ExitStatus.failure
+
+
+h5.names_gen = names_gen  # monkey-patch: h5.names_gen is referenced below
 
 
 def h5move_and_sort(out: MutableMapping[str, Any]):
